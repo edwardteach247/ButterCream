@@ -65,6 +65,20 @@ fn spare_target() -> usize {
     })
 }
 
+/// Tapers the spare texture heap target under host physical RAM pressure so
+/// background 64 MiB `CreateHeap` calls pause before triggering OS paging.
+fn effective_spare_target(base: usize) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if base == 0 {
+        return 0;
+    }
+    match crate::host::available_physical_ram() {
+        Some(avail) if avail < 2 * GIB => 0,
+        Some(avail) if avail < 4 * GIB => base.min(1),
+        _ => base,
+    }
+}
+
 /// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
 /// D3D12MA 64 MiB heaps via `CreatePlacedResource2` instead of WDDM-blocking
 /// `CreateCommittedResource3` (`LARP_PLACED_TITLE_TEXTURES`, default ON).
@@ -112,17 +126,18 @@ fn spare_pool() -> &'static Arc<SparePool> {
         let worker_pool = Arc::clone(&pool);
         let _ = std::thread::Builder::new().name("larp-texheap-warm".to_owned()).spawn(move || {
             let pool = worker_pool;
-            let target = spare_target();
+            let base_target = spare_target();
             loop {
-                let spec = {
+                let (spec, target) = {
                     let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
+                        let target = effective_spare_target(base_target);
                         if let Some(spec) = st.spec
                             && st.heaps.len() < target
                             && crate::cardmem::may_grow(BLOCK)
                         {
                             st.warming = true;
-                            break spec;
+                            break (spec, target);
                         }
                         st.warming = false;
                         st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -180,7 +195,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             st.spec = Some(spec);
         }
         let popped = if st.spec == Some(spec) { st.heaps.pop() } else { None };
-        let need_wake = st.spec == Some(spec) && st.heaps.len() < target && !st.warming;
+        let need_wake = st.spec == Some(spec) && st.heaps.len() < effective_spare_target(target) && !st.warming;
         drop(st);
         if need_wake {
             pool.wake.notify_one();

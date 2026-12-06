@@ -34,6 +34,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod ioring;
 mod reuse;
 mod stats;
 mod store;
@@ -289,6 +290,12 @@ struct File {
     id: Option<store::FileId>,
 }
 
+impl Drop for File {
+    fn drop(&mut self) {
+        ioring::on_file_closed();
+    }
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
@@ -522,13 +529,15 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// Large or BCPack-compressed reads routed off the dedicated urgent fast-lane
-/// workers so small urgent streaming/frame reads never suffer HoL stalls.
+/// workers so small/medium urgent streaming reads never suffer HoL stalls.
+/// Thresholds raised to 2 MiB raw / 1 MiB zlib so mid-size vehicle/terrain chunks
+/// are not starved behind multi-MB BCPack decodes on the bulk lane.
 #[inline]
 fn is_bulk_request(r: &Request) -> bool {
     (r.options & BCPACK) != 0
-        || ((r.options & ZLIB) != 0 && r.destination_size >= (256 << 10))
-        || r.source_size >= (512 << 10)
-        || r.destination_size >= (512 << 10)
+        || ((r.options & ZLIB) != 0 && r.destination_size >= (1 << 20))
+        || r.source_size >= (2 << 20)
+        || r.destination_size >= (2 << 20)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -1333,12 +1342,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
+    let use_ioring = ioring::enabled();
     let mut done = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let read_res = if use_ioring {
+            ioring::read(file, &mut out[done..], request.offset + done as u64)
+        } else {
+            file.seek_read(&mut out[done..], request.offset + done as u64)
+        };
+        match read_res {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
