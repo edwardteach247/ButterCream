@@ -11,6 +11,19 @@ developer or publisher.
 
 ---
 
+## Logs, Saves & Cache Locations
+
+| What | Default Location | Override |
+|---|---|---|
+| **Logs** (`Play-ButterCreme*.cmd`) | `<ButterCreme>\runs\ButterCreme\buttercreme-*.log` | `LOG_DIR` (direct `larp.exe` logs to console) |
+| **Game Saves** | `%LOCALAPPDATA%\larp\data\7952987A\saves\` | `LARP_DATA_DIR` |
+| **Settings & Persistent Storage** | `%LOCALAPPDATA%\larp\data\7952987A\settings.ini` & `storage\` | `LARP_DATA_DIR` |
+| **Shader / PSO / DirectStorage Cache** | `%LOCALAPPDATA%\larp\cache\` | `LARP_CACHE_DIR` |
+
+*(To migrate saves from another fork, copy both `saves\` and `storage\` into `%LOCALAPPDATA%\larp\data\7952987A\`.)*
+
+---
+
 ## Documentation Hub
 
 | Guide | What It Covers |
