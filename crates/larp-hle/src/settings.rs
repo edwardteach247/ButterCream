@@ -883,18 +883,55 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+/// Opt-out switch (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
+/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+fn keep_game_taa() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+fn effective_block_value(
+    key: &str,
+    explicit: Option<f64>,
+    external_upscaler_active: bool,
+    keep_taa: bool,
+) -> Option<f64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if key == "taa" && external_upscaler_active && !keep_taa {
+        return Some(0.0);
+    }
+    None
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match floor(o.def.key, o.written(), was) {
+        match effective_block_value(
+            o.def.key,
+            floor(o.def.key, o.written(), was),
+            external_upscaler,
+            keep_taa,
+        ) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -994,6 +1031,8 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel);
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1001,7 +1040,13 @@ pub unsafe fn asking(manager: usize) {
         o.running = pick;
         if o.def.target.in_block()
             && let Some(title) = o.title
-            && let Some(v) = floor(o.def.key, pick.map(|i| o.def.choices[i].value), title).or(Some(title))
+            && let Some(v) = effective_block_value(
+                o.def.key,
+                floor(o.def.key, pick.map(|i| o.def.choices[i].value), title),
+                external_upscaler,
+                keep_taa,
+            )
+            .or(Some(title))
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
