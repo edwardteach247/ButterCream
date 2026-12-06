@@ -2327,6 +2327,7 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
@@ -2342,6 +2343,9 @@ fn host_texture(
                 &mut texture,
             )
         };
+        if let Some(t0) = t0 {
+            crate::hitch::record_extra(crate::hitch::Extra::CreateTex, t0.elapsed().as_micros() as u64, d.width);
+        }
         made.map(|()| texture)
     };
     let mut made = make(&casts);

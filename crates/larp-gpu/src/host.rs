@@ -5629,6 +5629,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    crate::hitch::record_settle(why, us);
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
@@ -12769,6 +12770,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    samples: Vec<(u64, u32, u64)>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -12786,6 +12788,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            samples: Vec::new(),
             caption: None,
             plots: Plots::new(),
         }
@@ -12798,6 +12801,10 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        let mut samples = std::mem::take(&mut self.samples);
+        crate::hitch::report_intervals(&samples);
+        samples.clear();
+        self.samples = samples;
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -12828,7 +12835,10 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(dt_us);
+            let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
+            self.samples.push((t_ms, dt_us, draws_delta));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13191,6 +13201,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -13288,6 +13299,9 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            if let Some(t0) = present_t0 {
+                crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
+            }
             crate::watchdog::presented(frame);
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -13378,6 +13392,7 @@ impl Host {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
+            let copy_t0 = crate::hitch::enabled().then(std::time::Instant::now);
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -13389,6 +13404,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(t0) = copy_t0 {
+                crate::hitch::record_extra(crate::hitch::Extra::PresentCopy, t0.elapsed().as_micros() as u64, frame);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -13411,9 +13429,18 @@ impl Host {
                 }
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
+                let call_elapsed = called.elapsed();
+                crate::hitch::record_extra(
+                    crate::hitch::Extra::PresentCall,
+                    call_elapsed.as_micros() as u64,
+                    frame,
+                );
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, call_elapsed);
                 }
+            }
+            if let Some(t0) = present_t0 {
+                crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

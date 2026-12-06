@@ -1,0 +1,602 @@
+//! Release-safe single-frame hitch attributor, slow-call detector, mid-hitch
+//! stall observer, and exact per-frame interval telemetry.
+//!
+//! Environment variables:
+//! - `LARP_HITCH_MS=<ms>`: log a `WARN larp_gpu::hitch` breakdown whenever a
+//!   presented frame interval is `>= <ms>` (0 or unset disables per-frame hitch
+//!   tracking with a single relaxed atomic check).
+//! - `LARP_SLOW_CALL_MS=<ms>`: log an immediate `WARN larp_gpu::hitch` line
+//!   whenever any instrumented call/stage/wait on any thread takes `>= <ms>`
+//!   (defaults to `(LARP_HITCH_MS / 2).max(15)` when `LARP_HITCH_MS > 0`).
+//! - `LARP_MID_HITCH_MS=<ms>`: background watcher threshold to snapshot active
+//!   waiters mid-stall if no frame completes for `<ms>` (defaults to `250` when
+//!   `LARP_HITCH_MS > 0`; `0` disables).
+//! - `LARP_FRAME_TIMES_FILE=<path>`: append exact `elapsed_ms,dt_us,draws` CSV
+//!   rows on a dedicated background writer thread every 5 s report window.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::submitzones::Place;
+
+/// Number of `submitzones::Place` variants.
+pub(crate) const PLACE_COUNT: usize = 26;
+
+/// Short labels matching `submitzones::Place` discriminants `0..PLACE_COUNT`.
+const PLACE_NAMES: [&str; PLACE_COUNT] = [
+    "Lock",
+    "Plan",
+    "Blocked",
+    "Sweep",
+    "Begin",
+    "AskOnce",
+    "Steps",
+    "Preludes",
+    "Flush",
+    "Snapshots",
+    "PiecesSend",
+    "TextureSend",
+    "SmallSend",
+    "CardBefore",
+    "Execute",
+    "After",
+    "Sync",
+    "Queue",
+    "Join",
+    "Most",
+    "Land",
+    "Release",
+    "Present",
+    "Signal",
+    "Wait",
+    "FrameWait",
+];
+
+/// Number of `stall::Doing` variants (`0..12`).
+pub(crate) const DOING_COUNT: usize = 12;
+
+const DOING_NAMES: [&str; DOING_COUNT] = [
+    "Nothing",
+    "Idle",
+    "GuardsLock",
+    "JournalLock",
+    "ReadingWait",
+    "ChangeWait",
+    "Handler",
+    "CardWait",
+    "LineWait",
+    "WideWait",
+    "PipelineWait",
+    "PipelineMake",
+];
+
+/// Extra non-stage microsecond buckets accumulated per frame.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Extra {
+    SubmitTotal = 0,
+    PresentTotal = 1,
+    PresentCopy = 2,
+    PresentCall = 3,
+    SettleUs = 4,
+    FrameWait = 5,
+    ReflexSleep = 6,
+    HeapPass = 7,
+    SparseSend = 8,
+    CreateTex = 9,
+    CreateHeap = 10,
+    VmMap = 11,
+    VmUnmap = 12,
+    VmSplit = 13,
+    DstorageWait = 14,
+}
+const EXTRA_COUNT: usize = 15;
+
+const EXTRA_NAMES: [&str; EXTRA_COUNT] = [
+    "submit_total",
+    "present_total",
+    "present_copy",
+    "present_call",
+    "settle",
+    "frame_wait",
+    "reflex_sleep",
+    "heap_pass",
+    "sparse_send",
+    "create_tex",
+    "create_heap",
+    "vm_map",
+    "vm_unmap",
+    "vm_split",
+    "dstorage_wait",
+];
+
+struct Config {
+    hitch_us: u64,
+    slow_call_us: u64,
+    mid_hitch_ms: u64,
+}
+
+static CFG: OnceLock<Config> = OnceLock::new();
+static ENABLED_CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn config() -> &'static Config {
+    CFG.get_or_init(|| {
+        let hitch_ms = env_u64("LARP_HITCH_MS").unwrap_or(0);
+        let slow_ms = env_u64("LARP_SLOW_CALL_MS").unwrap_or_else(|| {
+            if hitch_ms > 0 { (hitch_ms / 2).max(15) } else { 0 }
+        });
+        let mid_ms = env_u64("LARP_MID_HITCH_MS").unwrap_or_else(|| {
+            if hitch_ms > 0 { 250 } else { 0 }
+        });
+        let on = u64::from(hitch_ms > 0 || slow_ms > 0 || mid_ms > 0);
+        ENABLED_CACHE.store(on, Relaxed);
+        if on != 0 {
+            tracing::info!(
+                hitch_ms,
+                slow_call_ms = slow_ms,
+                mid_hitch_ms = mid_ms,
+                "hitch diagnostics active (LARP_HITCH_MS)"
+            );
+        }
+        Config {
+            hitch_us: hitch_ms.saturating_mul(1000),
+            slow_call_us: slow_ms.saturating_mul(1000),
+            mid_hitch_ms: mid_ms,
+        }
+    })
+}
+
+/// Fast-path check: zero env reads after first call.
+#[inline]
+pub fn enabled() -> bool {
+    let cached = ENABLED_CACHE.load(Relaxed);
+    if cached != u64::MAX {
+        return cached != 0;
+    }
+    let c = config();
+    c.hitch_us > 0 || c.slow_call_us > 0 || c.mid_hitch_ms > 0
+}
+
+static START: OnceLock<(Instant, u64)> = OnceLock::new();
+fn clock_origin() -> &'static (Instant, u64) {
+    START.get_or_init(|| {
+        let now = Instant::now();
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        (now, unix_ms)
+    })
+}
+fn elapsed_ms() -> u64 {
+    let (origin, _) = clock_origin();
+    origin.elapsed().as_millis() as u64
+}
+fn mono_unix_ms() -> u64 {
+    let (origin, unix0) = clock_origin();
+    unix0.saturating_add(origin.elapsed().as_millis() as u64)
+}
+
+// Per-frame atomic counters (swapped to 0 on every present).
+static PLACE_US: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
+static DOING_US: [AtomicU64; DOING_COUNT] = [const { AtomicU64::new(0) }; DOING_COUNT];
+static EXTRA_US: [AtomicU64; EXTRA_COUNT] = [const { AtomicU64::new(0) }; EXTRA_COUNT];
+static SUBMIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static SETTLE_COUNT: AtomicU64 = AtomicU64::new(0);
+static SETTLE_WHY_MASK: AtomicU64 = AtomicU64::new(0);
+
+// Present state for mid-hitch observer and draw deltas.
+static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+static MID_HITCH_FIRED_AT: AtomicU64 = AtomicU64::new(0);
+
+// Rate-limit slow_call log spam during storms (at most 128 slow_call lines/sec).
+static SLOW_LOG_SEC: AtomicU64 = AtomicU64::new(0);
+static SLOW_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn allow_slow_log() -> bool {
+    let sec = elapsed_ms() / 1000;
+    let prev = SLOW_LOG_SEC.load(Relaxed);
+    if sec != prev && SLOW_LOG_SEC.compare_exchange(prev, sec, Relaxed, Relaxed).is_ok() {
+        SLOW_LOG_COUNT.store(0, Relaxed);
+    }
+    SLOW_LOG_COUNT.fetch_add(1, Relaxed) < 128
+}
+
+#[cfg(windows)]
+fn current_tid() -> u32 {
+    // SAFETY: plain OS query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(not(windows))]
+fn current_tid() -> u32 {
+    0
+}
+
+/// Logs an immediate slow-call warning when `us >= LARP_SLOW_CALL_MS`.
+pub fn slow_event(what: &str, us: u64, arg: u64) {
+    if !enabled() {
+        return;
+    }
+    let limit = config().slow_call_us;
+    if limit == 0 || us < limit {
+        return;
+    }
+    if !allow_slow_log() {
+        return;
+    }
+    let ms = us as f64 / 1000.0;
+    let frame = crate::frame::current();
+    let tid = current_tid();
+    if arg != 0 {
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            "slow_call what={what} ms={ms:.1} frame={frame} tid={tid} arg={arg:#x}"
+        );
+    } else {
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            "slow_call what={what} ms={ms:.1} frame={frame} tid={tid}"
+        );
+    }
+}
+
+/// Records elapsed microseconds for a `submitzones::Place` stage.
+#[inline]
+pub(crate) fn record_place(place: Place, us: u64) {
+    if !enabled() {
+        return;
+    }
+    let idx = place as usize;
+    if idx < PLACE_COUNT {
+        PLACE_US[idx].fetch_add(us, Relaxed);
+        if config().slow_call_us > 0 && us >= config().slow_call_us {
+            slow_event(PLACE_NAMES[idx], us, 0);
+        }
+    }
+}
+
+/// Records one `Host::submit` call duration.
+#[inline]
+pub(crate) fn record_submit(us: u64) {
+    if !enabled() {
+        return;
+    }
+    SUBMIT_COUNT.fetch_add(1, Relaxed);
+    EXTRA_US[Extra::SubmitTotal as usize].fetch_add(us, Relaxed);
+    if config().slow_call_us > 0 && us >= config().slow_call_us {
+        slow_event("Host::submit", us, 0);
+    }
+}
+
+/// Records a `stall::Doing` wait duration on any thread.
+#[inline]
+pub(crate) fn record_doing(what_idx: usize, us: u64, arg: u64) {
+    if !enabled() {
+        return;
+    }
+    if what_idx < DOING_COUNT && what_idx >= 2 {
+        DOING_US[what_idx].fetch_add(us, Relaxed);
+        if config().slow_call_us > 0 && us >= config().slow_call_us {
+            slow_event(DOING_NAMES[what_idx], us, arg);
+        }
+    }
+}
+
+/// Records a `relay_wait` settle duration and reason code (`WHY_*`).
+#[inline]
+pub(crate) fn record_settle(why: usize, us: u64) {
+    if !enabled() {
+        return;
+    }
+    SETTLE_COUNT.fetch_add(1, Relaxed);
+    EXTRA_US[Extra::SettleUs as usize].fetch_add(us, Relaxed);
+    if why < 64 {
+        SETTLE_WHY_MASK.fetch_or(1u64 << why, Relaxed);
+    }
+    if config().slow_call_us > 0 && us >= config().slow_call_us {
+        slow_event(settle_why_name(why), us, why as u64);
+    }
+}
+
+/// Records an `Extra` timing bucket (and logs `slow_call` if over threshold).
+#[inline]
+pub(crate) fn record_extra(kind: Extra, us: u64, arg: u64) {
+    if !enabled() {
+        return;
+    }
+    let idx = kind as usize;
+    EXTRA_US[idx].fetch_add(us, Relaxed);
+    if config().slow_call_us > 0 && us >= config().slow_call_us {
+        slow_event(EXTRA_NAMES[idx], us, arg);
+    }
+}
+
+/// Public helper for external crates (e.g. `larp-hle` DirectStorage / xmem).
+pub fn record_dstorage_wait(us: u64, arg: u64) {
+    record_extra(Extra::DstorageWait, us, arg);
+}
+
+fn settle_why_name(why: usize) -> &'static str {
+    match why {
+        2 => "settle:sync",
+        4 => "settle:value",
+        5 => "settle:stale",
+        6 => "settle:read",
+        7 => "settle:run",
+        8 => "settle:most",
+        10 => "settle:fence",
+        _ => "settle:other",
+    }
+}
+
+fn format_why_mask(mask: u64) -> String {
+    if mask == 0 {
+        return "-".into();
+    }
+    let names = [
+        (2, "sync"),
+        (4, "value"),
+        (5, "stale"),
+        (6, "read"),
+        (7, "run"),
+        (8, "most"),
+        (10, "fence"),
+    ];
+    let mut parts = Vec::new();
+    for (bit, name) in names {
+        if mask & (1u64 << bit) != 0 {
+            parts.push(name);
+        }
+    }
+    if parts.is_empty() {
+        format!("{mask:#x}")
+    } else {
+        parts.join("+")
+    }
+}
+
+fn start_mid_hitch_watcher() {
+    static ONCE: Once = Once::new();
+    let mid_ms = config().mid_hitch_ms;
+    if mid_ms == 0 {
+        return;
+    }
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-hitch-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let presents = PRESENT_COUNT.load(Relaxed);
+                if presents < 30 {
+                    continue;
+                }
+                let last = LAST_PRESENT_MS.load(Relaxed);
+                if last == 0 {
+                    continue;
+                }
+                let now = elapsed_ms();
+                let stalled = now.saturating_sub(last);
+                if stalled < mid_ms {
+                    continue;
+                }
+                if MID_HITCH_FIRED_AT.swap(last, Relaxed) == last {
+                    continue;
+                }
+                let frame = crate::frame::current();
+                let [_, _, making, waiting] = crate::pipeline::host_counts();
+                let sub = crate::host::submitting_now();
+                let active = crate::stall::brief_snapshot();
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    "mid_hitch stalled_ms={stalled} frame={frame} presents={presents} pso={making}/{waiting} submitting=\"{sub}\" active=\"{active}\""
+                );
+            }
+        });
+    });
+}
+
+/// Optional background CSV writer for `LARP_FRAME_TIMES_FILE`.
+static CSV_TX: OnceLock<Option<Sender<Vec<(u64, u32, u64)>>>> = OnceLock::new();
+static CSV_BUF_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn csv_sender() -> Option<&'static Sender<Vec<(u64, u32, u64)>>> {
+    CSV_TX
+        .get_or_init(|| {
+            let path = std::env::var_os("LARP_FRAME_TIMES_FILE").filter(|v| !v.is_empty())?;
+            let mut file = match std::fs::File::create(&path) {
+                Ok(f) => std::io::BufWriter::new(f),
+                Err(e) => {
+                    tracing::warn!(error = %e, file = %std::path::Path::new(&path).display(), "LARP_FRAME_TIMES_FILE: failed to create");
+                    return None;
+                }
+            };
+            let _ = writeln!(file, "unix_ms,dt_us,draws");
+            let _ = file.flush();
+            let (tx, rx) = mpsc::channel::<Vec<(u64, u32, u64)>>();
+            let _ = std::thread::Builder::new().name("larp-frametimes-csv".into()).spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    for (t_ms, dt_us, draws) in batch {
+                        let _ = writeln!(file, "{t_ms},{dt_us},{draws}");
+                    }
+                    let _ = file.flush();
+                }
+            });
+            CSV_BUF_STARTED.store(true, Relaxed);
+            tracing::info!(
+                file = %std::path::Path::new(&path).display(),
+                "exact per-frame intervals writing to CSV (LARP_FRAME_TIMES_FILE)"
+            );
+            Some(tx)
+        })
+        .as_ref()
+}
+
+/// Records one presented frame's interval (`dt_us`) and returns `(elapsed_ms, draws_delta)`.
+/// When `dt_us >= LARP_HITCH_MS`, emits a single-frame `WARN larp_gpu::hitch` breakdown.
+pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
+    let now_ms = elapsed_ms();
+    let now_unix_ms = mono_unix_ms();
+    let drawn = crate::draw::drawn();
+    let prev_drawn = LAST_DRAWN.swap(drawn, Relaxed);
+    let draws_delta = if prev_drawn == 0 { 0 } else { drawn.saturating_sub(prev_drawn) };
+
+    PRESENT_COUNT.fetch_add(1, Relaxed);
+    LAST_PRESENT_MS.store(now_ms, Relaxed);
+
+    if !enabled() {
+        return (now_unix_ms, draws_delta);
+    }
+    start_mid_hitch_watcher();
+
+    // Always drain per-frame counters so the next frame starts clean.
+    let submits = SUBMIT_COUNT.swap(0, Relaxed);
+    let settles = SETTLE_COUNT.swap(0, Relaxed);
+    let why_mask = SETTLE_WHY_MASK.swap(0, Relaxed);
+    let mut extras = [0u64; EXTRA_COUNT];
+    for (i, a) in EXTRA_US.iter().enumerate() {
+        extras[i] = a.swap(0, Relaxed);
+    }
+    let mut places = [0u64; PLACE_COUNT];
+    for (i, a) in PLACE_US.iter().enumerate() {
+        places[i] = a.swap(0, Relaxed);
+    }
+    let mut doings = [0u64; DOING_COUNT];
+    for (i, a) in DOING_US.iter().enumerate() {
+        doings[i] = a.swap(0, Relaxed);
+    }
+
+    let hitch_us = config().hitch_us;
+    if hitch_us == 0 || u64::from(dt_us) < hitch_us {
+        return (now_unix_ms, draws_delta);
+    }
+
+    let dt_ms = f64::from(dt_us) / 1000.0;
+    let submit_us = extras[Extra::SubmitTotal as usize];
+    let present_us = extras[Extra::PresentTotal as usize];
+    let present_copy_us = extras[Extra::PresentCopy as usize];
+    let present_call_us = extras[Extra::PresentCall as usize];
+    let settle_us = extras[Extra::SettleUs as usize];
+    let gap_us = u64::from(dt_us).saturating_sub(submit_us.saturating_add(present_us));
+
+    // Gather top non-trivial (>= 0.5 ms) stages, waits, and extras.
+    let mut stage_items: Vec<(&'static str, u64)> = places
+        .iter()
+        .enumerate()
+        .filter(|&(_, &us)| us >= 500)
+        .map(|(i, &us)| (PLACE_NAMES[i], us))
+        .collect();
+    stage_items.sort_by_key(|&(_, us)| std::cmp::Reverse(us));
+    let stages_str = if stage_items.is_empty() {
+        "-".to_owned()
+    } else {
+        stage_items
+            .iter()
+            .take(6)
+            .map(|(n, us)| format!("{n}={:.1}ms", *us as f64 / 1000.0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    let mut wait_items: Vec<(&'static str, u64)> = doings
+        .iter()
+        .enumerate()
+        .filter(|&(i, &us)| i >= 2 && us >= 500)
+        .map(|(i, &us)| (DOING_NAMES[i], us))
+        .collect();
+    wait_items.sort_by_key(|&(_, us)| std::cmp::Reverse(us));
+    let waits_str = if wait_items.is_empty() {
+        "-".to_owned()
+    } else {
+        wait_items
+            .iter()
+            .take(5)
+            .map(|(n, us)| format!("{n}={:.1}ms", *us as f64 / 1000.0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    let mut other_items: Vec<(&'static str, u64)> = extras
+        .iter()
+        .enumerate()
+        .filter(|&(i, &us)| i >= 5 && us >= 500)
+        .map(|(i, &us)| (EXTRA_NAMES[i], us))
+        .collect();
+    other_items.sort_by_key(|&(_, us)| std::cmp::Reverse(us));
+    let other_str = if other_items.is_empty() {
+        "-".to_owned()
+    } else {
+        other_items
+            .iter()
+            .take(5)
+            .map(|(n, us)| format!("{n}={:.1}ms", *us as f64 / 1000.0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    let [_, _, making, waiting] = crate::pipeline::host_counts();
+    let frame = crate::frame::current();
+    tracing::warn!(
+        target: "larp_gpu::hitch",
+        "hitch frame={frame} t_ms={now_unix_ms} dt_ms={dt_ms:.1} draws={draws_delta} submits={submits} \
+         submit_ms={:.1} present_ms={:.1} (copy={:.1} call={:.1}) gap_ms={:.1} \
+         settle={settles}/{:.1}ms({}) pso={making}/{waiting} \
+         stages=[{stages_str}] waits=[{waits_str}] other=[{other_str}]",
+        submit_us as f64 / 1000.0,
+        present_us as f64 / 1000.0,
+        present_copy_us as f64 / 1000.0,
+        present_call_us as f64 / 1000.0,
+        gap_us as f64 / 1000.0,
+        settle_us as f64 / 1000.0,
+        format_why_mask(why_mask),
+    );
+
+    (now_unix_ms, draws_delta)
+}
+
+/// Logs a machine-parseable 5-second true frame-time percentile line (always on)
+/// and forwards exact frame samples to `LARP_FRAME_TIMES_FILE` if configured.
+pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
+    if samples.len() >= 2 {
+        let mut us: Vec<u32> = samples.iter().map(|s| s.1).collect();
+        let sum_us: u64 = us.iter().map(|&v| u64::from(v)).sum();
+        let over50 = us.iter().filter(|&&v| v >= 50_000).count();
+        let over100 = us.iter().filter(|&&v| v >= 100_000).count();
+        let over250 = us.iter().filter(|&&v| v >= 250_000).count();
+        us.sort_unstable();
+        let n = us.len();
+        let at = |share: f64| f64::from(us[((n - 1) as f64 * share).round() as usize]) / 1000.0;
+        let avg_fps = if sum_us > 0 { n as f64 * 1_000_000.0 / sum_us as f64 } else { 0.0 };
+        let mean_slowest = |share: f64| {
+            let k = ((n as f64 * share).ceil() as usize).max(1).min(n);
+            let sum: u64 = us[n - k..].iter().map(|&v| u64::from(v)).sum();
+            sum as f64 / k as f64 / 1000.0
+        };
+        let low1_ms = mean_slowest(0.01);
+        let low01_ms = mean_slowest(0.001);
+        let low1_fps = if low1_ms > 0.0 { 1000.0 / low1_ms } else { 0.0 };
+        let low01_fps = if low01_ms > 0.0 { 1000.0 / low01_ms } else { 0.0 };
+        tracing::info!(
+            target: "larp_gpu::frame_times",
+            "frames={n} avg_fps={avg_fps:.1} med_ms={:.1} p95_ms={:.1} p99_ms={:.1} \
+             low1_fps={low1_fps:.1} low01_fps={low01_fps:.1} worst_ms={:.1} \
+             over50={over50} over100={over100} over250={over250}",
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.0),
+        );
+    }
+    if !samples.is_empty()
+        && let Some(tx) = csv_sender()
+    {
+        let _ = tx.send(samples.to_vec());
+    }
+}

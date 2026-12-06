@@ -13,10 +13,12 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -87,6 +89,8 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Active hitch-timing stage for exclusive per-stage duration accounting.
+    static STAGE_TIME: RefCell<Option<(Place, Instant)>> = const { RefCell::new(None) };
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +133,72 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    outer_place: Option<Place>,
+    submit_start: Option<Instant>,
+    timed: bool,
+}
+
+fn push_stage_time(place: Place) -> Option<Place> {
+    let now = Instant::now();
+    STAGE_TIME.with(|cell| {
+        let prev = cell.borrow_mut().replace((place, now));
+        if let Some((prev_place, t0)) = prev {
+            crate::hitch::record_place(prev_place, now.saturating_duration_since(t0).as_micros() as u64);
+            Some(prev_place)
+        } else {
+            None
+        }
+    })
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
-    }
-    let zone = of(place);
-    let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    let (zone, outer) = if larp_tracy::ON {
+        let z = of(place);
+        let o = STAGE.with(|s| s.take());
+        (Some(z), o)
+    } else {
+        (None, None)
+    };
+    let timed = crate::hitch::enabled();
+    let outer_place = if timed { push_stage_time(place) } else { None };
+    Opened { zone, outer, outer_place, submit_start: None, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
-    }
-    let zone = larp_tracy::zone!("submission");
-    let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    let (zone, outer) = if larp_tracy::ON {
+        let z = larp_tracy::zone!("submission");
+        let o = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
+        (Some(z), o)
+    } else {
+        (None, None)
+    };
+    let timed = crate::hitch::enabled();
+    let (outer_place, submit_start) = if timed {
+        (push_stage_time(Place::Lock), Some(Instant::now()))
+    } else {
+        (None, None)
+    };
+    Opened { zone, outer, outer_place, submit_start, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            let now = Instant::now();
+            STAGE_TIME.with(|cell| {
+                if let Some((cur, t0)) = cell.borrow_mut().take() {
+                    crate::hitch::record_place(cur, now.saturating_duration_since(t0).as_micros() as u64);
+                }
+                if let Some(outer_p) = self.outer_place {
+                    *cell.borrow_mut() = Some((outer_p, now));
+                }
+            });
+            if let Some(t0) = self.submit_start {
+                crate::hitch::record_submit(now.saturating_duration_since(t0).as_micros() as u64);
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +213,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::hitch::enabled() {
+        let _ = push_stage_time(place);
+    }
     if !larp_tracy::ON {
         return;
     }

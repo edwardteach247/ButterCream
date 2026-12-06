@@ -131,6 +131,348 @@ struct PadState {
     right_y: f32,
 }
 
+/// Live human-readable Xbox controller motion injection (`LARP_PAD_FILE=<file>`),
+/// driving native `PadState` (buttons, analog triggers, and analog thumbsticks) on
+/// slot 0 regardless of window focus, keyboard/mouse bindings, or physical controllers.
+///
+/// Each appended line is either:
+/// - `clear` — immediately drops all active holds
+/// - `<token> [<hold_s> [<after_s>]]` — single Xbox control (e.g. `A 0.25`, `LSUp 3`, `RSRight=0.75 2.5`)
+/// - `hold=<s_float> [after=<s_float>] <token> [<token> ...]` — simultaneous chord
+///   (e.g. `hold=3.0 lx=0.0 ly=1.0 rx=0.85 ry=0.0 rt=1.0 btn=A+RB`)
+mod padfile {
+    use super::{
+        A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER,
+        RIGHT_STICK, UP, VIEW, X, Y,
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::{Mutex, Once, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct LivePad {
+        pub(super) from: Instant,
+        pub(super) hold: Duration,
+        pub(super) state: PadState,
+    }
+
+    pub(super) enum LineAction {
+        Clear,
+        Hold(LivePad),
+    }
+
+    fn merge_pad(base: PadState, over: PadState) -> PadState {
+        let axis = |a: f32, b: f32| if b != 0.0 { b } else { a };
+        PadState {
+            buttons: base.buttons | over.buttons,
+            left_trigger: base.left_trigger.max(over.left_trigger),
+            right_trigger: base.right_trigger.max(over.right_trigger),
+            left_x: axis(base.left_x, over.left_x),
+            left_y: axis(base.left_y, over.left_y),
+            right_x: axis(base.right_x, over.right_x),
+            right_y: axis(base.right_y, over.right_y),
+        }
+    }
+
+    fn button_bit(name: &str) -> Option<u32> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "a" | "xbox_a" | "enter" => A,
+            "b" | "xbox_b" | "backspace" => B,
+            "x" | "xbox_x" => X,
+            "y" | "xbox_y" => Y,
+            "menu" | "start" | "xbox_menu" | "xbox_start" | "esc" => MENU,
+            "view" | "select" | "xbox_view" | "xbox_back" | "tab" => VIEW,
+            "up" | "dpad_up" | "dpadup" | "xbox_up" => UP,
+            "down" | "dpad_down" | "dpaddown" | "xbox_down" => DOWN,
+            "left" | "dpad_left" | "dpadleft" | "xbox_left" => LEFT,
+            "right" | "dpad_right" | "dpadright" | "xbox_right" => RIGHT,
+            "lb" | "lshoulder" | "xbox_lb" => LEFT_SHOULDER,
+            "rb" | "rshoulder" | "xbox_rb" => RIGHT_SHOULDER,
+            "l3" | "lsclick" | "lstick" | "xbox_lstick_click" => LEFT_STICK,
+            "r3" | "rsclick" | "rstick" | "xbox_rstick_click" => RIGHT_STICK,
+            _ => return None,
+        })
+    }
+
+    fn apply_token(tok: &str, state: &mut PadState) -> bool {
+        let (raw_key, raw_val) = match tok.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (tok.trim(), None),
+        };
+        let key = raw_key.to_ascii_lowercase();
+        let parse_unit = |v: Option<&str>, default: f32| -> Option<f32> {
+            match v {
+                Some(s) => s.parse::<f32>().ok().filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0)),
+                None => Some(default),
+            }
+        };
+        let parse_axis = |v: Option<&str>| -> Option<f32> {
+            v?.parse::<f32>().ok().filter(|f| f.is_finite()).map(|f| f.clamp(-1.0, 1.0))
+        };
+
+        if key == "btn" || key == "buttons" {
+            let Some(list) = raw_val else { return false };
+            let mut matched = false;
+            for part in list.split(['+', '|', ',']).filter(|p| !p.is_empty()) {
+                if let Some(bit) = button_bit(part.trim()) {
+                    state.buttons |= bit;
+                    matched = true;
+                }
+            }
+            return matched;
+        }
+        if raw_val.is_none()
+            && let Some(bit) = button_bit(&key)
+        {
+            state.buttons |= bit;
+            return true;
+        }
+        match key.as_str() {
+            "lt" | "left_trigger" | "xbox_lt" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.left_trigger = state.left_trigger.max(v);
+                    return true;
+                }
+            }
+            "rt" | "right_trigger" | "xbox_rt" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.right_trigger = state.right_trigger.max(v);
+                    return true;
+                }
+            }
+            "lx" | "left_x" => {
+                if let Some(v) = parse_axis(raw_val) {
+                    state.left_x = v;
+                    return true;
+                }
+            }
+            "ly" | "left_y" => {
+                if let Some(v) = parse_axis(raw_val) {
+                    state.left_y = v;
+                    return true;
+                }
+            }
+            "rx" | "right_x" => {
+                if let Some(v) = parse_axis(raw_val) {
+                    state.right_x = v;
+                    return true;
+                }
+            }
+            "ry" | "right_y" => {
+                if let Some(v) = parse_axis(raw_val) {
+                    state.right_y = v;
+                    return true;
+                }
+            }
+            "lsup" | "ls_up" | "xbox_lstick_up" | "xbox_ls_up" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.left_y = v;
+                    return true;
+                }
+            }
+            "lsdown" | "ls_down" | "xbox_lstick_down" | "xbox_ls_down" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.left_y = -v;
+                    return true;
+                }
+            }
+            "lsleft" | "ls_left" | "xbox_lstick_left" | "xbox_ls_left" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.left_x = -v;
+                    return true;
+                }
+            }
+            "lsright" | "ls_right" | "xbox_lstick_right" | "xbox_ls_right" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.left_x = v;
+                    return true;
+                }
+            }
+            "rsup" | "rs_up" | "xbox_rstick_up" | "xbox_rs_up" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.right_y = v;
+                    return true;
+                }
+            }
+            "rsdown" | "rs_down" | "xbox_rstick_down" | "xbox_rs_down" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.right_y = -v;
+                    return true;
+                }
+            }
+            "rsleft" | "rs_left" | "xbox_rstick_left" | "xbox_rs_left" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.right_x = -v;
+                    return true;
+                }
+            }
+            "rsright" | "rs_right" | "xbox_rstick_right" | "xbox_rs_right" => {
+                if let Some(v) = parse_unit(raw_val, 1.0) {
+                    state.right_x = v;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn parse_line(line: &str, read: Instant) -> Option<LineAction> {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            return None;
+        }
+        if stripped.eq_ignore_ascii_case("clear") {
+            return Some(LineAction::Clear);
+        }
+        let words: Vec<&str> = stripped.split_whitespace().collect();
+        let mut hold: Option<Duration> = None;
+        let mut after = Duration::ZERO;
+        let mut state = PadState::default();
+        let mut any_control = false;
+        let mut positional_nums: Vec<f64> = Vec::new();
+
+        for &w in &words {
+            if let Some((k, v)) = w.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if kl == "hold" || kl == "dur" {
+                    if let Ok(s) = v.parse::<f64>()
+                        && let Ok(d) = Duration::try_from_secs_f64(s)
+                    {
+                        hold = Some(d.min(Duration::from_secs(600)));
+                    }
+                    continue;
+                }
+                if kl == "after" || kl == "delay" {
+                    if let Ok(s) = v.parse::<f64>()
+                        && let Ok(d) = Duration::try_from_secs_f64(s)
+                    {
+                        after = d.min(Duration::from_secs(600));
+                    }
+                    continue;
+                }
+            }
+            if apply_token(w, &mut state) {
+                any_control = true;
+            } else if let Ok(n) = w.parse::<f64>() {
+                positional_nums.push(n);
+            }
+        }
+        if !any_control {
+            return None;
+        }
+        if hold.is_none()
+            && let Some(&s) = positional_nums.first()
+            && let Ok(d) = Duration::try_from_secs_f64(s)
+        {
+            hold = Some(d.min(Duration::from_secs(600)));
+        }
+        if after.is_zero()
+            && let Some(&s) = positional_nums.get(1)
+            && let Ok(d) = Duration::try_from_secs_f64(s)
+        {
+            after = d.min(Duration::from_secs(600));
+        }
+        Some(LineAction::Hold(LivePad {
+            from: read + after,
+            hold: hold.unwrap_or(Duration::from_millis(200)),
+            state,
+        }))
+    }
+
+    fn pad_file_env() -> Option<std::ffi::OsString> {
+        std::env::var_os("LARP_PAD_FILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("VICTORY_PAD_FILE").filter(|v| !v.is_empty()))
+    }
+
+    pub(super) fn apply(pads: &mut [Option<PadState>; PADS]) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static HOLDS: Mutex<Vec<LivePad>> = Mutex::new(Vec::new());
+        static STARTED: Once = Once::new();
+
+        let enabled = *ENABLED.get_or_init(|| pad_file_env().is_some());
+        if !enabled {
+            return;
+        }
+        STARTED.call_once(|| {
+            let Some(path) = pad_file_env() else {
+                return;
+            };
+            tracing::info!(
+                file = %std::path::Path::new(&path).display(),
+                "Xbox pad motions are read live from file (LARP_PAD_FILE)"
+            );
+            let _ = std::thread::Builder::new().name("larp-pad-file".into()).spawn(move || {
+                let mut at = std::fs::metadata(&path).map_or(0, |m| m.len());
+                let mut rest = String::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let Ok(mut file) = std::fs::File::open(&path) else { continue };
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    if len < at {
+                        at = 0;
+                        rest.clear();
+                    }
+                    if len == at || file.seek(SeekFrom::Start(at)).is_err() {
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    let Ok(n) = file.read_to_end(&mut bytes) else { continue };
+                    at += n as u64;
+                    rest.push_str(&String::from_utf8_lossy(&bytes));
+                    let read = Instant::now();
+                    let Some(end) = rest.rfind('\n') else { continue };
+                    let lines: String = rest.drain(..=end).collect();
+                    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+                    for line in lines.lines() {
+                        match parse_line(line, read) {
+                            Some(LineAction::Clear) => holds.clear(),
+                            Some(LineAction::Hold(h)) => holds.push(h),
+                            None if !line.split('#').next().unwrap_or("").trim().is_empty() => {
+                                tracing::warn!(line, "LARP_PAD_FILE: unrecognized pad command");
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            });
+        });
+
+        let now = Instant::now();
+        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        holds.retain(|h| now < h.from + h.hold);
+        let mut combined = pads[0].unwrap_or_default();
+        for h in holds.iter().filter(|h| h.from <= now) {
+            combined = merge_pad(combined, h.state);
+        }
+        // Keep virtual slot 0 connected while LARP_PAD_FILE is active so the
+        // title always sees a real Xbox gamepad even with MnK or no physical pad.
+        pads[0] = Some(combined);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn parses_buttons_chords_and_clear() {
+        let t0 = Instant::now();
+        assert!(matches!(parse_line("clear", t0), Some(LineAction::Clear)));
+        assert!(parse_line("# comment only", t0).is_none());
+        let Some(LineAction::Hold(a)) = parse_line("A 0.25", t0) else {
+            panic!("expected hold for A");
+        };
+        assert_eq!(a.state.buttons, A);
+        assert_eq!(a.hold, Duration::from_millis(250));
+        let Some(LineAction::Hold(chord)) = parse_line("hold=3.0 ly=1.0 rx=0.85 rt=1.0 btn=A+RB", t0) else {
+            panic!("expected chord hold");
+        };
+        assert_eq!(chord.hold, Duration::from_secs(3));
+        assert_eq!(chord.state.buttons, A | RIGHT_SHOULDER);
+        assert!((chord.state.left_y - 1.0).abs() < 1e-6);
+        assert!((chord.state.right_x - 0.85).abs() < 1e-6);
+        assert!((chord.state.right_trigger - 1.0).abs() < 1e-6);
+    }
+}
+
 impl PadState {
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
@@ -735,6 +1077,7 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            padfile::apply(&mut pads);
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);

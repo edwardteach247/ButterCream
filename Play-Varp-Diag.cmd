@@ -12,16 +12,21 @@ set "LARP_FSR_PATH=%BIN%\fsr"
 set "LARP_DLSS_PATH=%BIN%"
 
 rem Diagnostics defaults (override by setting them before calling this script):
-rem   LARP_LOG=info,larp=debug  -> periodic counter reports (allocators, memory, pipelines, copies, barriers, RT, etc.)
+rem   LARP_LOG=...              -> periodic counter reports with noisy audio/apu DEBUG silenced
 rem   LARP_CARD_TIMES=1         -> GPU timestamp sums per pass/shader (heaviest 40) without stalling CPU/GPU
+rem   LARP_HITCH_MS=40          -> per-frame hitch breakdown + slow-call + mid-hitch stall snapshots
+rem   LARP_MEM_MAP=0            -> disable periodic ~280 ms VirtualQuery memory-map walk during hitch profiling
 rem   LARP_PERF_OVERLAY=1       -> show F9 perf/VRAM/RAM/CPU-prep overlay from boot
 rem Optional heavier flags you can set before running:
 rem   set LARP_GPU_TIMING=1     -> per-list CPU/GPU sync timing (slows FPS, exact per-command GPU breakdown)
 rem   set LARP_ASK_WHY=1        -> classify every Shadow::update/take_exact refresh
+rem   set LARP_MEM_MAP=1        -> re-enable periodic process memory-map walk
 rem   set LARP_D3D12_DEBUG=1    -> enable D3D12 debug layer
 rem   set LARP_D3D12_DRED=1     -> enable DRED breadcrumbs/page-fault data on device removal
-if not defined LARP_LOG set "LARP_LOG=info,larp=debug"
+if not defined LARP_LOG set "LARP_LOG=info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
 if not defined LARP_CARD_TIMES set "LARP_CARD_TIMES=1"
+if not defined LARP_HITCH_MS set "LARP_HITCH_MS=40"
+if not defined LARP_MEM_MAP set "LARP_MEM_MAP=0"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
 
 if not exist "%LARP%" (

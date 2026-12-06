@@ -150,6 +150,7 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
+    timed: Option<(usize, u64, std::time::Instant)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -179,6 +180,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((what_idx, arg, t0)) = self.timed {
+            crate::hitch::record_doing(what_idx, t0.elapsed().as_micros() as u64, arg);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -192,8 +196,10 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = (crate::hitch::enabled() && !matches!(what, Doing::Nothing | Doing::Idle))
+        .then(|| (what as usize, arg, std::time::Instant::now()));
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, timed, zone };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +207,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), timed, zone }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -394,4 +400,48 @@ pub(crate) fn say(why: &str) {
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
     }
+}
+
+/// Compact one-line summary of active waiters + lock state for `hitch::mid_hitch`
+/// (no file I/O, lock-free reads).
+pub(crate) fn brief_snapshot() -> String {
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut active = Vec::new();
+    for s in &SLOT[..taken] {
+        let what = Doing::from(s.what.load(Relaxed));
+        if matches!(what, Doing::Nothing | Doing::Idle) {
+            continue;
+        }
+        let tid = s.thread.load(Relaxed);
+        let arg = s.arg.load(Relaxed);
+        let dur = now.saturating_sub(s.since.load(Relaxed));
+        let name = name_of(tid);
+        if name.is_empty() {
+            active.push(format!("t{tid}:{what:?}({dur}ms,{arg:#x})"));
+        } else {
+            active.push(format!("t{tid}({name}):{what:?}({dur}ms,{arg:#x})"));
+        }
+        if active.len() >= 8 {
+            break;
+        }
+    }
+    let locks = crate::watch::locks_state();
+    let mut parts = Vec::new();
+    if locks.0 {
+        parts.push("guards=HELD".to_owned());
+    }
+    if locks.1 {
+        parts.push("journal=HELD".to_owned());
+    }
+    if active.is_empty() {
+        parts.push("waiters=none".to_owned());
+    } else {
+        parts.push(active.join(","));
+    }
+    let queues = crate::queue::held_report();
+    if !queues.is_empty() {
+        parts.push(format!("held_q={}", queues.len()));
+    }
+    parts.join("; ")
 }

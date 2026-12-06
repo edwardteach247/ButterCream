@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod hitch;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -144,7 +145,16 @@ pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
     } else {
         larp_tracy::zone!("title memory: map a view")
     };
-    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+    let t0 = hitch::enabled().then(std::time::Instant::now);
+    let out = vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map });
+    if let Some(t0) = t0 {
+        hitch::record_extra(
+            if unmap { hitch::Extra::VmUnmap } else { hitch::Extra::VmMap },
+            t0.elapsed().as_micros() as u64,
+            0,
+        );
+    }
+    out
 }
 /// The runtime's memory-map calls other than mapping a view into a
 /// placeholder and taking one away ([`mapping_call`]).
@@ -161,10 +171,15 @@ pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnO
     let _zone = match kind {
         MappingCall::Split => larp_tracy::zone!("title memory: split a placeholder"),
     };
-    vmcalls::timed(f, |r| match kind {
+    let t0 = hitch::enabled().then(std::time::Instant::now);
+    let out = vmcalls::timed(f, |r| match kind {
         MappingCall::Split if ok(r) => vmcalls::Vm::Split,
         MappingCall::Split => vmcalls::Vm::SplitFailed,
-    })
+    });
+    if let Some(t0) = t0 {
+        hitch::record_extra(hitch::Extra::VmSplit, t0.elapsed().as_micros() as u64, 0);
+    }
+    out
 }
 /// Diagnostics, for the runtime's changes of mapping: counts `n` under
 /// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses

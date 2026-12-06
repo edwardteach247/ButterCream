@@ -394,8 +394,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Flags: flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        if let Some(t0) = t0 {
+            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, desc.SizeInBytes);
+        }
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

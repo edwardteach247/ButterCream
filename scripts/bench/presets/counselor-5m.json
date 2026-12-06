@@ -1,0 +1,29 @@
+{
+  "name": "Counselor Talk -> Boat Mission (5m Settle + 45s 360 Chaos)",
+  "description": "Standardized long-settle benchmark matching EdwardTeach counselor-5m: 10s warmup, 300s settle (counselor talk -> boat mission), 45s RT-held (boat throttle) 360-degree RS + LS streaming chaos.",
+  "warmupSeconds": 10,
+  "standSeconds": 300,
+  "motionSeconds": 45,
+  "sampleIntervalSeconds": 2,
+  "boot": {
+    "windowTimeoutSeconds": 35,
+    "menuInitialWaitSeconds": 5,
+    "menuPressControl": "A",
+    "menuPressHoldSeconds": 0.25,
+    "menuRetryIntervalSeconds": 3.5,
+    "menuMaxPresses": 10,
+    "worldDrawsThreshold": 200,
+    "worldLoadTimeoutSeconds": 210
+  },
+  "motionHeldControls": ["RT"],
+  "motionSteps": [
+    { "rx": 1.0, "holdSeconds": 3.0 },
+    { "ly": 1.0, "rx": 1.0, "holdSeconds": 2.5 },
+    { "ry": 1.0, "holdSeconds": 1.0 },
+    { "rx": -1.0, "holdSeconds": 3.0 },
+    { "ly": 1.0, "rx": -1.0, "holdSeconds": 2.5 },
+    { "ry": -1.0, "holdSeconds": 1.0 },
+    { "ly": 1.0, "rx": 1.0, "holdSeconds": 3.0 },
+    { "ly": 1.0, "rx": -1.0, "holdSeconds": 3.0 }
+  ]
+}

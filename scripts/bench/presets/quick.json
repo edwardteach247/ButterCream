@@ -1,0 +1,26 @@
+{
+  "name": "Quick Iteration (Standing + Dual-Stick Walk & Camera)",
+  "description": "Fast ~65s in-world benchmark for smoke tests: 10s warmup, 20s standing settle, 35s analog dual-stick walking and 360-degree camera panning.",
+  "warmupSeconds": 10,
+  "standSeconds": 20,
+  "motionSeconds": 35,
+  "sampleIntervalSeconds": 2,
+  "boot": {
+    "windowTimeoutSeconds": 35,
+    "menuInitialWaitSeconds": 5,
+    "menuPressControl": "A",
+    "menuPressHoldSeconds": 0.25,
+    "menuRetryIntervalSeconds": 3.5,
+    "menuMaxPresses": 10,
+    "worldDrawsThreshold": 200,
+    "worldLoadTimeoutSeconds": 210
+  },
+  "motionSteps": [
+    { "ly": 1.0, "holdSeconds": 2.5, "pauseAfterSeconds": 0.2 },
+    { "ly": 1.0, "rx": 0.75, "holdSeconds": 2.5, "pauseAfterSeconds": 0.2 },
+    { "ly": 1.0, "holdSeconds": 2.5, "pauseAfterSeconds": 0.2 },
+    { "ly": 1.0, "rx": -0.75, "holdSeconds": 2.5, "pauseAfterSeconds": 0.2 },
+    { "rx": 1.0, "ry": 0.2, "holdSeconds": 1.8, "pauseAfterSeconds": 0.2 },
+    { "rx": -1.0, "ry": -0.2, "holdSeconds": 1.8, "pauseAfterSeconds": 0.2 }
+  ]
+}
