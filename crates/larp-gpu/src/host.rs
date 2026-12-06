@@ -2075,6 +2075,10 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// True once any GPU-visible command (draw, dispatch, copy, clear, barrier,
+    /// query, RT build, upscaler evaluate, or write-immediate) has been recorded
+    /// into this list since its last reset.
+    gpu_work: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6350,6 +6354,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -9458,6 +9463,13 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if crate::perf_flags::opt_skip_empty_lists()
+                && !crate::cardzones::active()
+                && list.untouched()
+                && !list.has_gpu_work()
+                && list.take_hudless() == 0
+            {
+                crate::allocators::skipped();
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -10305,6 +10317,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.gpu_work.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10483,6 +10496,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.mark_gpu_work();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -10548,6 +10562,7 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.mark_gpu_work();
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -10585,12 +10600,22 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let elide = crate::perf_flags::opt_twin_elide();
+        let (asked_colour, asked_plane) = twin.uav_asked();
+        let need_colour = !elide || asked_colour || twin.plane.is_none();
+        if need_colour {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        }
+        let Some(plane) = &twin.plane else { return };
+        if elide && !asked_plane {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        self.holds_twin(twin);
+        self.mark_gpu_work();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -10754,6 +10779,18 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn mark_gpu_work(&self) {
+        if !self.gpu_work.load(Ordering::Relaxed) {
+            self.gpu_work.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -11280,6 +11317,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.mark_gpu_work();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,

@@ -47,3 +47,23 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+#[inline]
+pub(crate) fn opt_twin_elide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_TWIN_ELIDE",
+        "WP-6.5 depth-twin dirty/unused copy elision",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_skip_empty_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_EMPTY_LISTS",
+        "elide no-op host command lists at submit",
+    )
+}
