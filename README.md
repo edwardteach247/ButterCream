@@ -44,6 +44,9 @@ developer or publisher.
 3. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `target\release\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 4. **Launch with one of the portable ButterCreme scripts:**
    - **`Play-ButterCreme-MaxFPS-Diag.cmd`** *(Recommended for testers reporting logs)* — Max-FPS preset (720p Series S + `0.333` scale + Reflex Boost) **plus** full hitch attribution, slow-call breakdown, and GPU pass timings (`target\diag\larp.exe`, release-optimized with `--features diagnostics` and `LARP_MEM_MAP=0` so there is minimal overhead).
+   - **`Play-ButterCreme-Balanced.cmd`** — Series X profile at `2560x1440` with DLSS/FSR Balanced (`0.58` scale) and 60 FPS cap.
+   - **`Play-ButterCreme-SeriesS.cmd`** — Xbox Series S profile (lighter RT/GI/shadow budgets, recommended for 8–12 GB VRAM).
+   - **`Play-ButterCreme-SeriesX.cmd`** — Xbox Series X profile (16 GB+ VRAM).
    - **`Play-ButterCreme-MaxFPS.cmd`** — pure release Max-FPS preset (zero diagnostic overhead, for raw FPS testing).
    - **`Play-ButterCreme.cmd`** — standard release build.
    - **`Play-ButterCreme-Diag.cmd`** — standard-preset diagnostics build (`--features diagnostics`).
