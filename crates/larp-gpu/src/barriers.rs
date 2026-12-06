@@ -767,10 +767,22 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
+            // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
+            // explicitly discarded by the title, so copying them is a no-op.
+            let discard = (r.flags & 1) != 0;
+            let elide = crate::perf_flags::opt_twin_elide();
+            let asked = twin.uav_asked();
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
+                let seen = twin.note_barrier();
+                let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
+                if !unused {
+                    self.twins.push((true, at, twin, r.sub));
+                }
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+                let unused = elide && (discard || (!asked.0 && !asked.1));
+                if !unused {
+                    self.twins.push((false, at, twin, r.sub));
+                }
             }
         }
         self.textures.push(Texture {
@@ -978,6 +990,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.mark_gpu_work();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1050,6 +1063,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.mark_gpu_work();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1090,6 +1104,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.mark_gpu_work();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

@@ -1044,6 +1044,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
+            list.mark_gpu_work();
             unsafe { list.list.ResourceBarrier(host) };
         }
     }

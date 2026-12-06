@@ -321,6 +321,7 @@ impl Queries {
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
+        list.mark_gpu_work();
         unsafe {
             list.list
                 .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
