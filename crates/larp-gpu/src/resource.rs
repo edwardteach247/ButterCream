@@ -378,13 +378,30 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// `colour` and `plane` were handed out for an unordered access view or
+    /// an unordered access barrier ([`twin_resource`], [`twin_plane_resource`])
+    /// since they were made: what shaders write a twin through. Also powers
+    /// WP-6.5 depth-twin copy elision when neither plane has ever had a UAV view.
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// Number of depth->UAV barrier transitions observed on this twin so far;
+    /// lets WP-6.5 keep `twin_in` on initial transitions in case a lazy UAV
+    /// view is created on the first cycle before eliding permanently unused twins.
+    barriers_seen: std::sync::atomic::AtomicU64,
+}
+
+impl Twin {
+    #[inline]
+    pub(crate) fn uav_asked(&self) -> (bool, bool) {
+        (
+            self.asked[0].load(std::sync::atomic::Ordering::Acquire),
+            self.asked[1].load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn note_barrier(&self) -> u64 {
+        self.barriers_seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl Drop for Twin {
@@ -413,9 +430,8 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+        t.asked[0].store(true, std::sync::atomic::Ordering::Release);
     }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
@@ -432,9 +448,8 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+        twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
     }
     // SAFETY: as in `twin_resource`.
     twin.plane
@@ -577,8 +592,8 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
+        barriers_seen: std::sync::atomic::AtomicU64::new(0),
     }))
 }
 

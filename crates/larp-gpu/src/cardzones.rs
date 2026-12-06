@@ -115,6 +115,13 @@ fn on() -> bool {
     larp_tracy::ON || times()
 }
 
+/// Public check so submit-time optimizations never skip lists that carry
+/// `cardzones` / Tracy timestamp readbacks.
+#[inline(always)]
+pub(crate) fn active() -> bool {
+    on()
+}
+
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
