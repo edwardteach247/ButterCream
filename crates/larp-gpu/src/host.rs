@@ -9464,10 +9464,13 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if crate::perf_flags::opt_skip_empty_lists()
+            } else if late
+                && !own
+                && crate::perf_flags::opt_skip_empty_lists()
                 && !crate::cardzones::active()
                 && was_untouched
                 && !list.has_gpu_work()
+                && !list.ends_at_write()
                 && list.hudless() == 0
             {
                 crate::allocators::skipped();
@@ -13316,6 +13319,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            copy.mark_gpu_work();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
