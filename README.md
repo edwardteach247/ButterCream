@@ -82,29 +82,25 @@ Attach the generated `runs\ButterCreme\buttercreme-*.log` (or `larp-logs-*.zip`)
 
 ---
 
-## What's Added in This Fork
+## What's Added in ButterCreme
 
-Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
+Built on `larp`, **ButterCreme** adds focused performance, pacing, memory, and diagnostic wins:
 
-- **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
-- **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
-
-- **v1.1.2** — input batch (#146 pad/KB+M ownership + short taps, #134 opt-in keyboard driving, #136 key-cap prompts in auto, #144 output-size HUD compositing), FG pacing judder fix (#186); AMD/Linux branches add PR #183 wide-heap (2M) lighting/water/facial replacement shaders (``bin\shader-replace\heap-2097152``) — use the UPDATE zip so the new shaders land too.
-- **v1.1.1 Hotfix** — wave64 stall-guard retry fixes the 3 refused lighting pipelines (`CS_CalcRasterClassificationListCounts`) broken since v1.0.10 on 32-lane hosts (NVIDIA + Linux/Proton), faster pipeline prewarm (only previously-used variants), Wine/Proton fixes (worker stack, sparse, guard), Streamline FG backend (opt-in `LARP_FG_BACKEND=streamline`), DittoSR upscaler/frame generator, device-removal diagnostics (`LARP_D3D12_DRED=1`, `LARP_BYTE_VIEWS=0`, `LARP_SHADER_REPLACE=0`). **Note:** shader-translator changes mean one full shader recompile on first launch after updating — after that the cache is reused.
-- **9-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu)** — English, Deutsch, Français, Español, Polski, Português (Brasil), Türkçe, 简体中文, and 繁體中文 with automatic OS language detection and Unicode/CJK overlay rendering (PR #13, #53, #48).
-- **Standalone CPU DSP Reverb (`chad.dll`)** — real partitioned frequency-domain FFT convolution for room/tunnel/environment acoustic reverb instead of dry silence (PR #1).
-- **Opt-in Stutter-Free Pipeline Wait Budget (`LARP_PIPELINE_WAIT_MS=8`)** — caps per-frame graphics pipeline compilation wait so new shaders while driving don't hitch the render thread (PR #3).
-- **Full Mouse & Keyboard Support (`LARP_CONTROLS=auto|mnk|pad`)** — Raw Input (`WM_INPUT`) mouse look, LMB/RMB triggers, MMB/XButton1/XButton2, scroll-wheel cycling, sensitivity/invert options, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR=RRGGBB|off`), **adaptive triggers** (`LARP_DS_TRIGGERS=1`), and trigger rumble (`LARP_DS_TRIGGER_RUMBLE=1`).
-- **PlayStation & PC Keyboard Button Prompts** (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Auto NVIDIA Shader Heap Fix (`larp nv-profile`)** — sets `0x001ABC0F` (`1024` or `2048` MiB) via NVAPI without NVIDIA Profile Inspector.
-- **AMD `amdxc64` Crash Fixes** — includes both the DXIL `size_view_handle` non-uniform buffer query fix and automatic skip of `cad3ecfdcdcf2a7d` on AMD GPUs (`LARP_LEAVE_OUT` also supported).
-- **MFGUnlocker Support (`LARP_MFG_UNLOCKER=1`)** — unlocks DLSS Frame Gen / Multi-Frame Gen on RTX 30-series GPUs.
-- **Built-in `mods\` DLL/ASI Loader + Z-ROX Controller Hold (`LARP_TRAINER=1`)**.
-- **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
-- **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
-- **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
-- **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
+- **Zero-Hitch Pipeline Compilation & Residency** (`630875c`, `b848670`, `81354ed`, `61bbb7b`, `0713a18`)
+  - Persists drawn graphics PSOs (`used-pipelines.txt`) and promotes shader-set siblings for warm boot residency, cutting 638 ms+ PSO hitches down to ~30 ms worst-frame times.
+  - Bounded async unseen graphics PSO wait (`LARP_UNSEEN_GFX_WAIT_MS=4`) prevents multi-second freezes during warm gameplay and first runs, while `cullfirst` (`LARP_CULL_FIRST`) protects depth-pyramid/meshlet-cull chains from dropping or flickering.
+- **GPU Upload, Barrier & Memory Stack Overhaul** (`9fff20e`, `81354ed`, `55b746a`, `a27ab05`, `7234f95`, `1de9d59`, `0713a18`)
+  - Direct `GPU_UPLOAD` ReBAR fed heap (`LARP_FED_HEAP_DIRECT=1`), global barrier coalescing, batched upload pre-lists (`ExecuteCommandLists`), and WP-6.5 depth-twin & empty command-list elision.
+  - Async D3D12MA heap prewarmer, `CreatePlacedResource2` sub-allocated title/shadow/spare textures, single-flight `CREATING` heap lock, 4-thread parallel texture detiling, and `mimalloc` release allocator (`439cc80`).
+  - Persistent descriptor-table pruning (`IDLE_RESETS=16`) and NVIDIA `DXCache` working-set trimmer (`drivercache`) cut RAM growth and prevent paging stalls.
+- **CPU Pacing, Streaming & Stability** (`5b9b97f`, `336fa1f`, `7f6d22f`, `0713a18`)
+  - Thread-priority reshaping (`LARP_TITLE_PRIORITIES`), split-lane DirectStorage (`fast`/`bulk` workers) + zero-copy direct-hit bounded 8 GB ring cache (`LARP_DSTORAGE_HIT_DIRECT`), and two-lock XMA audio with 60 ms PCM lookahead + AVX2 SIMD audio.
+  - `RangeAllocator` lock & `-1` index crash/spin-hang fix (Victory PR #466 / #395), `LICM`/`BARRIERS`/`SINK` pure-IR shader passes, `TV_GenerateTiles` water fix, and `v_interp_p2_f16` (`omod`/`clamp`/`opsel`) smoke/fire/car-window fix.
+- **High-FPS Controls, Ray Tracing & Launchers** (`eee2b08`, `b6b01d4`, `9e3b488`, `51104d7`)
+  - Live **Ray tracing** preset in F10 (`full` / `reduced` / `off`, `LARP_RAY_TRACING`) for major GPU headroom.
+  - **`92 / 120 / 144 Hz`** F10 frame-rate caps with 120/144 Hz DXGI modes and `frame.rs` pacing override.
+  - **F9 overlay** shows live `Output`, `Scale` (DLSS/FSR/DittoSR render resolution & %), and `CPU prep`.
+  - Portable `Play-ButterCreme*.cmd` launchers (including `Play-ButterCreme-MaxFPS-Diag.cmd` for testers), `Fix-NvidiaShaderHeap.cmd`, async stderr logging, and automated `buttercreme-bench` (`8c0e5a1`).
 
 ---
 
