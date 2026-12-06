@@ -75,7 +75,22 @@ struct Waiting {
     stamp: u64,
 }
 
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+struct QueueState {
+    items: VecDeque<Waiting>,
+    /// Index of the first item in `items` with `stamp == 0` (all items before
+    /// this index are already stamped, avoiding O(N^2) re-scans on every free).
+    unstamped: usize,
+}
+
+static QUEUE: Mutex<QueueState> = Mutex::new(QueueState {
+    items: VecDeque::new(),
+    unstamped: 0,
+});
+static QUEUE_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Earliest frame at which the oldest unstamped item becomes stampable (`u64::MAX` if none).
+static NEXT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Earliest submission stamp at which the front item becomes pushable (`u64::MAX` if none).
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -112,71 +127,58 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
-/// The title freed the view slot at `slot` (its record's address), and the
-/// layer has been told: the record reads as no view from here on, and the
-/// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
-pub fn defer(slot: u64) {
-    // A write of the record, counted as the layer's writes are
-    // (`crate::descriptor::writing`).
-    {
-        let _writing = crate::descriptor::writing(slot);
-        // SAFETY: the slot's record, which the title gave up with this call
-        // and which no thread writes until the pool hands the slot out
-        // again; the push writes this word.
-        unsafe { (slot as *mut u32).write_unaligned(0) };
-    }
-    FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let frame = crate::frame::current();
-    {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
-        MOST.fetch_max(q.len() as u64, Relaxed);
-    }
-    send();
+#[inline]
+fn publish_hints(q: &QueueState) {
+    QUEUE_LEN.store(q.items.len(), std::sync::atomic::Ordering::Release);
+    let next_frame = q
+        .items
+        .get(q.unstamped)
+        .map_or(u64::MAX, |w| w.frame.saturating_add(FRAMES));
+    NEXT_FRAME.store(next_frame, std::sync::atomic::Ordering::Release);
+    let next_stamp = q
+        .items
+        .front()
+        .filter(|w| w.stamp != 0)
+        .map_or(u64::MAX, |w| w.stamp);
+    NEXT_STAMP.store(next_stamp, std::sync::atomic::Ordering::Release);
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
-pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
-    if push == 0 {
-        return;
-    }
-    let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
+fn drain_locked(
+    q: &mut QueueState,
+    frame: u64,
+    started: u64,
+    finished: u64,
+    ready: &mut Vec<u64>,
+) -> u64 {
     let mut early = 0u64;
-    {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
-            return;
+    // Stamp only from `unstamped` onward (items before it are already stamped).
+    while let Some(w) = q.items.get_mut(q.unstamped) {
+        if w.stamp != 0 {
+            q.unstamped += 1;
+            continue;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
+        if frame < w.frame + FRAMES {
+            break;
         }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
-            q.pop_front();
-        }
+        w.stamp = started.max(1);
+        q.unstamped += 1;
     }
+    while let Some(w) = q.items.front() {
+        let over = q.items.len() > LIMIT;
+        if !over && (w.stamp == 0 || finished < w.stamp) {
+            break;
+        }
+        early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
+        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
+        ready.push(w.slot);
+        q.items.pop_front();
+        q.unstamped = q.unstamped.saturating_sub(1);
+    }
+    publish_hints(q);
+    early
+}
+
+fn finish_push(push: usize, ready: Vec<u64>, early: u64) {
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
@@ -205,6 +207,81 @@ pub(crate) fn send() {
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+}
+
+/// The title freed the view slot at `slot` (its record's address), and the
+/// layer has been told: the record reads as no view from here on, and the
+/// slot goes back to the title's pool when no list in flight can name it
+/// (module comment). The slots that can go back now do.
+pub fn defer(slot: u64) {
+    // A write of the record, counted as the layer's writes are
+    // (`crate::descriptor::writing`).
+    {
+        let _writing = crate::descriptor::writing(slot);
+        // SAFETY: the slot's record, which the title gave up with this call
+        // and which no thread writes until the pool hands the slot out
+        // again; the push writes this word.
+        unsafe { (slot as *mut u32).write_unaligned(0) };
+    }
+    FRAME[DEFERRED].fetch_add(1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+    let frame = crate::frame::current();
+    let push = PUSH.load(Relaxed);
+    let (started, finished) = if push != 0 {
+        (crate::host::started(), crate::host::finished())
+    } else {
+        (0, 0)
+    };
+    let mut ready = Vec::new();
+    let early = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.items.push_back(Waiting { slot, frame, stamp: 0 });
+        MOST.fetch_max(q.items.len() as u64, Relaxed);
+        if push != 0 {
+            drain_locked(&mut q, frame, started, finished, &mut ready)
+        } else {
+            publish_hints(&q);
+            0
+        }
+    };
+    if push != 0 {
+        finish_push(push, ready, early);
+    }
+}
+
+/// Pushes the slots whose wait is over (module comment), each after the
+/// layer's hold on its host slot is ended; from [`defer`] and once a
+/// submission (`Host::submit`). The holds are ended outside the queue's
+/// lock: ending one takes the registry's lock and makes the host slot.
+pub(crate) fn send() {
+    let push = PUSH.load(Relaxed);
+    if push == 0 {
+        return;
+    }
+    let len = QUEUE_LEN.load(std::sync::atomic::Ordering::Acquire);
+    if len == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let finished = crate::host::finished();
+    if len <= LIMIT
+        && frame < NEXT_FRAME.load(std::sync::atomic::Ordering::Acquire)
+        && finished < NEXT_STAMP.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let started = crate::host::started();
+    let mut ready = Vec::new();
+    let early = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.items.is_empty() {
+            publish_hints(&q);
+            return;
+        }
+        drain_locked(&mut q, frame, started, finished, &mut ready)
+    };
+    finish_push(push, ready, early);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -267,7 +344,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waiting = QUEUE_LEN.load(Relaxed);
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \

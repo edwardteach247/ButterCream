@@ -661,48 +661,33 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let _zone = larp_tracy::zone_fine!("guards: guard a range");
-    // A range whose first block the guards hold already (read-only by our
-    // hand, or noted absent) is a view: no question to Windows. The
-    // question walks the page tables to the end of the pages that share the
-    // first one's state, and a guarded view is one long run of read-only
-    // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
-    // of the 68 ms a frame of "guards".
-    let known = {
-        let g = guards();
-        let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first) || g.views.contains(&first)
-    };
-    if !known && !is_view(start, end) {
-        return None;
-    }
-    {
-        let mut g = guards();
-        if !g.views.contains(&(start / BLOCK)) {
-            g.views.extend(start / BLOCK..end.div_ceil(BLOCK));
+    install();
+    let first = start / BLOCK;
+    let last = end.div_ceil(BLOCK);
+    let mut g = guards();
+    let known = g.protected.contains(&first) || g.absent.contains(&first) || g.views.contains(&first);
+    if !known {
+        drop(g);
+        if !is_view(start, end) {
+            return None;
         }
+        g = guards();
     }
-    Some(guard_view(start, end))
+    if !g.views.contains(&first) {
+        g.views.extend(first..last);
+    }
+    Some(guard_view_locked(&mut g, first, last))
 }
 
-/// [`guard`] for memory known to be a view, under the guards' lock
-/// throughout.
-fn guard_view(start: usize, end: usize) -> Vec<usize> {
-    let _zone = larp_tracy::zone_fine!("guards: guard a view");
-    install();
-    let mut g = guards();
+fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
     let mut written = Vec::new();
-    let mut run: Option<usize> = None;
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
+    // Fast all-clean check: count clean blocks in range without allocating a Vec.
+    // Nearly all 150,000 blocks queried per frame are clean.
+    if g.clean.range(first..last).count() == last - first {
         return written;
     }
+    let mut run: Option<usize> = None;
+    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -729,8 +714,8 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
                 g.clean.insert(block);
                 // A view of its bytes mapped since ([`views_mapped`]) is
                 // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
-            } else if !g.hot.is_empty() && still_hot(&mut g, block) {
+                protect_aliases(g, block, block + 1);
+            } else if !g.hot.is_empty() && still_hot(g, block) {
                 // Resting unguarded ([`hot`]): reported written above, not
                 // made read-only.
             } else {
@@ -739,10 +724,9 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(g, from, block);
         }
     }
-    drop(g);
     written
 }
 
@@ -1552,41 +1536,51 @@ fn unguarded(at: usize, len: usize) {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
     }
     let mut g = guards();
-    let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-    for block in absent {
-        g.absent.remove(&block);
+    if g.absent.range(range.clone()).next().is_some() {
+        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
+        for block in absent {
+            g.absent.remove(&block);
+        }
     }
-    let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-    for block in views {
-        g.views.remove(&block);
+    if g.views.range(range.clone()).next().is_some() {
+        let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
+        for block in views {
+            g.views.remove(&block);
+        }
     }
-    if !g.hot.is_empty() || !g.guarded_at.is_empty() {
+    if !g.hot.is_empty() && g.hot.range(range.clone()).next().is_some() {
         let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
         for block in gone {
             g.hot.remove(&block);
         }
+    }
+    if !g.guarded_at.is_empty() && g.guarded_at.range(range.clone()).next().is_some() {
         let gone: Vec<usize> = g.guarded_at.range(range.clone()).map(|(&b, _)| b).collect();
         for block in gone {
             g.guarded_at.remove(&block);
         }
     }
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
-    for block in blocks {
-        g.protected.remove(&block);
-        g.clean.remove(&block);
-        // Its aliases elsewhere still show the old pages, read-only by us.
-        let _opened = release_aliases(&mut g, block);
-        #[cfg(feature = "diagnostics")]
-        crate::vmcalls::aliases_released(_opened);
+    if g.protected.range(range.clone()).next().is_some() {
+        let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+        for block in blocks {
+            g.protected.remove(&block);
+            g.clean.remove(&block);
+            // Its aliases elsewhere still show the old pages, read-only by us.
+            let _opened = release_aliases(&mut g, block);
+            #[cfg(feature = "diagnostics")]
+            crate::vmcalls::aliases_released(_opened);
+        }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
-    let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
-    for a in aliases {
-        for block in g.alias.remove(&a).unwrap_or_default() {
-            if let Some(set) = g.alias_of.get_mut(&block) {
-                set.remove(&a);
-                if set.is_empty() {
-                    g.alias_of.remove(&block);
+    if !g.alias.is_empty() && g.alias.range(range.clone()).next().is_some() {
+        let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
+        for a in aliases {
+            for block in g.alias.remove(&a).unwrap_or_default() {
+                if let Some(set) = g.alias_of.get_mut(&block) {
+                    set.remove(&a);
+                    if set.is_empty() {
+                        g.alias_of.remove(&block);
+                    }
                 }
             }
         }

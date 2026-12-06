@@ -1039,7 +1039,9 @@ pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
     }
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(TexTask::Precreate(hosted));
+        // Prioritize texture creation ahead of detiling so drain never stalls
+        // waiting on synchronous `CreatePlacedResource` / `CreateHeap`.
+        q.push_front(TexTask::Precreate(hosted));
         drop(q);
         pool.1.notify_one();
     }
@@ -1399,16 +1401,22 @@ pub(crate) fn placed(view: &View) {
             Some(_) => (OTHER, None),
             None => (NEW, None),
         };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
-        if !others.is_empty() {
-            add(OVERLAPS, 1);
-        }
+        // Other entries this event's range meets, with their events (diagnostics only).
+        #[cfg(feature = "diagnostics")]
+        let others: Vec<(u64, u64)> = {
+            let o: Vec<(u64, u64)> = r
+                .meeting(address, address + shape.len.max(1))
+                .into_iter()
+                .filter(|&a| a != address)
+                .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
+                .collect();
+            if !o.is_empty() {
+                add(OVERLAPS, 1);
+            }
+            o
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let others: Vec<(u64, u64)> = Vec::new();
         (found.0, found.1, others)
     });
     add(EVENTS + kind, 1);

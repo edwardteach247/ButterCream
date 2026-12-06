@@ -629,8 +629,15 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 fn let_go(ready: Ready) {
     match ready {
         Ready::None => {}
+        // An `Ended::Set` drops up to 32,768 staged slots + COM handles: always
+        // offload it to the background reaper so it never stalls `Land` or recording.
+        Ready::One(ended @ Ended::Set(_)) => crate::host::reap_now(0, ended),
         Ready::One(ended) => drop(ended),
-        Ready::Many(ready) if ready.len() >= REAPED_FROM => crate::host::reap_now(0, ready),
+        Ready::Many(ready)
+            if ready.len() >= REAPED_FROM || ready.iter().any(|e| matches!(e, Ended::Set(_))) =>
+        {
+            crate::host::reap_now(0, ready);
+        }
         Ready::Many(ready) => drop(ready),
     }
 }
@@ -2250,7 +2257,11 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+        let mut to_unindex: Vec<u32> = Vec::new();
+        let mut any_moved = false;
+        let mut gone_count = 0u64;
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
@@ -2263,7 +2274,7 @@ pub(crate) fn sweep() {
                     continue;
                 }
                 if key != 0 {
-                    moved_now();
+                    any_moved = true;
                 }
                 // (Busy: a making; looked at again next time.)
                 let Ok(mut held) = e.kept.try_lock() else { continue };
@@ -2275,19 +2286,28 @@ pub(crate) fn sweep() {
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
-                    count(let_go);
-                    retire(Ended::Kept(kept));
+                    gone_count += 1;
+                    retired.push(Ended::Kept(kept));
                 }
-                // Under the entry's lock: a making of it inserts its range so.
-                if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    ranged.remove((p * PAGE + n) as u32);
-                }
+                to_unindex.push((p * PAGE + n) as u32);
+            }
+        }
+        if any_moved {
+            moved_now();
+        }
+        if gone_count > 0 {
+            count_n(let_go, gone_count);
+        }
+        if !to_unindex.is_empty()
+            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            for idx in to_unindex {
+                ranged.remove(idx);
             }
         }
     }
     for shared in &SHARED {
         // (Retired and let go after the locks.)
-        let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
@@ -2295,17 +2315,22 @@ pub(crate) fn sweep() {
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
                 .map(|(key, _)| *key)
                 .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
-            if gone.iter().any(|view| view.range.is_some())
-                && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            {
-                unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+            if !idle.is_empty() {
+                let mut gone: Vec<Arc<Kept>> = Vec::with_capacity(idle.len());
+                gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+                if gone.iter().any(|view| view.range.is_some())
+                    && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
+                }
+                count_n(N::LetGoPlaced, gone.len() as u64);
+                retired.extend(gone.into_iter().map(Ended::Kept));
             }
-            count_n(N::LetGoPlaced, gone.len() as u64);
         }
-        // Out of their map and its index, they end.
-        retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+    }
+    if !retired.is_empty() {
+        retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();

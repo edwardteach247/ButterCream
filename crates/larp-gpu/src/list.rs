@@ -398,8 +398,32 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
-        let mut states = Vec::with_capacity(lists.len());
-        let mut to_idle = Vec::with_capacity(lists.len());
+        let n_lists = lists.len();
+        let mut ran_bits = 0u64;
+        let mut ran_vec: Vec<bool> = Vec::new();
+        if n_lists <= 64 {
+            for &idx in ran {
+                if idx < 64 {
+                    ran_bits |= 1u64 << idx;
+                }
+            }
+        } else {
+            ran_vec.resize(n_lists, false);
+            for &idx in ran {
+                if let Some(slot) = ran_vec.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
+        let was_ran = |i: usize| -> bool {
+            if n_lists <= 64 {
+                (ran_bits & (1u64 << i)) != 0
+            } else {
+                ran_vec.get(i).copied().unwrap_or(false)
+            }
+        };
+        let mut states = Vec::with_capacity(n_lists);
+        let mut to_idle = Vec::with_capacity(n_lists);
         let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
@@ -408,7 +432,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !was_ran(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -427,16 +451,22 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             keep_spare_states(states);
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            // Collect rejected HostLists and drop them outside the `IDLE` lock.
+            let mut dropped_hosts = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                        dropped_hosts.push(host);
+                    }
                 }
             }
+            drop(dropped_hosts);
         }
         return;
     }
