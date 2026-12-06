@@ -801,6 +801,16 @@ impl Drop for State {
     }
 }
 
+fn retained_vec_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn retained_map_bytes<K, V>(values: &crate::host::FastMap<K, V>) -> usize {
+    values
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>())
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
@@ -1040,6 +1050,18 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+    }
+
+    fn retained_bytes(&self) -> usize {
+        retained_vec_bytes(&self.entries)
+            + retained_vec_bytes(&self.owing)
+            + retained_vec_bytes(&self.at)
+            + retained_vec_bytes(&self.words)
+            + retained_vec_bytes(&self.bytes)
+            + retained_vec_bytes(&self.records)
+            + retained_vec_bytes(&self.before)
+            + retained_vec_bytes(&self.before_bytes)
+            + retained_vec_bytes(&self.found)
     }
 }
 
@@ -1389,9 +1411,55 @@ impl Bits {
         for at in self.set.drain(..) {
             self.words[at as usize] = 0;
         }
+        // A descriptor heap can make these bitmaps much larger than a later
+        // list needs. Keep ordinary working capacity, but release outliers.
+        crate::host::Reuse::reuse(&mut self.words);
+        crate::host::Reuse::reuse(&mut self.set);
     }
 }
 
+#[cfg(test)]
+mod bits_tests {
+    use super::Bits;
+    use crate::host::KEEP_BYTES;
+
+    #[test]
+    fn clear_releases_oversized_bitmap_storage() {
+        let mut bits = Bits::default();
+        bits.words = Vec::with_capacity(KEEP_BYTES / std::mem::size_of::<u64>() + 1);
+        bits.set = Vec::with_capacity(KEEP_BYTES / std::mem::size_of::<u32>() + 1);
+        bits.words.push(1);
+        bits.set.push(0);
+
+        assert!(bits.words.capacity() * std::mem::size_of::<u64>() > KEEP_BYTES);
+        assert!(bits.set.capacity() * std::mem::size_of::<u32>() > KEEP_BYTES);
+
+        bits.clear();
+
+        assert_eq!(bits.words.capacity(), 0);
+        assert_eq!(bits.set.capacity(), 0);
+        assert!(bits.words.is_empty());
+        assert!(bits.set.is_empty());
+    }
+
+    #[test]
+    fn clear_keeps_reasonable_bitmap_capacity_and_zeroes_words() {
+        let mut bits = Bits::default();
+        bits.words = Vec::with_capacity(8);
+        bits.set = Vec::with_capacity(8);
+        bits.words.push(0b101);
+        bits.set.push(0);
+        let words_capacity = bits.words.capacity();
+        let set_capacity = bits.set.capacity();
+
+        bits.clear();
+
+        assert!(bits.words.is_empty());
+        assert!(bits.set.is_empty());
+        assert_eq!(bits.words.capacity(), words_capacity);
+        assert_eq!(bits.set.capacity(), set_capacity);
+    }
+}
 /// Single dynamic slots a list takes at a time (`State::single`).
 const SINGLES_AT_ONCE: u32 = 16;
 
@@ -2449,6 +2517,66 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+    }
+
+    /// Estimated retained allocation bytes after `clear`, including nested
+    /// descriptor-table scratch. This is used only when recycling a state.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + retained_vec_bytes(&self.graphics)
+            + retained_vec_bytes(&self.compute)
+            + retained_vec_bytes(&self.targets)
+            + retained_vec_bytes(&self.target_handles)
+            + retained_vec_bytes(&self.target_views)
+            + retained_vec_bytes(&self.viewports)
+            + retained_vec_bytes(&self.scissors)
+            + retained_vec_bytes(&self.dynamic)
+            + retained_vec_bytes(&self.held)
+            + retained_vec_bytes(&self.sent.had[0])
+            + retained_vec_bytes(&self.sent.had[1])
+            + retained_map_bytes(&self.root_uav_slots)
+            + retained_vec_bytes(&self.table_slots[0])
+            + retained_vec_bytes(&self.table_slots[1])
+            + retained_map_bytes(&self.persistent)
+            + retained_vec_bytes(&self.built_pool)
+            + retained_vec_bytes(&self.singles.1)
+            + retained_map_bytes(&self.list_views)
+            + retained_vec_bytes(&self.upload_blocks)
+            + retained_vec_bytes(&self.scratch.values)
+            + retained_vec_bytes(&self.scratch.made)
+            + retained_vec_bytes(&self.scratch.addresses)
+            + retained_vec_bytes(&self.scratch.constants)
+            + retained_vec_bytes(&self.scratch.rtvs)
+            + retained_vec_bytes(&self.scratch.words)
+            + retained_vec_bytes(&self.scratch.starts)
+            + retained_vec_bytes(&self.scratch.selected)
+            + retained_vec_bytes(&self.memo.slots)
+            + retained_vec_bytes(&self.input_copies);
+        for bits in [
+            &self.seen.named,
+            &self.seen.read,
+            &self.seen.write,
+            &self.seen.texture,
+            &self.seen.owned_read,
+            &self.seen.owned_write,
+            &self.seen.object_read,
+        ] {
+            bytes += retained_vec_bytes(&bits.words) + retained_vec_bytes(&bits.set);
+        }
+        for slot in self.table_slots.iter().flatten() {
+            bytes += std::mem::size_of::<Built>() + slot.built.retained_bytes();
+        }
+        for built in &self.built_pool {
+            bytes += std::mem::size_of::<Built>() + built.retained_bytes();
+        }
+        if let Some(built) = &self.lent {
+            bytes += std::mem::size_of::<Built>() + built.retained_bytes();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            bytes += retained_vec_bytes(&self.views.bound) + retained_vec_bytes(&self.views.keys);
+        }
+        bytes
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -7677,5 +7805,34 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn retained_bytes_counts_state_and_nested_container_capacities() {
+        let mut state = State::default();
+        state.scratch.values.reserve_exact(128);
+        state.seen.named.words.reserve_exact(64);
+        state.root_uav_slots.reserve(8);
+
+        let mut built = Built::default();
+        built.entries.reserve_exact(128);
+        let nested_bytes = std::mem::size_of::<Built>() + built.retained_bytes();
+        state.table_slots[0].push(SlotTable {
+            built: Box::new(built),
+            ..Default::default()
+        });
+
+        let expected = std::mem::size_of::<State>()
+            + retained_vec_bytes(&state.scratch.values)
+            + retained_vec_bytes(&state.seen.named.words)
+            + retained_map_bytes(&state.root_uav_slots)
+            + retained_vec_bytes(&state.table_slots[0])
+            + nested_bytes;
+        assert!(state.retained_bytes() >= expected);
     }
 }

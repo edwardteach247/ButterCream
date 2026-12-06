@@ -1259,13 +1259,17 @@ fn voice_log(xma: &Xma) {
         let Some(voice) = voice.as_ref() else {
             continue;
         };
-        let taken = lock(&slot.ring).blocks * SAMPLES_PER_BLOCK / context.channels();
+        let (taken_blocks, words) = {
+            let ring = lock(&slot.ring);
+            (ring.blocks, context.snapshot(&ring))
+        };
+        let taken = taken_blocks * SAMPLES_PER_BLOCK / words.channels();
         tracing::info!(
             index,
             ms = voice.trace.since.elapsed().as_millis(),
             produced = voice.trace.produced,
             taken,
-            read_bit = context.field(2, 0, 26),
+            read_bit = words.field(2, 0, 26),
             ended = voice.ended,
             "XMA voice position"
         );
