@@ -258,6 +258,29 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
+/// Active upscaler label, last dispatched `[render_w, render_h, upscale_w, upscale_h]`,
+/// and configured scale factor for the performance overlay (lock-free read).
+pub(crate) fn perf_scaling() -> (&'static str, [u32; 4], f32) {
+    let current = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    let kind = match upscaler_of(current) {
+        DLSS => "DLSS",
+        FSR => "FSR",
+        DITTO => "DittoSR",
+        _ => "Native",
+    };
+    let sizes = [
+        SIZES[0].load(Relaxed),
+        SIZES[1].load(Relaxed),
+        SIZES[2].load(Relaxed),
+        SIZES[3].load(Relaxed),
+    ];
+    let scale = f32::from_bits(current as u32);
+    (kind, sizes, scale)
+}
+
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {

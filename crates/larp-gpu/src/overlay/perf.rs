@@ -62,6 +62,14 @@ pub(crate) fn presented() {
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 static PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static OUTPUT_W: AtomicU32 = AtomicU32::new(0);
+static OUTPUT_H: AtomicU32 = AtomicU32::new(0);
+
+/// Records the swapchain output resolution for the performance panel.
+pub(crate) fn output(width: u32, height: u32) {
+    OUTPUT_W.store(width, Ordering::Relaxed);
+    OUTPUT_H.store(height, Ordering::Relaxed);
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
@@ -79,7 +87,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, OUTPUT_H, OUTPUT_W, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -367,6 +375,24 @@ mod sampler {
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));
             }
+            let (ow, oh) = (OUTPUT_W.load(Ordering::Relaxed), OUTPUT_H.load(Ordering::Relaxed));
+            if ow > 0 && oh > 0 {
+                rows.push(line("Output", format!("{ow}x{oh}"), Tone::Value));
+            }
+            let (kind, sizes, scale) = crate::dlss::perf_scaling();
+            let scaling = if kind == "Native" {
+                "Native".to_owned()
+            } else if sizes[0] > 0 && sizes[1] > 0 {
+                let pct = if sizes[2] > 0 {
+                    (f64::from(sizes[0]) / f64::from(sizes[2]) * 100.0).round() as u32
+                } else {
+                    (scale * 100.0).round() as u32
+                };
+                format!("{kind} {}x{} ({pct}%)", sizes[0], sizes[1])
+            } else {
+                format!("{kind} ({:.0}%)", scale * 100.0)
+            };
+            rows.push(line("Scale", scaling, if kind == "Native" { Tone::Dim } else { Tone::Value }));
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under
