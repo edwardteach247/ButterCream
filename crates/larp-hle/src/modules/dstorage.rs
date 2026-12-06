@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -35,6 +34,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod reuse;
 mod stats;
 mod store;
 
@@ -540,11 +540,30 @@ fn is_bulk_request(r: &Request) -> bool {
 fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
     let mut is_below_normal = false;
     let mut lanes = scheduler.lock();
+    let mut idle_since: Option<std::time::Instant> = None;
     loop {
         let Some(mut job) = lanes.start(fast_only) else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            if !reuse::holding() {
+                idle_since = None;
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            let left = reuse::IDLE.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                drop(lanes);
+                reuse::hand_back();
+                idle_since = None;
+                lanes = scheduler.lock();
+                continue;
+            }
+            lanes = match scheduler.work.wait_timeout(lanes, left) {
+                Ok((lanes, _)) => lanes,
+                Err(e) => e.into_inner().0,
+            };
             continue;
         };
+        idle_since = None;
         drop(lanes);
         if drop_in_play {
             let want_below = !larp_gpu::pipeline::holding_input();
@@ -566,7 +585,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             }
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = caught(&job.request, || execute(&job.request, job.into.as_ref()));
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -584,6 +603,22 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// `E_FAIL`: a request whose work panicked.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// Runs a request's work under `catch_unwind` so a panic fails only that
+/// request with `E_FAIL` instead of unwinding the worker and hanging the title.
+fn caught(request: &Request, run: impl FnOnce() -> Result<Served, HRESULT>) -> Result<Served, HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        let why = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_owned());
+        Err(fail(request, E_FAIL, &format!("the request's work panicked: {why}")))
+    })
 }
 
 impl Lanes {
@@ -1000,6 +1035,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    let mut buffers = reuse::Kept::start();
+    let (mut source_slot, mut bounce_slot, mut records) = buffers.slots();
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -1019,7 +1056,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = bounce_slot.get(size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1054,8 +1091,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             let bytes = stored.bytes();
             if store::check() {
                 let mut decoded = vec![0; size];
-                let n = unpacked_source(request, bc)
-                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                let n = unpacked_source(request, bc, &mut reuse::Slot::fresh())
+                    .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, None))
                     .ok();
                 found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
             }
@@ -1069,11 +1106,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Ok(Served::Stored);
         }
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, &mut source_slot)?;
+    let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = unpack(request, bc, tables, &source, out, records)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1105,28 +1143,88 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+/// A compressed request's source as the last stage takes it: read (into
+/// `slot`'s buffer from a file), and with zlib before BCPack (the console's
+/// order) inflated.
+fn unpacked_source<'a>(request: &Request, bc: u8, slot: &'a mut reuse::Slot<'_>) -> Result<reuse::Source<'a>, HRESULT> {
+    let source = read_source(request, slot).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(reuse::Source::Inflated(packed));
     }
     Ok(source)
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
-/// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// `tables` (its records in `records` when given, `reuse`), else zlib.
+/// Returns the bytes it produced.
+fn unpack(
+    request: &Request,
+    bc: u8,
+    tables: Option<&Tables>,
+    source: &[u8],
+    out: &mut [u8],
+    records: Option<&mut Vec<u8>>,
+) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
+        Some(tables) => stats::timed(Phase::Unpack, || unpack_bcpack(bc, source, out, tables, records))
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
+}
+
+/// Whether BCPack data is unpacked by `bcpack::unpack` (default) or, with
+/// `LARP_BCPACK_FAST=0` (`off`), by `bcpack::decode`.
+pub(crate) fn bcpack_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = bcpack_fast_asked(std::env::var("LARP_BCPACK_FAST").ok().as_deref());
+        tracing::info!(
+            on,
+            "dstorage: BCPack unpacked a round of lanes at once where the processor allows (LARP_BCPACK_FAST=0: not)"
+        );
+        on
+    })
+}
+
+fn bcpack_fast_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn unpack_bcpack(
+    bc: u8,
+    source: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    records: Option<&mut Vec<u8>>,
+) -> Result<usize, bcpack::Error> {
+    if bcpack_fast() {
+        bcpack::unpack_in(bc, source, out, tables, bcpack_helpers(), records)
+    } else {
+        bcpack::decode(bc, source, out, tables)
+    }
+}
+
+/// The threads that help pack BCPack BC6H/BC7 blocks: a quarter of the
+/// processors (1 to 4), below normal priority.
+fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
+    static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = (cpus / 4).clamp(1, 4);
+        let pool = bcpack::Pool::new(threads, "larp bcpack", below_normal);
+        tracing::info!(helpers = pool.threads(), "dstorage: BCPack helpers");
+        pool
+    });
+    (pool.threads() > 0).then_some(pool)
+}
+
+fn below_normal() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: a plain call on the calling thread's pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1205,18 +1303,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into `slot`'s buffer (read whole, or the request fails).
+fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<reuse::Source<'a>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(reuse::Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = slot.get(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(reuse::Source::Read(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
