@@ -1922,6 +1922,16 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
+        // Scale helper wakeups to actual chunk count so tiny bursts do not wake
+        // idle workers that immediately go back to sleep.
+        let chunks = slots.len().div_ceil(64);
+        let wake_helpers = chunks.saturating_sub(1).min(self.helpers);
+        if wake_helpers == 0 {
+            for (k, &index) in slots.iter().enumerate() {
+                out[k] = mirror_heap_slot(heap, host, index);
+            }
+            return;
+        }
         {
             let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `active_helpers == 0` and we hold `run_lock` + `dispatch_gen`.
@@ -2007,8 +2017,23 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// Cached flat snapshot of `spans` (rebuilt only when `spans` mutates).
     spans_cache: Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
+    /// Reusable scratch buffer for parallel `HeapMirrorPool` outputs.
+    results_scratch: Vec<Option<Picked>>,
     /// The slots whose view reads a copy.
     views: u32,
+}
+
+#[inline]
+fn picked_eq(a: &Picked, b: &Picked) -> bool {
+    a.entry == b.entry
+        && a.watch == b.watch
+        && match (&a.copy, &b.copy) {
+            (None, None) => true,
+            (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
+                fa == fb && ta == tb && std::sync::Arc::ptr_eq(sa, sb)
+            }
+            _ => false,
+        }
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -2021,6 +2046,20 @@ struct Span {
 }
 
 impl Picks {
+    /// Replaces `slot`'s picked record, skipping all 5 BTree mutations and
+    /// `spans_cache` invalidation when the new record is identical to the old.
+    fn replace(&mut self, slot: u32, next: Option<Picked>) {
+        match (self.slots.get(&slot), &next) {
+            (None, None) => return,
+            (Some(old), Some(new)) if picked_eq(old, new) => return,
+            _ => {}
+        }
+        self.take(slot);
+        if let Some(new) = next {
+            self.put(slot, new);
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2029,6 +2068,8 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
+                let old_min = span.from.keys().next().copied();
+                let old_max = span.to.keys().next_back().copied();
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -2039,8 +2080,14 @@ impl Picks {
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
+                    self.spans_cache = None;
+                } else {
+                    let new_min = span.from.keys().next().copied();
+                    let new_max = span.to.keys().next_back().copied();
+                    if old_min != new_min || old_max != new_max {
+                        self.spans_cache = None;
+                    }
                 }
-                self.spans_cache = None;
                 self.views -= 1;
             }
         }
@@ -2065,14 +2112,23 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let mut is_new = false;
+            let span = self.spans.entry(key).or_insert_with(|| {
+                is_new = true;
+                Span {
+                    shadow: shadow.clone(),
+                    from: Default::default(),
+                    to: Default::default(),
+                }
             });
+            let old_min = span.from.keys().next().copied();
+            let old_max = span.to.keys().next_back().copied();
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
-            self.spans_cache = None;
+            if is_new || old_min.is_none_or(|m| *from < m) || old_max.is_none_or(|m| *to > m) {
+                self.spans_cache = None;
+            }
             self.views += 1;
         }
         if picked.watch.1.saturating_sub(picked.watch.0) <= SMALL_WATCH_MAX {
@@ -2224,11 +2280,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -3792,9 +3844,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -3870,9 +3920,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4076,7 +4124,8 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let par_len = slots.len();
         let serial_start = if par_len >= 128 && heap_pass_parallel_enabled() {
-            let mut results: Vec<Option<Picked>> = Vec::with_capacity(par_len);
+            let mut results = std::mem::take(&mut picks.results_scratch);
+            results.clear();
             results.resize_with(par_len, || None);
             HeapMirrorPool::get().run(heap, host, &slots[..par_len], &mut results);
             if alive && let Some(why) = crate::descriptor::host::device_removed() {
@@ -4085,12 +4134,10 @@ impl State {
                 tracing::error!(why, slots = par_len, "host device: removed during parallel heap buffer pass");
                 crate::host::log_removal_context();
             }
-            for (&index, now) in slots[..par_len].iter().zip(results) {
-                let _before = picks.take(index);
-                if let Some(now) = now {
-                    picks.put(index, now);
-                }
+            for (&index, now) in slots[..par_len].iter().zip(results.drain(..)) {
+                picks.replace(index, now);
             }
+            picks.results_scratch = results;
             par_len
         } else {
             0
@@ -4190,7 +4237,6 @@ impl State {
         let views = picks.views;
         let spans = picks.cached_spans();
         drop(kept);
-        let bytes: u64 = if u64::from(views) > 0 { spans.iter().map(|s| s.2 - s.1).sum() } else { 0 };
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         {
             let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4220,6 +4266,7 @@ impl State {
         let seen = LOGGED.load(Ordering::Relaxed);
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
+            let bytes: u64 = if u64::from(views) > 0 { spans.iter().map(|s| s.2 - s.1).sum() } else { 0 };
             tracing::debug!(
                 slots = slots.len(),
                 views,

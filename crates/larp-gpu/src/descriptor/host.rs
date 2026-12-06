@@ -74,6 +74,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Lock-free 1-bit-per-slot shadow of `kept` occupancy so `HostHeap::release`
+    /// skips locking `kept[i]` on empty dynamic slots.
+    kept_present: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -110,9 +113,13 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// Lock-free 1-bit-per-slot shadow indicating whether a title slot has ever
+    /// shown a `crate::texevents` registry texture; lets pure buffer slots skip
+    /// `texevents` mutexes during `HeapMirrorPool` and mirroring.
+    is_registry_tex: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::host::FastSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -521,6 +528,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_present: (0..(slots_end as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -537,6 +547,9 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            is_registry_tex: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
@@ -1267,7 +1280,7 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        changed.drain().collect()
     }
 
     /// Whether title slot `index` is among those the next
@@ -1285,6 +1298,11 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if self.is_buffer.get(word).is_none_or(|w| w.load(Relaxed) & bit == 0) {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1403,14 +1421,24 @@ impl HostHeap {
         drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
-        // next written.
+        // next written. Skip empty slots lock-free via `kept_present`.
         let from = (self.dynamic_base + at) as usize;
-        let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(old) = old {
-                crate::host::retire(old);
+        let to = (from + end.saturating_sub(at as usize)).min(self.kept.len());
+        let mut retired: Vec<ID3D12Resource> = Vec::new();
+        for idx in from..to {
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if self.kept_present[word].load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
+                continue;
             }
+            let old = self.kept[idx].lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.kept_present[word].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            if let Some(old) = old {
+                retired.push(old);
+            }
+        }
+        if !retired.is_empty() {
+            crate::host::retire_release(0, retired);
         }
     }
 
@@ -1488,8 +1516,27 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
+        let idx = index as usize;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if resource.is_none()
+            && self
+                .kept_present
+                .get(word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit == 0)
+        {
+            return;
+        }
+        if let Some(slot) = self.kept.get(idx) {
+            let has = resource.is_some();
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            if let Some(w) = self.kept_present.get(word) {
+                if has {
+                    w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                } else {
+                    w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+                }
+            }
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1507,12 +1554,16 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
+        let idx = index as usize;
+        if let Some(slot) = self.kept.get(idx) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
             let old = kept.replace(resource.clone());
+            if let Some(w) = self.kept_present.get(idx >> 6) {
+                w.fetch_or(1u64 << (idx & 63), std::sync::atomic::Ordering::Release);
+            }
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
@@ -1754,7 +1805,16 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let was_reg_tex = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        if (again || prev_made != current)
+            && (was_reg_tex || prev_made == 0)
+            && crate::texevents::freed_held(handle, view.as_ref(), for_draw)
+        {
             return view;
         }
         let Some(view) = view else {
@@ -1841,13 +1901,21 @@ impl HostHeap {
                 );
                 self.make_null(index);
                 self.note_buffer(index, None, mark_changed);
-                crate::texevents::not_shown(handle);
+                if was_reg_tex {
+                    if let Some(w) = self.is_registry_tex.get(reg_word) {
+                        w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::texevents::not_shown(handle);
+                }
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None, mark_changed);
-            } else {
+            } else if was_reg_tex {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
+                if let Some(w) = self.is_registry_tex.get(reg_word) {
+                    w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+                }
                 crate::texevents::not_held(handle);
             }
             return None;
@@ -1855,7 +1923,7 @@ impl HostHeap {
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
-            if !for_draw {
+            if !for_draw && was_reg_tex {
                 crate::texevents::record_as_made(handle);
             }
         } else {
@@ -1869,6 +1937,11 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
+                if !was_reg_tex
+                    && let Some(w) = self.is_registry_tex.get(reg_word)
+                {
+                    w.fetch_or(reg_bit, std::sync::atomic::Ordering::Relaxed);
+                }
                 match crate::texevents::hold(handle, key, &view, for_draw) {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
@@ -1884,13 +1957,14 @@ impl HostHeap {
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
-            } else {
+            } else if was_reg_tex {
+                if let Some(w) = self.is_registry_tex.get(reg_word) {
+                    w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+                }
                 // A record that is not the registry's (a buffer view, a
                 // structure view, another texture's): the slot shows no
                 // texture of the registry from here on, and a hold of it
-                // is over. (A buffer view in a slot made from nothing, as
-                // buffer views written are, showed no texture: the registry
-                // is not asked.)
+                // is over.
                 if view.is_buffer() && prev_made == 0 {
                     crate::texevents::not_held(handle);
                 } else {
@@ -3153,11 +3227,24 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
+/// Whether the host supports typed unordered access views in `format`
+/// (lock-free cache for all standard DXGI formats `0..192`).
 fn typed_store(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // 0 = unknown, 1 = unsupported, 2 = supported
+    static FAST: [AtomicU8; 192] = [const { AtomicU8::new(0) }; 192];
+    if let Some(cell) = FAST.get(format as usize) {
+        let v = cell.load(Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+    }
     static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        if let Some(cell) = FAST.get(format as usize) {
+            cell.store(if ok { 2 } else { 1 }, Relaxed);
+        }
         return ok;
     }
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
@@ -3177,6 +3264,9 @@ fn typed_store(format: u32) -> bool {
             && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
     });
     known.push((format, ok));
+    if let Some(cell) = FAST.get(format as usize) {
+        cell.store(if ok { 2 } else { 1 }, Relaxed);
+    }
     ok
 }
 

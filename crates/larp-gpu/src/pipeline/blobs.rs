@@ -98,6 +98,9 @@ struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// One-time `read_dir` snapshot of valid blob names on disk so `on_disk()`
+    /// avoids tens of thousands of per-file `stat` syscalls at startup.
+    disk_index: OnceLock<Mutex<crate::host::FastSet<String>>>,
 }
 
 impl Store {
@@ -113,16 +116,45 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        Self { entries, pending: Arc::default(), disk_index: OnceLock::new() }
+    }
+
+    fn scan_disk(dir: &Path) -> crate::host::FastSet<String> {
+        let mut set = crate::host::FastSet::default();
+        let Ok(top) = std::fs::read_dir(dir) else {
+            return set;
+        };
+        for bucket in top.flatten() {
+            let Ok(prefix) = bucket.file_name().into_string() else { continue };
+            if prefix.len() != 2 {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+            for entry in files.flatten() {
+                let Ok(rest) = entry.file_name().into_string() else { continue };
+                if rest.ends_with(".tmp") {
+                    continue;
+                }
+                if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                    let mut full = String::with_capacity(prefix.len() + rest.len());
+                    full.push_str(&prefix);
+                    full.push_str(&rest);
+                    set.insert(full);
+                }
+            }
+        }
+        set
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let Some(dir) = self.entries.as_ref() else {
+            return false;
+        };
+        let index = self.disk_index.get_or_init(|| Mutex::new(Self::scan_disk(dir)));
+        index.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 }
 
@@ -635,6 +667,9 @@ enum Job {
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
+    if let Some(index) = store.disk_index.get() {
+        index.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+    }
     let Some(dir) = &store.entries else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -706,9 +741,23 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    thread_local! {
+        static MADE_DIRS: std::cell::RefCell<crate::host::FastSet<PathBuf>> =
+            std::cell::RefCell::new(crate::host::FastSet::default());
+    }
+    let dir_ok = path.parent().map_or(Ok(()), |parent| {
+        let seen = MADE_DIRS.with(|s| s.borrow().contains(parent));
+        if seen {
+            Ok(())
+        } else {
+            let res = std::fs::create_dir_all(parent);
+            if res.is_ok() {
+                MADE_DIRS.with(|s| s.borrow_mut().insert(parent.to_path_buf()));
+            }
+            res
+        }
+    });
+    let written = dir_ok
         .and_then(|()| {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
