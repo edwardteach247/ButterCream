@@ -490,6 +490,156 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// `sub_140BC0380(this, size, slot)` as it was.
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's recursive critical section, as the image has it: the
+/// object, the lock and the unlock.
+static ALLOCATOR_LOCK_OBJECT: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_LOCK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The allocator's capacity, watermark and two list heads, and whether the
+/// one-shot log of them has run.
+static RANGE_GLOBALS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static RANGE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "system" fn(usize);
+
+fn range_geometry_once() {
+    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the title's four globals in its mapped image, read as the title
+    // writes them (a u32 and three u16); this is a diagnostic of values the
+    // allocator keeps for the run.
+    let (capacity, watermark, head_a, head_b) = unsafe {
+        (
+            (RANGE_GLOBALS[0].load(Ordering::Relaxed) as *const u32).read_volatile(),
+            (RANGE_GLOBALS[1].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[2].load(Ordering::Relaxed) as *const u16).read_volatile(),
+            (RANGE_GLOBALS[3].load(Ordering::Relaxed) as *const u16).read_volatile(),
+        )
+    };
+    tracing::info!(
+        capacity,
+        watermark,
+        head_a,
+        head_b,
+        "hook: range allocator's nodes, watermark, heads (heads adjacent, capacity-2/capacity-1: {})",
+        head_a.wrapping_add(1) == head_b
+    );
+}
+
+/// In place of `sub_140BC0380`: runs the slot size read, helper calls and tail
+/// call as one step under the allocator's own recursive lock (issue #395).
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    // SAFETY: all three are stored before the detour is placed and never change.
+    let (lock, unlock, original) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_LOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(ALLOCATOR_UNLOCK.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, SlotEnsureFn>(SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire)),
+        )
+    };
+    let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
+    range_geometry_once();
+    // SAFETY: the allocator's own object and entry points, and the body as it
+    // was with its own arguments.
+    unsafe {
+        lock(object);
+        let out = original(this, size, slot);
+        unlock(object);
+        out
+    }
+}
+
+/// Wraps the title's 16-bit range allocator's slot ensure in the allocator's
+/// own lock and makes its free-node check reject the -1 link (issue #395 / PR #466).
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "#395's hang and its -1 crash are not fixed";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator.as_ref()) else {
+        tracing::warn!("hook: none for this build (range allocator): {WITHOUT}");
+        return;
+    };
+    for (slot, rva) in RANGE_GLOBALS.iter().zip([r.capacity, r.watermark, r.head_a, r.head_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    ALLOCATOR_LOCK_OBJECT.store(base + r.lock_object, Ordering::Relaxed);
+    ALLOCATOR_LOCK.store(base + r.lock, Ordering::Relaxed);
+    ALLOCATOR_UNLOCK.store(base + r.unlock, Ordering::Relaxed);
+    let f = &r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the entry bytes are whole instructions with no rip-relative operand and
+    // no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            "hook: range allocator's slot ensure runs under the allocator's lock"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's slot ensure at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+    let p = &r.is_free_node_head;
+    // SAFETY: as above; the patch replaces bytes it compares first with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", p.rva),
+            "hook: range allocator's free-node check rejects the -1 link"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator's free-node check at title+{:#x} not patched: {e}; {WITHOUT}",
+            p.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    fn range_allocator() -> larp_game::hooks::RangeAllocator {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
+    }
+
+    #[test]
+    fn the_free_node_check_rejects_the_negative_index() {
+        let p = range_allocator().is_free_node_head;
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old[7], 0x74, "je short");
+        assert_eq!(p.new[7], 0x76, "jbe short");
+        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
+        assert_eq!(p.old[8], p.new[8], "the same target");
+        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+    }
+
+    #[test]
+    fn the_slot_ensure_prologue_fits_a_detour() {
+        let f = range_allocator().slot_ensure;
+        assert_eq!(f.entry.len(), 15);
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
+    }
+
+    #[test]
+    fn the_allocator_geometry_is_the_one_the_init_sets() {
+        let r = range_allocator();
+        assert_eq!(r.watermark, r.capacity + 0x12);
+        assert_eq!(r.head_a, r.capacity + 0x14);
+        assert_eq!(r.head_b, r.capacity + 0x16);
+        assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);

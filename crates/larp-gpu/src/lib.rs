@@ -59,6 +59,8 @@ mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
+mod cullfirst;
+mod drivercache;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -136,6 +138,11 @@ pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_repor
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+/// A switch that is on unless its variable is `0` (`LARP_*` switches, on by default).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
