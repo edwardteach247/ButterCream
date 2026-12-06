@@ -72,7 +72,7 @@ fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
-            .name("varp-watchdog".into())
+            .name("buttercreme-watchdog".into())
             .spawn(monitor);
     });
 }

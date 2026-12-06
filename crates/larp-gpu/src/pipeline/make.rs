@@ -422,15 +422,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         } else if !cull
             && !p.lasting()
-            && !used_at_start().is_empty()
             && crate::hitch::world_frames_drawn() >= 180
             && let Some(budget) = unseen_gfx_wait_budget()
             && p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(2_000)
         {
-            // Warm gameplay past world entry: never block recording threads
-            // for 40-150 ms compiling a brand-new unseen non-lasting graphics
-            // shader set. A NORMAL-priority worker compiles it asynchronously
-            // while fast cached blob loads (<= budget) still finish same-frame.
+            // Warm gameplay past world entry (including first runs with no
+            // prior used-pipelines.txt): never block recording threads for
+            // 40-7000 ms compiling a brand-new unseen non-lasting graphics
+            // shader set. A worker compiles it asynchronously while fast
+            // cached blob loads (<= budget) still finish same-frame.
             wait_budgeted(p, frame, budget);
         } else if waits_for_all() || cull {
             wait_for(p, frame);
