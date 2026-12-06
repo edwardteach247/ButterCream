@@ -448,6 +448,61 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+/// Priority reshaping ported from `EdwardTeach247-Success-Nvidia` (`kernel.rs`):
+/// - Raises `IDLE..=LOWEST` (`-15..=-2`, including the title's 6 idle streaming/pager
+///   threads) to `BELOW_NORMAL (-1)` so they are never starved for seconds by busy
+///   dstorage/pipeline/recording threads (major 1%-low hitch fix).
+/// - Caps busy title worker threads (`+1..=+14`) to `NORMAL (0)` (opt-out:
+///   `LARP_TITLE_PRIO_ABOVE=1`) so they share cores fairly with recording/submit
+///   threads without preempting them.
+/// - Preserves real-time audio (`TIME_CRITICAL = 15`) at `HIGHEST (+2)` so heavy
+///   streaming never causes audio crackles.
+/// Escape hatch: `LARP_TITLE_PRIORITIES=0` passes the title's raw priorities through.
+fn reshape_title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    const NORMAL: i32 = 0;
+    const ABOVE_NORMAL: i32 = 1;
+    const HIGHEST: i32 = 2;
+    const TIME_CRITICAL: i32 = 15;
+    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RAW.get_or_init(|| std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0")) {
+        return asked;
+    }
+    static ALLOW_ABOVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_above = *ALLOW_ABOVE
+        .get_or_init(|| std::env::var_os("LARP_TITLE_PRIO_ABOVE").is_some_and(|v| v == "1"));
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        TIME_CRITICAL => HIGHEST,
+        1..=14 => {
+            if allow_above {
+                ABOVE_NORMAL
+            } else {
+                NORMAL
+            }
+        }
+        other => other,
+    }
+}
+
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static LOGGED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let given = reshape_title_priority(priority);
+    if let Ok(mut seen) = LOGGED.lock()
+        && !seen.contains(&priority)
+    {
+        seen.push(priority);
+        tracing::info!(
+            asked = priority,
+            given,
+            "thread priority reshaped (logged once per value; LARP_TITLE_PRIORITIES=0 disables)"
+        );
+    }
+    host::set_thread_priority(thread, given)
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -486,6 +541,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -505,7 +561,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -587,6 +643,11 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        // SAFETY: forwarding the title's thread handle with reshaped priority.
+        unsafe { SetThreadPriority(thread, priority) }
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {

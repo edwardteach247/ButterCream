@@ -453,15 +453,58 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        // WP-5.8B / WP-6.0 split-lane DirectStorage:
+        // Dedicate `fast_workers` (NORMAL priority) strictly to small urgent reads
+        // (`!is_bulk_request`) so 4 MiB terrain/BCPack reads never head-of-line block
+        // small frame/streaming reads, while the remaining bulk workers run at
+        // `BELOW_NORMAL` priority (unless `LARP_DSTORAGE_PRIORITY=normal`) so heavy
+        // background decompression never starves the 8 recording threads or submit.
+        let fast_workers = if workers >= 6 {
+            2
+        } else if workers >= 3 {
+            1
+        } else {
+            0
+        };
+        let keep_normal = std::env::var("LARP_DSTORAGE_PRIORITY")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("normal"));
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
+                let fast_only = i < fast_workers;
+                let name = if fast_only {
+                    format!("dstorage-fast-{i}")
+                } else {
+                    format!("dstorage-bulk-{}", i - fast_workers)
+                };
                 std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .name(name)
+                    .spawn(move || {
+                        if !fast_only && !keep_normal {
+                            // SAFETY: plain priority adjustment on our own worker thread.
+                            unsafe {
+                                use windows_sys::Win32::System::Threading::{
+                                    GetCurrentThread, SetThreadPriority,
+                                    THREAD_PRIORITY_BELOW_NORMAL,
+                                };
+                                let _ = SetThreadPriority(
+                                    GetCurrentThread(),
+                                    THREAD_PRIORITY_BELOW_NORMAL,
+                                );
+                            }
+                        }
+                        work(scheduler, fast_only)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            fast_workers,
+            bulk_workers = started.saturating_sub(fast_workers),
+            bulk_below_normal = !keep_normal,
+            "dstorage: split-lane workers started"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -493,11 +536,21 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Large or BCPack-compressed reads routed off the dedicated urgent fast-lane
+/// workers so small urgent streaming/frame reads never suffer HoL stalls.
+#[inline]
+fn is_bulk_request(r: &Request) -> bool {
+    (r.options & BCPACK) != 0
+        || ((r.options & ZLIB) != 0 && r.destination_size >= (256 << 10))
+        || r.source_size >= (512 << 10)
+        || r.destination_size >= (512 << 10)
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, fast_only: bool) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = lanes.start(fast_only) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -527,8 +580,13 @@ impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
-    fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
+    fn start(&mut self, fast_only: bool) -> Option<Job> {
+        let eligible = |l: &Lane| {
+            l.reads
+                .front()
+                .is_some_and(|(_, r, _, _)| !fast_only || !is_bulk_request(r))
+        };
+        let busy = || self.lanes.iter().filter(|(_, l)| eligible(l));
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
@@ -1283,7 +1341,7 @@ mod queue_tests {
             let id = unsafe { (*a).state.id };
             lanes.submit(id);
             assert!(lanes.destinations.meets(at, 32));
-            let job = lanes.start().expect("the submitted read");
+            let job = lanes.start(false).expect("the submitted read");
             assert_eq!(job.lane, id);
             job
         };
