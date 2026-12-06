@@ -1021,9 +1021,9 @@ struct SlotTable {
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
-const BUILT_KEEP_BYTES: usize = 4 << 10;
+const BUILT_KEEP_BYTES: usize = 64 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
-const BUILT_POOL_MOST: usize = 8;
+const BUILT_POOL_MOST: usize = 64;
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
     if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
@@ -1408,13 +1408,17 @@ impl Bits {
     }
 
     fn clear(&mut self) {
-        for at in self.set.drain(..) {
-            self.words[at as usize] = 0;
+        // Release oversized outlier bitmaps; otherwise zero only the dirty words
+        // and preserve `words.len()` so the next list avoids `resize(..., 0)` memsets.
+        if self.words.capacity().saturating_mul(std::mem::size_of::<u64>()) > crate::host::KEEP_BYTES {
+            self.words = Vec::new();
+            self.set = Vec::new();
+        } else {
+            for at in self.set.drain(..) {
+                self.words[at as usize] = 0;
+            }
+            crate::host::Reuse::reuse(&mut self.set);
         }
-        // A descriptor heap can make these bitmaps much larger than a later
-        // list needs. Keep ordinary working capacity, but release outliers.
-        crate::host::Reuse::reuse(&mut self.words);
-        crate::host::Reuse::reuse(&mut self.set);
     }
 }
 
@@ -1454,7 +1458,7 @@ mod bits_tests {
 
         bits.clear();
 
-        assert!(bits.words.is_empty());
+        assert!(bits.words.iter().all(|&w| w == 0));
         assert!(bits.set.is_empty());
         assert_eq!(bits.words.capacity(), words_capacity);
         assert_eq!(bits.set.capacity(), set_capacity);
