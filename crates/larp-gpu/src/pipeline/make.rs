@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,6 +51,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Present in `used-pipelines.txt` from earlier gameplay: load from its
+    /// cached blob and keep resident at boot instead of releasing it.
+    keep_resident: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -71,9 +74,52 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// Maximum number of previously-drawn graphics PSOs kept resident at boot
+/// (`LARP_KEEP_USED_PSOS`, default `16384`; `0` disables warm residency).
+fn keep_used_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_KEEP_USED_PSOS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16_384)
+    })
+}
+
+/// Keys loaded from `used-pipelines.txt` once at startup (capped at `LARP_KEEP_USED_PSOS`).
+fn used_at_start() -> &'static HashSet<String> {
+    static USED: OnceLock<HashSet<String>> = OnceLock::new();
+    USED.get_or_init(|| {
+        let cap = keep_used_cap();
+        if cap == 0 {
+            return HashSet::new();
+        }
+        let mut set = super::created::used();
+        let raw_len = set.len();
+        if raw_len > cap {
+            set = set.into_iter().take(cap).collect();
+        }
+        if !set.is_empty() {
+            tracing::info!(
+                used_keys = set.len(),
+                total_on_disk = raw_len,
+                cap,
+                "pipelines: loaded drawn graphics keys for warm residency (LARP_KEEP_USED_PSOS)"
+            );
+        }
+        set
+    })
+}
+
+fn should_keep_resident(key: &str, computes: bool) -> bool {
+    !computes && used_at_start().contains(key)
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+        let keep_resident = should_keep_resident(&key, computes);
         Pending {
             shaders,
             graphics,
@@ -82,6 +128,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep_resident: AtomicBool::new(keep_resident),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -93,14 +140,17 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        let key = quad_key(&base.key);
+        let keep_resident = should_keep_resident(&key, false);
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            keep_resident: AtomicBool::new(keep_resident),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -151,7 +201,8 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let resident = self.keep_resident.load(Ordering::Relaxed);
+        let warming = !self.computes() && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -172,7 +223,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || resident || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -331,10 +382,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if !p.computes() && !p.keep_resident.load(Ordering::Relaxed) {
+            super::created::note_used(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -905,6 +960,7 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            kept_resident_keys = used_at_start().len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
