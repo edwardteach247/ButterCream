@@ -845,14 +845,18 @@ impl Late {
     }
 }
 
-/// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
+/// Reads and detiles `late`'s bytes unless that is done, being done by
+/// another reader (`wait_if_reading` waits for an active reader) or of no use
+/// any more. `by_drain`: a drain reads what the texture workers have not
+/// reached and bypasses the background upload memory bound.
 fn read_late(late: &Late, by_drain: bool) {
+    read_late_inner(late, by_drain, by_drain);
+}
+
+fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        while wait_if_reading && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -956,28 +960,60 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the background texture detile worker pool (started on
+/// first use; `LARP_TEXTURE_THREADS`, default `(logical / 4).clamp(2, 4)`).
+/// Without workers the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Pool {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        wake: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+    let pool = *POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = std::env::var("LARP_TEXTURE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 8))
+            .unwrap_or_else(|| (logical / 4).clamp(2, 4));
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        }));
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let late = {
+                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&late, false);
+                }
+            };
+            if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
+                spawned += 1;
             }
         }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
+            None
+        } else {
+            tracing::info!(workers = spawned, "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)");
+            Some(pool)
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(late.clone());
+        drop(q);
+        pool.wake.notify_one();
     }
 }
 
@@ -3638,6 +3674,13 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        // First pass in reverse order without blocking on items workers are
+        // actively reading from the front, so the submit thread and background
+        // texture workers cooperate on opposite ends of a burst.
+        for late in unread.iter().rev() {
+            read_late_inner(late, true, false);
+        }
+        // Second pass waits for any items still being finished by workers.
         for late in &unread {
             read_late(late, true);
         }

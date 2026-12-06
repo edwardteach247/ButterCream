@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 64;
+const MADE_STRIPES: usize = 256;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -1626,6 +1626,22 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Mirrors slot `index` for [`crate::draw`]'s heap buffer pass (`By::Draw`)
+    /// and returns `(view, buffer_copy_watched)` reusing the host shadow already
+    /// resolved during view creation so `shadow::view_extent` and `shadow::found`
+    /// are not looked up twice per newly-written buffer slot.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mirror_for_pass(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> Option<(View, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
+        let mut hint = None;
+        let view = self.make_from_with(index, handle, By::Draw, false, Some(&mut hint))?;
+        let watched = buffer_copy_watched_with_hint(&view, hint);
+        Some((view, watched))
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -1650,6 +1666,17 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        self.make_from_with(index, handle, by, again, None)
+    }
+
+    fn make_from_with(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1929,7 +1956,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make(&view, self.cpu(index))
+                make_with_shadow(&view, self.cpu(index), out_shadow.as_deref_mut())
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -2298,6 +2325,30 @@ pub(crate) fn buffer_copy_watched(
     Some((found, watch))
 }
 
+/// [`buffer_copy_watched`], reusing a `(shadow, (base, width))` already looked
+/// up while mirroring the view so `shadow::view_extent` and `shadow::found` are
+/// not called twice for the same buffer slot.
+#[allow(clippy::type_complexity)]
+fn buffer_copy_watched_with_hint(
+    view: &View,
+    hint: Option<(crate::shadow::Found, (u64, u64))>,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+    let Some((shadow, (base, width))) = hint else {
+        return buffer_copy_watched(view);
+    };
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let end = address.saturating_add(len);
+    let watch = (base.min(address), base.saturating_add(width.max(1)).max(end));
+    if address >= base && address - base < width.max(1) {
+        return Some((Some(((shadow, address, len), (base, width))), watch));
+    }
+    let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    Some((found, watch))
+}
+
 /// [`buffer_range`] of an unordered access view of memory at `base`.
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
@@ -2615,13 +2666,18 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
 ) -> Option<(Kept, u32)> {
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    let made = buffer_srv_on(&shadow, address, len, desc, at)
+        .map(|(on_grid, shift)| (Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift));
+    if let Some(slot) = out_shadow {
+        *slot = Some((shadow, (address, len)));
+    }
+    made
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -2825,6 +2881,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
@@ -2835,6 +2892,9 @@ fn buffer_uav(
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
         null_buffer(w::NOT_WRITABLE);
+        if let Some(slot) = out_shadow {
+            *slot = Some((shadow, (address, len)));
+        }
         return None;
     }
     #[cfg(feature = "diagnostics")]
@@ -2902,9 +2962,17 @@ fn buffer_uav(
             width,
             "unordered buffer view: the host would refuse it, left null"
         );
+        if let Some(slot) = out_shadow {
+            *slot = Some((shadow, (address, len)));
+        }
         return None;
     }
-    let host = host()?;
+    let Some(host) = host() else {
+        if let Some(slot) = out_shadow {
+            *slot = Some((shadow, (address, len)));
+        }
+        return None;
+    };
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -2919,7 +2987,11 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    let kept = shadow.buffer.clone();
+    if let Some(slot) = out_shadow {
+        *slot = Some((shadow, (address, len)));
+    }
+    Some((Some(kept), shift))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -3181,6 +3253,14 @@ fn constant_bytes(size: u32) -> u32 {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with_shadow(view, at, None)
+}
+
+fn make_with_shadow(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3253,7 +3333,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv(data as u64, len, srv_desc(desc), at, out_shadow)
             } else {
                 None
             }
@@ -3263,7 +3343,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, out_shadow)
                     }
                     _ => None,
                 };
@@ -3371,9 +3451,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), at, out_shadow)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv(address, len, srv_desc(words), at, out_shadow)
             }
         }
     }

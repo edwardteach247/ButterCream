@@ -116,6 +116,16 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
 ]);
 
+/// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
+/// recording threads hitting an empty pool never creates 16 concurrent 128 MiB
+/// heaps at once.
+static CREATING: [Mutex<()>; 4] = [
+    Mutex::new(()),
+    Mutex::new(()),
+    Mutex::new(()),
+    Mutex::new(()),
+];
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -206,6 +216,8 @@ fn start_warmer() {
                         continue;
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
+                    // Don't compete with a foreground CreateHeap of the same kind.
+                    let Ok(_creating) = CREATING[idx].try_lock() else { continue };
                     // Re-check under POOLS before allocating: skip if space freed or already have an empty spare.
                     let need = {
                         let pools = pools();
@@ -223,7 +235,7 @@ fn start_warmer() {
                     }
                     let desc = heap_desc(kind);
                     let mut heap: Option<ID3D12Heap> = None;
-                    // SAFETY: plain D3D12 CreateHeap off the critical path, no lock held.
+                    // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
                     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
                     let Some(heap) = made.ok().and(heap) else { continue };
                     crate::made::at("heap of placed buffers (prewarmed)", HEAP);
@@ -238,6 +250,8 @@ fn start_warmer() {
                         Some(i) => pool.heaps[i] = Some(entry),
                         None => pool.heaps.push(Some(entry)),
                     }
+                    drop(pools);
+                    drop(_creating);
                 }
             }
         });
@@ -256,43 +270,66 @@ fn request_warm(kind: Kind) {
     }
 }
 
+/// Fast attempt to slice `len` bytes from an existing heap of `kind` under
+/// `POOLS`. Returns `Err(())` if `pool.refused`, `Ok(Some((heap, idx, off, should_warm)))`
+/// on hit, or `Ok(None)` when a new heap must be created.
+fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u64, bool)>, ()> {
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    let fullest = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free);
+    if let Some((_, i, at, n)) = fullest
+        && let Some(h) = pool.heaps[i].as_mut()
+    {
+        h.free.remove(&at);
+        if n > len {
+            h.free.insert(at + len, n - len);
+        }
+        h.free_bytes -= len;
+        let heap = h.heap.clone();
+        let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
+        let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+        let should_warm = !pool.refused && !has_empty && total_free < HEAP / 2;
+        return Ok(Some((heap, i, at, should_warm)));
+    }
+    if pool.refused { Err(()) } else { Ok(None) }
+}
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            let result = (h.heap.clone(), i, at);
-            // Trigger off-thread prewarm before we run out of room on the critical path.
-            let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
-            let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
-            let should_warm = !pool.refused && !has_empty && total_free < HEAP / 2;
-            drop(pools);
+    match try_take_locked(kind, len) {
+        Ok(Some((heap, i, at, should_warm))) => {
             if should_warm {
                 request_warm(kind);
             }
-            return Some(result);
+            return Some((heap, i, at));
         }
-        if pool.refused {
-            return None;
+        Err(()) => return None,
+        Ok(None) => {}
+    }
+    // Single-flight per-kind creation: serialize only callers that missed the
+    // pool so 16 threads never issue 16 concurrent CreateHeap(128 MiB) calls,
+    // while never holding POOLS across the driver call.
+    let _creating = CREATING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check: another thread or larp-heap-warm may have installed a heap while we waited.
+    match try_take_locked(kind, len) {
+        Ok(Some((heap, i, at, should_warm))) => {
+            drop(_creating);
+            if should_warm {
+                request_warm(kind);
+            }
+            return Some((heap, i, at));
         }
+        Err(()) => return None,
+        Ok(None) => {}
     }
     let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
@@ -333,6 +370,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let should_warm = !pool.refused && !pool.heaps.iter().flatten().any(Heap::empty);
     drop(pools);
+    drop(_creating);
     if should_warm {
         request_warm(kind);
     }
