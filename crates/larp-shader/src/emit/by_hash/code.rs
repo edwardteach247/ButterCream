@@ -750,5 +750,61 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // TV_GenerateTiles (1aa247ed3653b616), the water's tile list (from gimzzy-larp-src):
+    // a wave64 program run as wave32 hands out list slots by electing one lane per wave
+    // (v_cmpx), adding the wave's popcount with one returning atomic and spreading the base
+    // with v_readfirstlane + v_mbcnt. Split across two host waves the slots overlap, which
+    // shows as black blocks in the water reflection. Here every lane adds 1 itself so base + 0
+    // is the lane's slot. Two sites: the tile list (offset 0) and the second list (0x20).
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x6c8,
+        to: 0x704,
+        every_host: false,
+        words: &[
+            0xbf80_0000, // 6c8 s_nop (patched)
+            0xbf88_0005, // 6cc s_cbranch_execz
+            0xbe82_0381, // 6d0 s_mov_b32 (patched)
+            0x7e0a_0202, // 6d4 v_mov_b32
+            0xbf80_0000, // 6d8 s_nop
+            0xe0c8_4000, // 6dc buffer_atomic_add
+            0x8009_0500, // 6e0
+            0xbefe_040c, // 6e4 s_mov_b64
+            0x7e0c_0280, // 6e8 v_mov_b32 (patched)
+            0xbf80_0000, // 6ec s_nop (patched)
+            0xbf8c_3f70, // 6f0 s_waitcnt
+            0xbe82_0380, // 6f4 s_mov_b32 (patched)
+            0x7e0a_0305, // 6f8 v_mov_b32 (patched)
+            0xbf80_0000, // 6fc s_nop (patched)
+            0x4a0a_0a02, // 700 v_add_nc_u32
+        ],
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a_8d97_4fb8_631f,
+        from: 0x72c,
+        to: 0x770,
+        every_host: false,
+        words: &[
+            0xbf80_0000, // 72c s_nop (patched)
+            0xbf88_0005, // 730 s_cbranch_execz
+            0xbe82_0381, // 734 s_mov_b32 (patched)
+            0x7e0a_0202, // 738 v_mov_b32
+            0xbf80_0000, // 73c s_nop
+            0xe0c8_4020, // 740 buffer_atomic_add
+            0x8009_0500, // 744
+            0xbefe_040c, // 748 s_mov_b64
+            0xf420_008e, // 74c s_buffer_load_dword
+            0xfa00_00bc, // 750
+            0x7e0c_0280, // 754 v_mov_b32 (patched)
+            0xbf80_0000, // 758 s_nop (patched)
+            0xbf8c_3f70, // 75c s_waitcnt
+            0xbe83_0380, // 760 s_mov_b32 (patched)
+            0x7e0a_0305, // 764 v_mov_b32 (patched)
+            0xbf80_0000, // 768 s_nop (patched)
+            0x4a0a_0a03, // 76c v_add_nc_u32
+        ],
+    },
 ]
 }
