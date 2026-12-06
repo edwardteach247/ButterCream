@@ -1,0 +1,26 @@
+﻿/target
+**/*.rs.bk
+
+# DMCA / legal & runtime binary protection (never commit game files or redistributable DLLs)
+*.rpf
+*.xex
+*.exe
+*.dll
+*.pdb
+*.dxil
+*.cso
+*.ttpf
+*.bk2
+*.awc
+*.dat
+*.bin
+/D3D12/
+/fsr/
+/dlss/
+/shader-replace/
+/logs/
+/cache/
+/data/
+/saves/
+/runs/
+nvidia-profile-backup.txt
