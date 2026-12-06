@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Analyze an EdwardTeach-Varp automated benchmark run.
+
+Reads:
+  - <run_dir>/phases.json
+  - <run_dir>/frame_times.csv  (elapsed_ms,dt_us,draws)
+  - <run_dir>/samples.csv      (wall_s,phase,private_mb,ws_mb,cpu_s)
+  - <run_dir>/varp.log
+
+Writes:
+  - <run_dir>/summary.json
+  - <run_dir>/report.md
+  - Appends/updates <out_root>/cycle_ledger.json and <out_root>/cycle_ledger.md
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+HOST_FPS_RE = re.compile(
+    r"larp_gpu::host:\s+([\d.]+)\s+fps,\s+([\d.]+)\s+ms/frame\s+\(([\d.]+)\s+ms preparing:\s+copies\s+([\d.]+)\s+ms\s+([\d.]+)\s+MB;\s+([\d.]+)\s+ms on the GPU;\s+([\d.]+)\s+ms copying back\s+([\d.]+)\s+MB\),\s+(\d+)\s+draws/frame;\s+dropped per frame:\s+(\d+)\s+without a host pipeline\s+\((\d+)\s+being made\)"
+)
+HITCH_RE = re.compile(
+    r"larp_gpu::hitch:\s+hitch\s+frame=(\d+)\s+t_ms=(\d+)\s+dt_ms=([\d.]+)\s+draws=(\d+)\s+submits=(\d+)\s+"
+    r"submit_ms=([\d.]+)\s+present_ms=([\d.]+)\s+\(copy=([\d.]+)\s+call=([\d.]+)\)\s+gap_ms=([\d.]+)\s+"
+    r"settle=(\d+)/([\d.]+)ms\(([^)]*)\)\s+pso=(\d+)/(\d+)\s+"
+    r"stages=\[([^\]]*)\]\s+waits=\[([^\]]*)\]\s+other=\[([^\]]*)\]"
+)
+SLOW_CALL_RE = re.compile(
+    r"larp_gpu::hitch:\s+slow_call\s+what=([^\s]+)\s+ms=([\d.]+)\s+frame=(\d+)\s+tid=(\d+)(?:\s+arg=([^\s]+))?"
+)
+MID_HITCH_RE = re.compile(
+    r'larp_gpu::hitch:\s+mid_hitch\s+stalled_ms=(\d+)\s+frame=(\d+)\s+presents=(\d+)\s+pso=(\d+)/(\d+)\s+submitting="([^"]*)"\s+active="([^"]*)"'
+)
+
+
+def parse_kv_ms(spec: str) -> list[tuple[str, float]]:
+    if not spec or spec == "-":
+        return []
+    out: list[tuple[str, float]] = []
+    for part in spec.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            v = v.strip().removesuffix("ms")
+            try:
+                out.append((k.strip(), float(v)))
+            except ValueError:
+                pass
+    return out
+
+
+def primary_culprit(h: dict) -> str:
+    """Classify the single dominant driver of a frame hitch."""
+    dt = h["dt_ms"]
+    candidates: list[tuple[str, float]] = []
+    if h["settle_ms"] >= 5.0:
+        candidates.append((f"settle:{h['settle_why']}", h["settle_ms"]))
+    if h["present_call_ms"] >= 5.0:
+        candidates.append(("present_call", h["present_call_ms"]))
+    if h["present_copy_ms"] >= 5.0:
+        candidates.append(("present_copy", h["present_copy_ms"]))
+    for k, v in h["stages"]:
+        if k not in ("Blocked", "Sync") or h["settle_ms"] < v * 0.5:
+            candidates.append((f"stage:{k}", v))
+    for k, v in h["waits"]:
+        candidates.append((f"wait:{k}", v))
+    for k, v in h["other"]:
+        candidates.append((f"other:{k}", v))
+    # Only blame gap_ms when no specific wait/other/stage explains most of it.
+    best_specific = max((v for _, v in candidates), default=0.0)
+    if h["gap_ms"] >= dt * 0.55 and best_specific < h["gap_ms"] * 0.5:
+        return "title_or_os_gap"
+    if candidates:
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        return candidates[0][0]
+    return "title_or_os_gap"
+
+
+def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
+    if not rows:
+        return {
+            "frames": 0,
+            "duration_s": 0.0,
+            "avg_fps": 0.0,
+            "med_fps": 0.0,
+            "med_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "true_1pct_low_ms": 0.0,
+            "true_1pct_low_fps": 0.0,
+            "true_01pct_low_ms": 0.0,
+            "true_01pct_low_fps": 0.0,
+            "worst_ms": 0.0,
+            "avg_minus_1pct_fps": 0.0,
+            "hitches_50ms": 0,
+            "hitches_100ms": 0,
+            "hitches_250ms": 0,
+            "hitches_1000ms": 0,
+            "stutter_p95_delta_ms": 0.0,
+            "avg_draws": 0.0,
+            "max_draws": 0,
+        }
+    us_seq = [r[1] for r in rows]
+    draws_seq = [r[2] for r in rows]
+    deltas = [abs(us_seq[i] - us_seq[i - 1]) for i in range(1, len(us_seq))]
+    deltas.sort()
+    us_sorted = sorted(us_seq)
+    n = len(us_sorted)
+    sum_us = sum(us_sorted)
+
+    def pct(arr: list[int], q: float) -> float:
+        if not arr:
+            return 0.0
+        idx = int(round((len(arr) - 1) * q))
+        return arr[idx] / 1000.0
+
+    def mean_slowest(q: float) -> float:
+        k = max(1, min(n, int(math.ceil(n * q))))
+        return (sum(us_sorted[n - k :]) / k) / 1000.0
+
+    avg_fps = (n * 1_000_000.0 / sum_us) if sum_us > 0 else 0.0
+    med_ms = pct(us_sorted, 0.5)
+    med_fps = (1000.0 / med_ms) if med_ms > 0 else 0.0
+    low1_ms = mean_slowest(0.01)
+    low01_ms = mean_slowest(0.001)
+    low1_fps = (1000.0 / low1_ms) if low1_ms > 0 else 0.0
+    low01_fps = (1000.0 / low01_ms) if low01_ms > 0 else 0.0
+
+    return {
+        "frames": n,
+        "duration_s": round(sum_us / 1_000_000.0, 2),
+        "avg_fps": round(avg_fps, 2),
+        "med_fps": round(med_fps, 2),
+        "med_ms": round(med_ms, 2),
+        "p95_ms": round(pct(us_sorted, 0.95), 2),
+        "p99_ms": round(pct(us_sorted, 0.99), 2),
+        "true_1pct_low_ms": round(low1_ms, 2),
+        "true_1pct_low_fps": round(low1_fps, 2),
+        "true_01pct_low_ms": round(low01_ms, 2),
+        "true_01pct_low_fps": round(low01_fps, 2),
+        "worst_ms": round(us_sorted[-1] / 1000.0, 2),
+        "avg_minus_1pct_fps": round(avg_fps - low1_fps, 2),
+        "hitches_50ms": sum(1 for u in us_sorted if u >= 50_000),
+        "hitches_100ms": sum(1 for u in us_sorted if u >= 100_000),
+        "hitches_250ms": sum(1 for u in us_sorted if u >= 250_000),
+        "hitches_1000ms": sum(1 for u in us_sorted if u >= 1_000_000),
+        "stutter_p95_delta_ms": round(pct(deltas, 0.95), 2) if deltas else 0.0,
+        "avg_draws": round(sum(draws_seq) / len(draws_seq), 1),
+        "max_draws": max(draws_seq),
+    }
+
+
+def summarize_hitches(hitches: list[dict]) -> dict:
+    by_culprit = collections.defaultdict(lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+    for h in hitches:
+        c = h["culprit"]
+        e = by_culprit[c]
+        e["count"] += 1
+        e["total_ms"] += h["dt_ms"]
+        e["max_ms"] = max(e["max_ms"], h["dt_ms"])
+    ranked = sorted(
+        (
+            {
+                "culprit": k,
+                "count": v["count"],
+                "total_ms": round(v["total_ms"], 1),
+                "max_ms": round(v["max_ms"], 1),
+            }
+            for k, v in by_culprit.items()
+        ),
+        key=lambda x: x["total_ms"],
+        reverse=True,
+    )
+    worst = sorted(hitches, key=lambda x: x["dt_ms"], reverse=True)[:15]
+    return {"total_hitches": len(hitches), "by_culprit": ranked, "worst_15": worst}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--out-root", required=True)
+    ap.add_argument("--baseline-dir", default="")
+    args = ap.parse_args()
+
+    run_dir = Path(args.run_dir)
+    out_root = Path(args.out_root)
+    phases = json.loads((run_dir / "phases.json").read_text(encoding="utf-8"))
+
+    # 1. Read exact per-frame CSV
+    frames: list[tuple[int, int, int]] = []
+    csv_path = run_dir / "frame_times.csv"
+    if csv_path.exists():
+        with csv_path.open("r", encoding="utf-8", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                try:
+                    t = int(row.get("unix_ms") or row.get("elapsed_ms") or 0)
+                    frames.append((t, int(row["dt_us"]), int(row["draws"])))
+                except (KeyError, ValueError):
+                    pass
+
+    stand_s = int(phases.get("stand_start_ms", 0))
+    stand_e = int(phases.get("stand_end_ms", 0))
+    mot_s = int(phases.get("motion_start_ms", 0))
+    mot_e = int(phases.get("motion_end_ms", 0))
+
+    stand_frames = [r for r in frames if stand_s <= r[0] <= stand_e]
+    motion_frames = [r for r in frames if mot_s <= r[0] <= mot_e]
+    combined_frames = [r for r in frames if stand_s <= r[0] <= mot_e]
+
+    # 2. Read process samples CSV
+    ram_private: list[float] = []
+    ram_ws: list[float] = []
+    samples_path = run_dir / "samples.csv"
+    if samples_path.exists():
+        with samples_path.open("r", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                if row.get("phase") in ("stand", "motion"):
+                    try:
+                        ram_private.append(float(row["private_mb"]))
+                        ram_ws.append(float(row["ws_mb"]))
+                    except (KeyError, ValueError):
+                        pass
+
+    # 3. Parse varp.log
+    host_samples: list[dict] = []
+    hitches: list[dict] = []
+    slow_calls = collections.defaultdict(lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+    mid_hitches: list[dict] = []
+    error_lines: list[str] = []
+
+    log_path = run_dir / "varp.log"
+    if log_path.exists():
+        with log_path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = ANSI_RE.sub("", raw).strip()
+                if not line:
+                    continue
+                if " ERROR " in line and len(error_lines) < 50:
+                    error_lines.append(line[:280])
+                m = HOST_FPS_RE.search(line)
+                if m:
+                    draws = int(m.group(9))
+                    if draws >= 200:
+                        host_samples.append(
+                            {
+                                "fps": float(m.group(1)),
+                                "ms": float(m.group(2)),
+                                "prep_ms": float(m.group(3)),
+                                "copy_ms": float(m.group(4)),
+                                "copy_mb": float(m.group(5)),
+                                "gpu_wait_ms": float(m.group(6)),
+                                "copyback_ms": float(m.group(7)),
+                                "draws": draws,
+                                "dropped_pso": int(m.group(10)),
+                                "making_pso": int(m.group(11)),
+                            }
+                        )
+                    continue
+                mh = HITCH_RE.search(line)
+                if mh:
+                    t_ms = int(mh.group(2))
+                    phase_tag = (
+                        "stand"
+                        if stand_s <= t_ms <= stand_e
+                        else "motion"
+                        if mot_s <= t_ms <= mot_e
+                        else "boot_or_warmup"
+                    )
+                    h = {
+                        "phase": phase_tag,
+                        "frame": int(mh.group(1)),
+                        "t_ms": t_ms,
+                        "dt_ms": float(mh.group(3)),
+                        "draws": int(mh.group(4)),
+                        "submits": int(mh.group(5)),
+                        "submit_ms": float(mh.group(6)),
+                        "present_ms": float(mh.group(7)),
+                        "present_copy_ms": float(mh.group(8)),
+                        "present_call_ms": float(mh.group(9)),
+                        "gap_ms": float(mh.group(10)),
+                        "settle_count": int(mh.group(11)),
+                        "settle_ms": float(mh.group(12)),
+                        "settle_why": mh.group(13),
+                        "pso_making": int(mh.group(14)),
+                        "pso_waiting": int(mh.group(15)),
+                        "stages": parse_kv_ms(mh.group(16)),
+                        "waits": parse_kv_ms(mh.group(17)),
+                        "other": parse_kv_ms(mh.group(18)),
+                    }
+                    h["culprit"] = primary_culprit(h)
+                    hitches.append(h)
+                    continue
+                ms = SLOW_CALL_RE.search(line)
+                if ms:
+                    what = ms.group(1)
+                    dur = float(ms.group(2))
+                    e = slow_calls[what]
+                    e["count"] += 1
+                    e["total_ms"] += dur
+                    e["max_ms"] = max(e["max_ms"], dur)
+                    continue
+                mm = MID_HITCH_RE.search(line)
+                if mm:
+                    mid_hitches.append(
+                        {
+                            "stalled_ms": int(mm.group(1)),
+                            "frame": int(mm.group(2)),
+                            "presents": int(mm.group(3)),
+                            "pso_making": int(mm.group(4)),
+                            "pso_waiting": int(mm.group(5)),
+                            "submitting": mm.group(6),
+                            "active": mm.group(7),
+                        }
+                    )
+
+    stand_stats = compute_frame_stats(stand_frames)
+    motion_stats = compute_frame_stats(motion_frames)
+    combined_stats = compute_frame_stats(combined_frames)
+
+    in_phase_hitches = [h for h in hitches if h["phase"] in ("stand", "motion")]
+    stand_hitches = [h for h in hitches if h["phase"] == "stand"]
+    motion_hitches = [h for h in hitches if h["phase"] == "motion"]
+
+    slow_ranked = sorted(
+        (
+            {
+                "what": k,
+                "count": v["count"],
+                "total_ms": round(v["total_ms"], 1),
+                "max_ms": round(v["max_ms"], 1),
+            }
+            for k, v in slow_calls.items()
+        ),
+        key=lambda x: x["total_ms"],
+        reverse=True,
+    )
+
+    prep_list = [s["prep_ms"] for s in host_samples]
+    summary = {
+        "run_name": run_dir.name,
+        "cycle": phases.get("cycle"),
+        "label": phases.get("label"),
+        "preset": phases.get("preset"),
+        "profile": phases.get("profile"),
+        "mode": phases.get("mode"),
+        "git_head": phases.get("git_head"),
+        "exit_code": phases.get("exit_code"),
+        "world_entered_s": phases.get("world_entered_s"),
+        "standing": stand_stats,
+        "motion": motion_stats,
+        "combined": combined_stats,
+        "cpu_prep_avg_ms": round(sum(prep_list) / len(prep_list), 2) if prep_list else 0.0,
+        "cpu_prep_max_ms": round(max(prep_list), 2) if prep_list else 0.0,
+        "dropped_pso_total": sum(s["dropped_pso"] for s in host_samples),
+        "ram_private_peak_mb": round(max(ram_private), 1) if ram_private else 0.0,
+        "ram_ws_peak_mb": round(max(ram_ws), 1) if ram_ws else 0.0,
+        "hitches_combined": summarize_hitches(in_phase_hitches),
+        "hitches_standing": summarize_hitches(stand_hitches),
+        "hitches_motion": summarize_hitches(motion_hitches),
+        "slow_calls": slow_ranked[:25],
+        "mid_hitches": mid_hitches[:25],
+        "error_count": len(error_lines),
+        "errors_sample": error_lines[:10],
+    }
+
+    # Optional delta vs baseline
+    baseline_summary = None
+    if args.baseline_dir:
+        bp = Path(args.baseline_dir) / "summary.json"
+        if bp.exists():
+            baseline_summary = json.loads(bp.read_text(encoding="utf-8"))
+
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Build markdown report
+    lines = [
+        f"# Varp Benchmark Report: `{run_dir.name}`",
+        "",
+        f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
+        f"- **Preset / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
+        f"- **World Entered:** `{summary['world_entered_s']}s` | **Exit Code:** `{summary['exit_code']}` | **Errors:** `{summary['error_count']}`",
+        f"- **CPU Prep:** avg `{summary['cpu_prep_avg_ms']} ms` (max `{summary['cpu_prep_max_ms']} ms`) | **Peak Private RAM:** `{summary['ram_private_peak_mb']} MB` | **Peak WS:** `{summary['ram_ws_peak_mb']} MB`",
+        "",
+        "## Phase Summary (Exact Per-Frame Intervals)",
+        "",
+        "| Phase | Frames | Avg FPS | Med FPS | True 1% Low | True 0.1% Low | Gap (Avg-1%) | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | >=250ms | Avg Draws |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for title, st in [
+        ("Standing (Counselor)", stand_stats),
+        ("Motion (Boat RT+360)", motion_stats),
+        ("Combined", combined_stats),
+    ]:
+        lines.append(
+            f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | "
+            f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | {st['avg_minus_1pct_fps']:.1f} | "
+            f"{st['p95_ms']:.1f} | {st['p99_ms']:.1f} | {st['worst_ms']:.1f} | "
+            f"{st['hitches_50ms']} | {st['hitches_100ms']} | {st['hitches_250ms']} | {st['avg_draws']:.0f} |"
+        )
+
+    if baseline_summary:
+        lines += ["", f"## Delta vs Baseline (`{baseline_summary['run_name']}`)", ""]
+        for key, label in [("standing", "Standing"), ("motion", "Motion (Boat)"), ("combined", "Combined")]:
+            cur = summary[key]
+            base = baseline_summary.get(key, {})
+            d_avg = cur["avg_fps"] - base.get("avg_fps", 0.0)
+            d_1p = cur["true_1pct_low_fps"] - base.get("true_1pct_low_fps", 0.0)
+            d_01 = cur["true_01pct_low_fps"] - base.get("true_01pct_low_fps", 0.0)
+            d_h50 = cur["hitches_50ms"] - base.get("hitches_50ms", 0)
+            d_h100 = cur["hitches_100ms"] - base.get("hitches_100ms", 0)
+            d_w = cur["worst_ms"] - base.get("worst_ms", 0.0)
+            lines.append(
+                f"- **{label}:** Avg `{d_avg:+.1f} FPS` | 1% Low `{d_1p:+.1f} FPS` | 0.1% Low `{d_01:+.1f} FPS` | "
+                f"Worst `{d_w:+.1f} ms` | >=50ms `{d_h50:+d}` | >=100ms `{d_h100:+d}`"
+            )
+
+    lines += ["", "## Hitch Attribution by Culprit (Standing + Motion)", ""]
+    if summary["hitches_combined"]["by_culprit"]:
+        lines += [
+            "| Culprit | Hitches | Total Hitch ms | Worst Hitch ms |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for row in summary["hitches_combined"]["by_culprit"][:15]:
+            lines.append(f"| `{row['culprit']}` | {row['count']} | {row['total_ms']:.1f} | {row['max_ms']:.1f} |")
+    else:
+        lines.append("_Zero hitches above threshold during timed phases!_")
+
+    lines += ["", "## Top 15 Worst Individual Hitches", ""]
+    if summary["hitches_combined"]["worst_15"]:
+        lines += [
+            "| Phase | t_ms | dt_ms | Culprit | submit_ms | present_ms (call) | gap_ms | settle | Top Stages | Top Waits | Other |",
+            "| --- | ---: | ---: | --- | ---: | ---: | ---: | --- | --- | --- | --- |",
+        ]
+        for h in summary["hitches_combined"]["worst_15"]:
+            st = ",".join(f"{k}={v:.0f}" for k, v in h["stages"][:3]) or "-"
+            wt = ",".join(f"{k}={v:.0f}" for k, v in h["waits"][:3]) or "-"
+            ot = ",".join(f"{k}={v:.0f}" for k, v in h["other"][:3]) or "-"
+            lines.append(
+                f"| {h['phase']} | {h['t_ms']} | **{h['dt_ms']:.1f}** | `{h['culprit']}` | "
+                f"{h['submit_ms']:.1f} | {h['present_ms']:.1f} ({h['present_call_ms']:.1f}) | {h['gap_ms']:.1f} | "
+                f"{h['settle_count']}/{h['settle_ms']:.1f}ms({h['settle_why']}) | `{st}` | `{wt}` | `{ot}` |"
+            )
+
+    if slow_ranked:
+        lines += ["", "## Slow Calls (All Threads, Entire Run)", ""]
+        lines += ["| Operation | Count | Total ms | Max ms |", "| --- | ---: | ---: | ---: |"]
+        for row in slow_ranked[:20]:
+            lines.append(f"| `{row['what']}` | {row['count']} | {row['total_ms']:.1f} | {row['max_ms']:.1f} |")
+
+    if mid_hitches:
+        lines += ["", "## Mid-Hitch Live Snapshots (>=250ms Stall Observer)", ""]
+        for m in mid_hitches[:15]:
+            lines.append(
+                f"- `stalled={m['stalled_ms']}ms` frame={m['frame']} pso={m['pso_making']}/{m['pso_waiting']} "
+                f"submitting=`{m['submitting']}` active=`{m['active']}`"
+            )
+
+    (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Update persistent cycle ledger
+    out_root.mkdir(parents=True, exist_ok=True)
+    ledger_json = out_root / "cycle_ledger.json"
+    ledger = json.loads(ledger_json.read_text(encoding="utf-8")) if ledger_json.exists() else []
+    top_culprit = (
+        summary["hitches_combined"]["by_culprit"][0]["culprit"]
+        if summary["hitches_combined"]["by_culprit"]
+        else "none"
+    )
+    entry = {
+        "run_name": summary["run_name"],
+        "cycle": summary["cycle"],
+        "label": summary["label"],
+        "git_head": summary["git_head"],
+        "preset": summary["preset"],
+        "mode": summary["mode"],
+        "stand_avg_fps": stand_stats["avg_fps"],
+        "stand_1pct_fps": stand_stats["true_1pct_low_fps"],
+        "stand_01pct_fps": stand_stats["true_01pct_low_fps"],
+        "stand_worst_ms": stand_stats["worst_ms"],
+        "stand_h50": stand_stats["hitches_50ms"],
+        "stand_h100": stand_stats["hitches_100ms"],
+        "motion_avg_fps": motion_stats["avg_fps"],
+        "motion_1pct_fps": motion_stats["true_1pct_low_fps"],
+        "motion_01pct_fps": motion_stats["true_01pct_low_fps"],
+        "motion_worst_ms": motion_stats["worst_ms"],
+        "motion_h50": motion_stats["hitches_50ms"],
+        "motion_h100": motion_stats["hitches_100ms"],
+        "comb_avg_fps": combined_stats["avg_fps"],
+        "comb_1pct_fps": combined_stats["true_1pct_low_fps"],
+        "comb_h50": combined_stats["hitches_50ms"],
+        "comb_h100": combined_stats["hitches_100ms"],
+        "comb_h250": combined_stats["hitches_250ms"],
+        "prep_ms": summary["cpu_prep_avg_ms"],
+        "ram_peak_mb": summary["ram_private_peak_mb"],
+        "top_culprit": top_culprit,
+    }
+    ledger = [e for e in ledger if e.get("run_name") != entry["run_name"]]
+    ledger.append(entry)
+    ledger_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+
+    md = [
+        "# EdwardTeach-Varp Benchmark Cycle Ledger",
+        "",
+        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for e in ledger:
+        md.append(
+            f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
+            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
+            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
+            f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
+        )
+    (out_root / "cycle_ledger.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+
+    # Print crisp terminal summary
+    print("")
+    print(f"=== VARP BENCH SUMMARY: {run_dir.name} ===")
+    print(
+        f"  Standing : Avg {stand_stats['avg_fps']:.1f} FPS | 1% Low {stand_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"0.1% Low {stand_stats['true_01pct_low_fps']:.1f} FPS | Worst {stand_stats['worst_ms']:.1f} ms | "
+        f"Hitches >=50/100/250ms: {stand_stats['hitches_50ms']}/{stand_stats['hitches_100ms']}/{stand_stats['hitches_250ms']}"
+    )
+    print(
+        f"  Boat 360 : Avg {motion_stats['avg_fps']:.1f} FPS | 1% Low {motion_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"0.1% Low {motion_stats['true_01pct_low_fps']:.1f} FPS | Worst {motion_stats['worst_ms']:.1f} ms | "
+        f"Hitches >=50/100/250ms: {motion_stats['hitches_50ms']}/{motion_stats['hitches_100ms']}/{motion_stats['hitches_250ms']}"
+    )
+    print(
+        f"  Combined : Avg {combined_stats['avg_fps']:.1f} FPS | 1% Low {combined_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"Gap {combined_stats['avg_minus_1pct_fps']:.1f} FPS | Prep {summary['cpu_prep_avg_ms']:.1f} ms | Top Culprit: {top_culprit}"
+    )
+    print(f"  Report   : {run_dir / 'report.md'}")
+    print(f"  Ledger   : {out_root / 'cycle_ledger.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+{
+  "name": "Get Mandy Money (Streaming Chaos)",
+  "description": "45s RT-held dual-stick streaming stress test: 5s warmup, 15s standing, 45s RT-held + continuous dual-stick LS + 360-degree RS camera sweeps.",
+  "warmupSeconds": 5,
+  "standSeconds": 15,
+  "motionSeconds": 45,
+  "sampleIntervalSeconds": 2,
+  "boot": {
+    "windowTimeoutSeconds": 35,
+    "menuInitialWaitSeconds": 5,
+    "menuPressControl": "A",
+    "menuPressHoldSeconds": 0.25,
+    "menuRetryIntervalSeconds": 3.5,
+    "menuMaxPresses": 10,
+    "worldDrawsThreshold": 200,
+    "worldLoadTimeoutSeconds": 210
+  },
+  "motionHeldControls": ["RT"],
+  "motionSteps": [
+    { "ly": 1.0, "rx": 1.0, "holdSeconds": 3.0 },
+    { "lx": 0.7, "ly": 0.7, "rx": 1.0, "holdSeconds": 2.5 },
+    { "ly": 1.0, "ry": 0.8, "holdSeconds": 1.5 },
+    { "ly": 1.0, "rx": -1.0, "holdSeconds": 3.0 },
+    { "lx": -0.7, "ly": 0.7, "rx": -1.0, "holdSeconds": 2.5 },
+    { "ly": -1.0, "ry": -0.8, "holdSeconds": 1.5 },
+    { "ly": 1.0, "rx": 1.0, "holdSeconds": 3.0 },
+    { "ly": 1.0, "rx": -1.0, "holdSeconds": 3.0 }
+  ]
+}

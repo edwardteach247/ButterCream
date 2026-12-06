@@ -152,7 +152,9 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let sleep_dur = wait.min(limit);
+    crate::framewaits::slept(sleep_dur.as_micros() as u64);
+    let sleep_t0 = crate::hitch::enabled().then(std::time::Instant::now);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -161,6 +163,9 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    if let Some(t0) = sleep_t0 {
+        crate::hitch::record_extra(crate::hitch::Extra::FrameWait, t0.elapsed().as_micros() as u64, u64::from(kind));
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
