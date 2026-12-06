@@ -479,22 +479,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 };
                 std::thread::Builder::new()
                     .name(name)
-                    .spawn(move || {
-                        if !fast_only && !keep_normal {
-                            // SAFETY: plain priority adjustment on our own worker thread.
-                            unsafe {
-                                use windows_sys::Win32::System::Threading::{
-                                    GetCurrentThread, SetThreadPriority,
-                                    THREAD_PRIORITY_BELOW_NORMAL,
-                                };
-                                let _ = SetThreadPriority(
-                                    GetCurrentThread(),
-                                    THREAD_PRIORITY_BELOW_NORMAL,
-                                );
-                            }
-                        }
-                        work(scheduler, fast_only)
-                    })
+                    .spawn(move || work(scheduler, fast_only, !fast_only && !keep_normal))
                     .is_ok()
             })
             .count();
@@ -547,7 +532,13 @@ fn is_bulk_request(r: &Request) -> bool {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, fast_only: bool) {
+///
+/// Bulk workers stay at `NORMAL` during initial boot (`holding_input()`) so startup
+/// archive/UI loads strictly outrank `BELOW_NORMAL` pipeline compilers, then drop to
+/// `BELOW_NORMAL` once in play so bulk terrain reads never preempt the 8 `NORMAL`
+/// recording threads (while still outranking `LOWEST` background pipeline compiles).
+fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
+    let mut is_below_normal = false;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start(fast_only) else {
@@ -555,6 +546,25 @@ fn work(scheduler: &'static Scheduler, fast_only: bool) {
             continue;
         };
         drop(lanes);
+        if drop_in_play {
+            let want_below = !larp_gpu::pipeline::holding_input();
+            if want_below != is_below_normal {
+                is_below_normal = want_below;
+                // SAFETY: plain priority adjustment on our own worker thread.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        THREAD_PRIORITY_NORMAL,
+                    };
+                    let prio = if is_below_normal {
+                        THREAD_PRIORITY_BELOW_NORMAL
+                    } else {
+                        THREAD_PRIORITY_NORMAL
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), prio);
+                }
+            }
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in

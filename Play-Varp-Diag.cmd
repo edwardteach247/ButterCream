@@ -23,7 +23,6 @@ rem   set LARP_D3D12_DRED=1     -> enable DRED breadcrumbs/page-fault data on de
 if not defined LARP_LOG set "LARP_LOG=info,larp=debug"
 if not defined LARP_CARD_TIMES set "LARP_CARD_TIMES=1"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
-if not defined LARP_PIPELINE_WAIT_MS set "LARP_PIPELINE_WAIT_MS=6"
 
 if not exist "%LARP%" (
   echo Missing %LARP% - run: cargo build --profile diag -p larp --features diagnostics
