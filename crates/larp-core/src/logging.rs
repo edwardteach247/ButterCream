@@ -40,8 +40,13 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::io::{self, BufWriter, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -60,19 +65,113 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// Bounded queue depth for non-blocking background `stderr` logging.
+/// Large enough to absorb diagnostic bursts without stalling real-time threads.
+const QUEUE_CAP: usize = 8192;
+
+static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// Non-blocking `stderr` writer: formats each tracing event into a thread-local
+/// `Vec<u8>` and hands it off to a dedicated `larp-log` thread via `try_send`.
+/// Prevents synchronous `WriteFile` syscalls on redirected `stderr` pipes/files
+/// from stalling the present, submit, or recording threads (set
+/// `LARP_SYNC_LOG=1` to force direct synchronous writes for crash debugging).
+struct AsyncStderr {
+    tx: Option<SyncSender<Vec<u8>>>,
+}
+
+impl AsyncStderr {
+    fn new() -> Self {
+        let sync_mode = std::env::var("LARP_SYNC_LOG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
+        if sync_mode {
+            return Self { tx: None };
+        }
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_CAP);
+        let spawned = std::thread::Builder::new()
+            .name("larp-log".to_owned())
+            .spawn(move || {
+                let mut out = BufWriter::with_capacity(64 * 1024, io::stderr());
+                while let Ok(first) = rx.recv() {
+                    let _ = out.write_all(&first);
+                    while let Ok(more) = rx.try_recv() {
+                        let _ = out.write_all(&more);
+                    }
+                    let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
+                        let _ = writeln!(out, "WARN larp_core::logging: dropped {dropped} log lines (async queue full)");
+                    }
+                    let _ = out.flush();
+                }
+            });
+        match spawned {
+            Ok(_) => Self { tx: Some(tx) },
+            Err(_) => Self { tx: None },
+        }
+    }
+}
+
+struct AsyncLineWriter<'a> {
+    tx: Option<&'a SyncSender<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl Write for AsyncLineWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for AsyncLineWriter<'_> {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        match self.tx {
+            Some(tx) => {
+                let msg = std::mem::take(&mut self.buf);
+                if tx.try_send(msg).is_err() {
+                    DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                let _ = io::stderr().write_all(&self.buf);
+            }
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for AsyncStderr {
+    type Writer = AsyncLineWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncLineWriter {
+            tx: self.tx.as_ref(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let writer = AsyncStderr::new();
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(writer),
         )
         .try_init();
 }
