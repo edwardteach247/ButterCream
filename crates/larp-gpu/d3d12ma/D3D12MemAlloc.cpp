@@ -8420,6 +8420,8 @@ MemoryBlock::~MemoryBlock()
     }
 }
 
+extern "C" ID3D12Heap* larp_texheap_take_spare(UINT64 size, UINT64 alignment, UINT32 flags);
+
 HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures)
 {
     D3D12MA_ASSERT(m_Heap == NULL && m_Size > 0);
@@ -8430,18 +8432,32 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Alignment = HeapFlagsToAlignment(m_HeapFlags, denyMsaaTextures);
     heapDesc.Flags = m_HeapFlags;
 
-    HRESULT hr;
-#ifdef __ID3D12Device4_INTERFACE_DEFINED__
-    ID3D12Device4* const device4 = m_Allocator->GetDevice4();
-    if (device4)
-        hr = m_Allocator->GetDevice4()->CreateHeap1(&heapDesc, pProtectedSession, D3D12MA_IID_PPV_ARGS(&m_Heap));
-    else
-#endif
+    HRESULT hr = E_FAIL;
+    if (pProtectedSession == NULL &&
+        m_HeapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        m_HeapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
+        m_HeapProps.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN &&
+        m_HeapProps.CreationNodeMask <= 1 &&
+        m_HeapProps.VisibleNodeMask <= 1)
     {
-        if (pProtectedSession == NULL)
-            hr = m_Allocator->GetDevice()->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&m_Heap));
+        m_Heap = larp_texheap_take_spare(heapDesc.SizeInBytes, heapDesc.Alignment, (UINT32)heapDesc.Flags);
+        if (m_Heap != NULL)
+            hr = S_OK;
+    }
+    if (m_Heap == NULL)
+    {
+#ifdef __ID3D12Device4_INTERFACE_DEFINED__
+        ID3D12Device4* const device4 = m_Allocator->GetDevice4();
+        if (device4)
+            hr = m_Allocator->GetDevice4()->CreateHeap1(&heapDesc, pProtectedSession, D3D12MA_IID_PPV_ARGS(&m_Heap));
         else
-            hr = E_NOINTERFACE;
+#endif
+        {
+            if (pProtectedSession == NULL)
+                hr = m_Allocator->GetDevice()->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&m_Heap));
+            else
+                hr = E_NOINTERFACE;
+        }
     }
 
     if (SUCCEEDED(hr))

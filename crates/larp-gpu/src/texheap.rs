@@ -38,11 +38,158 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
+
+/// Target number of pre-allocated spare 64 MiB texture heaps kept ready off-thread
+/// (`LARP_TEXHEAP_SPARES`, default 2; set 0 to disable). Eliminates synchronous
+/// 13-23 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
+/// streaming bursts.
+fn spare_target() -> usize {
+    static TARGET: OnceLock<usize> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("LARP_TEXHEAP_SPARES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .min(8)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpareSpec {
+    size: u64,
+    alignment: u64,
+    flags: u32,
+}
+
+struct SpareState {
+    spec: Option<SpareSpec>,
+    heaps: Vec<ID3D12Heap>,
+    warming: bool,
+}
+
+// SAFETY: `ID3D12Heap` is free-threaded.
+unsafe impl Send for SpareState {}
+
+struct SparePool {
+    state: Mutex<SpareState>,
+    wake: Condvar,
+}
+
+static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
+static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
+static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn spare_pool() -> &'static Arc<SparePool> {
+    SPARE_POOL.get_or_init(|| {
+        let pool = Arc::new(SparePool {
+            state: Mutex::new(SpareState { spec: None, heaps: Vec::new(), warming: false }),
+            wake: Condvar::new(),
+        });
+        let worker_pool = Arc::clone(&pool);
+        let _ = std::thread::Builder::new().name("larp-texheap-warm".to_owned()).spawn(move || {
+            let pool = worker_pool;
+            let target = spare_target();
+            loop {
+                let spec = {
+                    let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(spec) = st.spec
+                            && st.heaps.len() < target
+                            && crate::cardmem::may_grow(BLOCK)
+                        {
+                            st.warming = true;
+                            break spec;
+                        }
+                        st.warming = false;
+                        st = pool.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(host) = crate::host::host() else {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                };
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: spec.size,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Alignment: spec.alignment,
+                    Flags: D3D12_HEAP_FLAGS(spec.flags as i32),
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: live device, valid heap desc matching D3D12MA's `MemoryBlock::Init`.
+                let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                match (made, heap) {
+                    (Ok(()), Some(h)) => {
+                        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.spec == Some(spec) && st.heaps.len() < target {
+                            st.heaps.push(h);
+                        }
+                    }
+                    _ => {
+                        // Avoid hot-looping if WDDM refuses heap creation under pressure.
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
+        });
+        pool
+    })
+}
+
+/// Called from `D3D12MA::MemoryBlock::Init` (`d3d12ma/D3D12MemAlloc.cpp`) right
+/// before `CreateHeap` for standard `D3D12_HEAP_TYPE_DEFAULT` blocks. Pops a
+/// pre-warmed 64 MiB non-RT/DS texture heap in microseconds and wakes the
+/// background prewarmer to mint the next spare outside D3D12MA's pool lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32) -> *mut c_void {
+    let target = spare_target();
+    if target == 0 || size != BLOCK || (flags & (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)) == 0 {
+        return std::ptr::null_mut();
+    }
+    let spec = SpareSpec { size, alignment, flags };
+    let pool = spare_pool();
+    let popped = {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.spec.is_none() {
+            st.spec = Some(spec);
+        }
+        let popped = if st.spec == Some(spec) { st.heaps.pop() } else { None };
+        let need_wake = st.spec == Some(spec) && st.heaps.len() < target && !st.warming;
+        drop(st);
+        if need_wake {
+            pool.wake.notify_one();
+        }
+        popped
+    };
+    match popped {
+        Some(heap) => {
+            let hits = SPARE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 {
+                tracing::info!(
+                    target,
+                    block_mb = BLOCK >> 20,
+                    "placed textures: async spare texture heap pool active (LARP_TEXHEAP_SPARES)"
+                );
+            }
+            heap.into_raw()
+        }
+        None => {
+            SPARE_MISSES.fetch_add(1, Ordering::Relaxed);
+            std::ptr::null_mut()
+        }
+    }
+}
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
