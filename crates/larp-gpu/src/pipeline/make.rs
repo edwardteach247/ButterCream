@@ -74,15 +74,24 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
-/// Maximum number of previously-drawn graphics PSOs kept resident at boot
-/// (`LARP_KEEP_USED_PSOS`, default `16384`; `0` disables warm residency).
+/// Maximum number of previously-drawn graphics PSOs (plus shader-set siblings)
+/// kept resident at boot (`LARP_KEEP_USED_PSOS`, default `12288`; `0` disables).
 fn keep_used_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("LARP_KEEP_USED_PSOS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(16_384)
+            .unwrap_or(12_288)
+    })
+}
+
+/// Whether to also prewarm graphics state siblings sharing the exact same
+/// shader set as keys in `used-pipelines.txt` (`LARP_KEEP_USED_SIBLINGS`, default ON).
+fn keep_used_siblings() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_KEEP_USED_SIBLINGS").ok().as_deref(), Some("0" | "false" | "off"))
     })
 }
 
@@ -937,6 +946,20 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
+        let used_exact = used_at_start();
+        let cap = keep_used_cap();
+        let mut used_shader_sets: HashSet<Vec<(&'static str, String)>> = HashSet::new();
+        if keep_used_siblings() && !used_exact.is_empty() {
+            for listed in &list {
+                if listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute") {
+                    if used_exact.contains(&listed.key()) {
+                        used_shader_sets.insert(listed.shaders.clone());
+                    }
+                }
+            }
+        }
+        let mut kept_resident_total = used_exact.len();
+        let mut siblings_promoted = 0usize;
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -949,10 +972,34 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
+            if p.graphics.is_some()
+                && !p.keep_resident.load(Ordering::Relaxed)
+                && kept_resident_total < cap
+                && used_shader_sets.contains(&listed.shaders)
+            {
+                p.keep_resident.store(true, Ordering::Relaxed);
+                kept_resident_total += 1;
+                siblings_promoted += 1;
+                if p.warmed.swap(false, Ordering::Relaxed) && p.made.get().is_none() {
+                    start(&p, QUEUED);
+                }
+            }
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                let q = shared(Pending::quad_of(&p));
+                if !q.keep_resident.load(Ordering::Relaxed)
+                    && kept_resident_total < cap
+                    && used_shader_sets.contains(&listed.shaders)
+                {
+                    q.keep_resident.store(true, Ordering::Relaxed);
+                    kept_resident_total += 1;
+                    siblings_promoted += 1;
+                    if q.warmed.swap(false, Ordering::Relaxed) && q.made.get().is_none() {
+                        start(&q, QUEUED);
+                    }
+                }
+                queue(&q);
                 variants += 1;
             }
         }
@@ -960,7 +1007,8 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
-            kept_resident_keys = used_at_start().len(),
+            kept_resident_keys = used_exact.len(),
+            siblings_promoted,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"

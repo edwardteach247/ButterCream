@@ -49,8 +49,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -137,6 +137,125 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
+fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    }
+}
+
+fn prewarm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_PREWARM_HEAPS").ok().as_deref(), Some("0" | "false" | "off"))
+    })
+}
+
+static WARM_MASK: AtomicU8 = AtomicU8::new(0);
+static WARM_LOCK: Mutex<()> = Mutex::new(());
+static WARM_WAKE: Condvar = Condvar::new();
+
+fn kind_from_index(i: usize) -> Option<Kind> {
+    match i {
+        0 => Some(Kind::Card),
+        1 => Some(Kind::Upload),
+        2 => Some(Kind::ReadBack),
+        3 => Some(Kind::Shared),
+        _ => None,
+    }
+}
+
+fn start_warmer() {
+    static STARTED: Once = Once::new();
+    if !prewarm_enabled() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-heap-warm".into()).spawn(|| {
+            // SAFETY: lower our own background prewarmer thread below render/submit threads.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            loop {
+                let mask = {
+                    let mut g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let m = WARM_MASK.swap(0, Ordering::AcqRel);
+                        if m != 0 {
+                            break m;
+                        }
+                        g = WARM_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(host) = crate::host::host() else { continue };
+                for idx in 0..4usize {
+                    if mask & (1u8 << idx) == 0 {
+                        continue;
+                    }
+                    let Some(kind) = kind_from_index(idx) else { continue };
+                    // Re-check under POOLS before allocating: skip if space freed or already have an empty spare.
+                    let need = {
+                        let pools = pools();
+                        let pool = &pools[idx];
+                        if pool.refused {
+                            false
+                        } else {
+                            let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
+                            let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+                            !has_empty && total_free < HEAP / 2
+                        }
+                    };
+                    if !need {
+                        continue;
+                    }
+                    let desc = heap_desc(kind);
+                    let mut heap: Option<ID3D12Heap> = None;
+                    // SAFETY: plain D3D12 CreateHeap off the critical path, no lock held.
+                    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                    let Some(heap) = made.ok().and(heap) else { continue };
+                    crate::made::at("heap of placed buffers (prewarmed)", HEAP);
+                    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+                    crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
+                    let mut free = BTreeMap::new();
+                    free.insert(0, HEAP);
+                    let entry = Heap { heap, free, free_bytes: HEAP };
+                    let mut pools = pools();
+                    let pool = &mut pools[idx];
+                    match pool.heaps.iter().position(Option::is_none) {
+                        Some(i) => pool.heaps[i] = Some(entry),
+                        None => pool.heaps.push(Some(entry)),
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn request_warm(kind: Kind) {
+    if !prewarm_enabled() {
+        return;
+    }
+    start_warmer();
+    let bit = 1u8 << (kind as u8);
+    if WARM_MASK.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+        let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        WARM_WAKE.notify_one();
+    }
+}
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
@@ -160,28 +279,22 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            let result = (h.heap.clone(), i, at);
+            // Trigger off-thread prewarm before we run out of room on the critical path.
+            let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
+            let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
+            let should_warm = !pool.refused && !has_empty && total_free < HEAP / 2;
+            drop(pools);
+            if should_warm {
+                request_warm(kind);
+            }
+            return Some(result);
         }
         if pool.refused {
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
+    let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: plain creation.
@@ -218,6 +331,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    let should_warm = !pool.refused && !pool.heaps.iter().flatten().any(Heap::empty);
+    drop(pools);
+    if should_warm {
+        request_warm(kind);
+    }
     Some((heap, number, 0))
 }
 

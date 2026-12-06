@@ -11029,6 +11029,62 @@ impl HostList {
         }
     }
 
+    /// Batched refresh/hold pass for `draw::State::heap_buffers`: acquires
+    /// `self.deferred()` ONCE for all ~6,000 picked buffer spans instead of
+    /// taking the lock per span.
+    pub(crate) fn heap_pass_refresh(
+        &self,
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+        whole: &mut FastMap<usize, u64>,
+        frame: u64,
+    ) {
+        use crate::askwhy::{Ask, Who};
+        let mut deferred = self.deferred();
+        let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
+        for (shadow, from, to) in spans {
+            let asked = to - from;
+            if shadow.unwatched() {
+                let key = shadow.id() as usize;
+                match whole.get(&key) {
+                    Some(&last) if frame < last + 1 => continue,
+                    _ => {
+                        whole.insert(key, frame);
+                    }
+                }
+            }
+            if shadow.only_held() {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+                if lately.load(Ordering::Relaxed) != copy {
+                    deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
+                    lately.store(copy, Ordering::Relaxed);
+                }
+                if let Some(object) = shadow.uploaded_object()
+                    && object.lock_open()
+                {
+                    open_objects.push(object.clone());
+                }
+            } else {
+                let (start, total_len) = shadow.span();
+                let len = asked.min(start + total_len - *from) as usize;
+                let addr = *from as usize;
+                let key = (std::sync::Arc::as_ptr(shadow) as usize, addr, len);
+                if deferred.refreshed.insert(key) {
+                    deferred.copies.push(Step::Refresh(
+                        shadow.clone(),
+                        addr,
+                        len,
+                        Ask::sized(Who::HeapViews, asked),
+                    ));
+                }
+            }
+        }
+        drop(deferred);
+        for object in &open_objects {
+            let _ = self.note_open_use(object);
+        }
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
