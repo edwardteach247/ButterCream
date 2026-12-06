@@ -1,16 +1,13 @@
-# larp (Community Enhanced Fork)
+# ButterCreme (a performance fork of larp)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+**ButterCreme** is a performance-focused fork of [larp](https://github.com/gamingwithhomie/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
+
+- **Repository:** https://github.com/edwardteach247/ButterCream
+- **Focus:** Maximum FPS, tight 1% / 0.1% lows, minimal hitching, and reduced RAM/VRAM overhead.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
-
-> **Community & Backup Channel (Fluxer):** Join **[https://fluxer.gg/AIsq2bg7](https://fluxer.gg/AIsq2bg7)** for release announcements, AMD/Linux testing, troubleshooting, and backup updates.
->
-> **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — same code, branches, tags, and release ZIPs (`larp-v1.0.11-windows-nvidia.zip`, `larp-v1.0.11-linux-proton.zip`, `larp-v1.0.11-windows-amd.zip`).
 
 ---
 
@@ -27,30 +24,17 @@ developer or publisher.
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## Quick Start (ButterCreme Launchers)
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
-
-| Version | Branch / Release | Direct Source ZIP |
-|---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
-
----
-
-## 5-Step Quick Start
-
-> **Easiest (v1.1.0+):** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (`larp-v1.1.0-windows-nvidia-FULL.zip`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe`).
-
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-   ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+1. **Build or extract ButterCreme** (`target\release\larp.exe` alongside `D3D12\`, `fsr\`, `shader-replace\`, and optionally `nvngx_dlss.dll`).
+2. **NVIDIA GPUs — Run `Fix-NvidiaShaderHeap.cmd` as Administrator once** (auto-detects your VRAM and configures driver shader heap `0x001ABC0F` via `larp.exe nv-profile`, or run `& "target\release\larp.exe" nv-profile --mb 2048` in Admin PowerShell — use `--mb 1024` for 8 GB cards).
+3. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `target\release\larp.exe`, and set it to **High Performance** (your dedicated GPU).
+4. **Launch with one of the portable ButterCreme scripts:**
+   - **`Play-ButterCreme.cmd`** — standard release build.
+   - **`Play-ButterCreme-MaxFPS.cmd`** — 720p Series S + `0.333` scale + Reflex Boost preset for maximum FPS.
+   - **`Play-ButterCreme-Diag.cmd`** — diagnostics build (`--features diagnostics`, hitch/GPU timing logs).
+   - Logs are automatically saved to **`runs\ButterCreme\`** inside the ButterCreme folder (or wherever `LOG_DIR` is set), and **F9** / **F10** toggle the live performance overlay (with Output & Upscaler Scale readouts) and settings menu.
+   - **Tip:** Wait for the shader/pipeline compilation bar at the top of the screen to finish before pressing controller/KB+M inputs. For extra GPU headroom, open **F10 → Upscaling → Detail → Ray tracing** and switch to `reduced` or `off`.
 
 ---
 
@@ -80,7 +64,7 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 & "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
+Attach the generated `runs\ButterCreme\buttercreme-*.log` (or `larp-logs-*.zip`) along with your GPU, driver version, CPU, RAM, and launcher (`Play-ButterCreme` / `MaxFPS` / `Diag`) in **[GitHub Issues](https://github.com/edwardteach247/ButterCream/issues)**.
 
 ---
 
