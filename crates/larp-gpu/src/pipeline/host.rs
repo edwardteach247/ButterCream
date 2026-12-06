@@ -765,7 +765,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -832,7 +832,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -919,13 +919,13 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
         };
@@ -993,6 +993,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1021,6 +1022,8 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            #[cfg(not(feature = "diagnostics"))]
+            state: String::new(),
         })
     }
 }
@@ -1232,21 +1235,27 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+/// The bytes of shader code (none for an absent stage), borrowed without copying.
+fn code_bytes<'a>(code: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
+    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
+        return &[];
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
+
+struct CachedRootSignature(ID3D12RootSignature, Arc<[u8]>);
+// SAFETY: D3D12 root signatures are immutable and free-threaded.
+unsafe impl Send for CachedRootSignature {}
 
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<crate::host::FastMap<Vec<u8>, CachedRootSignature>>> =
+        std::sync::OnceLock::new();
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1268,7 +1277,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1282,8 +1291,19 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+    };
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(crate::host::FastMap::default()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bytes) {
+        return Ok((hit.0.clone(), hit.1.clone()));
     }
+    // Create outside the cache lock so parallel PSO workers never serialize on the driver.
+    // SAFETY: valid serialized root signature bytes on our live device.
+    let created: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(bytes.clone()).or_insert_with(|| {
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        CachedRootSignature(created, shared)
+    });
+    Ok((entry.0.clone(), entry.1.clone()))
 }

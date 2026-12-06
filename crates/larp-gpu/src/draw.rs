@@ -595,18 +595,20 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the fed heap",
-                    address,
-                    len,
-                    stamp,
-                    None,
-                    Some((fed, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
+                if crate::perf_flags::diag_checks() {
+                    let stamp = crate::descriptor::stage::seq();
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the fed heap",
+                        address,
+                        len,
+                        stamp,
+                        None,
+                        Some((fed, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
             }
             return Some(fed.clone());
         }
@@ -630,17 +632,19 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the draw state's memo",
-                    address,
-                    len,
-                    self.seq,
-                    None,
-                    Some((shadow, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
+                if crate::perf_flags::diag_checks() {
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the draw state's memo",
+                        address,
+                        len,
+                        self.seq,
+                        None,
+                        Some((shadow, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
             }
             shadow.used_again();
             return Some(shadow.clone());
@@ -837,15 +841,10 @@ impl State {
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
-        // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
-        for (_, mut b) in self.persistent.drain() {
-            b.reuse();
-            if self.built_pool.len() < BUILT_POOL_MOST {
-                self.built_pool.push(b);
-            }
-        }
-        crate::host::Reuse::reuse(&mut self.persistent);
+        // bind (the tables stay described). Keep built scratch & persistent
+        // map warm across mid-list dynamic-slot rollovers.
+        self.table_slots.iter_mut().flatten().for_each(|s| s.built.made = false);
+        self.persistent.values_mut().for_each(|b| b.made = false);
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -1020,6 +1019,9 @@ struct SlotTable {
     built: Box<Built>,
 }
 
+/// A persistent table's copy in a list that goes this many list resets unused is recycled.
+const IDLE_RESETS: u8 = 16;
+
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 64 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
@@ -1050,6 +1052,26 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+    }
+
+    /// Releases only oversized outlier capacities without clearing active
+    /// vectors when a warm persistent table entry is kept across a reset.
+    fn trim_oversized(&mut self) {
+        #[inline]
+        fn trim<T>(v: &mut Vec<T>) {
+            if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+                *v = Vec::new();
+            }
+        }
+        trim(&mut self.entries);
+        trim(&mut self.owing);
+        trim(&mut self.at);
+        trim(&mut self.words);
+        trim(&mut self.bytes);
+        trim(&mut self.records);
+        trim(&mut self.before);
+        trim(&mut self.before_bytes);
+        trim(&mut self.found);
     }
 
     fn retained_bytes(&self) -> usize {
@@ -1662,10 +1684,13 @@ pub(crate) fn drawn() -> u64 {
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
 static FRAME: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+static FRAME_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The draws traced since the last call.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_frame() -> Vec<String> {
+    FRAME_COUNT.store(0, Ordering::Relaxed);
     std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -2500,13 +2525,30 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for (_, mut b) in persistent.drain() {
-            b.reuse();
-            if built_pool.len() < BUILT_POOL_MOST {
-                built_pool.push(b);
+        // Keep hot persistent table entries in place across list resets for up
+        // to `IDLE_RESETS` unused resets, avoiding per-list HashMap drain + rehash
+        // churn while still recycling stale entries and oversized scratch vecs.
+        let mut stale = Vec::new();
+        for (&key, b) in persistent.iter_mut() {
+            b.made = false;
+            if b.idle < IDLE_RESETS {
+                b.idle += 1;
+                b.trim_oversized();
+            } else {
+                stale.push(key);
             }
         }
-        persistent.reuse();
+        for key in stale {
+            if let Some(mut b) = persistent.remove(&key) {
+                b.reuse();
+                if built_pool.len() < BUILT_POOL_MOST {
+                    built_pool.push(b);
+                }
+            }
+        }
+        if persistent.is_empty() {
+            persistent.reuse();
+        }
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
@@ -2569,6 +2611,9 @@ impl State {
         }
         for slot in self.table_slots.iter().flatten() {
             bytes += std::mem::size_of::<Built>() + slot.built.retained_bytes();
+        }
+        for built in self.persistent.values() {
+            bytes += std::mem::size_of::<Built>() + built.retained_bytes();
         }
         for built in &self.built_pool {
             bytes += std::mem::size_of::<Built>() + built.retained_bytes();
@@ -3344,6 +3389,9 @@ impl State {
     /// is another than the draw's counted, the first 16 said.
     #[cfg(feature = "diagnostics")]
     fn check_targets(&self, list: &HostList, target_state: u32, depth_state: u32) {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         use crate::descriptor::host::drawstat;
         let wanted = self
             .targets
@@ -4001,7 +4049,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if !all && crate::perf_flags::diag_checks() {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -4024,7 +4072,7 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         #[cfg(feature = "diagnostics")]
-        let par_len = named;
+        let par_len = if crate::perf_flags::diag_checks() { named } else { slots.len() };
         #[cfg(not(feature = "diagnostics"))]
         let par_len = slots.len();
         let serial_start = if par_len >= 128 && heap_pass_parallel_enabled() {
@@ -5762,7 +5810,9 @@ impl State {
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
-                        self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        if crate::perf_flags::diag_checks() {
+                            self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        }
                         built.entries[i] = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -6409,6 +6459,9 @@ impl State {
     /// lock (the lock was open at the ask the slot's bit stands on).
     #[cfg(feature = "diagnostics")]
     fn repeat_checked(&self, list: &HostList, r: &crate::descriptor::Record, refreshed: bool) {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         use crate::descriptor::host::drawstat;
         drawstat::add(drawstat::REPEAT_COMPARED, 1);
         let Some(taken) = crate::descriptor::stage::find(r, &self.live) else {
@@ -6474,7 +6527,14 @@ impl State {
             return;
         }
         let listed = crate::capture::listed(crate::queue::presented() + 1);
-        let logged = listed || TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        if !listed && !crate::perf_flags::diag_checks() {
+            return;
+        }
+        let need_frame = FRAME_COUNT.load(Ordering::Relaxed) < 256;
+        let logged = listed || TRACED.load(Ordering::Relaxed) < 64 && TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        if !logged && !need_frame {
+            return;
+        }
         let targets: Vec<String> = self
             .targets
             .iter()
@@ -6498,9 +6558,12 @@ impl State {
         if logged {
             tracing::debug!("draw {line}");
         }
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        if frame.len() < 256 {
-            frame.push(line);
+        if need_frame {
+            let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            if frame.len() < 256 {
+                frame.push(line);
+                FRAME_COUNT.store(frame.len(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -7471,7 +7534,9 @@ fn readable(
     if let Some(kept) = kept {
         use crate::descriptor::host::texture_check;
         drawstat::add(drawstat::TEXTURE_KEPT, 1);
-        texture_check::compare(view, kept);
+        if crate::perf_flags::diag_checks() {
+            texture_check::compare(view, kept);
+        }
     }
     let fresh_placed;
     let placed = match kept {
@@ -7490,18 +7555,20 @@ fn readable(
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_STAGED, 1);
-                let (shadow, address, len) = resolved;
-                let now = crate::descriptor::host::buffer_copy(view);
-                resolved_check::compare(
-                    Asker::TableView.words(),
-                    "the staged view",
-                    address,
-                    len,
-                    _stamp,
-                    Some(_range),
-                    Some((shadow, address, len)),
-                    now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
-                );
+                if crate::perf_flags::diag_checks() {
+                    let (shadow, address, len) = resolved;
+                    let now = crate::descriptor::host::buffer_copy(view);
+                    resolved_check::compare(
+                        Asker::TableView.words(),
+                        "the staged view",
+                        address,
+                        len,
+                        _stamp,
+                        Some(_range),
+                        Some((shadow, address, len)),
+                        now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
+                    );
+                }
             }
             resolved.0.used_again();
             Some(resolved)

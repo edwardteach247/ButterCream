@@ -3384,15 +3384,23 @@ fn make_with_shadow(
             }
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
-            // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
-                // A view of the depth plane of a texture with a stencil
-                // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
-                });
+            // host gives a depth texture none. Peek first so asking about a
+            // depth-plane UAV does not falsely mark the stencil twin as used.
+            let twin = crate::resource::twin_peek(resource).and_then(|twin| {
+                if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
+                    twin.mark_colour_asked();
+                    Some((&twin.colour.texture, view))
+                } else if let Some(plane) = &twin.plane
+                    && let Some(view) = twin_uav(&plane.texture, desc.as_ref())
+                {
+                    // A view of the depth plane of a texture with a stencil
+                    // plane: of that plane's own twin.
+                    twin.mark_plane_asked();
+                    Some((&plane.texture, view))
+                } else {
+                    None
+                }
+            });
             let texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);

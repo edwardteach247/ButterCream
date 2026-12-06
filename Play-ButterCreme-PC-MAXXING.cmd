@@ -34,7 +34,7 @@ if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=144"
 if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=1.0"
 if not defined LARP_RAY_TRACING set "LARP_RAY_TRACING=full"
 if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=full"
-if not defined LARP_REFLEX set "LARP_REFLEX=boost"
+if not defined LARP_REFLEX set "LARP_REFLEX=off"
 if not defined LARP_MAX_SETTINGS set "LARP_MAX_SETTINGS=1"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
 

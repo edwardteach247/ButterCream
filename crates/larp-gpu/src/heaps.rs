@@ -103,18 +103,22 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
+    /// Cached sum of `free_bytes` across live heaps in this pool.
+    total_free: u64,
+    /// Cached count of completely empty heaps (`free_bytes == HEAP`) in this pool.
+    empty_count: usize,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: [Mutex<Pool>; 4] = [
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
 /// recording threads hitting an empty pool never creates 16 concurrent 128 MiB
@@ -130,8 +134,8 @@ static CREATING: [Mutex<()>; 4] = [
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -218,17 +222,10 @@ fn start_warmer() {
                     let Some(kind) = kind_from_index(idx) else { continue };
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
-                    // Re-check under POOLS before allocating: skip if space freed or already have an empty spare.
+                    // Re-check under the per-kind pool lock before allocating: skip if space freed or already have an empty spare.
                     let need = {
-                        let pools = pools();
-                        let pool = &pools[idx];
-                        if pool.refused {
-                            false
-                        } else {
-                            let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
-                            let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
-                            !has_empty && total_free < HEAP / 2
-                        }
+                        let pool = pool(idx);
+                        !pool.refused && pool.empty_count == 0 && pool.total_free < HEAP / 2
                     };
                     if !need {
                         continue;
@@ -244,13 +241,14 @@ fn start_warmer() {
                     let mut free = BTreeMap::new();
                     free.insert(0, HEAP);
                     let entry = Heap { heap, free, free_bytes: HEAP };
-                    let mut pools = pools();
-                    let pool = &mut pools[idx];
+                    let mut pool = pool(idx);
                     match pool.heaps.iter().position(Option::is_none) {
                         Some(i) => pool.heaps[i] = Some(entry),
                         None => pool.heaps.push(Some(entry)),
                     }
-                    drop(pools);
+                    pool.total_free += HEAP;
+                    pool.empty_count += 1;
+                    drop(pool);
                     drop(_creating);
                 }
             }
@@ -274,14 +272,16 @@ fn request_warm(kind: Kind) {
 /// `POOLS`. Returns `Err(())` if `pool.refused`, `Ok(Some((heap, idx, off, should_warm)))`
 /// on hit, or `Ok(None)` when a new heap must be created.
 fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u64, bool)>, ()> {
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     let fullest = pool
         .heaps
         .iter()
         .enumerate()
         .filter_map(|(i, h)| {
             let h = h.as_ref()?;
+            if h.free_bytes < len {
+                return None;
+            }
             let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
             Some((h.free_bytes, i, at, n))
         })
@@ -289,15 +289,18 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
     if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
     {
+        let was_empty = h.empty();
         h.free.remove(&at);
         if n > len {
             h.free.insert(at + len, n - len);
         }
         h.free_bytes -= len;
         let heap = h.heap.clone();
-        let has_empty = pool.heaps.iter().flatten().any(Heap::empty);
-        let total_free: u64 = pool.heaps.iter().flatten().map(|h| h.free_bytes).sum();
-        let should_warm = !pool.refused && !has_empty && total_free < HEAP / 2;
+        pool.total_free -= len;
+        if was_empty && len > 0 {
+            pool.empty_count = pool.empty_count.saturating_sub(1);
+        }
+        let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < HEAP / 2;
         return Ok(Some((heap, i, at, should_warm)));
     }
     if pool.refused { Err(()) } else { Ok(None) }
@@ -340,8 +343,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, HEAP);
     }
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -352,12 +354,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    let free_bytes = HEAP - len;
+    if free_bytes > 0 {
+        free.insert(len, free_bytes);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let is_empty = free_bytes == HEAP;
+    let made = Heap { heap: heap.clone(), free, free_bytes };
+    let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -368,8 +371,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
-    let should_warm = !pool.refused && !pool.heaps.iter().flatten().any(Heap::empty);
-    drop(pools);
+    pool.total_free += free_bytes;
+    if is_empty {
+        pool.empty_count += 1;
+    }
+    let should_warm = !pool.refused && pool.empty_count == 0;
+    drop(pool);
     drop(_creating);
     if should_warm {
         request_warm(kind);
@@ -388,10 +395,11 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
+        let was_empty = h.empty();
+        let added = len;
+        h.free_bytes += added;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
             && before + n == at
         {
@@ -404,8 +412,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let now_empty = h.empty();
+        pool.total_free += added;
+        if !was_empty && now_empty {
+            pool.empty_count += 1;
+        }
+        if now_empty && pool.empty_count >= 2 {
+            pool.total_free -= HEAP;
+            pool.empty_count -= 1;
             pool.heaps[heap].take()
         } else {
             None
@@ -610,7 +624,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps: u64 = (0..4).map(|k| pool(k).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
