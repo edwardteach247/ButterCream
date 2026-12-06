@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -34,6 +34,38 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static TITLE_US: AtomicU32 = AtomicU32::new(16_667);
+static CAP_FPS: AtomicU32 = AtomicU32::new(0);
+
+fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
+    let base = match title_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    };
+    if cap_fps > 60 && base <= SIXTIETH {
+        Duration::from_micros((1_000_000.0 / f64::from(cap_fps)).round() as u64)
+    } else {
+        base
+    }
+}
+
+/// Sets a high-refresh frame-rate cap (`> 60`, e.g. `92`, `120`, `144`) from
+/// `frame_rate` / `LARP_FRAME_RATE` so the pacing clock honors it even if the
+/// title clamps its own interval request to 60 Hz.
+pub fn set_cap_fps(fps: u32) {
+    CAP_FPS.store(fps, Ordering::Relaxed);
+    let interval = effective_interval(TITLE_US.load(Ordering::Relaxed), fps);
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *clock() = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,10 +81,8 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
+    TITLE_US.store(length, Ordering::Relaxed);
+    let interval = effective_interval(length, CAP_FPS.load(Ordering::Relaxed));
     tracing::info!(?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
