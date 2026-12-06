@@ -811,6 +811,9 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(was)
                     ));
                 }
+                if o.def.env == Some("LARP_FRAME_RATE") {
+                    larp_gpu::frame::set_cap_fps(v.round() as u32);
+                }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
@@ -903,6 +906,9 @@ pub unsafe fn asking(manager: usize) {
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
+            if o.def.env == Some("LARP_FRAME_RATE") {
+                larp_gpu::frame::set_cap_fps(v.round() as u32);
+            }
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }

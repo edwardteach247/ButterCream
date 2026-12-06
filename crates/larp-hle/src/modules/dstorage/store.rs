@@ -81,7 +81,10 @@ const QUEUE_BYTES: u64 = 256 << 20;
 /// for more of the map.
 const DEFAULT_CAP_GB: u64 = 8;
 /// No growing `data.bin` below this much free room on its drive.
+#[cfg(not(test))]
 const MIN_FREE: u64 = 20 << 30;
+#[cfg(test)]
+const MIN_FREE: u64 = 1 << 20;
 const ROOM_EVERY: Duration = Duration::from_secs(5);
 
 const FILE_SHARE_READ: u32 = 1;
