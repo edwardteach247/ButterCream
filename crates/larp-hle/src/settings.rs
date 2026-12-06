@@ -281,6 +281,105 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+fn max_settings_enabled() -> bool {
+    std::env::var("LARP_MAX_SETTINGS").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
+    if !max_settings_enabled() {
+        return None;
+    }
+    let choice_text = match s.key {
+        "ray_tracing" | "texture_detail" => "full",
+        "upscaler_scale" => "native",
+        "reflex" => "boost",
+        "desired_fps" => "144",
+        "directional_shadow_quality"
+        | "global_illumination_quality"
+        | "lighting_quality"
+        | "local_shadow_quality"
+        | "mirror_quality"
+        | "particle_quality"
+        | "reflection_quality"
+        | "subsurface_scatter_quality"
+        | "tessellation"
+        | "texture_quality"
+        | "volumetrics_quality"
+        | "water_quality"
+        | "alpha_transmission"
+        | "bvh_quality"
+        | "decal_quality"
+        | "deepsurface_quality"
+        | "fur_display_quality"
+        | "hair_gpu_memory_budget"
+        | "hair_simulation_quality"
+        | "texture_streaming_quality"
+        | "ped_max_texture_quality"
+        | "ped_prop_max_texture_quality"
+        | "pom_quality"
+        | "rt_directional_shadows"
+        | "rt_local_shadows"
+        | "shadow_alpha_shadow_quality"
+        | "shadow_grass_shadows"
+        | "shadow_soft_shadows"
+        | "tree_quality"
+        | "imposter_quality"
+        | "vehicle_max_texture_quality"
+        | "volumetrics_lighting_quality"
+        | "water_lighting_quality"
+        | "water_simulation_quality"
+        | "water_surface_wave_sim_quality"
+        | "water_tessellation_quality"
+        | "weapon_max_texture_quality"
+        | "timecycle_quality" => "ultra",
+        "graphics_quality_preset"
+        | "directional_screen_space_shadow_quality"
+        | "world_height_shadow_quality" => "3",
+        "async_compute_enabled"
+        | "damage_models_enabled"
+        | "rt_lod_light_shadows"
+        | "rt_dynamic_shadows"
+        | "shadow_alpha_tinted_shadows"
+        | "shadow_long_shadows"
+        | "shadow_particle_shadows"
+        | "transfer_queues_enabled"
+        | "tree_tessellation_enabled"
+        | "volumetrics_raymarch_resolution_unclamped"
+        | "water_reflection_ssr"
+        | "map_msaa" => "on",
+        "vrs_enabled" => "off",
+        "decoration_resolution_shift"
+        | "lens_flares_screen_res_div_exponent"
+        | "small_cull_threshold" => "0",
+        "grass_lod"
+        | "lod_scale"
+        | "tex_lod_scale_global"
+        | "tex_lod_scale_mat_low"
+        | "tex_lod_scale_buildings"
+        | "tex_lod_scale_objects"
+        | "tex_lod_scale_hd"
+        | "tex_lod_scale_orphan_hd" => "4",
+        "tex_lod_scale_mat_high" => "1",
+        "tex_lod_scale_mat_med" => "2",
+        "tex_lod_scale_lod" => "8",
+        "tex_lod_scale_slod1" => "16",
+        "tex_lod_scale_slod2" => "32",
+        "tex_lod_scale_slod3" => "64",
+        "tex_lod_scale_slod4" => "128",
+        "max_tex_upgrades_per_frame" => "40",
+        "ssro_sample_count" | "vehicle_hd_count" => "8",
+        "water_reflection_res_x" => "2048",
+        "water_reflection_res_y" => "1024",
+        _ => return None,
+    };
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(choice_text))
+        .map(|c| (c.text.to_owned(), c.value))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -474,7 +573,7 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: env(def).or_else(|| max_setting_env(def)),
         })
         .collect();
     for line in file.strays() {
@@ -521,7 +620,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or("LARP_MAX_SETTINGS")))
         })
         .collect();
     println!(
