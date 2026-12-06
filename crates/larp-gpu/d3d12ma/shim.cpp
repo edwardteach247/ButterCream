@@ -53,6 +53,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        // Keep one 64 MiB heap warm for regular and 4 KiB placed textures so
+        // streaming transitions never stall on 0<->1 block churn.
+        pool.MinBlockCount = (i == 0 || i == 2) ? 1 : 0;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {

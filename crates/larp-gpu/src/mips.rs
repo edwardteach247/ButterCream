@@ -575,7 +575,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let h = shape.as_deref().and_then(Hosted::for_handle);
+            if let Some(hosted) = &h {
+                crate::texevents::prewarm_texture(hosted.clone());
+            }
+            (h, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1080,6 +1086,10 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Ensure the host texture is placed on this background IO thread before
+            // queuing `Op::Upload`, keeping D3D12MA CreatePlacedResource/CreateHeap
+            // off the critical submit thread in `Host::mips_send`.
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -1886,6 +1896,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+            // Pre-create the placed host texture asynchronously on `larp-textures`
+            // in parallel with CPU detiling so `Host::mips_send` finds it ready.
+            crate::texevents::prewarm_texture(hosted.clone());
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();

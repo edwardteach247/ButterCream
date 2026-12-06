@@ -960,41 +960,48 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
     }
 }
 
-/// Hands `late` to the background texture detile worker pool (started on
-/// first use; `LARP_TEXTURE_THREADS`, default `(logical / 4).clamp(2, 4)`).
-/// Without workers the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    struct Pool {
-        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
-        wake: std::sync::Condvar,
-    }
-    static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
-    let pool = *POOL.get_or_init(|| {
+/// Background task for the parallel `larp-textures` worker pool: either
+/// detiling a streamed texture upload or pre-creating a mip-handle's placed
+/// D3D12 host texture off the submit thread.
+enum TexTask {
+    Detile(Arc<Late>),
+    Precreate(Arc<Hosted>),
+}
+
+fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, std::sync::Condvar)> {
+    type TexQueue = (Mutex<std::collections::VecDeque<TexTask>>, std::sync::Condvar);
+    static POOL: OnceLock<Option<&'static TexQueue>> = OnceLock::new();
+    *POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = std::env::var("LARP_TEXTURE_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 8))
             .unwrap_or_else(|| (logical / 4).clamp(2, 4));
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            queue: Mutex::new(std::collections::VecDeque::new()),
-            wake: std::sync::Condvar::new(),
-        }));
+        let pool: &'static TexQueue = Box::leak(Box::new((
+            Mutex::new(std::collections::VecDeque::new()),
+            std::sync::Condvar::new(),
+        )));
         let mut spawned = 0usize;
         for i in 0..count {
             let work = move || {
                 crate::host::frame_thread();
                 loop {
-                    let late = {
-                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let task = {
+                        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(item) = q.pop_front() {
                                 break item;
                             }
-                            q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            q = pool.1.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    read_late(&late, false);
+                    match task {
+                        TexTask::Detile(late) => read_late(&late, false),
+                        TexTask::Precreate(hosted) => {
+                            let _ = hosted.texture(Maker::Thread);
+                        }
+                    }
                 }
             };
             if std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work).is_ok() {
@@ -1008,12 +1015,33 @@ fn send_late(late: &Arc<Late>) {
             tracing::info!(workers = spawned, "texture events: parallel detile workers started (LARP_TEXTURE_THREADS)");
             Some(pool)
         }
-    });
-    if let Some(pool) = pool {
-        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(late.clone());
+    })
+}
+
+/// Hands `late` to the background texture detile worker pool (started on
+/// first use; `LARP_TEXTURE_THREADS`, default `(logical / 4).clamp(2, 4)`).
+/// Without workers the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = tex_pool() {
+        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(TexTask::Detile(late.clone()));
         drop(q);
-        pool.wake.notify_one();
+        pool.1.notify_one();
+    }
+}
+
+/// Queues `hosted` for background placed-texture creation on `larp-textures`
+/// so `Host::mips_send` and `texture_drain` never stall the submit thread in
+/// D3D12MA `CreatePlacedResource` / `CreateHeap`.
+pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    if let Some(pool) = tex_pool() {
+        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(TexTask::Precreate(hosted));
+        drop(q);
+        pool.1.notify_one();
     }
 }
 

@@ -1294,7 +1294,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, mark_changed: bool) {
         if self.sampler {
             return;
         }
@@ -1343,6 +1343,25 @@ impl HostHeap {
         {
             return;
         }
+        // Fast path: slot is already recorded as a buffer in `self.buffers`.
+        // Skip locking `self.buffers` entirely; only mark `self.changed` when
+        // requested (skipped during `mirror_for_pass` which is itself draining
+        // `self.changed` and updating `Picks` right now).
+        if opt
+            && stride.is_some()
+            && self
+                .is_buffer
+                .get(word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+        {
+            if mark_changed {
+                self.changed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index);
+            }
+            return;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
@@ -1356,7 +1375,8 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        drop(buffers);
+        if was && mark_changed {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1637,7 +1657,7 @@ impl HostHeap {
         handle: u64,
     ) -> Option<(View, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, Some(&mut hint))?;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint))?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((view, watched))
     }
@@ -1666,7 +1686,7 @@ impl HostHeap {
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
-        self.make_from_with(index, handle, by, again, None)
+        self.make_from_with(index, handle, by, again, true, None)
     }
 
     fn make_from_with(
@@ -1675,6 +1695,7 @@ impl HostHeap {
         handle: u64,
         by: By,
         again: bool,
+        mark_changed: bool,
         mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
@@ -1819,11 +1840,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, mark_changed);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -1876,7 +1897,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), mark_changed);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
