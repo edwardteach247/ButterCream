@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -263,6 +263,11 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) const fn check_on() -> bool {
+    false
+}
+
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -273,6 +278,14 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Persistent write-combined CPU mapping of the fed graphics heap when backed
+/// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
+static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
+/// direct `GPU_UPLOAD` write fast path, updated alongside `feed().cards_own`.
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -366,6 +379,37 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let direct = shadow.fed_direct_ptr() as usize;
+    if direct != 0 && !check_on() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        // Copy initial contents in 64 KiB page-safe chunks directly into the
+        // GPU_UPLOAD ReBAR buffer without allocating any staging upload buffer.
+        const CHUNK: usize = 64 << 10;
+        let mut at = start;
+        while at < end {
+            let step = (end - at).min(CHUNK);
+            let dst = (direct + (at - start)) as *mut u8;
+            take(at, dst, step);
+            at += step;
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: flush WC store buffers after the initial fill.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        DIRECT_PTR.store(direct, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: direct GPU_UPLOAD ReBAR buffer (LARP_FED_HEAP_DIRECT=1); \
+             zero copy-queue staging or fence waits for fed-heap announcements"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -491,6 +535,46 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Fast lock-free direct write path into GPU_UPLOAD ReBAR VRAM: avoids
+    // FEED mutex contention, staging arena copies, and copy-queue waits.
+    let direct = DIRECT_PTR.load(Ordering::Acquire);
+    if direct != 0 && stop != 0 {
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            if !own.iter().any(|&(a, b)| a < to && b > from) {
+                let dst = (direct + (from - start)) as *mut u8;
+                take(from, dst, to - from);
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: flush WC store buffers before subsequent GPU reads.
+                unsafe { std::arch::x86_64::_mm_sfence() };
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (to - from) as u64);
+            } else {
+                let pieces = outside(from, to, &own);
+                let mut kept = 0usize;
+                for (a, b) in pieces {
+                    let dst = (direct + (a - start)) as *mut u8;
+                    take(a, dst, b - a);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if kept > 0 {
+                    // SAFETY: flush WC store buffers before subsequent GPU reads.
+                    unsafe { std::arch::x86_64::_mm_sfence() };
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+        }
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -583,6 +667,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     feed().cards_own = joined;
 }
 
