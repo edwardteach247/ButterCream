@@ -23,6 +23,10 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $writer = New-Object System.IO.StreamWriter($LogFile, $false, $utf8NoBom)
 $writer.AutoFlush = $true
 
+$header = "=== ButterCreme (a performance fork of larp) | $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') ==="
+[Console]::Out.WriteLine($header)
+$writer.WriteLine($header)
+
 $exitCode = 0
 try {
     $runArgs = @('run', $GameExe, '--execute')

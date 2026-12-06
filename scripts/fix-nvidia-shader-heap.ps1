@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Interactive NVIDIA Shader Heap (0x001ABC0F) setup helper for EdwardTeach-Varp.
+  Interactive NVIDIA Shader Heap (0x001ABC0F) setup helper for ButterCreme.
   Prevents 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) crashes caused by NVIDIA's default 512 MiB shader heap.
 #>
 [CmdletBinding()]
@@ -80,14 +80,14 @@ function Get-NvidiaGpuInfo {
 }
 
 Write-Host '=====================================================================' -ForegroundColor Cyan
-Write-Host '  EdwardTeach-Varp - NVIDIA Shader Heap Fix (0x001ABC0F)' -ForegroundColor Cyan
+Write-Host '  ButterCreme - NVIDIA Shader Heap Fix (0x001ABC0F)' -ForegroundColor Cyan
 Write-Host '=====================================================================' -ForegroundColor Cyan
 Write-Host ''
 
 $larpExe = Find-LarpExe
 if (-not $larpExe) {
     Write-Host '[ERROR] Could not find larp.exe in target\release\ or target\diag\.' -ForegroundColor Red
-    Write-Host '        Build EdwardTeach-Varp first (`cargo build --release -p larp`).' -ForegroundColor Yellow
+    Write-Host '        Build ButterCreme first (`cargo build --release -p larp`).' -ForegroundColor Yellow
     exit 1
 }
 Write-Host "Using executable : $larpExe"

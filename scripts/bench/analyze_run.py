@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Analyze an EdwardTeach-Varp automated benchmark run.
+"""Analyze an ButterCreme automated benchmark run.
 
 Reads:
   - <run_dir>/phases.json
   - <run_dir>/frame_times.csv  (elapsed_ms,dt_us,draws)
   - <run_dir>/samples.csv      (wall_s,phase,private_mb,ws_mb,cpu_s)
-  - <run_dir>/varp.log
+  - <run_dir>/buttercreme.log
 
 Writes:
   - <run_dir>/summary.json
@@ -230,14 +230,14 @@ def main() -> int:
                     except (KeyError, ValueError):
                         pass
 
-    # 3. Parse varp.log
+    # 3. Parse buttercreme.log
     host_samples: list[dict] = []
     hitches: list[dict] = []
     slow_calls = collections.defaultdict(lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
     mid_hitches: list[dict] = []
     error_lines: list[str] = []
 
-    log_path = run_dir / "varp.log"
+    log_path = run_dir / "buttercreme.log"
     if log_path.exists():
         with log_path.open("r", encoding="utf-8", errors="replace") as f:
             for raw in f:
@@ -383,7 +383,7 @@ def main() -> int:
 
     # Build markdown report
     lines = [
-        f"# Varp Benchmark Report: `{run_dir.name}`",
+        f"# BUTTERCREME BENCHmark Report: `{run_dir.name}`",
         "",
         f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
         f"- **Preset / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
@@ -508,7 +508,7 @@ def main() -> int:
     ledger_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
 
     md = [
-        "# EdwardTeach-Varp Benchmark Cycle Ledger",
+        "# ButterCreme Benchmark Cycle Ledger",
         "",
         "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
         "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
@@ -524,7 +524,7 @@ def main() -> int:
 
     # Print crisp terminal summary
     print("")
-    print(f"=== VARP BENCH SUMMARY: {run_dir.name} ===")
+    print(f"=== BUTTERCREME BENCH SUMMARY: {run_dir.name} ===")
     print(
         f"  Standing : Avg {stand_stats['avg_fps']:.1f} FPS | 1% Low {stand_stats['true_1pct_low_fps']:.1f} FPS | "
         f"0.1% Low {stand_stats['true_01pct_low_fps']:.1f} FPS | Worst {stand_stats['worst_ms']:.1f} ms | "
