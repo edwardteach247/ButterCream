@@ -220,7 +220,8 @@ struct Mode {
 const _: () = assert!(size_of::<Mode>() == 32);
 
 /// Report the native mode selected at startup. Other profiles keep the
-/// console's default 4K display. The title enumerates one mode at 60 Hz.
+/// console's default 4K display. Advertises 60, 120, and 144 Hz refresh
+/// rates so the title allows high-refresh frame intervals.
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -228,30 +229,34 @@ extern "system" fn modes(
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
+    const RATES: [u32; 3] = [60, 120, 144];
     // SAFETY: the title passes its count (null is tolerated).
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
     if out.is_null() {
-        *count = 1;
+        *count = RATES.len() as u32;
         return S_OK;
     }
-    if *count < 1 {
+    if (*count as usize) < RATES.len() {
+        *count = RATES.len() as u32;
         return MORE_DATA;
     }
-    *count = 1;
+    *count = RATES.len() as u32;
     let (width, height) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    for (i, &hz) in RATES.iter().enumerate() {
+        let mode = Mode {
+            width,
+            height,
+            refresh: [hz, 1],
+            format: 0,
+            scanlines: 1, // progressive
+            scaling: 0,
+            flags: 0,
+        };
+        // SAFETY: checked non-null; room for `count` >= RATES.len() modes.
+        unsafe { out.add(i).write(mode) };
+    }
     S_OK
 }
 
