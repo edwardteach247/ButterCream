@@ -17,7 +17,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class VarpWin32 {
+public static class ButterCremeWin32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
         public int Left;
@@ -118,7 +118,7 @@ $exe = Join-Path $bin 'larp.exe'
 $gameDir = if ($env:LARP_GAME_DIR) { $env:LARP_GAME_DIR } else { 'C:\projects\GTAVI CL\GTAVI XboxCL\GTA6.Xbox.v1.0.2.1-CYBERLEEK' }
 $gameExe = Join-Path $gameDir 'game_scarlett_master.exe'
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$outDir = "C:\projects\GTAVI CL\runs\varp-verify\$Mode-$ts"
+$outDir = "C:\projects\GTAVI CL\runs\ButterCreme-verify\$Mode-$ts"
 $capDir = Join-Path $outDir 'gpu-frames'
 New-Item -ItemType Directory -Path $capDir -Force | Out-Null
 $logFile = Join-Path $outDir "verify-$Mode.log"
@@ -160,7 +160,7 @@ if ($Mode -eq 'maxfps') {
     Remove-Item Env:LARP_REFLEX -ErrorAction SilentlyContinue
 }
 
-Write-Host "Starting EdwardTeach-Varp live verification ($Mode)..."
+Write-Host "Starting ButterCreme live verification ($Mode)..."
 Write-Host "  Exe    : $exe"
 Write-Host "  OutDir : $outDir"
 Write-Host "  Script : $env:LARP_INPUT_SCRIPT (LARP_PIPELINE_WAIT=$($env:LARP_PIPELINE_WAIT))"
@@ -177,10 +177,10 @@ $hwnd = [IntPtr]::Zero
 try {
     while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         Start-Sleep -Milliseconds 500
-        if ($hwnd -eq [IntPtr]::Zero -or -not [VarpWin32]::IsWindowVisible($hwnd)) {
-            $hwnd = [VarpWin32]::FindProcessWindow($proc.Id)
+        if ($hwnd -eq [IntPtr]::Zero -or -not [ButterCremeWin32]::IsWindowVisible($hwnd)) {
+            $hwnd = [ButterCremeWin32]::FindProcessWindow($proc.Id)
             if ($hwnd -ne [IntPtr]::Zero) {
-                Write-Host ("  [t={0,4:F1}s] Window ready HWND=0x{1:X} title='{2}'" -f $sw.Elapsed.TotalSeconds, $hwnd.ToInt64(), ([VarpWin32]::GetTitle($hwnd)))
+                Write-Host ("  [t={0,4:F1}s] Window ready HWND=0x{1:X} title='{2}'" -f $sw.Elapsed.TotalSeconds, $hwnd.ToInt64(), ([ButterCremeWin32]::GetTitle($hwnd)))
             }
         }
         if (Test-Path -LiteralPath $errFile) {
@@ -209,7 +209,7 @@ try {
 } finally {
     if (-not $KeepOpen -and -not $proc.HasExited) {
         if ($hwnd -ne [IntPtr]::Zero) {
-            [void][VarpWin32]::PostMessage($hwnd, [VarpWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+            [void][ButterCremeWin32]::PostMessage($hwnd, [ButterCremeWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
             $null = $proc.WaitForExit(4000)
         }
         if (-not $proc.HasExited) {
