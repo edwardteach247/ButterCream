@@ -629,6 +629,9 @@ pub(crate) fn closing(rb: &Readback) {
 /// that only compares the card's bytes with title memory at this read.
 #[cfg(feature = "diagnostics")]
 fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
+    if !crate::perf_flags::diag_checks() {
+        return;
+    }
     if rb.checked.swap(frame + 1, Relaxed) == frame + 1 {
         return;
     }

@@ -15,7 +15,7 @@ param(
     [string]$Preset = "counselor-5m",
     [ValidateSet("release", "diag")]
     [string]$Profile = "release",
-    [ValidateSet("maxfps", "default")]
+    [ValidateSet("maxfps", "1440p", "default")]
     [string]$Mode = "maxfps",
     [int]$Cycle = 0,
     [string]$Label = "run",
@@ -74,6 +74,7 @@ $logFile = Join-Path $runDir "buttercreme.log"
 $padFile = Join-Path $runDir "pad_commands.txt"
 $frameCsv = Join-Path $runDir "frame_times.csv"
 $samplesCsv = Join-Path $runDir "samples.csv"
+$gpuCsv = Join-Path $runDir "gpu_samples.csv"
 $phasesJson = Join-Path $runDir "phases.json"
 
 "" | Set-Content -LiteralPath $padFile -Encoding ASCII
@@ -171,7 +172,13 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_FRAME_RATE"] = "60"
     $envMap["LARP_UPSCALER"] = "dlss"
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
-    $envMap["LARP_REFLEX"] = "boost"
+    $envMap["LARP_REFLEX"] = "off"
+} elseif ($Mode -eq "1440p") {
+    $envMap["LARP_RESOLUTION"] = "2560x1440"
+    $envMap["LARP_FRAME_RATE"] = "144"
+    $envMap["LARP_UPSCALER"] = "dlss"
+    $envMap["LARP_UPSCALER_SCALE"] = "0.58"
+    $envMap["LARP_REFLEX"] = "off"
 }
 if ($Profile -eq "diag") {
     $envMap["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
@@ -199,6 +206,8 @@ foreach ($k in $envMap.Keys) {
 $cliArgs = @("run", ('"{0}"' -f $gameExe), "--execute")
 if ($Mode -eq "maxfps") {
     $cliArgs += @("--console", "series-s")
+} elseif ($Mode -eq "1440p") {
+    $cliArgs += @("--console", "series-x")
 }
 if ($ExtraArgs) {
     $cliArgs += $ExtraArgs
@@ -215,8 +224,17 @@ $motionStartMs = 0L
 $motionEndMs = 0L
 $exitCode = -1
 $proc = $null
+$gpuProc = $null
 
 try {
+    $nvSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+    if ($nvSmi) {
+        try {
+            $gpuProc = Start-Process -FilePath $nvSmi.Source `
+                -ArgumentList "--query-gpu=timestamp,utilization.gpu,clocks.gr,memory.used --format=csv,noheader,nounits -l 1" `
+                -RedirectStandardOutput $gpuCsv -NoNewWindow -PassThru
+        } catch {}
+    }
     $proc = Start-Process -FilePath $exePath -ArgumentList ($cliArgs -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 
     # 1. Wait for startup
@@ -362,6 +380,9 @@ try {
     $exitCode = $proc.ExitCode
 }
 finally {
+    if ($gpuProc -and -not $gpuProc.HasExited) {
+        try { $gpuProc.Kill(); $gpuProc.WaitForExit(2000) | Out-Null } catch {}
+    }
     if ($proc -and -not $proc.HasExited) {
         try { $proc.Kill(); $proc.WaitForExit(3000) | Out-Null } catch {}
     }

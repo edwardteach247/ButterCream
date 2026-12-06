@@ -51,30 +51,34 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 /// Target number of pre-allocated spare 64 MiB texture heaps kept ready off-thread
-/// (`LARP_TEXHEAP_SPARES`, default 2; set 0 to disable). Eliminates synchronous
-/// 13-23 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
-/// streaming bursts without pushing VRAM near budget.
+/// (`LARP_TEXHEAP_SPARES`, default 3; set 0 to disable). Eliminates synchronous
+/// 13-65 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
+/// scene transitions and 1440p streaming bursts without pushing VRAM past budget
+/// (still strictly gated by `cardmem::may_grow(BLOCK)`).
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2)
+            .unwrap_or(3)
             .min(8)
     })
 }
 
-/// Tapers the spare texture heap target under host physical RAM pressure so
-/// background 64 MiB `CreateHeap` calls pause before triggering OS paging.
+/// Tapers the spare texture heap target only under real host physical RAM pressure
+/// (`< 2 GiB` -> 1, `< 1 GiB` -> 0). Because `D3D12_HEAP_TYPE_DEFAULT` lives in VRAM
+/// (already guarded by `cardmem::may_grow(BLOCK)`) and `LARP_FILES_BUFFERED=1` uses
+/// host RAM for the Windows file cache, tapering at `< 4 GiB` prematurely starved
+/// spare VRAM heaps and caused synchronous `CreateHeap` stalls during transitions.
 fn effective_spare_target(base: usize) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     if base == 0 {
         return 0;
     }
     match crate::host::available_physical_ram() {
-        Some(avail) if avail < 2 * GIB => 0,
-        Some(avail) if avail < 4 * GIB => base.min(1),
+        Some(avail) if avail < GIB => 0,
+        Some(avail) if avail < 2 * GIB => base.min(1),
         _ => base,
     }
 }

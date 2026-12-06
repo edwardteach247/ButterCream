@@ -140,9 +140,16 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True once the title has entered its first in-game tick (`tick_begin`).
+/// NVIDIA's D3D12 driver throttles `IDXGISwapChain::Present()` to 30 FPS
+/// when `NvAPI_D3D_SetSleepMode(low_latency=1)` is active without
+/// `NvAPI_D3D_Sleep()` being called; keeping Reflex off until the first
+/// in-game tick eliminates the ~40s 30-FPS splash/boot stall even when
+/// Reflex is explicitly enabled.
+static TICKED: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
 /// Asks for `mode`, from any thread at any time.
@@ -165,13 +172,24 @@ pub fn status() -> String {
     }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
 /// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+/// which needs Reflex. Held off before the first in-game tick (so the
+/// driver does not throttle `Present()` to 30 FPS during splash/boot when
+/// `NvAPI_D3D_Sleep()` is not yet called) and when `LARP_REFLEX_SLEEP=0`
+/// is set outside Streamline FG (for the same reason).
 fn wanted_now() -> u8 {
+    let fg_needs = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
+    if !TICKED.load(Relaxed) && !fg_needs {
+        return Mode::Off as u8;
+    }
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && fg_needs {
+        return Mode::On as u8;
+    }
+    if wanted != Mode::Off as u8 && !fg_needs && !sleep_enabled() {
+        return Mode::Off as u8;
+    }
+    wanted
 }
 
 fn api() -> Option<&'static Api> {
@@ -364,18 +382,18 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
+/// Whether Reflex invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
+/// default `1` whenever Reflex itself is enabled). Setting `LARP_REFLEX_SLEEP=0`
+/// disables native Reflex low-latency mode (outside Streamline FG) rather than
+/// leaving `SetSleepMode(low_latency=1)` active without `NvAPI_D3D_Sleep()`,
+/// which NVIDIA's driver turns into a 30 FPS `Present()` throttle.
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
         if !on {
             tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+                "Reflex: pre-tick CPU sleep disabled via LARP_REFLEX_SLEEP=0 (disabling native low-latency mode to avoid NVIDIA 30 FPS Present throttle)"
             );
         }
         on
@@ -385,6 +403,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    TICKED.store(true, Relaxed);
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -523,6 +542,8 @@ mod tests {
         assert!(parse_sleep_enabled(Some("")));
         assert!(parse_sleep_enabled(Some("1")));
         assert!(parse_sleep_enabled(Some("true")));
+        assert!(parse_sleep_enabled(Some(" ON ")));
+        assert!(parse_sleep_enabled(Some("yes")));
         assert!(!parse_sleep_enabled(Some("0")));
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));

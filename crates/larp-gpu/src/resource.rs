@@ -402,6 +402,20 @@ impl Twin {
     }
 
     #[inline]
+    pub(crate) fn mark_colour_asked(&self) {
+        if !self.asked[0].load(std::sync::atomic::Ordering::Relaxed) {
+            self.asked[0].store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_plane_asked(&self) {
+        if !self.asked[1].load(std::sync::atomic::Ordering::Relaxed) {
+            self.asked[1].store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
     pub(crate) fn note_barrier(&self) -> u64 {
         self.barriers_seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
@@ -425,39 +439,41 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Release);
-    }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
-}
-
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// Peeks the twin of `this` without marking either plane as UAV-asked; callers
+/// creating a UAV call `mark_colour_asked()` / `mark_plane_asked()` only once a
+/// matching UAV view actually succeeds.
+pub(crate) fn twin_peek<'a>(this: This) -> Option<&'a Twin> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
+    // SAFETY: as in `host_resource`: the twin lives as long as the host
+    // copy, which a depth texture keeps until the title releases it.
+    Some(unsafe { &*std::sync::Arc::as_ptr(&twin) })
+}
+
+/// The twin's texture, for the unordered access views of `this`.
+#[allow(dead_code)]
+pub(crate) fn twin_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let t = twin_peek(this)?;
+    t.mark_colour_asked();
+    Some(&t.colour.texture)
+}
+
+/// The texture of the twin of the depth plane of `this`, a depth texture
+/// with a stencil plane, for the unordered access views of that plane.
+#[allow(dead_code)]
+pub(crate) fn twin_plane_resource<'a>(
+    this: This,
+) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    let twin = twin_peek(this)?;
     if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
+        twin.mark_plane_asked();
     }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.plane.as_ref().map(|p| &p.texture)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -2055,6 +2071,19 @@ impl Drop for HostTexture {
     }
 }
 
+/// Static plane count for known DXGI formats (avoids COM `GetDevice` +
+/// `CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO)` on every texture creation).
+#[inline]
+fn dxgi_plane_count(format: i32) -> Option<u32> {
+    match format {
+        // 2-plane depth-stencil families (R32G8X24, R24G8) and 2-plane YUV formats.
+        19..=22 | 44..=47 | 103..=106 | 111 | 189 => Some(2),
+        // Standard single-plane DXGI formats.
+        0..=132 => Some(1),
+        _ => None,
+    }
+}
+
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
@@ -2064,23 +2093,32 @@ fn shape_of(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
-    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
+    let planes = match dxgi_plane_count(desc.Format.0) {
+        Some(p) => p,
+        None => {
+            let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: plain queries: the texture's device, and a format's planes
+            // into a structure of the given size.
+            unsafe {
+                if texture.GetDevice(&mut device).is_ok()
+                    && let Some(device) = &device
+                {
+                    let asked = device.CheckFeatureSupport(
+                        D3D12_FEATURE_FORMAT_INFO,
+                        (&raw mut info).cast(),
+                        size_of_val(&info) as u32,
+                    );
+                    if asked.is_err() {
+                        info.PlaneCount = 1;
+                    }
+                }
             }
+            u32::from(info.PlaneCount).max(1)
         }
-    }
+    };
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
-    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+    [u32::from(desc.MipLevels).max(1), slices.max(1), planes]
 }
 
 /// How many textures placed in title memory have a resource of ours
@@ -3109,6 +3147,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// struct padding (after `dimension`, and at the end) where the title leaves
 /// uninitialized stack values, so two views of the same texture can differ
 /// only there.
+#[inline]
 pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
     let mut key = *desc;
     key[1] = 0;
