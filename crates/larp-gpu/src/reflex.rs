@@ -378,6 +378,7 @@ pub fn tick_begin() {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
+        crate::hitch::record_extra(crate::hitch::Extra::ReflexSleep, slept, 0);
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);

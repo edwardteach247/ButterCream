@@ -455,6 +455,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
+    let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -528,6 +529,13 @@ pub(crate) fn send(host: &crate::host::Host) {
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
+    }
+    if let Some(t0) = t0 {
+        crate::hitch::record_extra(
+            crate::hitch::Extra::SparseSend,
+            t0.elapsed().as_micros() as u64,
+            (maps.len() + unmaps.len()) as u64,
+        );
     }
 }
 
