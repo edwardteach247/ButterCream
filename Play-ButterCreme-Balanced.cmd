@@ -31,7 +31,7 @@ rem   LARP_FRAME_RATE=60     -> 60 FPS cap
 if not defined LARP_RESOLUTION set "LARP_RESOLUTION=2560x1440"
 if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=0.58"
-if not defined LARP_REFLEX set "LARP_REFLEX=on"
+if not defined LARP_REFLEX set "LARP_REFLEX=off"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
 
 if not exist "%LARP%" (

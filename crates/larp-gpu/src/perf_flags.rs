@@ -67,3 +67,30 @@ pub(crate) fn opt_skip_empty_lists() -> bool {
         "elide no-op host command lists at submit",
     )
 }
+
+/// Whether heavy `#[cfg(feature = "diagnostics")]` invariant-verification sweeps
+/// run (`LARP_DIAG_CHECKS=1` / `on` / `true`, default OFF).
+///
+/// Leaving this off keeps `diag` profiling builds (`Play-ButterCreme-MaxFPS-Diag.cmd`,
+/// `LARP_CARD_TIMES=1`, `LARP_HITCH_MS=40`) near release speed by skipping
+/// per-frame 28+ MB buffer/ring blake3 rehashing, serial 1/16 heap-slot sweeps,
+/// and redundant cache-defeating lookups, while preserving all hitch attribution,
+/// GPU pass timings, and periodic subsystem stats.
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn diag_checks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DIAG_CHECKS").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        tracing::info!(
+            on,
+            "diag: heavy soundness/rehash sweeps (LARP_DIAG_CHECKS=1 enables)"
+        );
+        on
+    })
+}

@@ -453,7 +453,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // Cap default workers below full logical-CPU count so split-lane DirectStorage
+        // plus BCPack helpers do not oversubscribe 8-core CPUs against the title's
+        // 8 recording threads and GPU submit thread (override with LARP_DSTORAGE_WORKERS).
+        let default_workers = (cpus * 3 / 4).clamp(4, 10);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -529,15 +533,14 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// Large or BCPack-compressed reads routed off the dedicated urgent fast-lane
-/// workers so small/medium urgent streaming reads never suffer HoL stalls.
-/// Thresholds at 1 MiB raw / 512 KiB zlib avoid HoL stalls for medium reads
-/// without pulling multi-MB terrain chunks onto NORMAL-priority fast workers.
+/// workers so small urgent streaming/frame reads never suffer HoL stalls and
+/// heavy chunks never steal NORMAL-priority cores from title recording threads.
 #[inline]
 fn is_bulk_request(r: &Request) -> bool {
     (r.options & BCPACK) != 0
-        || ((r.options & ZLIB) != 0 && r.destination_size >= (512 << 10))
-        || r.source_size >= (1 << 20)
-        || r.destination_size >= (1 << 20)
+        || ((r.options & ZLIB) != 0 && r.destination_size >= (256 << 10))
+        || r.source_size >= (512 << 10)
+        || r.destination_size >= (512 << 10)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -1216,13 +1219,14 @@ fn unpack_bcpack(
     }
 }
 
-/// The threads that help pack BCPack BC6H/BC7 blocks: a quarter of the
-/// processors (1 to 4), below normal priority.
+/// The threads that help pack BCPack BC6H/BC7 blocks: bounded to 1-2 helpers
+/// at below-normal priority so parallel BCPack packing assists big textures
+/// without oversubscribing 8-core CPUs alongside bulk DirectStorage workers.
 fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
     static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let threads = (cpus / 4).clamp(1, 4);
+        let threads = (cpus / 8).clamp(1, 2);
         let pool = bcpack::Pool::new(threads, "larp bcpack", below_normal);
         tracing::info!(helpers = pool.threads(), "dstorage: BCPack helpers");
         pool

@@ -27,14 +27,14 @@ set "LARP_DLSS_PATH=%BIN%"
 rem Max-FPS CPU-ceiling + full hitch/GPU diagnostics preset for tester reports:
 rem   --console series-s       -> lighter RT / GI / BVH / shadow budgets
 rem   1280x720 + 0.333 scale   -> minimizes pixel shading load (auto-picks DLSS if available, else FSR 3.1)
-rem   LARP_REFLEX=boost        -> pins GPU boost clocks and minimizes queue latency
+rem   LARP_REFLEX=off          -> keeps CPU->GPU frame overlap fed for max GPU util & FPS (override on/boost for strict latency)
 rem   LARP_HITCH_MS=40         -> per-frame hitch attribution + slow calls + mid-hitch stall snapshots
 rem   LARP_CARD_TIMES=1        -> GPU pass/shader timestamp sums without stalling CPU/GPU
 rem   LARP_MEM_MAP=0           -> disables ~280 ms periodic VirtualQuery memory walk during profiling
 if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1280x720"
 if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=0.333"
-if not defined LARP_REFLEX set "LARP_REFLEX=boost"
+if not defined LARP_REFLEX set "LARP_REFLEX=off"
 if not defined LARP_LOG set "LARP_LOG=info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
 if not defined LARP_CARD_TIMES set "LARP_CARD_TIMES=1"
 if not defined LARP_HITCH_MS set "LARP_HITCH_MS=40"

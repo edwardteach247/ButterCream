@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+import datetime
 import json
 import math
 import os
@@ -91,6 +92,7 @@ def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
             "duration_s": 0.0,
             "avg_fps": 0.0,
             "med_fps": 0.0,
+            "p99_fast_fps": 0.0,
             "med_ms": 0.0,
             "p95_ms": 0.0,
             "p99_ms": 0.0,
@@ -129,6 +131,8 @@ def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
     avg_fps = (n * 1_000_000.0 / sum_us) if sum_us > 0 else 0.0
     med_ms = pct(us_sorted, 0.5)
     med_fps = (1000.0 / med_ms) if med_ms > 0 else 0.0
+    p01_ms = pct(us_sorted, 0.01)
+    p99_fast_fps = (1000.0 / p01_ms) if p01_ms > 0 else 0.0
     low1_ms = mean_slowest(0.01)
     low01_ms = mean_slowest(0.001)
     low1_fps = (1000.0 / low1_ms) if low1_ms > 0 else 0.0
@@ -139,6 +143,7 @@ def compute_frame_stats(rows: list[tuple[int, int, int]]) -> dict:
         "duration_s": round(sum_us / 1_000_000.0, 2),
         "avg_fps": round(avg_fps, 2),
         "med_fps": round(med_fps, 2),
+        "p99_fast_fps": round(p99_fast_fps, 2),
         "med_ms": round(med_ms, 2),
         "p95_ms": round(pct(us_sorted, 0.95), 2),
         "p99_ms": round(pct(us_sorted, 0.99), 2),
@@ -229,6 +234,41 @@ def main() -> int:
                         ram_ws.append(float(row["ws_mb"]))
                     except (KeyError, ValueError):
                         pass
+
+    # 2b. Read optional 1Hz nvidia-smi GPU utilization samples
+    gpu_samples: list[tuple[int, float, float, float]] = []
+    gpu_path = run_dir / "gpu_samples.csv"
+    if gpu_path.exists():
+        with gpu_path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                parts = [p.strip() for p in raw.strip().split(",")]
+                if len(parts) < 4:
+                    continue
+                try:
+                    dt = datetime.datetime.strptime(parts[0], "%Y/%m/%d %H:%M:%S.%f")
+                    t_ms = int(dt.timestamp() * 1000)
+                    gpu_samples.append((t_ms, float(parts[1]), float(parts[2]), float(parts[3])))
+                except ValueError:
+                    pass
+
+    def gpu_stats_for(lo: int, hi: int) -> dict:
+        vals = [g for g in gpu_samples if lo <= g[0] <= hi]
+        if not vals:
+            return {"samples": 0, "avg_util_pct": 0.0, "med_util_pct": 0.0, "avg_clk_mhz": 0.0, "peak_vram_mb": 0.0}
+        utils = sorted(v[1] for v in vals)
+        return {
+            "samples": len(vals),
+            "avg_util_pct": round(sum(utils) / len(utils), 1),
+            "med_util_pct": round(utils[len(utils) // 2], 1),
+            "avg_clk_mhz": round(sum(v[2] for v in vals) / len(vals), 0),
+            "peak_vram_mb": round(max(v[3] for v in vals), 0),
+        }
+
+    gpu_stand = gpu_stats_for(stand_s, stand_e)
+    gpu_motion = gpu_stats_for(mot_s, mot_e)
+    gpu_combined = gpu_stats_for(stand_s, mot_e)
+    gpu_cutscene = gpu_stats_for(stand_s, min(stand_e, stand_s + 135_000)) if (stand_e - stand_s) >= 200_000 else None
+    gpu_gameplay = gpu_stats_for(stand_s + 145_000, stand_e) if (stand_e - stand_s) >= 200_000 else None
 
     # 3. Parse buttercreme.log
     host_samples: list[dict] = []
@@ -363,6 +403,11 @@ def main() -> int:
         "dropped_pso_total": sum(s["dropped_pso"] for s in host_samples),
         "ram_private_peak_mb": round(max(ram_private), 1) if ram_private else 0.0,
         "ram_ws_peak_mb": round(max(ram_ws), 1) if ram_ws else 0.0,
+        "gpu_standing": gpu_stand,
+        "gpu_motion": gpu_motion,
+        "gpu_combined": gpu_combined,
+        "gpu_cutscene_0_135s": gpu_cutscene,
+        "gpu_gameplay_145s_end": gpu_gameplay,
         "hitches_combined": summarize_hitches(in_phase_hitches),
         "hitches_standing": summarize_hitches(stand_hitches),
         "hitches_motion": summarize_hitches(motion_hitches),
@@ -389,11 +434,24 @@ def main() -> int:
         f"- **Preset / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
         f"- **World Entered:** `{summary['world_entered_s']}s` | **Exit Code:** `{summary['exit_code']}` | **Errors:** `{summary['error_count']}`",
         f"- **CPU Prep:** avg `{summary['cpu_prep_avg_ms']} ms` (max `{summary['cpu_prep_max_ms']} ms`) | **Peak Private RAM:** `{summary['ram_private_peak_mb']} MB` | **Peak WS:** `{summary['ram_ws_peak_mb']} MB`",
+        *(
+            [
+                f"- **GPU Util (nvidia-smi 1 Hz):** Stand avg `{gpu_stand['avg_util_pct']}%` (med `{gpu_stand['med_util_pct']}%`)"
+                + (
+                    f" [Cutscene 0-135s: `{gpu_cutscene['avg_util_pct']}%`, Gameplay 145s+: `{gpu_gameplay['avg_util_pct']}%`]"
+                    if gpu_cutscene and gpu_gameplay
+                    else ""
+                )
+                + f" | Motion avg `{gpu_motion['avg_util_pct']}%` (med `{gpu_motion['med_util_pct']}%`) | Combined `{gpu_combined['avg_util_pct']}%` | Avg Clock `{gpu_combined['avg_clk_mhz']:.0f} MHz` | Peak VRAM `{gpu_combined['peak_vram_mb']:.0f} MiB`"
+            ]
+            if gpu_combined["samples"] > 0
+            else []
+        ),
         "",
         "## Phase Summary (Exact Per-Frame Intervals)",
         "",
-        "| Phase | Frames | Avg FPS | Med FPS | True 1% Low | True 0.1% Low | Gap (Avg-1%) | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | >=250ms | Avg Draws |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Phase | Frames | Avg FPS | Med FPS | Max(p99) FPS | True 1% Low | True 0.1% Low | Gap (Avg-1%) | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | >=250ms | Avg Draws |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for title, st in [
         ("Standing (Counselor)", stand_stats),
@@ -401,7 +459,7 @@ def main() -> int:
         ("Combined", combined_stats),
     ]:
         lines.append(
-            f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | "
+            f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | {st['p99_fast_fps']:.1f} | "
             f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | {st['avg_minus_1pct_fps']:.1f} | "
             f"{st['p95_ms']:.1f} | {st['p99_ms']:.1f} | {st['worst_ms']:.1f} | "
             f"{st['hitches_50ms']} | {st['hitches_100ms']} | {st['hitches_250ms']} | {st['avg_draws']:.0f} |"
@@ -539,6 +597,14 @@ def main() -> int:
         f"  Combined : Avg {combined_stats['avg_fps']:.1f} FPS | 1% Low {combined_stats['true_1pct_low_fps']:.1f} FPS | "
         f"Gap {combined_stats['avg_minus_1pct_fps']:.1f} FPS | Prep {summary['cpu_prep_avg_ms']:.1f} ms | Top Culprit: {top_culprit}"
     )
+    if gpu_combined["samples"] > 0:
+        extra = ""
+        if gpu_cutscene and gpu_gameplay:
+            extra = f" (Cutscene {gpu_cutscene['avg_util_pct']}% / Gameplay {gpu_gameplay['avg_util_pct']}%)"
+        print(
+            f"  GPU Util : Stand {gpu_stand['avg_util_pct']}%{extra} | Motion {gpu_motion['avg_util_pct']}% | "
+            f"Combined {gpu_combined['avg_util_pct']}% | Clock {gpu_combined['avg_clk_mhz']:.0f} MHz | VRAM {gpu_combined['peak_vram_mb']:.0f} MiB"
+        )
     print(f"  Report   : {run_dir / 'report.md'}")
     print(f"  Ledger   : {out_root / 'cycle_ledger.md'}")
     return 0

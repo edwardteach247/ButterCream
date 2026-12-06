@@ -815,6 +815,9 @@ pub(crate) mod check {
 
     /// `object`'s title bytes are as its last event left them: hashed now.
     pub(crate) fn now(object: &Object) {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         let sum = read(object);
         if sum.is_none() {
@@ -825,6 +828,9 @@ pub(crate) mod check {
 
     /// `bytes`, read from `object`'s title memory just now, went up.
     pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         let events = object.events.load(Relaxed);
         *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
     }
@@ -838,6 +844,9 @@ pub(crate) mod check {
     /// their last event. A lock opened or an event made while hashing
     /// leaves the object unjudged.
     pub(crate) fn sweep() {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         let frame = crate::frame::current();
         let from = {
             let mut c = CURSOR.lock().unwrap_or_else(|e| e.into_inner());

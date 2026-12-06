@@ -328,6 +328,29 @@ fn spare_state() -> crate::draw::State {
         .unwrap_or_default()
 }
 
+/// Keep only reasonably sized states under a single mutex acquisition. Drop
+/// rejected allocations after the pool mutex is released so allocator work
+/// never extends its critical section.
+fn keep_spare_states(states: Vec<crate::draw::State>) {
+    let sized: Vec<(crate::draw::State, usize)> = states
+        .into_iter()
+        .map(|state| {
+            let bytes = state.retained_bytes();
+            (state, bytes)
+        })
+        .collect();
+    let mut rejected = Vec::new();
+    {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for (state, bytes) in sized {
+            if let Err(state) = spare.keep(state, bytes) {
+                rejected.push(state);
+            }
+        }
+    }
+    drop(rejected);
+}
+
 /// Keep only a reasonably sized state. Drop rejected allocations after the
 /// pool mutex is released, so allocator work does not extend its critical section.
 fn keep_spare_state(state: crate::draw::State) {
@@ -401,9 +424,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            for state in states {
-                keep_spare_state(state);
-            }
+            keep_spare_states(states);
         }
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1028,8 +1049,23 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                // Peek without marking asked so a barrier alone never enables
+                // unused twin copies.
+                match crate::resource::twin_peek(b.first) {
+                    Some(twin) => {
+                        let (asked_colour, asked_plane) = twin.uav_asked();
+                        if asked_colour {
+                            twin.colour.texture.as_raw().cast_const().cast()
+                        } else if asked_plane
+                            && let Some(plane) = &twin.plane
+                        {
+                            plane.texture.as_raw().cast_const().cast()
+                        } else if crate::perf_flags::opt_twin_elide() {
+                            return None;
+                        } else {
+                            twin.colour.texture.as_raw().cast_const().cast()
+                        }
+                    }
                     None => host(b.first)?,
                 }
             },

@@ -506,17 +506,18 @@ enum ViewIndexEntry {
 }
 
 /// Indexes canonical views in Views::list by a compact hash. The list owns
-/// each full view; the index stores only hashes and slots, verifying matches
-/// against the canonical view and resolving hash collisions exactly.
-struct ViewIndex(std::collections::BTreeMap<u64, ViewIndexEntry>);
+/// each full view; the index stores only hashes and slots in an O(1) FastMap,
+/// verifying matches against the canonical view and resolving collisions exactly.
+struct ViewIndex(Option<crate::host::FastMap<u64, ViewIndexEntry>>);
 
 impl ViewIndex {
     const fn new() -> Self {
-        Self(std::collections::BTreeMap::new())
+        Self(None)
     }
 
+    #[inline]
     fn get(&self, hash: u64, view: &View, list: &[(View, u32)]) -> Option<u32> {
-        match self.0.get(&hash)? {
+        match self.0.as_ref()?.get(&hash)? {
             ViewIndexEntry::Single(index) => {
                 (list[*index as usize].0 == *view).then_some(*index)
             }
@@ -528,9 +529,10 @@ impl ViewIndex {
     }
 
     fn insert(&mut self, hash: u64, index: u32, list: &[(View, u32)]) {
-        use std::collections::btree_map::Entry;
+        use std::collections::hash_map::Entry;
 
-        match self.0.entry(hash) {
+        let map = self.0.get_or_insert_with(Default::default);
+        match map.entry(hash) {
             Entry::Vacant(entry) => {
                 entry.insert(ViewIndexEntry::Single(index));
             }
@@ -565,9 +567,12 @@ impl ViewIndex {
     }
 
     fn remove(&mut self, hash: u64, index: u32) {
+        let Some(map) = self.0.as_mut() else {
+            return;
+        };
         let mut remove = false;
         let mut promote = None;
-        if let Some(value) = self.0.get_mut(&hash) {
+        if let Some(value) = map.get_mut(&hash) {
             match value {
                 ViewIndexEntry::Single(existing) => remove = *existing == index,
                 ViewIndexEntry::Collisions(indices) => {
@@ -584,31 +589,32 @@ impl ViewIndex {
             }
         }
         if remove {
-            self.0.remove(&hash);
+            map.remove(&hash);
         } else if let Some(remaining) = promote {
-            self.0.insert(hash, ViewIndexEntry::Single(remaining));
+            map.insert(hash, ViewIndexEntry::Single(remaining));
         }
     }
 
     #[cfg(feature = "diagnostics")]
     fn len(&self) -> usize {
-        self.0
-            .values()
-            .map(|entry| match entry {
-                ViewIndexEntry::Single(_) => 1,
-                ViewIndexEntry::Collisions(indices) => indices.len(),
-            })
-            .sum()
+        self.0.as_ref().map_or(0, |map| {
+            map.values()
+                .map(|entry| match entry {
+                    ViewIndexEntry::Single(_) => 1,
+                    ViewIndexEntry::Collisions(indices) => indices.len(),
+                })
+                .sum()
+        })
     }
 
     #[cfg(feature = "diagnostics")]
     fn memory_bytes(&self) -> u64 {
-        let entries = self.0.len() as u64
-            * std::mem::size_of::<(u64, ViewIndexEntry)>() as u64
-            * 3
-            / 2;
-        let collisions = self
-            .0
+        let Some(map) = self.0.as_ref() else {
+            return 0;
+        };
+        let entries = map.capacity() as u64
+            * std::mem::size_of::<(u64, ViewIndexEntry)>() as u64;
+        let collisions = map
             .values()
             .map(|entry| match entry {
                 ViewIndexEntry::Single(_) => 0,
@@ -621,8 +627,9 @@ impl ViewIndex {
     }
 }
 
+#[inline]
 fn view_hash(view: &View) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::descriptor::stage::KeyHasher::default();
     std::hash::Hash::hash(view, &mut hasher);
     std::hash::Hasher::finish(&hasher)
 }
@@ -730,8 +737,9 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Places of a thread's [`SHAPE_NUMBERS`]. Kept at 4096 so direct-mapped TLS
+/// lookups avoid birthday-paradox collisions (~850 misses/frame at 512).
+const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
 /// A refused shape cannot become numberable later: shape storage and its
 /// dictionaries are append-only.
 const SHAPE_REFUSED: u32 = u32::MAX;
@@ -876,6 +884,7 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// Zeroes struct padding and unused union tail words in a placed view
 /// description so uninitialized stack bytes from the title do not create
 /// distinct [`Shape`] entries for identical views.
+#[inline]
 fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     let mut out = [0u32; 16];
     let used = if unordered {

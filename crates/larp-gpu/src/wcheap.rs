@@ -1481,6 +1481,9 @@ pub(crate) mod check {
     /// The taken ring member at `memory` holds the bytes of its last event:
     /// hashed now.
     pub(super) fn now(memory: usize) {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         let Some((len, events)) =
             registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
         else {
@@ -1499,6 +1502,9 @@ pub(crate) mod check {
     /// with no write lock open is hashed again and held against the hash of
     /// its last event. A lock or an event while hashing leaves it unjudged.
     pub(crate) fn sweep() {
+        if !crate::perf_flags::diag_checks() {
+            return;
+        }
         let todo: Vec<(usize, usize, u64, u64)> = registry()
             .iter()
             .filter(|(_, b)| b.taken && b.ring)

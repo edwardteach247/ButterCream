@@ -294,7 +294,6 @@ fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
     let choice_text = match s.key {
         "ray_tracing" | "texture_detail" => "full",
         "upscaler_scale" => "native",
-        "reflex" => "boost",
         "desired_fps" => "144",
         "directional_shadow_quality"
         | "global_illumination_quality"
@@ -386,9 +385,9 @@ fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
+            Some(1.0) => Mode::On,
             Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            _ => Mode::Off,
         }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
