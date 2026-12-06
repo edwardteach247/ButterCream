@@ -1,0 +1,10 @@
+# Automated Xbox controller (slot 0) script for EdwardTeach-Varp boot & enter-game tests.
+# Waits for splash/menu to load, then presses A / MENU (Start) to enter gameplay.
+14s press A 250
+16s press MENU 250
+18s press A 250
+21s press A 250
+24s press MENU 250
+27s press A 250
+31s press A 250
+36s press A 250
