@@ -192,7 +192,7 @@ def main() -> int:
 
     run_dir = Path(args.run_dir)
     out_root = Path(args.out_root)
-    phases = json.loads((run_dir / "phases.json").read_text(encoding="utf-8"))
+    phases = json.loads((run_dir / "phases.json").read_text(encoding="utf-8-sig"))
 
     # 1. Read exact per-frame CSV
     frames: list[tuple[int, int, int]] = []
