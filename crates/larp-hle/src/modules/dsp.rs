@@ -17,11 +17,13 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod convolve;
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -33,207 +35,57 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
 const FFT_SIZE: usize = 2048;
-const HALF_BINS: usize = 1024;
-const FFT_LOG2: u32 = 11;
+#[cfg(test)]
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
+#[cfg(test)]
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
-#[derive(Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self {
-            re: self.re,
-            im: -self.im,
-        }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
-        acc.re += self.re * rhs.re - self.im * rhs.im;
-        acc.im += self.re * rhs.im + self.im * rhs.re;
-    }
-}
-
-struct FftPlan {
-    bit_rev: [u16; FFT_SIZE],
-    fwd_twiddles: Vec<Complex>,
-    inv_twiddles: Vec<Complex>,
-}
-
-static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
-
-fn fft_plan() -> &'static FftPlan {
-    FFT_PLAN.get_or_init(|| {
-        let mut bit_rev = [0u16; FFT_SIZE];
-        let shift = u16::BITS - FFT_LOG2;
-        for i in 0..FFT_SIZE {
-            bit_rev[i] = (i as u16).reverse_bits() >> shift;
-        }
-        let mut fwd_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_twiddles = Vec::with_capacity(FFT_SIZE - 1);
-        for stage in 0..FFT_LOG2 {
-            let half = 1usize << stage;
-            let len = (half << 1) as f64;
-            for k in 0..half {
-                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
-                let (sin, cos) = angle.sin_cos();
-                fwd_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: -sin as f32,
-                });
-                inv_twiddles.push(Complex {
-                    re: cos as f32,
-                    im: sin as f32,
-                });
-            }
-        }
-        FftPlan {
-            bit_rev,
-            fwd_twiddles,
-            inv_twiddles,
-        }
-    })
-}
-
-/// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
-fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
-    let plan = fft_plan();
-    for i in 0..FFT_SIZE {
-        let j = plan.bit_rev[i] as usize;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-    let twiddles_all = if inverse {
-        &plan.inv_twiddles
-    } else {
-        &plan.fwd_twiddles
-    };
-    for stage in 0..FFT_LOG2 {
-        let half = 1usize << stage;
-        let step = half << 1;
-        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
-        for block_start in (0..FFT_SIZE).step_by(step) {
-            for k in 0..half {
-                let i0 = block_start + k;
-                let i1 = i0 + half;
-                let t = buf[i1].mul(twiddles[k]);
-                let u = buf[i0];
-                buf[i0] = Complex {
-                    re: u.re + t.re,
-                    im: u.im + t.im,
-                };
-                buf[i1] = Complex {
-                    re: u.re - t.re,
-                    im: u.im - t.im,
-                };
-            }
-        }
-    }
-}
-
 struct ConvolutionState {
-    ir_partitions: Vec<Complex>,
+    convolver: convolve::Convolver,
+    #[cfg(test)]
     num_partitions: usize,
-    ring: Vec<Complex>,
-    ring_head: usize,
-    fft_buf: Box<[Complex; FFT_SIZE]>,
 }
 
 impl ConvolutionState {
-    /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
+    /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution
+    /// backed by `larp-simd` AVX2/FMA kernels (`dsp::convolve`).
     fn from_desc(desc: &StreamDesc) -> Option<Self> {
         let (kind, frames, channels, ir_floats, ir) =
             (desc.kind, desc.frames, desc.channels, desc.ir_floats, desc.ir);
         if kind != CONVOLUTION || channels != 1 || frames != BLOCK_SIZE as u32 || ir.is_null() {
             return None;
         }
-        let mut num_partitions = (ir_floats as usize) / FFT_SIZE;
-        if num_partitions == 0 {
+        let num_blocks = (ir_floats as usize) / FFT_SIZE;
+        if num_blocks == 0 {
             return None;
         }
         // SAFETY: `ir` is non-null and the title provides at least `ir_floats` f32 values.
-        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_partitions * FFT_SIZE) };
-        if ir_slice[(num_partitions - 1) * FFT_SIZE].to_bits() == IR_SENTINEL {
-            num_partitions -= 1;
-        }
-        if num_partitions == 0 {
+        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_blocks * FFT_SIZE) };
+        let valid_blocks = if ir_slice[(num_blocks - 1) * FFT_SIZE].to_bits() == 0xFFFF_ACE1 {
+            num_blocks - 1
+        } else {
+            num_blocks
+        };
+        if valid_blocks == 0 {
             return None;
         }
-        let mut ir_partitions = Vec::with_capacity(num_partitions * HALF_BINS);
-        for p in 0..num_partitions {
-            let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
-            for b in 0..HALF_BINS {
-                ir_partitions.push(Complex {
-                    re: part[2 * b],
-                    im: part[2 * b + 1],
-                });
-            }
-        }
+        let convolver = convolve::Convolver::new(ir_slice)?;
         Some(Self {
-            ir_partitions,
-            num_partitions,
-            ring: vec![Complex::ZERO; num_partitions * HALF_BINS],
-            ring_head: 0,
-            fft_buf: Box::new([Complex::ZERO; FFT_SIZE]),
+            convolver,
+            #[cfg(test)]
+            num_partitions: valid_blocks,
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        for i in 0..BLOCK_SIZE {
-            self.fft_buf[i] = Complex {
-                re: input[i],
-                im: 0.0,
-            };
-        }
-        self.fft_buf[BLOCK_SIZE..FFT_SIZE].fill(Complex::ZERO);
-
-        fft(&mut self.fft_buf, false);
-
-        let head_offset = self.ring_head * HALF_BINS;
-        self.ring[head_offset..head_offset + HALF_BINS]
-            .copy_from_slice(&self.fft_buf[..HALF_BINS]);
-
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+        // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / 2048.0).
+        self.convolver.process(input, output, 2.0);
+        if gains != [1.0, 1.0] {
+            let gain_start = gains[0];
+            let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+            for (i, sample) in output.iter_mut().enumerate().take(BLOCK_SIZE) {
+                *sample *= gain_start + gain_step * (i as f32);
             }
-        }
-
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
-
-        self.fft_buf[HALF_BINS] = Complex::ZERO;
-        for b in 1..HALF_BINS {
-            self.fft_buf[FFT_SIZE - b] = self.fft_buf[b].conj();
-        }
-
-        fft(&mut self.fft_buf, true);
-
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for i in 0..BLOCK_SIZE {
-            let gain = gain_start + gain_step * (i as f32);
-            output[i] = self.fft_buf[BLOCK_SIZE + i].re * IFFT_SCALE * gain;
         }
     }
 }

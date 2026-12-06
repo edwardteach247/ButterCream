@@ -875,7 +875,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    HOLD.store(waits(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -918,6 +918,47 @@ fn listed() {
     progress();
 }
 
+/// Whether the title waits for the prewarm pipeline batch (`LARP_PIPELINE_WAIT=0`
+/// lets the game start immediately while pipelines compile in the background).
+fn waits() -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| std::env::var_os("LARP_PIPELINE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Stuck-compile safety valve (from gimzzy-larp-src): if `<= STUCK_LEFT` pipelines
+/// remain and zero finish for `STUCK_AFTER`, release the hold so a wedged driver
+/// compile never hangs startup indefinitely.
+const STUCK_LEFT: u64 = 16;
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+
+/// Commit-headroom OOM guard (inspired by EdwardTeach247 `compilemem.rs`):
+/// while `>= 1` pipeline compile is already active, pause starting additional
+/// concurrent compiles if remaining Windows commit headroom falls below 4 GiB
+/// (`LARP_COMPILE_MEMORY=0` disables).
+fn compile_memory_wait() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_COMPILE_MEMORY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    const MIN_COMMIT_HEADROOM: u64 = 4u64 << 30;
+    let mut waited_ms = 0u32;
+    while BUSY.load(Ordering::Relaxed) >= 1 && waited_ms < 5_000 {
+        let mut status: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX =
+            // SAFETY: plain POD struct with dwLength initialized.
+            unsafe { std::mem::zeroed() };
+        status.dwLength = size_of_val(&status) as u32;
+        // SAFETY: valid struct pointer.
+        let ok = unsafe {
+            windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status)
+        } != 0;
+        if !ok || status.ullAvailPageFile >= MIN_COMMIT_HEADROOM {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        waited_ms += 100;
+    }
+}
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -956,12 +997,26 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if !waits() {
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        let now = FINISHED.load(Ordering::Relaxed);
+        if now != last.0 {
+            last = (now, Instant::now());
+        } else if WAITING.load(Ordering::Relaxed) <= STUCK_LEFT && last.1.elapsed() >= STUCK_AFTER {
+            tracing::warn!(
+                left = WAITING.load(Ordering::Relaxed),
+                "pipelines: stuck at render phases, releasing hold without them"
+            );
+            break;
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
@@ -997,10 +1052,24 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut last = (0u64, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let finished_now = FINISHED.load(Ordering::Relaxed);
+            if finished_now != last.0 {
+                last = (finished_now, Instant::now());
+            } else if HOLD.load(Ordering::Relaxed)
+                && (1..=STUCK_LEFT).contains(&waiting)
+                && last.1.elapsed() >= STUCK_AFTER
+            {
+                HOLD.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    left = waiting,
+                    "pipelines: stuck during prewarm, releasing title input without them"
+                );
+            }
+            let made = finished_now.saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -1279,32 +1348,58 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count();
-        for i in 0..workers {
+        let in_play = worker_count();
+        // All-core startup prewarm (from gimzzy-larp-src): spawn up to every logical
+        // processor at NORMAL priority while the title holds input during startup, then
+        // park extra workers and drop in-play workers to BELOW_NORMAL during gameplay.
+        let all = std::thread::available_parallelism()
+            .map_or(in_play, |n| n.get())
+            .clamp(in_play, 32);
+        for i in 0..all {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let spawned = builder.spawn(move || {
+                // Below the title's own threads (loading, recording).
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let mut raised = false;
+                loop {
+                    let holding = holding_input();
+                    if i >= in_play && !holding {
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
                     }
-                    loop {
-                        let asked = Instant::now();
-                        let p = next();
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                    if holding != raised {
+                        raised = holding;
+                        // SAFETY: a plain call on our own thread.
+                        unsafe {
+                            use windows::Win32::System::Threading::*;
+                            let prio = if raised {
+                                THREAD_PRIORITY_NORMAL
+                            } else {
+                                THREAD_PRIORITY_BELOW_NORMAL
+                            };
+                            let _ = SetThreadPriority(GetCurrentThread(), prio);
+                        }
                     }
-                });
+                    let asked = Instant::now();
+                    let p = next();
+                    compile_memory_wait();
+                    let began = Instant::now();
+                    BUSY.fetch_add(1, Ordering::Relaxed);
+                    p.make();
+                    BUSY.fetch_sub(1, Ordering::Relaxed);
+                    let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                    WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                    WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                    finished();
+                }
+            });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {

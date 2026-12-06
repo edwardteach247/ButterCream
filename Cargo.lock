@@ -282,6 +282,7 @@ dependencies = [
  "larp-gpu",
  "larp-loader",
  "larp-pe",
+ "larp-simd",
  "larp-tracy",
  "opus-pure",
  "tracing",
@@ -333,6 +334,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "larp-simd"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
