@@ -63,6 +63,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Timestamp of the first draw ask when this pipeline was not yet made,
+    /// used to cap warm-gameplay async waits so no draw can wait indefinitely.
+    first_asked: OnceLock<Instant>,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -141,6 +144,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_asked: OnceLock::new(),
             base: None,
         }
     }
@@ -163,6 +167,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_asked: OnceLock::new(),
             base: Some(base.clone()),
         }
     }
@@ -413,6 +418,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // one-time draw can only be lost once, never forever.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
+        } else if !p.lasting()
+            && !used_at_start().is_empty()
+            && crate::hitch::world_frames_drawn() >= 180
+            && let Some(budget) = unseen_gfx_wait_budget()
+            && p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(2_000)
+        {
+            // Warm gameplay past world entry: never block recording threads
+            // for 40-150 ms compiling a brand-new unseen non-lasting graphics
+            // shader set. A NORMAL-priority worker compiles it asynchronously
+            // while fast cached blob loads (<= budget) still finish same-frame.
+            wait_budgeted(p, frame, budget);
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -428,6 +444,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Bounded per-frame wait budget (`LARP_UNSEEN_GFX_WAIT_MS`, default `4` ms;
+/// `0`/`off` disables) for brand-new unseen non-lasting graphics pipelines
+/// during warm gameplay after world entry (`world_frames_drawn() >= 180`).
+fn unseen_gfx_wait_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = match std::env::var("LARP_UNSEEN_GFX_WAIT_MS").ok() {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") || t == "0" {
+                    None
+                } else {
+                    parse_wait_budget(Some(t))
+                }
+            }
+            None => Some(Duration::from_millis(4)),
+        };
+        if let Some(d) = budget {
+            tracing::info!(
+                budget_ms = d.as_millis() as u64,
+                "pipelines: warm-gameplay unseen graphics PSOs use bounded async wait (LARP_UNSEEN_GFX_WAIT_MS)"
+            );
+        }
+        budget
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -1352,16 +1395,19 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, false))
     }
 }
 
@@ -1391,11 +1437,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some(item) = queue.pop() {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1495,12 +1541,30 @@ fn workers() -> bool {
                         }
                     }
                     let asked = Instant::now();
-                    let p = next();
+                    let (p, requested) = next();
                     compile_memory_wait();
+                    let boosted = requested && !boot_prio;
+                    if boosted {
+                        // Raise priority to NORMAL while compiling a draw-requested
+                        // unseen PSO during gameplay so it finishes in ~2-4 frames
+                        // without starving behind DirectStorage or background tasks.
+                        // SAFETY: a plain call on our own thread.
+                        unsafe {
+                            use windows::Win32::System::Threading::*;
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                        }
+                    }
                     let began = Instant::now();
                     BUSY.fetch_add(1, Ordering::Relaxed);
                     p.make();
                     BUSY.fetch_sub(1, Ordering::Relaxed);
+                    if boosted {
+                        // SAFETY: a plain call on our own thread.
+                        unsafe {
+                            use windows::Win32::System::Threading::*;
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        }
+                    }
                     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);

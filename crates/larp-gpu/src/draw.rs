@@ -1619,6 +1619,214 @@ struct Picked {
     entry: Option<u32>,
 }
 
+/// Persistent work-stealing worker pool for parallelizing large
+/// `State::heap_buffers` mirror bursts (2,000-7,500 changed buffer slots in a
+/// single streaming frame) across up to 8 cores.
+struct HeapMirrorJob {
+    heap: *const crate::descriptor::Heap,
+    host: *const crate::descriptor::host::HostHeap,
+    slots_ptr: *const u32,
+    slots_len: usize,
+    out_ptr: *mut Option<Picked>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: pointers are valid for the exact duration of `HeapMirrorPool::run`
+// while `active_helpers > 0`, and `Heap`/`HostHeap`/`u32`/`Option<Picked>` are
+// all safe to access across threads (each `out[k]` is written by one worker).
+unsafe impl Send for HeapMirrorJob {}
+unsafe impl Sync for HeapMirrorJob {}
+
+struct HeapMirrorShared {
+    dispatch_gen: std::sync::Mutex<u64>,
+    work_cv: std::sync::Condvar,
+    done_lock: std::sync::Mutex<()>,
+    done_cv: std::sync::Condvar,
+    active_helpers: std::sync::atomic::AtomicUsize,
+    job: std::cell::UnsafeCell<HeapMirrorJob>,
+}
+
+// SAFETY: `job` is written only under `dispatch_gen` while `active_helpers == 0`
+// and read only after helpers observe a new `dispatch_gen` under the same mutex.
+unsafe impl Send for HeapMirrorShared {}
+unsafe impl Sync for HeapMirrorShared {}
+
+struct HeapMirrorPool {
+    run_lock: std::sync::Mutex<()>,
+    helpers: usize,
+    shared: &'static HeapMirrorShared,
+}
+
+fn mirror_heap_slot(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+) -> Option<Picked> {
+    let handle = heap.handle(index)?;
+    let (_view, watched) = host.mirror_for_pass(index, handle)?;
+    let (found, watch) = watched?;
+    let copy = found.map(|((shadow, address, len), _)| {
+        #[cfg(feature = "diagnostics")]
+        if host.shows(index, &shadow.buffer) == Some(false) {
+            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+        }
+        (shadow.shared(), address, address + len)
+    });
+    Some(Picked { copy, watch, entry: crate::descriptor::entry_at(handle) })
+}
+
+fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
+    const CHUNK: usize = 64;
+    // SAFETY: valid for the duration of the active job.
+    let heap = unsafe { &*job.heap };
+    let host = unsafe { &*job.host };
+    let len = job.slots_len;
+    loop {
+        let start = job.next.fetch_add(CHUNK, Ordering::Relaxed);
+        if start >= len {
+            break;
+        }
+        let end = (start + CHUNK).min(len);
+        for k in start..end {
+            // SAFETY: `k < len`; every `k` is owned exclusively by this chunk.
+            let index = unsafe { *job.slots_ptr.add(k) };
+            let picked = mirror_heap_slot(heap, host, index);
+            // SAFETY: disjoint write to `out[k]`.
+            unsafe { *job.out_ptr.add(k) = picked };
+        }
+    }
+}
+
+impl HeapMirrorPool {
+    fn get() -> &'static HeapMirrorPool {
+        static POOL: std::sync::OnceLock<HeapMirrorPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let total = (logical / 2).clamp(2, 8);
+            let helpers = total - 1;
+            let shared: &'static HeapMirrorShared = Box::leak(Box::new(HeapMirrorShared {
+                dispatch_gen: std::sync::Mutex::new(0),
+                work_cv: std::sync::Condvar::new(),
+                done_lock: std::sync::Mutex::new(()),
+                done_cv: std::sync::Condvar::new(),
+                active_helpers: std::sync::atomic::AtomicUsize::new(0),
+                job: std::cell::UnsafeCell::new(HeapMirrorJob {
+                    heap: std::ptr::null(),
+                    host: std::ptr::null(),
+                    slots_ptr: std::ptr::null(),
+                    slots_len: 0,
+                    out_ptr: std::ptr::null_mut(),
+                    next: std::sync::atomic::AtomicUsize::new(0),
+                }),
+            }));
+            let mut spawned = 0usize;
+            for i in 0..helpers {
+                if std::thread::Builder::new()
+                    .name(format!("larp-heap-mirror-{i}"))
+                    .spawn(move || {
+                        let mut seen = 0u64;
+                        loop {
+                            {
+                                let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+                                while *g == seen {
+                                    g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                                }
+                                seen = *g;
+                            }
+                            // SAFETY: `dispatch_gen` acquire established visibility of `job`;
+                            // caller will not return until `active_helpers` drops to 0.
+                            let job = unsafe { &*shared.job.get() };
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                process_heap_mirror_chunks(job);
+                            }));
+                            if shared.active_helpers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let _done = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                shared.done_cv.notify_one();
+                            }
+                        }
+                    })
+                    .is_ok()
+                {
+                    spawned += 1;
+                }
+            }
+            tracing::info!(workers = spawned + 1, "heap_pass: parallel mirror pool ready (LARP_HEAP_PASS_PAR)");
+            HeapMirrorPool {
+                run_lock: std::sync::Mutex::new(()),
+                helpers: spawned,
+                shared,
+            }
+        })
+    }
+
+    fn run(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        slots: &[u32],
+        out: &mut [Option<Picked>],
+    ) {
+        debug_assert_eq!(slots.len(), out.len());
+        if self.helpers == 0 {
+            for (k, &index) in slots.iter().enumerate() {
+                out[k] = mirror_heap_slot(heap, host, index);
+            }
+            return;
+        }
+        let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.shared;
+        {
+            let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `active_helpers == 0` and we hold `run_lock` + `dispatch_gen`.
+            unsafe {
+                *shared.job.get() = HeapMirrorJob {
+                    heap: std::ptr::from_ref(heap),
+                    host: std::ptr::from_ref(host),
+                    slots_ptr: slots.as_ptr(),
+                    slots_len: slots.len(),
+                    out_ptr: out.as_mut_ptr(),
+                    next: std::sync::atomic::AtomicUsize::new(0),
+                };
+            }
+            shared.active_helpers.store(self.helpers, Ordering::Release);
+            *g = g.wrapping_add(1);
+            shared.work_cv.notify_all();
+        }
+        struct WaitHelpers(&'static HeapMirrorShared);
+        impl Drop for WaitHelpers {
+            fn drop(&mut self) {
+                if self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                    let mut done = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                        done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                // SAFETY: all helpers have finished; scrub dangling pointers.
+                let _g = self.0.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe {
+                    let job = &mut *self.0.job.get();
+                    job.heap = std::ptr::null();
+                    job.host = std::ptr::null();
+                    job.slots_ptr = std::ptr::null();
+                    job.slots_len = 0;
+                    job.out_ptr = std::ptr::null_mut();
+                }
+            }
+        }
+        let _wait = WaitHelpers(shared);
+        // SAFETY: job pointers stay valid until `_wait` drops after all helpers exit.
+        let job = unsafe { &*shared.job.get() };
+        process_heap_mirror_chunks(job);
+    }
+}
+
+fn heap_pass_parallel_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_HEAP_PASS_PAR").ok().as_deref(), Some("0" | "false" | "off"))
+    })
+}
+
 /// Threshold separating indexed small watched ranges (`<= 4 MiB`, queried via
 /// `BTreeMap` range) from rare large watched ranges (`> 4 MiB`, linear scan).
 const SMALL_WATCH_MAX: u64 = 4 << 20;
@@ -3618,7 +3826,31 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
+        #[cfg(feature = "diagnostics")]
+        let par_len = named;
+        #[cfg(not(feature = "diagnostics"))]
+        let par_len = slots.len();
+        let serial_start = if par_len >= 128 && heap_pass_parallel_enabled() {
+            let mut results: Vec<Option<Picked>> = Vec::with_capacity(par_len);
+            results.resize_with(par_len, || None);
+            HeapMirrorPool::get().run(heap, host, &slots[..par_len], &mut results);
+            if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                alive = false;
+                GONE.store(true, Ordering::Relaxed);
+                tracing::error!(why, slots = par_len, "host device: removed during parallel heap buffer pass");
+                crate::host::log_removal_context();
+            }
+            for (&index, now) in slots[..par_len].iter().zip(results) {
+                let _before = picks.take(index);
+                if let Some(now) = now {
+                    picks.put(index, now);
+                }
+            }
+            par_len
+        } else {
+            0
+        };
+        for (n, &index) in slots.iter().enumerate().skip(serial_start) {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -3627,9 +3859,11 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
-            let now = match (&view, handle) {
-                (Some(view), Some(handle)) => {
+            let mirrored = handle.and_then(|handle| host.mirror_for_pass(index, handle));
+            #[cfg(feature = "diagnostics")]
+            let view = mirrored.as_ref().map(|(v, _)| v.clone());
+            let now = match (mirrored, handle) {
+                (Some((_view, watched)), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
                     if alive
                         && n % 64 == 63
@@ -3647,7 +3881,7 @@ impl State {
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    watched.map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
