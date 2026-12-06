@@ -1,0 +1,15 @@
+# GIMZZY - modified build, 2026-12-05
+[package]
+name = "larp-simd"
+description = "Shared SIMD kernels with runtime dispatch: byte comparison, audio arithmetic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[lints]
+workspace = true
