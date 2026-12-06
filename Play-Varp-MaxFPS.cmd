@@ -18,9 +18,8 @@ rem   LARP_REFLEX=boost        -> pins GPU boost clocks and minimizes queue late
 if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1280x720"
 if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 if not defined LARP_UPSCALER set "LARP_UPSCALER=dlss"
-if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=ultra performance"
+if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=0.333"
 if not defined LARP_REFLEX set "LARP_REFLEX=boost"
-if not defined LARP_PIPELINE_WAIT_MS set "LARP_PIPELINE_WAIT_MS=4"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
 
 if not exist "%LARP%" (

@@ -11,7 +11,6 @@ set "LARP_SHADER_REPLACE=%BIN%\shader-replace"
 set "LARP_FSR_PATH=%BIN%\fsr"
 set "LARP_DLSS_PATH=%BIN%"
 
-if not defined LARP_PIPELINE_WAIT_MS set "LARP_PIPELINE_WAIT_MS=6"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
 
 if not exist "%LARP%" (
@@ -39,7 +38,7 @@ echo Launching EdwardTeach-Varp ^(release^)...
 echo   Exe  : %LARP%
 echo   Game : %LARP_GAME_DIR%\game_scarlett_master.exe
 echo   Log  : %LOG_FILE%
-echo   Env  : LARP_PIPELINE_WAIT_MS=%LARP_PIPELINE_WAIT_MS%  LARP_PERF_OVERLAY=%LARP_PERF_OVERLAY%
+echo   Env  : LARP_PERF_OVERLAY=%LARP_PERF_OVERLAY%
 echo   Keys : F9 = perf overlay ^(FPS / 1%% / 0.1%% / CPU prep^), F10 = settings menu
 echo.
 
