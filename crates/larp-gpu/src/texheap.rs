@@ -43,8 +43,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -103,9 +103,13 @@ struct SpareSpec {
     flags: u32,
 }
 
-struct SpareState {
-    spec: Option<SpareSpec>,
+struct SpareBucket {
+    spec: SpareSpec,
     heaps: Vec<ID3D12Heap>,
+}
+
+struct SpareState {
+    buckets: Vec<SpareBucket>,
     warming: bool,
 }
 
@@ -121,10 +125,19 @@ static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
 static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
 static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
+fn bucket_target(spec: SpareSpec, effective_base: usize) -> usize {
+    if (spec.flags & (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32)) != 0 {
+        effective_base.min(1)
+    } else {
+        effective_base
+    }
+}
+
 fn spare_pool() -> &'static Arc<SparePool> {
     SPARE_POOL.get_or_init(|| {
         let pool = Arc::new(SparePool {
-            state: Mutex::new(SpareState { spec: None, heaps: Vec::new(), warming: false }),
+            state: Mutex::new(SpareState { buckets: Vec::new(), warming: false }),
             wake: Condvar::new(),
         });
         let worker_pool = Arc::clone(&pool);
@@ -135,10 +148,13 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 let (spec, target) = {
                     let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let target = effective_spare_target(base_target);
-                        if let Some(spec) = st.spec
-                            && st.heaps.len() < target
-                            && crate::cardmem::may_grow(BLOCK)
+                        let effective = effective_spare_target(base_target);
+                        let needed = st.buckets.iter().find_map(|b| {
+                            let t = bucket_target(b.spec, effective);
+                            (b.heaps.len() < t).then_some((b.spec, t))
+                        });
+                        if let Some((spec, target)) = needed
+                            && crate::cardmem::may_grow(spec.size)
                         {
                             st.warming = true;
                             break (spec, target);
@@ -166,8 +182,10 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 match (made, heap) {
                     (Ok(()), Some(h)) => {
                         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.spec == Some(spec) && st.heaps.len() < target {
-                            st.heaps.push(h);
+                        if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
+                            && b.heaps.len() < target
+                        {
+                            b.heaps.push(h);
                         }
                     }
                     _ => {
@@ -183,23 +201,34 @@ fn spare_pool() -> &'static Arc<SparePool> {
 
 /// Called from `D3D12MA::MemoryBlock::Init` (`d3d12ma/D3D12MemAlloc.cpp`) right
 /// before `CreateHeap` for standard `D3D12_HEAP_TYPE_DEFAULT` blocks. Pops a
-/// pre-warmed 64 MiB non-RT/DS texture heap in microseconds and wakes the
-/// background prewarmer to mint the next spare outside D3D12MA's pool lock.
+/// pre-warmed 64 MiB non-RT/DS or RT/DS texture heap in microseconds and wakes
+/// the background prewarmer to mint the next spare outside D3D12MA's pool lock.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32) -> *mut c_void {
     let target = spare_target();
-    if target == 0 || size != BLOCK || (flags & (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)) == 0 {
+    let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
+        | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
+    if target == 0 || size != BLOCK || (flags & tex_flags) == 0 {
         return std::ptr::null_mut();
     }
     let spec = SpareSpec { size, alignment, flags };
     let pool = spare_pool();
     let popped = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.spec.is_none() {
-            st.spec = Some(spec);
-        }
-        let popped = if st.spec == Some(spec) { st.heaps.pop() } else { None };
-        let need_wake = st.spec == Some(spec) && st.heaps.len() < effective_spare_target(target) && !st.warming;
+        let idx = match st.buckets.iter().position(|b| b.spec == spec) {
+            Some(i) => i,
+            None => {
+                // Keep at most 4 distinct texture heap specs so oddball alignments never bloat VRAM.
+                if st.buckets.len() >= 4 {
+                    return std::ptr::null_mut();
+                }
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new() });
+                st.buckets.len() - 1
+            }
+        };
+        let popped = st.buckets[idx].heaps.pop();
+        let cap = bucket_target(spec, effective_spare_target(target));
+        let need_wake = st.buckets[idx].heaps.len() < cap && !st.warming;
         drop(st);
         if need_wake {
             pool.wake.notify_one();

@@ -654,15 +654,28 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`,
+/// cached for 250 ms so per-allocation checks skip kernel queries.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    const TTL_US: u64 = 250_000;
+    let now = now_us();
+    let prev = LAST_US.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < TTL_US {
+        let v = CACHED.load(Ordering::Relaxed);
+        return (v != u64::MAX).then_some(v);
+    }
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    let out = ok.then_some(m.ullAvailPhys);
+    CACHED.store(out.unwrap_or(u64::MAX), Ordering::Relaxed);
+    LAST_US.store(now.max(1), Ordering::Relaxed);
+    out
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -3587,6 +3600,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Shared `Picks::cached_spans()` snapshots held alive for the list's lifetime
+    /// with 1 `Arc::clone` instead of ~6,400 per-shadow clones/drops per frame.
+    held_spans: Vec<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3665,6 +3681,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_spans,
             held,
             refreshed,
             textures,
@@ -3692,6 +3709,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_spans.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -4351,6 +4369,13 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for spans in &deferred.held_spans {
+                    for (shadow, _, _) in spans.iter() {
+                        if shadow.only_held() {
+                            t.held.insert(Arc::as_ptr(shadow) as usize);
+                        }
+                    }
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -11398,6 +11423,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_spans.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -11617,18 +11643,24 @@ impl HostList {
     }
 
     /// Batched refresh/hold pass for `draw::State::heap_buffers`: acquires
-    /// `self.deferred()` ONCE for all ~6,000 picked buffer spans instead of
-    /// taking the lock per span.
+    /// `self.deferred()` ONCE for all ~6,000 picked buffer spans and keeps
+    /// `only_held` shadows alive via a single `Arc::clone(spans)` instead of
+    /// cloning/inserting/dropping ~6,400 individual `Arc<Shadow>`s per frame.
     pub(crate) fn heap_pass_refresh(
         &self,
-        spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
+        spans: &std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
         whole: &mut FastMap<usize, u64>,
         frame: u64,
     ) {
         use crate::askwhy::{Ask, Who};
         let mut deferred = self.deferred();
+        if !spans.is_empty()
+            && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
+        {
+            deferred.held_spans.push(std::sync::Arc::clone(spans));
+        }
         let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
-        for (shadow, from, to) in spans {
+        for (shadow, from, to) in spans.iter() {
             let asked = to - from;
             if shadow.unwatched() {
                 let key = shadow.id() as usize;
@@ -11640,12 +11672,6 @@ impl HostList {
                 }
             }
             if shadow.only_held() {
-                let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-                if lately.load(Ordering::Relaxed) != copy {
-                    deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
-                    lately.store(copy, Ordering::Relaxed);
-                }
                 if let Some(object) = shadow.uploaded_object()
                     && object.lock_open()
                 {
@@ -12149,7 +12175,13 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&key)
+            || deferred
+                .held_spans
+                .iter()
+                .any(|spans| spans.iter().any(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize == key))
     }
 
     /// Keeps `object` alive until the list is reset.
