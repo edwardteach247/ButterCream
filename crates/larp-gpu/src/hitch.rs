@@ -226,6 +226,10 @@ pub fn slow_event(what: &str, us: u64, arg: u64) {
     if !enabled() {
         return;
     }
+    // Suppress splash/occluded boot spam until the 3D world has started rendering.
+    if LAST_DRAWN.load(Relaxed) < 100 {
+        return;
+    }
     let limit = config().slow_call_us;
     if limit == 0 || us < limit {
         return;
@@ -258,7 +262,7 @@ pub(crate) fn record_place(place: Place, us: u64) {
     let idx = place as usize;
     if idx < PLACE_COUNT {
         PLACE_US[idx].fetch_add(us, Relaxed);
-        if config().slow_call_us > 0 && us >= config().slow_call_us {
+        if !matches!(place, Place::Present) && config().slow_call_us > 0 && us >= config().slow_call_us {
             slow_event(PLACE_NAMES[idx], us, 0);
         }
     }
@@ -315,7 +319,7 @@ pub(crate) fn record_extra(kind: Extra, us: u64, arg: u64) {
     }
     let idx = kind as usize;
     EXTRA_US[idx].fetch_add(us, Relaxed);
-    if config().slow_call_us > 0 && us >= config().slow_call_us {
+    if !matches!(kind, Extra::PresentTotal | Extra::SubmitTotal) && config().slow_call_us > 0 && us >= config().slow_call_us {
         slow_event(EXTRA_NAMES[idx], us, arg);
     }
 }

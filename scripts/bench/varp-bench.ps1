@@ -8,7 +8,7 @@
 
 .EXAMPLE
     .\scripts\bench\varp-bench.ps1 -Preset counselor-5m -Cycle 1 -Label baseline
-    .\scripts\bench\varp-bench.ps1 -Preset quick -Cycle 0 -Label smoke
+    .\scripts\bench\varp-bench.ps1 -Preset quick -WarmupSeconds 5 -StandSeconds 10 -MotionSeconds 10 -Cycle 0 -Label smoke
 #>
 [CmdletBinding()]
 param(
@@ -56,7 +56,6 @@ $menuWaitS = [double]$boot.menuInitialWaitSeconds
 $menuCtrl = [string]$boot.menuPressControl
 $menuHoldS = [double]$boot.menuPressHoldSeconds
 $menuRetryS = [double]$boot.menuRetryIntervalSeconds
-$menuMaxPresses = [Math]::Max([int]$boot.menuMaxPresses, 24)
 $worldDraws = [int]$boot.worldDrawsThreshold
 $worldTimeoutS = [int]$boot.worldLoadTimeoutSeconds
 
@@ -69,6 +68,8 @@ $runName = "cycle{0}-{1}-{2}-{3}" -f $Cycle, $Preset, $safeLabel, $ts
 $runDir = Join-Path $OutRoot $runName
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 
+$stdoutLog = Join-Path $runDir "stdout.log"
+$stderrLog = Join-Path $runDir "stderr.log"
 $logFile = Join-Path $runDir "varp.log"
 $padFile = Join-Path $runDir "pad_commands.txt"
 $frameCsv = Join-Path $runDir "frame_times.csv"
@@ -95,23 +96,52 @@ function Append-Pad([string]$Line) {
     }
 }
 
-function Get-LatestFrameTimeMs {
-    if (-not (Test-Path -LiteralPath $frameCsv)) { return 0 }
-    try {
-        $fs = [System.IO.File]::Open($frameCsv, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-        if ($fs.Length -lt 24) { $fs.Dispose(); return 0 }
-        $seek = [Math]::Max(0, $fs.Length - 256)
-        $fs.Seek($seek, [System.IO.SeekOrigin]::Begin) | Out-Null
-        $sr = New-Object System.IO.StreamReader($fs)
-        $tail = $sr.ReadToEnd()
-        $sr.Dispose()
-        $fs.Dispose()
-        $lines = $tail -split "`r?`n" | Where-Object { $_ -match '^\d+,\d+,\d+$' }
-        if ($lines.Count -gt 0) {
-            return [int64](($lines[-1] -split ',')[0])
-        }
-    } catch {}
-    return 0
+$script:hostRegex = [regex]'larp_gpu::host:\s+([\d.]+)\s+fps,.*?(\d+)\s+draws/frame;.*?\((\d+)\s+being made\)'
+$script:ansiRegex = [regex]'\x1b\[[0-9;]*m'
+$script:logState = @{
+    FirstHostLine = $false
+    WorldEntered = $false
+    LatestFps = 0.0
+    LatestDraws = 0
+    LatestMaking = 0
+    OutPos = 0L
+    ErrPos = 0L
+}
+
+function Poll-Logs {
+    foreach ($pair in @(@($stderrLog, "ErrPos"), @($stdoutLog, "OutPos"))) {
+        $path = $pair[0]
+        $key = $pair[1]
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $pos = [int64]$script:logState[$key]
+            if ($fs.Length -le $pos) { $fs.Dispose(); continue }
+            $fs.Seek($pos, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $false)
+            $chunk = $sr.ReadToEnd()
+            $script:logState[$key] = $fs.Position
+            $sr.Dispose()
+            $fs.Dispose()
+            foreach ($line in ($chunk -split "`r?`n")) {
+                if (-not $line) { continue }
+                if ($line.IndexOf("draws/frame") -lt 0) { continue }
+                $clean = $script:ansiRegex.Replace($line, "")
+                $m = $script:hostRegex.Match($clean)
+                if ($m.Success) {
+                    $script:logState.FirstHostLine = $true
+                    $script:logState.LatestFps = [double]$m.Groups[1].Value
+                    $draws = [int]$m.Groups[2].Value
+                    $making = [int]$m.Groups[3].Value
+                    $script:logState.LatestDraws = $draws
+                    $script:logState.LatestMaking = $making
+                    if ($draws -ge $worldDraws) {
+                        $script:logState.WorldEntered = $true
+                    }
+                }
+            }
+        } catch {}
+    }
 }
 
 function Sample-Process($Proc, [System.Diagnostics.Stopwatch]$Sw, [string]$Phase) {
@@ -126,116 +156,56 @@ function Sample-Process($Proc, [System.Diagnostics.Stopwatch]$Sw, [string]$Phase
     } catch {}
 }
 
-# Build ProcessStartInfo
-$cliArgs = New-Object System.Collections.Generic.List[string]
-$cliArgs.Add("run")
-$cliArgs.Add(('"{0}"' -f $gameExe))
-$cliArgs.Add("--execute")
-if ($Mode -eq "maxfps") {
-    $cliArgs.Add("--console")
-    $cliArgs.Add("series-s")
+# Prepare child environment (save and restore on exit)
+$envMap = @{
+    "LARP_SHADER_REPLACE"   = (Join-Path $binDir "shader-replace")
+    "LARP_FSR_PATH"         = (Join-Path $binDir "fsr")
+    "LARP_DLSS_PATH"        = $binDir
+    "LARP_PAD_FILE"         = $padFile
+    "LARP_FRAME_TIMES_FILE" = $frameCsv
+    "LARP_HITCH_MS"         = "$HitchMs"
+    "LARP_PERF_OVERLAY"     = "1"
 }
-foreach ($a in $ExtraArgs) { $cliArgs.Add($a) }
-
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $exePath
-$psi.Arguments = ($cliArgs -join " ")
-$psi.WorkingDirectory = $binDir
-$psi.UseShellExecute = $false
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-$psi.CreateNoWindow = $false
-
-# Required runtime paths
-$psi.EnvironmentVariables["LARP_SHADER_REPLACE"] = (Join-Path $binDir "shader-replace")
-$psi.EnvironmentVariables["LARP_FSR_PATH"] = (Join-Path $binDir "fsr")
-$psi.EnvironmentVariables["LARP_DLSS_PATH"] = $binDir
-$psi.EnvironmentVariables["LARP_PAD_FILE"] = $padFile
-$psi.EnvironmentVariables["LARP_FRAME_TIMES_FILE"] = $frameCsv
-$psi.EnvironmentVariables["LARP_HITCH_MS"] = "$HitchMs"
-$psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = "1"
-
 if ($Mode -eq "maxfps") {
-    $psi.EnvironmentVariables["LARP_RESOLUTION"] = "1280x720"
-    $psi.EnvironmentVariables["LARP_FRAME_RATE"] = "60"
-    $psi.EnvironmentVariables["LARP_UPSCALER"] = "dlss"
-    $psi.EnvironmentVariables["LARP_UPSCALER_SCALE"] = "0.333"
-    $psi.EnvironmentVariables["LARP_REFLEX"] = "boost"
+    $envMap["LARP_RESOLUTION"] = "1280x720"
+    $envMap["LARP_FRAME_RATE"] = "60"
+    $envMap["LARP_UPSCALER"] = "dlss"
+    $envMap["LARP_UPSCALER_SCALE"] = "0.333"
+    $envMap["LARP_REFLEX"] = "boost"
 }
-
 if ($Profile -eq "diag") {
-    $psi.EnvironmentVariables["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
-    $psi.EnvironmentVariables["LARP_CARD_TIMES"] = "1"
-    $psi.EnvironmentVariables["LARP_MEM_MAP"] = "0"
+    $envMap["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
+    $envMap["LARP_CARD_TIMES"] = "1"
+    $envMap["LARP_MEM_MAP"] = "0"
 } else {
-    $psi.EnvironmentVariables["LARP_LOG"] = "info"
+    $envMap["LARP_LOG"] = "info"
 }
-
 if ($CaptureWorld) {
     $capDir = Join-Path $runDir "captures"
     New-Item -ItemType Directory -Path $capDir -Force | Out-Null
-    $psi.EnvironmentVariables["LARP_CAPTURE"] = $capDir
-    $psi.EnvironmentVariables["LARP_CAPTURE_WORLD"] = "1"
+    $envMap["LARP_CAPTURE"] = $capDir
+    $envMap["LARP_CAPTURE_WORLD"] = "1"
+}
+foreach ($k in $ExtraEnv.Keys) {
+    $envMap[$k] = [string]$ExtraEnv[$k]
 }
 
-foreach ($k in $ExtraEnv.Keys) {
-    $psi.EnvironmentVariables[$k] = [string]$ExtraEnv[$k]
+$savedEnv = @{}
+foreach ($k in $envMap.Keys) {
+    $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")
+    [System.Environment]::SetEnvironmentVariable($k, $envMap[$k], "Process")
+}
+
+$cliArgs = @("run", ('"{0}"' -f $gameExe), "--execute")
+if ($Mode -eq "maxfps") {
+    $cliArgs += @("--console", "series-s")
+}
+if ($ExtraArgs) {
+    $cliArgs += $ExtraArgs
 }
 
 Write-Host "[varp-bench] Starting $runName (profile=$Profile mode=$Mode hitch=${HitchMs}ms stand=${standS}s motion=${motionS}s)"
 Write-Host "[varp-bench] Output: $runDir"
-
-# Shared state updated from async stdout/stderr log reader
-$sync = [hashtable]::Synchronized(@{
-    LatestDraws = 0
-    LatestFps = 0.0
-    LatestMaking = 0
-    FirstHostLine = $false
-    WorldEntered = $false
-    LogLines = 0
-})
-
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$logWriter = [System.IO.TextWriter]::Synchronized((New-Object System.IO.StreamWriter($logFile, $false, $utf8NoBom)))
-$hostRegex = [regex]'larp_gpu::host:\s+([\d.]+)\s+fps,.*?(\d+)\s+draws/frame;.*?\((\d+)\s+being made\)'
-$ansiRegex = [regex]'\x1b\[[0-9;]*m'
-
-$evtData = [hashtable]::Synchronized(@{
-    Sync = $sync
-    LogWriter = $logWriter
-    HostRegex = $hostRegex
-    AnsiRegex = $ansiRegex
-    WorldDraws = $worldDraws
-})
-
-$proc = New-Object System.Diagnostics.Process
-$proc.StartInfo = $psi
-$proc.EnableRaisingEvents = $true
-
-$handler = {
-    $d = $Event.MessageData
-    $line = $EventArgs.Data
-    if ($null -eq $line) { return }
-    $d.LogWriter.WriteLine($line)
-    $d.LogWriter.Flush()
-    $d.Sync.LogLines++
-    $clean = $d.AnsiRegex.Replace($line, "")
-    $m = $d.HostRegex.Match($clean)
-    if ($m.Success) {
-        $d.Sync.FirstHostLine = $true
-        $d.Sync.LatestFps = [double]$m.Groups[1].Value
-        $draws = [int]$m.Groups[2].Value
-        $making = [int]$m.Groups[3].Value
-        $d.Sync.LatestDraws = $draws
-        $d.Sync.LatestMaking = $making
-        if ($draws -ge $d.WorldDraws) {
-            $d.Sync.WorldEntered = $true
-        }
-    }
-}
-
-$outSub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $handler -MessageData $evtData
-$errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action $handler -MessageData $evtData
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $worldEnteredS = -1.0
@@ -244,48 +214,56 @@ $standEndMs = 0L
 $motionStartMs = 0L
 $motionEndMs = 0L
 $exitCode = -1
+$proc = $null
 
 try {
-    $null = $proc.Start()
-    $proc.BeginOutputReadLine()
-    $proc.BeginErrorReadLine()
+    $proc = Start-Process -FilePath $exePath -ArgumentList ($cliArgs -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 
-    # 1. Wait for window or first GPU host line
+    # 1. Wait for startup
     Write-Host "[varp-bench] Waiting for game startup..."
     while ($sw.Elapsed.TotalSeconds -lt $winTimeoutS -and -not $proc.HasExited) {
+        Poll-Logs
         $proc.Refresh()
-        if ($proc.MainWindowHandle -ne [IntPtr]::Zero -or $sync.FirstHostLine) { break }
+        if ($proc.MainWindowHandle -ne [IntPtr]::Zero -or $script:logState.FirstHostLine) { break }
         Start-Sleep -Milliseconds 250
     }
     if ($proc.HasExited) { throw "larp.exe exited during boot (code=$($proc.ExitCode))" }
 
-    # 2. Auto-enter world by pressing A cleanly until draws >= worldDrawsThreshold
-    Write-Host ("[varp-bench] Boot detected at {0:F1}s; waiting {1}s before pressing {2}..." -f $sw.Elapsed.TotalSeconds, $menuWaitS, $menuCtrl)
+    # 2. Wait for startup pipeline prewarm to settle, then press A until draws >= worldDraws
+    Write-Host ("[varp-bench] Boot detected at {0:F1}s; waiting {1}s before menu input..." -f $sw.Elapsed.TotalSeconds, $menuWaitS)
     $waitUntil = $sw.Elapsed.TotalSeconds + $menuWaitS
-    while ($sw.Elapsed.TotalSeconds -lt $waitUntil -and -not $proc.HasExited -and -not $sync.WorldEntered) {
+    while ($sw.Elapsed.TotalSeconds -lt $waitUntil -and -not $proc.HasExited -and -not $script:logState.WorldEntered) {
+        Poll-Logs
         Start-Sleep -Milliseconds 250
     }
 
     $presses = 0
     $nextPress = $sw.Elapsed.TotalSeconds
-    while (-not $sync.WorldEntered -and $sw.Elapsed.TotalSeconds -lt $worldTimeoutS -and -not $proc.HasExited) {
-        if ($sw.Elapsed.TotalSeconds -ge $nextPress -and $presses -lt $menuMaxPresses) {
-            $presses++
-            Append-Pad ("{0} {1}" -f $menuCtrl, $menuHoldS.ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture))
-            Write-Host ("[varp-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, making={5})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $sync.LatestDraws, $sync.LatestMaking)
+    while (-not $script:logState.WorldEntered -and $sw.Elapsed.TotalSeconds -lt $worldTimeoutS -and -not $proc.HasExited) {
+        Poll-Logs
+        if ($script:logState.WorldEntered) { break }
+        if ($sw.Elapsed.TotalSeconds -ge $nextPress) {
+            if ($script:logState.LatestMaking -gt 0) {
+                Write-Host ("[varp-bench]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $script:logState.LatestMaking, $sw.Elapsed.TotalSeconds)
+            } else {
+                $presses++
+                Append-Pad ("{0} {1}" -f $menuCtrl, $menuHoldS.ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture))
+                Write-Host ("[varp-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, fps={5:F1})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $script:logState.LatestDraws, $script:logState.LatestFps)
+            }
             $nextPress = $sw.Elapsed.TotalSeconds + $menuRetryS
         }
         Start-Sleep -Milliseconds 250
     }
     if ($proc.HasExited) { throw "larp.exe exited before entering world (code=$($proc.ExitCode))" }
-    if (-not $sync.WorldEntered) { throw "Timed out waiting for world (draws >= $worldDraws) after ${worldTimeoutS}s (last draws=$($sync.LatestDraws))" }
+    if (-not $script:logState.WorldEntered) { throw "Timed out waiting for world (draws >= $worldDraws) after ${worldTimeoutS}s (last draws=$($script:logState.LatestDraws))" }
 
     $worldEnteredS = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
-    Write-Host ("[varp-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $sync.LatestDraws, $sync.LatestFps, $warmupS)
+    Write-Host ("[varp-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
 
     # 3. Warmup phase
     $phaseEnd = $sw.Elapsed.TotalSeconds + $warmupS
     while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
+        Poll-Logs
         Sample-Process $proc $sw "warmup"
         Start-Sleep -Seconds $sampleS
     }
@@ -294,15 +272,17 @@ try {
     # 4. Standing / Counselor phase
     $standWallStart = $sw.Elapsed.TotalSeconds
     $standStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Write-Host ("[varp-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $sync.LatestFps, $sync.LatestDraws)
+    Poll-Logs
+    Write-Host ("[varp-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $script:logState.LatestFps, $script:logState.LatestDraws)
 
     $nextLog = $sw.Elapsed.TotalSeconds + 30
     $phaseEnd = $standWallStart + $standS
     while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
+        Poll-Logs
         Sample-Process $proc $sw "stand"
         if ($sw.Elapsed.TotalSeconds -ge $nextLog) {
             $rem = [Math]::Max(0, [int]($phaseEnd - $sw.Elapsed.TotalSeconds))
-            Write-Host ("[varp-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $sync.LatestFps, $sync.LatestDraws, $sync.LatestMaking)
+            Write-Host ("[varp-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
             $nextLog = $sw.Elapsed.TotalSeconds + 30
         }
         $sleepMs = [Math]::Min($sampleS * 1000, [Math]::Max(100, [int](($phaseEnd - $sw.Elapsed.TotalSeconds) * 1000)))
@@ -321,9 +301,7 @@ try {
     Append-Pad "clear"
     $heldTokens = New-Object System.Collections.Generic.List[string]
     if ($cfg.motionHeldControls) {
-        foreach ($c in $cfg.motionHeldControls) {
-            $heldTokens.Add([string]$c)
-        }
+        foreach ($c in $cfg.motionHeldControls) { $heldTokens.Add([string]$c) }
     }
     if ($heldTokens.Count -gt 0) {
         $holdDur = ($motionS + 3).ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
@@ -355,6 +333,7 @@ try {
         $stepEnd = $sw.Elapsed.TotalSeconds + $hold
         while ($sw.Elapsed.TotalSeconds -lt $stepEnd -and -not $proc.HasExited) {
             if (($sw.Elapsed.TotalSeconds - $lastSample) -ge $sampleS) {
+                Poll-Logs
                 Sample-Process $proc $sw "motion"
                 $lastSample = $sw.Elapsed.TotalSeconds
             }
@@ -386,14 +365,25 @@ finally {
     if ($proc -and -not $proc.HasExited) {
         try { $proc.Kill(); $proc.WaitForExit(3000) | Out-Null } catch {}
     }
-    Start-Sleep -Milliseconds 400
-    try { Unregister-Event -SourceIdentifier $outSub.Name -ErrorAction SilentlyContinue } catch {}
-    try { Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue } catch {}
-    try { $logWriter.Flush(); $logWriter.Dispose() } catch {}
+    foreach ($k in $savedEnv.Keys) {
+        [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
+    }
+    Start-Sleep -Milliseconds 300
+    # Combine stdout + stderr cleanly into varp.log
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $outStream = New-Object System.IO.StreamWriter($logFile, $false, $utf8)
+    try {
+        foreach ($src in @($stdoutLog, $stderrLog)) {
+            if (Test-Path -LiteralPath $src) {
+                $sr = New-Object System.IO.StreamReader($src, [System.Text.Encoding]::UTF8, $true)
+                try {
+                    while ($null -ne ($ln = $sr.ReadLine())) { $outStream.WriteLine($ln) }
+                } finally { $sr.Dispose() }
+            }
+        }
+    } finally { $outStream.Dispose() }
 }
 
-# Re-align stand/motion ms using actual last CSV row if offset shifted slightly
-$finalCsvMs = Get-LatestFrameTimeMs
 $phasesObj = [ordered]@{
     run_name = $runName
     cycle = $Cycle
@@ -411,11 +401,9 @@ $phasesObj = [ordered]@{
     stand_end_ms = $standEndMs
     motion_start_ms = $motionStartMs
     motion_end_ms = $motionEndMs
-    final_csv_ms = $finalCsvMs
 }
 $phasesObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $phasesJson -Encoding UTF8
 
-# Run Python analyzer
 $pyArgs = @($analyzerPath, "--run-dir", $runDir, "--out-root", $OutRoot)
 if ($BaselineDir) {
     $pyArgs += @("--baseline-dir", $BaselineDir)
