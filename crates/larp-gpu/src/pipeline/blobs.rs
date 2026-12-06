@@ -739,7 +739,8 @@ pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let interval = if super::created::waiting_used() { 5_000 } else { 20_000 };
+    if now < LAST.load(Relaxed) + interval {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
@@ -754,6 +755,9 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    if super::created::waiting() {
+        save_created();
+    }
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
