@@ -120,6 +120,11 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// When [`Shadow::fed_copy`] is backed by a `GPU_UPLOAD` ReBAR heap, its
+    /// persistent write-combined CPU mapping for direct `heapfeed::written`
+    /// copies (kept separate from `self.data`, which remains null so no
+    /// readback/refresh path ever reads WC VRAM).
+    fed_direct: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1763,6 +1768,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_direct: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             readback: None,
@@ -1861,9 +1867,21 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
+    pub(crate) fn fed_direct_ptr(&self) -> *mut u8 {
+        if self.fed { self.fed_direct } else { std::ptr::null_mut() }
+    }
+
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let (buffer, heap, fed_direct) = if !crate::heapfeed::check_on()
+            && let Some((b, h, d)) = host.uav_buffer_in_heap_direct(crate::hostmem::Pool::FedHeap, size)
+        {
+            (b, h, d)
+        } else {
+            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (b, h, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1871,6 +1889,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_direct = fed_direct;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }

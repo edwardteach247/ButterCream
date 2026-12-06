@@ -736,6 +736,55 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates identical global barriers and merges entries sharing the
+    /// exact same `(SyncBefore, SyncAfter)` pair whenever D3D12 accepts their
+    /// combined access masks ([`Global::global_takes`]), cutting redundant
+    /// global barriers per `Barrier()` call with identical synchronization.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            let mut merged = false;
+            for dst in &mut self.kept[..out_len] {
+                if *dst == g {
+                    merged = true;
+                    break;
+                }
+                if dst.sync == g.sync {
+                    let a0 = if dst.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        dst.access[0] | g.access[0]
+                    };
+                    let a1 = if dst.access[1] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        dst.access[1] | g.access[1]
+                    };
+                    let candidate = Global { sync: dst.sync, access: [a0, a1] };
+                    if candidate.global_takes() {
+                        *dst = candidate;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if !merged {
+                self.kept[out_len] = g;
+                out_len += 1;
+            }
+        }
+        self.kept.truncate(out_len);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1037,6 +1086,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
