@@ -988,7 +988,6 @@ fn listed() {
     HOLD.store(waits(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
@@ -996,18 +995,19 @@ fn listed() {
         let cap = keep_used_cap();
         let mut used_shader_sets: HashSet<Vec<(&'static str, String)>> = HashSet::new();
         if keep_used_siblings() && !used_exact.is_empty() {
-            for listed in &list {
-                if listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute") {
-                    if used_exact.contains(&listed.key()) {
-                        used_shader_sets.insert(listed.shaders.clone());
-                    }
+            super::created::visit_list(|listed| {
+                if (listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute"))
+                    && used_exact.contains(&listed.key())
+                {
+                    used_shader_sets.insert(listed.shaders);
                 }
-            }
+            });
         }
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
+        super::created::visit_list(|listed| {
+            total_listed += 1;
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1015,7 +1015,7 @@ fn listed() {
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
-                continue;
+                return;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
             if p.graphics.is_some()
@@ -1048,9 +1048,9 @@ fn listed() {
                 queue(&q);
                 variants += 1;
             }
-        }
+        });
         tracing::info!(
-            listed = list.len(),
+            listed = total_listed,
             queued,
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),

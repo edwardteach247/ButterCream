@@ -274,6 +274,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -1266,7 +1272,7 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -1288,6 +1294,77 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         runs.push((first, i - first));
     }
     runs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
+        while i + 32 <= n {
+            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
+        while i + 32 <= n {
+            // SAFETY: i + 32 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            return unsafe { changed_runs_avx2(now, was) };
+        }
+    }
+    changed_runs_scalar(now, was)
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -1485,14 +1562,19 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // With the card's memory at its target, a window whose copy is in
+        // it goes after the shortest wait, whatever the PC's memory says.
+        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
+                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -1508,10 +1590,96 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        // Hand off release-only Shadow drop to bounded larp-reaper once
+        // in-flight submissions complete (never blocks the submit thread).
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
+}
+
+/// Of windows outside buffers, each given as its copy (the `Arc`'s
+/// address), its bytes, the holders of the `Arc` and the references on its
+/// host buffer, each copy once: how many there are and their bytes; those
+/// something holds beside their table (a list not yet reset, a pass over
+/// the heap, a numbering of `crate::memory`) and their bytes; those a view
+/// slot shows (a slot keeps the buffer it views) and their bytes. The last
+/// two are what [`let_go_idle`] leaves however long nothing asked for them.
+fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64; 6] {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = [0u64; 6];
+    for (copy, bytes, holders, references) in windows {
+        if !seen.insert(copy) {
+            continue;
+        }
+        out[0] += 1;
+        out[1] += bytes;
+        if holders > 1 {
+            out[2] += 1;
+            out[3] += bytes;
+        }
+        if references > 1 {
+            out[4] += 1;
+            out[5] += bytes;
+        }
+    }
+    out
+}
+
+/// Every build's memory line, once a minute and at the first report: the
+/// process's memory beside what of the layer's grows with the time played
+/// and what keeps it (a run whose memory grows for hours says here which of
+/// these grew with it).
+pub(crate) fn memory_line() {
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let windows = {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        windows_held(loose.values().map(|s| {
+            (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
+        }))
+    };
+    let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
+    let numbered = crate::memory::held();
+    let (started, finished) = crate::host::submissions();
+    let waiting = crate::host::retired_waiting();
+    tracing::info!(
+        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+        crate::host::private_resident() >> 20,
+        LIVE[0].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed) >> 20,
+        crate::resource::placed_textures(),
+        kept >> 20,
+        started.saturating_sub(finished),
+        waiting,
+    );
+    tracing::info!(
+        "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
+         held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
+        windows[0],
+        windows[1] >> 20,
+        MAPPED[0].load(Ordering::Relaxed) >> 20,
+        windows[2],
+        windows[3] >> 20,
+        windows[4],
+        windows[5] >> 20,
+        LET_GO[0].load(Ordering::Relaxed),
+        LET_GO[1].load(Ordering::Relaxed) >> 20,
+    );
+    tracing::info!(
+        "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
+         none lately, {} held by nothing else let go so far {} MB",
+        numbered[0],
+        numbered[1] >> 20,
+        numbered[2],
+        numbered[3] >> 20,
+        numbered[4],
+        numbered[5] >> 20,
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -3614,6 +3782,17 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4714,4 +4893,125 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memory line's count of windows: each copy once, and apart those
+    /// the sweep cannot let go, by what keeps them.
+    #[test]
+    fn windows_are_counted_once_and_by_what_keeps_them() {
+        const MIB: u64 = 1 << 20;
+        // Copy, bytes, holders of the `Arc`, references on the host buffer.
+        let windows = [
+            // Held by the table alone, shown by no slot: the sweep's to take.
+            (0x1000, 4 * MIB, 1, 1),
+            // A list, a pass or a numbering holds it too.
+            (0x2000, 4 * MIB, 2, 1),
+            // A view slot shows its buffer.
+            (0x3000, 8 * MIB, 1, 2),
+            // Both.
+            (0x4000, 4 * MIB, 3, 5),
+            // The first again, under another key.
+            (0x1000, 4 * MIB, 1, 1),
+        ];
+        assert_eq!(windows_held(windows.into_iter()), [4, 20 * MIB, 2, 8 * MIB, 2, 12 * MIB]);
+        assert_eq!(windows_held(std::iter::empty()), [0; 6]);
+    }
+
+    /// A window's place and size follow from the ask alone, so the same
+    /// memory asked for again finds the same window and the table gains no
+    /// entry: it grows only with the memory the title's asks reach.
+    #[test]
+    fn asks_in_one_window_share_its_key() {
+        let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
+        assert_eq!(first, (0x4000_0000, WINDOW));
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
+        // An ask that crosses the window's end takes the next one too,
+        // under a key of its own.
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
+
+    #[test]
+    fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
+        // Empty, short, and exact-boundary lengths.
+        for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 95, 96, 128, 257] {
+            let a = vec![0x5Au8; len];
+            let b = vec![0x5Au8; len];
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+
+            let c = vec![0xA5u8; len];
+            assert_eq!(changed_runs(&a, &c), changed_runs_scalar(&a, &c));
+        }
+
+        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32.
+        let base = vec![0x11u8; 104];
+        for start in 0..32 {
+            let a = &base[start..start + 72];
+            for pos in 0..72 {
+                let mut b = a.to_vec();
+                b[pos] ^= 0xFF;
+                assert_eq!(changed_runs(a, &b), changed_runs_scalar(a, &b));
+                assert_eq!(changed_runs(a, &b), vec![(pos, 1)]);
+            }
+        }
+
+        // Unequal slice lengths: must stop at min(now.len(), was.len()).
+        let short = vec![1u8; 40];
+        let long = vec![2u8; 96];
+        assert_eq!(changed_runs(&short, &long), changed_runs_scalar(&short, &long));
+        assert_eq!(changed_runs(&long, &short), changed_runs_scalar(&long, &short));
+
+        // Deterministic fuzz across 4 KiB buffers with sparse, dense, and alternating runs.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 33);
+            let mut a = vec![0u8; len];
+            for byte in &mut a {
+                *byte = (next() & 0xFF) as u8;
+            }
+            let mut b = a.clone();
+            match case % 4 {
+                0 => {
+                    // Sparse 1..64 byte runs.
+                    for _ in 0..12 {
+                        let off = (next() as usize) % len;
+                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        for j in off..off + run {
+                            b[j] ^= 1;
+                        }
+                    }
+                }
+                1 => {
+                    // Alternating equal/diff every few bytes (float-like pattern).
+                    for j in (0..len).step_by(4) {
+                        b[j] ^= 0x0F;
+                        if j + 1 < len {
+                            b[j + 1] ^= 0xF0;
+                        }
+                    }
+                }
+                2 => {
+                    // Long contiguous diff crossing multiple 32-byte boundaries.
+                    let off = 17 + (case % 31);
+                    let end = (len - 19).max(off);
+                    for j in off..end {
+                        b[j] = b[j].wrapping_add(1);
+                    }
+                }
+                _ => {
+                    // Identical buffer (hot unchanged-page fast path).
+                }
+            }
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+        }
+    }
 }
