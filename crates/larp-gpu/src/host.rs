@@ -7014,13 +7014,22 @@ impl Host {
             self.texture_drain(number, drained);
         }
         let t_drain = prof.map(|t| t.elapsed());
-        let due = crate::texevents::due();
+        let mut due = crate::texevents::due();
         let due_n = due.len();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            if due.len() >= 128 {
+                due.sort_unstable();
+                due.dedup();
+                run_parallel_handles(&due, |handle| {
+                    crate::descriptor::mirror_now(handle);
+                    crate::texevents::tried(handle);
+                });
+            } else {
+                for handle in due {
+                    crate::descriptor::mirror_now(handle);
+                    crate::texevents::tried(handle);
+                }
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
@@ -7152,8 +7161,15 @@ impl Host {
                 retire(buffer);
             }
         }
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+        let mut mirrors = drained.mirrors;
+        if mirrors.len() >= 128 {
+            mirrors.sort_unstable();
+            mirrors.dedup();
+            run_parallel_handles(&mirrors, crate::descriptor::mirror_now);
+        } else {
+            for handle in mirrors {
+                crate::descriptor::mirror_now(handle);
+            }
         }
     }
 
@@ -12431,6 +12447,154 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
+/// Persistent work-stealing pool for parallelizing large `texture_drain`
+/// mirror batches (`drained.mirrors`, `due` >= 128 unique descriptor handles)
+/// on the submit thread without per-call thread spawning.
+fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
+    use std::sync::atomic::AtomicUsize;
+    struct Job {
+        ptr: *const u64,
+        len: usize,
+        func: fn(u64),
+        next: AtomicUsize,
+    }
+    // SAFETY: `handles` stays valid until `active_helpers == 0`.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    struct Shared {
+        dispatch_gen: Mutex<u64>,
+        work_cv: std::sync::Condvar,
+        done_lock: Mutex<()>,
+        done_cv: std::sync::Condvar,
+        active_helpers: AtomicUsize,
+        job: std::cell::UnsafeCell<Job>,
+    }
+    // SAFETY: `job` is written only under `dispatch_gen` while `active_helpers == 0`.
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+
+    struct Pool {
+        run_lock: Mutex<()>,
+        helpers: usize,
+        shared: &'static Shared,
+    }
+
+    fn noop(_: u64) {}
+
+    fn drain_chunks(job: &Job) {
+        const CHUNK: usize = 64;
+        let len = job.len;
+        let f = job.func;
+        loop {
+            let start = job.next.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= len {
+                break;
+            }
+            let end = (start + CHUNK).min(len);
+            for k in start..end {
+                // SAFETY: `k < len` and `ptr` is valid until all helpers finish.
+                let h = unsafe { *job.ptr.add(k) };
+                f(h);
+            }
+        }
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let helpers = (logical / 2).clamp(2, 8) - 1;
+        let shared: &'static Shared = Box::leak(Box::new(Shared {
+            dispatch_gen: Mutex::new(0),
+            work_cv: std::sync::Condvar::new(),
+            done_lock: Mutex::new(()),
+            done_cv: std::sync::Condvar::new(),
+            active_helpers: AtomicUsize::new(0),
+            job: std::cell::UnsafeCell::new(Job {
+                ptr: std::ptr::null(),
+                len: 0,
+                func: noop,
+                next: AtomicUsize::new(0),
+            }),
+        }));
+        let mut spawned = 0usize;
+        for i in 0..helpers {
+            if std::thread::Builder::new()
+                .name(format!("larp-drain-mirror-{i}"))
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        {
+                            let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+                            while *g == seen {
+                                g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = *g;
+                        }
+                        // SAFETY: synchronized via `dispatch_gen`; caller waits for `active_helpers == 0`.
+                        let job = unsafe { &*shared.job.get() };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_chunks(job)));
+                        if shared.active_helpers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let _done = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            shared.done_cv.notify_one();
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Pool { run_lock: Mutex::new(()), helpers: spawned, shared }
+    });
+
+    if pool.helpers == 0 {
+        for &h in handles {
+            func(h);
+        }
+        return;
+    }
+    let _run = pool.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = pool.shared;
+    {
+        let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `active_helpers == 0` under `run_lock` + `dispatch_gen`.
+        unsafe {
+            *shared.job.get() = Job {
+                ptr: handles.as_ptr(),
+                len: handles.len(),
+                func,
+                next: AtomicUsize::new(0),
+            };
+        }
+        shared.active_helpers.store(pool.helpers, Ordering::Release);
+        *g = g.wrapping_add(1);
+        shared.work_cv.notify_all();
+    }
+    struct WaitDone(&'static Shared);
+    impl Drop for WaitDone {
+        fn drop(&mut self) {
+            if self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                let mut done = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while self.0.active_helpers.load(Ordering::Acquire) != 0 {
+                    done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            let _g = self.0.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: all helpers done; clear raw pointer.
+            unsafe {
+                let job = &mut *self.0.job.get();
+                job.ptr = std::ptr::null();
+                job.len = 0;
+            }
+        }
+    }
+    let _wait = WaitDone(shared);
+    // SAFETY: valid until `_wait` drops.
+    let job = unsafe { &*shared.job.get() };
+    drain_chunks(job);
+}
+
 /// Waits for `event`, which the card sets at a fence value. With the
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
@@ -13976,6 +14140,81 @@ impl Host {
             }
         }
         self.shared_buffer(pool, size)
+    }
+
+    /// Whether shadow copies of title buffers (`Shadow::mirrored`,
+    /// `Shadow::uploaded_copy`) are placed in `crate::heaps` 128 MiB pools
+    /// instead of creating individual committed WDDM resources (`LARP_PLACED_SHADOWS`,
+    /// default ON; `0`/`off` disables).
+    fn placed_shadows_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_PLACED_SHADOWS").ok().as_deref(),
+                Some("0" | "false" | "off")
+            )
+        })
+    }
+
+    /// A zeroed buffer in system memory the CPU maps and shaders read and write,
+    /// placed in `crate::heaps::Kind::Shared` when `<= 32 MiB` to avoid
+    /// per-buffer `CreateCommittedResource` WDDM stalls, falling back to
+    /// [`Host::shared_buffer`] for larger sizes.
+    #[track_caller]
+    pub(crate) fn placed_shared_buffer_zeroed(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if Self::placed_shadows_enabled()
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Shared,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: placed buffer in a CPU-visible write-back heap; zeroing
+            // its full width makes it identical to a committed buffer.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                let bytes = size.max(1) as usize;
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, bytes) };
+                crate::made::at("shared buffer (placed)", size);
+                MADE[2].fetch_add(1, Ordering::Relaxed);
+                MADE[3].fetch_add(size, Ordering::Relaxed);
+                note_buffer("shared placed", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
+        }
+        self.shared_buffer(pool, size)
+    }
+
+    /// A device-local UAV buffer placed in `crate::heaps::Kind::Card` when
+    /// `<= 32 MiB` (for callers that upload the buffer's contents before first
+    /// shader read, e.g. `Shadow::uploaded_copy`), falling back to
+    /// [`Host::uav_buffer`] for larger sizes.
+    #[track_caller]
+    pub(crate) fn placed_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        if Self::placed_shadows_enabled()
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            crate::made::at("card buffer (placed)", size);
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            note_buffer("unordered access placed", &buffer, size);
+            return Some(buffer);
+        }
+        self.uav_buffer(pool, size)
     }
 
     /// A buffer in system memory the CPU maps and shaders read and write,
