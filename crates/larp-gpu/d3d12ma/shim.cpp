@@ -53,9 +53,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
-        // Keep one 64 MiB heap warm for regular and 4 KiB placed textures so
-        // streaming transitions never stall on 0<->1 block churn.
-        pool.MinBlockCount = (i == 0 || i == 2) ? 1 : 0;
+        // Keep one 64 MiB heap warm for all three placed texture pools
+        // (regular non-RT/DS, RT/DS targets, and 4 KiB small) so transitions
+        // never stall on 0<->1 block churn.
+        pool.MinBlockCount = 1;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -163,6 +164,74 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+// Allocates a D3D12MA piece for a texture of `asked` without calling `CreatePlacedResource`,
+// so the Rust caller can call `ID3D12Device10::CreatePlacedResource2` (with enhanced barrier
+// initial layout, clear value, and castable formats) and then attach the piece via
+// `larp_d3d12ma_attach_piece` (or release it via `larp_d3d12ma_release_piece` on failure).
+// Returns E_OUTOFMEMORY for textures larger than `heaps->block` so the caller commits them.
+extern "C" HRESULT larp_d3d12ma_alloc(
+    Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, BOOL grow, BOOL allow_4k,
+    ID3D12Heap** out_heap, UINT64* out_offset, void** out_piece, UINT64* out_bytes, UINT64* out_alignment,
+    UINT32* out_how, UINT64* out_saved) {
+    *out_heap = nullptr;
+    *out_offset = 0;
+    *out_piece = nullptr;
+    *out_bytes = 0;
+    *out_alignment = 0;
+    *out_how = 0;
+    *out_saved = 0;
+    D3D12_RESOURCE_DESC desc = *asked;
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+    bool on_small = false;
+    if (allow_4k && on_4k(device, &desc, &info)) {
+        on_small = true;
+    }
+    if (info.SizeInBytes > heaps->block) {
+        return E_OUTOFMEMORY;
+    }
+    const int target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[on_small ? 2 : target];
+    in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    UINT32 how = 0;
+    if (FAILED(hr) && !grow) {
+        in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+        hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+        how = 1;
+    }
+    if (FAILED(hr) || !piece) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    *out_heap = piece->GetHeap();
+    *out_offset = piece->GetOffset();
+    *out_piece = piece;
+    *out_bytes = info.SizeInBytes;
+    *out_alignment = desc.Alignment;
+    if (on_small) {
+        how += 4;
+        *out_saved = whole.SizeInBytes - info.SizeInBytes;
+    }
+    *out_how = how;
+    return S_OK;
+}
+
+// Attaches `piece` to `texture`'s private data and drops the caller's temporary ref on `piece`.
+extern "C" HRESULT larp_d3d12ma_attach_piece(ID3D12Resource* texture, void* piece_raw) {
+    D3D12MA::Allocation* piece = static_cast<D3D12MA::Allocation*>(piece_raw);
+    HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    return hr;
+}
+
+// Releases an unattached `piece` (when `CreatePlacedResource2` fails).
+extern "C" void larp_d3d12ma_release_piece(void* piece_raw) {
+    if (piece_raw) {
+        static_cast<D3D12MA::Allocation*>(piece_raw)->Release();
+    }
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
