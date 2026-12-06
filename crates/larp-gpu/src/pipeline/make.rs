@@ -407,7 +407,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
+        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        if !cull
+            && !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -418,7 +420,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // one-time draw can only be lost once, never forever.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
-        } else if !p.lasting()
+        } else if !cull
+            && !p.lasting()
             && !used_at_start().is_empty()
             && crate::hitch::world_frames_drawn() >= 180
             && let Some(budget) = unseen_gfx_wait_budget()
@@ -429,7 +432,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // shader set. A NORMAL-priority worker compiles it asynchronously
             // while fast cached blob loads (<= budget) still finish same-frame.
             wait_budgeted(p, frame, budget);
-        } else if waits_for_all() {
+        } else if waits_for_all() || cull {
             wait_for(p, frame);
         } else {
             wait(p, frame);

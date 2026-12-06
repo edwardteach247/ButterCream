@@ -234,7 +234,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::RayTracing => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -300,6 +302,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::RayTracing => {
+            let next = value.map_or(2, |v| v as u8);
+            if RT_MODE.swap(next, Ordering::Relaxed) != next {
+                RT_DIRTY.store(true, Ordering::Release);
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
@@ -355,7 +364,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::RayTracing | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -712,6 +721,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::RayTracing
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => None,
@@ -759,6 +769,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::RayTracing
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Language => {}
@@ -784,7 +795,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, o.written(), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -880,17 +891,32 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel);
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(title) = o.title
+            && let Some(v) = floor(o.def.key, pick.map(|i| o.def.choices[i].value), title).or(Some(title))
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    if rt_changed {
+        for o in &s.opts {
+            if o.def.target.in_block()
+                && o.def.key.starts_with("rt_")
+                && let Some(title) = o.title
+            {
+                let v = floor(o.def.key, o.written(), title).unwrap_or(title);
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+            }
         }
     }
     QUEUED.store(false, Ordering::Release);
@@ -927,4 +953,45 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+/// Ray tracing preset (`ray_tracing`, `LARP_RAY_TRACING`):
+/// `0` off (all `rt_*` forced to 0), `1` reduced (`rt_*_shadows` forced to 0), `2` full (default).
+static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+static RT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Applies the ray-tracing mode override and sun-shadow minimum floor.
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    match RT_MODE.load(Ordering::Relaxed) {
+        0 if key.starts_with("rt_") => return Some(0.0),
+        1 if key.starts_with("rt_") && key.ends_with("_shadows") => return Some(0.0),
+        _ => {}
+    }
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    written
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::*;
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium_when_full() {
+        RT_MODE.store(2, Ordering::Relaxed);
+        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+        RT_MODE.store(1, Ordering::Relaxed);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", None, 2.0), Some(0.0));
+        RT_MODE.store(0, Ordering::Relaxed);
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 2.0), Some(0.0));
+        RT_MODE.store(2, Ordering::Relaxed);
+    }
 }

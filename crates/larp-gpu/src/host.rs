@@ -13335,6 +13335,7 @@ impl Meter {
             crate::nullviews::line(frames);
         }
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
+        crate::drivercache::second();
         if debug_on {
             crate::hostmem::second();
             crate::heapfeed::line(frames);
