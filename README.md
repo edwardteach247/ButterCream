@@ -88,23 +88,27 @@ Attach the generated `runs\ButterCreme\buttercreme-*.log` (or `larp-logs-*.zip`)
 
 ## What's Added in ButterCreme
 
-Built on `larp`, **ButterCreme** adds focused performance, pacing, memory, and diagnostic wins:
+Built on `larp`, **ButterCreme** combines custom pacing/GPU architecture upgrades with ported wins across `gamingwithhomie/larp`, `LarpFred`, unmerged perf branches, and `EdwardTeach247-Success-Nvidia`:
 
-- **Zero-Hitch Pipeline Compilation & Residency** (`630875c`, `b848670`, `81354ed`, `61bbb7b`, `0713a18`)
-  - Persists drawn graphics PSOs (`used-pipelines.txt`) and promotes shader-set siblings for warm boot residency, cutting 638 ms+ PSO hitches down to ~30 ms worst-frame times.
-  - Bounded async unseen graphics PSO wait (`LARP_UNSEEN_GFX_WAIT_MS=4`) prevents multi-second freezes during warm gameplay and first runs, while `cullfirst` (`LARP_CULL_FIRST`) protects depth-pyramid/meshlet-cull chains from dropping or flickering.
-- **GPU Upload, Barrier & Memory Stack Overhaul** (`9fff20e`, `81354ed`, `55b746a`, `a27ab05`, `7234f95`, `1de9d59`, `0713a18`)
-  - Direct `GPU_UPLOAD` ReBAR fed heap (`LARP_FED_HEAP_DIRECT=1`), global barrier coalescing, batched upload pre-lists (`ExecuteCommandLists`), and WP-6.5 depth-twin & empty command-list elision.
-  - Async D3D12MA heap prewarmer, `CreatePlacedResource2` sub-allocated title/shadow/spare textures, single-flight `CREATING` heap lock, 4-thread parallel texture detiling, and `mimalloc` release allocator (`439cc80`).
-  - Persistent descriptor-table pruning (`IDLE_RESETS=16`) and NVIDIA `DXCache` working-set trimmer (`drivercache`) cut RAM growth and prevent paging stalls.
-- **CPU Pacing, Streaming & Stability** (`5b9b97f`, `336fa1f`, `7f6d22f`, `0713a18`)
-  - Thread-priority reshaping (`LARP_TITLE_PRIORITIES`), split-lane DirectStorage (`fast`/`bulk` workers) + zero-copy direct-hit bounded 8 GB ring cache (`LARP_DSTORAGE_HIT_DIRECT`), and two-lock XMA audio with 60 ms PCM lookahead + AVX2 SIMD audio.
-  - `RangeAllocator` lock & `-1` index crash/spin-hang fix (Victory PR #466 / #395), `LICM`/`BARRIERS`/`SINK` pure-IR shader passes, `TV_GenerateTiles` water fix, and `v_interp_p2_f16` (`omod`/`clamp`/`opsel`) smoke/fire/car-window fix.
-- **High-FPS Controls, Ray Tracing & Launchers** (`eee2b08`, `b6b01d4`, `9e3b488`, `51104d7`)
-  - Live **Ray tracing** preset in F10 (`full` / `reduced` / `off`, `LARP_RAY_TRACING`) for major GPU headroom.
-  - **`92 / 120 / 144 Hz`** F10 frame-rate caps with 120/144 Hz DXGI modes and `frame.rs` pacing override.
-  - **F9 overlay** shows live `Output`, `Scale` (DLSS/FSR/DittoSR render resolution & %), and `CPU prep`.
-  - Portable `Play-ButterCreme*.cmd` launchers (including `Play-ButterCreme-MaxFPS-Diag.cmd` for testers), `Fix-NvidiaShaderHeap.cmd`, async stderr logging, and automated `buttercreme-bench` (`8c0e5a1`).
+### Core ButterCreme Stack
+- **Zero-Hitch Pipeline Compilation & Residency** (`630875c`, `b848670`, `81354ed`, `61bbb7b`, `0713a18`): Persists drawn graphics PSOs (`used-pipelines.txt`) + sibling shader-set promotion, bounded async unseen graphics PSO wait (`LARP_UNSEEN_GFX_WAIT_MS=4`), and `LARP_CULL_FIRST` culling protection.
+- **GPU Upload, Barrier & Memory Overhaul** (`9fff20e`, `81354ed`, `55b746a`, `a27ab05`, `7234f95`, `1de9d59`): Direct ReBAR `GPU_UPLOAD` fed heap, global barrier coalescing, batched upload pre-lists, WP-6.5 depth-twin/empty-list elision, async D3D12MA spare `64 MiB` texture-heap prewarmer + placed title/shadow textures, 4-thread parallel texture detiling, NVIDIA `DXCache` trimmer, and `mimalloc` release allocator.
+- **CPU Pacing, Shader Fixes & Controls** (`5b9b97f`, `336fa1f`, `7f6d22f`, `9e3b488`, `51104d7`, `d868815`, `ba69f9a`): `LARP_TITLE_PRIORITIES`, split-lane DirectStorage + 8 GB direct-hit ring cache, F10 live **Ray tracing** (`full`/`reduced`/`off`) & `92/120/144 Hz` caps, `LARP_MAX_SETTINGS=1`, enhanced F9 overlay, `Play-ButterCreme*.cmd` presets (`SeriesS`, `SeriesX`, `Balanced`, `PC-MAXXING`, `MaxFPS-Diag`), and automated `buttercreme-bench`.
+
+### Latest Ported Optimization Packs (Warm PSO Cache Preserved)
+| Source / Commit | What Was Ported | Measured / Architectural Gains |
+|---|---|---|
+| **Pack 1 — `gamingwithhomie/larp` (`0fe91d4`, 30 commits)** | Lock-free `RangeSet`, AVX2 `changed_runs`, async 5s sweep without GPU `settle()`, targeted RT UAV barriers, single-send buffer objects, placed-view normalization + 1M ownerless cap, burst staged-view reaper, upscaler TAA bypass, stencil-twin footprint cache, streaming PSO recipe loader, dual-CCD L3 pinning, XMA two-lock race fix, `LARP_REFLEX_SLEEP`, `LARP_AUDIO_LOCK`, `LARP_HOST_RAM_FLOOR_MB`, `LARP_KEPT_MIPS_MB` | Eliminates periodic 5s pipeline-drain stalls, descriptor/upload lock contention, and long-session memory bloat; adds opt-in Reflex wait & host-RAM headroom guards while fixing XMA audio races |
+| **Pack 2 — `LarpFred` (`ba5fa43`)** | AVX-512 + multi-helper BCPack decoder (`LARP_BCPACK_FAST`), 64 MiB TLS DirectStorage buffer reuse (`LARP_DSTORAGE_REUSE`), buffered read-only opens (`LARP_FILES_BUFFERED`), worker `catch_unwind` | Accelerates streaming texture decompression across wide SIMD + helper threads, cuts per-request buffer churn, and leverages OS page cache on sequential asset reads |
+| **Pack 3 — Unmerged `perf/*`, `zeref/*` & `amd-test` (`41ddee0`)** | `cut()` before `cut_with()`, negative-cached refused shapes + compact 64-bit `ViewIndex`, inline single staged retirement + upfront reserve, fault-scratch reuse & LRU idle-copy cache, byte-budgeted state recycling, `CS_ShadowRenderTiledMiscCB` `Rule::LanePairs` | Cuts allocation/map pressure across recording & recycling paths and fixes AMD/32-lane staircase shadow tiles while keeping the 39,664-PSO shader cache warm (only 1 shader recompiled) |
+| **Pack 4 — `EdwardTeach247-Success-Nvidia` (`fc321f9`)** | Native Win11 kernel `IoRing v3` DirectStorage backend w/ close-epoch safety, non-blocking `try_lock` + 2 ms time-sliced `LOOSE` shadow sweep, RAM-pressure taper on `texheap` prewarmer | Pipelined multi-chunk kernel I/O with zero cross-thread lock contention, bounded 2 ms submit-thread sweep latency, and automatic pause on 64 MiB `CreateHeap` prewarming below 4 GiB free RAM |
+| **A/B Pacing Tuning (`cdce2c9`, `91c80c0`)** | Reverted faulty upstream `StoredShape`, tuned `read_record` (`256` spins → `16` yields → sleep), tuned staging/list/`Built` pools + `Bits::clear` sparse-zero invariant, restored `<9 GiB`-only auto mip cap, `1 MiB` / `512 KiB` bulk threshold | Removed A/B-caught 6–8 ms `Sweep` stalls, `299 ms` `CreateHeap` bursts, and heavy-scene list reallocation |
+
+#### Verified A/B Gains (`mandy-chaos`, `release`, `maxfps`, `144` Hz cap — `cycle11` baseline vs `cycle14` post-port)
+- **World Entry (boot + prewarm):** `130.99 s` → **`85.84 s`** (**-45.15 s / 34.5% faster**)
+- **Motion (Boat RT+360):** Avg `54.9` → **`56.9 FPS`** (`+2.0`), True 1% Low `31.4` → **`36.6 FPS`** (**+5.2 FPS / +16.6%**), True 0.1% Low `20.4` → **`24.0 FPS`** (**+3.6 FPS / +17.6%**), Worst `61.2` → **`58.5 ms`** (`-2.8 ms`)
+- **Standing & Combined:** Standing Avg `42.8` → **`44.5 FPS`** (`+1.7`, p95 `28.4` → **`27.8 ms`**), Combined Avg `51.2` → **`53.1 FPS`** (`+1.9`, p99 `29.7` → **`28.5 ms`**)
+- **Stalls & Errors:** `present_call` slow calls `1,645` → **`0`**, `CardWait` max `99.0` → **`41.8 ms`** (**-58%**), `heap_pass` max `512.9` → **`473.2 ms`**, **`0` errors**
 
 ---
 
