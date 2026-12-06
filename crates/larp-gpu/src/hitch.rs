@@ -195,7 +195,13 @@ static SETTLE_WHY_MASK: AtomicU64 = AtomicU64::new(0);
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MID_HITCH_FIRED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of presented frames that drew >= 100 3D draw calls (always updated).
+pub(crate) fn world_frames_drawn() -> u64 {
+    WORLD_FRAMES.load(Relaxed)
+}
 
 // Rate-limit slow_call log spam during storms (at most 128 slow_call lines/sec).
 static SLOW_LOG_SEC: AtomicU64 = AtomicU64::new(0);
@@ -451,6 +457,9 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     let drawn = crate::draw::drawn();
     let prev_drawn = LAST_DRAWN.swap(drawn, Relaxed);
     let draws_delta = if prev_drawn == 0 { 0 } else { drawn.saturating_sub(prev_drawn) };
+    if draws_delta >= 100 {
+        WORLD_FRAMES.fetch_add(1, Relaxed);
+    }
 
     PRESENT_COUNT.fetch_add(1, Relaxed);
     LAST_PRESENT_MS.store(now_ms, Relaxed);
