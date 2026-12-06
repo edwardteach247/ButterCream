@@ -641,9 +641,6 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
-    /// Values of the low-cardinality shape words, interned to byte indices.
-    /// Kept under this table's lock; readers use the immutable atomic pages.
-    shape_values: Option<[std::collections::HashMap<u32, u8>; COMPACT_SHAPE_WORDS]>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -653,7 +650,6 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
-    shape_values: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -684,192 +680,15 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
-const SHAPE_WORDS: usize = 29;
-const COMPACT_SHAPE_WORDS: usize = 22;
-const SHAPE_DICTIONARY_VALUES: usize = 1 << u8::BITS;
-
-/// Words whose observed cardinality is too high for a byte dictionary:
-/// resource words 2, 5 and 14; view words 3, 4, 6 and 9. The other 22 words
-/// are interned without narrowing their original u32 values. If a dictionary
-/// ever exceeds 256 values, that shape falls back to the bounded view table.
-fn raw_shape_word(word: usize) -> bool {
-    matches!(word, 1 | 4 | 13 | 17 | 18 | 20 | 23)
-}
-
-/// A compact, lossless shape. The seven high-cardinality words stay u32;
-/// the other words use indices into immutable per-word dictionaries.
-#[derive(Clone, Copy)]
-struct StoredShape {
-    fingerprint: u32,
-    raw: [u32; 7],
-    compact: [u8; COMPACT_SHAPE_WORDS],
-}
-
-/// Published dictionary values are immutable once their code is assigned.
-/// A shape page is published only after all of its dictionary values.
-static SHAPE_DICTIONARIES:
-    [[std::sync::atomic::AtomicU32; SHAPE_DICTIONARY_VALUES]; COMPACT_SHAPE_WORDS] =
-    [const {
-        [const { std::sync::atomic::AtomicU32::new(0) }; SHAPE_DICTIONARY_VALUES]
-    }; COMPACT_SHAPE_WORDS];
-
-fn shape_fingerprint(hash: u64) -> u32 {
-    hash as u32 ^ (hash >> 32) as u32
-}
-
-fn shape_words(shape: &Shape) -> [u32; SHAPE_WORDS] {
-    let mut words = [0; SHAPE_WORDS];
-    words[0] = u32::from(shape.0);
-    words[1..15].copy_from_slice(&shape.1);
-    words[15..].copy_from_slice(&shape.2);
-    words
-}
-
-fn shape_from_words(words: [u32; SHAPE_WORDS]) -> Shape {
-    let mut resource = [0; 14];
-    let mut view = [0; 14];
-    resource.copy_from_slice(&words[1..15]);
-    view.copy_from_slice(&words[15..]);
-    (words[0] != 0, resource, view)
-}
-
-impl StoredShape {
-    /// Interns the 22 compact words. None means a dictionary is full and
-    /// the caller must use the existing full-view fallback.
-    fn encode(
-        shape: &Shape,
-        hash: u64,
-        mut intern: impl FnMut(usize, u32) -> Option<u8>,
-    ) -> Option<Self> {
-        let words = shape_words(shape);
-        let mut raw = [0; 7];
-        let mut compact = [0; COMPACT_SHAPE_WORDS];
-        let (mut raw_at, mut compact_at) = (0, 0);
-        for (word_at, value) in words.into_iter().enumerate() {
-            if raw_shape_word(word_at) {
-                raw[raw_at] = value;
-                raw_at += 1;
-            } else {
-                compact[compact_at] = intern(compact_at, value)?;
-                compact_at += 1;
-            }
-        }
-        Some(Self { fingerprint: shape_fingerprint(hash), raw, compact })
-    }
-
-    #[cfg(test)]
-    fn matches_with(
-        &self,
-        shape: &Shape,
-        hash: u64,
-        mut decode: impl FnMut(usize, u8) -> u32,
-    ) -> bool {
-        if self.fingerprint != shape_fingerprint(hash) {
-            return false;
-        }
-        let words = shape_words(shape);
-        let (mut raw_at, mut compact_at) = (0, 0);
-        for (word_at, value) in words.into_iter().enumerate() {
-            let matches = if raw_shape_word(word_at) {
-                let matches = self.raw[raw_at] == value;
-                raw_at += 1;
-                matches
-            } else {
-                let matches = decode(compact_at, self.compact[compact_at]) == value;
-                compact_at += 1;
-                matches
-            };
-            if !matches {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn matches(&self, shape: &Shape, hash: u64) -> bool {
-        if self.fingerprint != shape_fingerprint(hash) {
-            return false;
-        }
-        if self.raw
-            != [
-                shape.1[0],
-                shape.1[3],
-                shape.1[12],
-                shape.2[2],
-                shape.2[3],
-                shape.2[5],
-                shape.2[8],
-            ]
-        {
-            return false;
-        }
-
-        macro_rules! compact_matches {
-            ($word:literal, $value:expr) => {
-                SHAPE_DICTIONARIES[$word][usize::from(self.compact[$word])]
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == $value
-            };
-        }
-
-        compact_matches!(0, u32::from(shape.0))
-            && compact_matches!(1, shape.1[1])
-            && compact_matches!(2, shape.1[2])
-            && compact_matches!(3, shape.1[4])
-            && compact_matches!(4, shape.1[5])
-            && compact_matches!(5, shape.1[6])
-            && compact_matches!(6, shape.1[7])
-            && compact_matches!(7, shape.1[8])
-            && compact_matches!(8, shape.1[9])
-            && compact_matches!(9, shape.1[10])
-            && compact_matches!(10, shape.1[11])
-            && compact_matches!(11, shape.1[13])
-            && compact_matches!(12, shape.2[0])
-            && compact_matches!(13, shape.2[1])
-            && compact_matches!(14, shape.2[4])
-            && compact_matches!(15, shape.2[6])
-            && compact_matches!(16, shape.2[7])
-            && compact_matches!(17, shape.2[9])
-            && compact_matches!(18, shape.2[10])
-            && compact_matches!(19, shape.2[11])
-            && compact_matches!(20, shape.2[12])
-            && compact_matches!(21, shape.2[13])
-    }
-
-    fn to_shape_with(&self, mut decode: impl FnMut(usize, u8) -> u32) -> Shape {
-        let mut words = [0; SHAPE_WORDS];
-        let (mut raw_at, mut compact_at) = (0, 0);
-        for (word_at, value) in words.iter_mut().enumerate() {
-            *value = if raw_shape_word(word_at) {
-                let value = self.raw[raw_at];
-                raw_at += 1;
-                value
-            } else {
-                let value = decode(compact_at, self.compact[compact_at]);
-                compact_at += 1;
-                value
-            };
-        }
-        shape_from_words(words)
-    }
-
-    fn to_shape(&self) -> Shape {
-        self.to_shape_with(|word, code| {
-            SHAPE_DICTIONARIES[word][usize::from(code)]
-                .load(std::sync::atomic::Ordering::Acquire)
-        })
-    }
-}
-
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<StoredShape>]>>; SHAPES / SHAPE_PAGE] =
+static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
     [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
-fn shape_at(n: usize) -> Option<&'static StoredShape> {
+fn shape_at(n: usize) -> Option<&'static Shape> {
     SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
 }
 
@@ -903,7 +722,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1).is_some_and(|stored| stored.matches(shape, h)) => {
+            n if shape_at(n as usize - 1).is_some_and(|s| *s == *shape) => {
                 return Ok(n - 1);
             }
             _ => at = (at + 1) % (SHAPES * 2),
@@ -1121,7 +940,7 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?.to_shape();
+    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1171,24 +990,7 @@ impl Views {
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let stored = StoredShape::encode(&shape, h, |word, value| {
-            let fields = self
-                .shape_values
-                .get_or_insert_with(|| std::array::from_fn(|_| std::collections::HashMap::new()));
-            let values = &mut fields[word];
-            if let Some(&code) = values.get(&value) {
-                return Some(code);
-            }
-            if values.len() == SHAPE_DICTIONARY_VALUES {
-                return None;
-            }
-            let code = values.len() as u8;
-            SHAPE_DICTIONARIES[word][usize::from(code)]
-                .store(value, std::sync::atomic::Ordering::Release);
-            values.insert(value, code);
-            Some(code)
-        })?;
-        let _ = page[at % SHAPE_PAGE].set(stored);
+        let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
@@ -1315,17 +1117,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     debug_assert_eq!(views.index.len(), views.list.len() - views.free.len());
     let each = size_of::<(View, u32)>() as u64;
-    let shape = std::mem::size_of::<std::sync::OnceLock<StoredShape>>() as u64;
-    let dictionary = views.shape_values.as_ref().map_or(0, |fields| {
-        let maps = fields
-            .iter()
-            .map(|values| values.capacity() as u64 * (std::mem::size_of::<(u32, u8)>() + 1) as u64)
-            .sum::<u64>();
-        let values = COMPACT_SHAPE_WORDS as u64
-            * SHAPE_DICTIONARY_VALUES as u64
-            * std::mem::size_of::<std::sync::atomic::AtomicU32>() as u64;
-        maps + values
-    });
+    let shape = size_of::<std::sync::OnceLock<Shape>>() as u64;
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -1340,7 +1132,6 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.capacity() as u64 * each
             + views.index.memory_bytes()
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
-            + dictionary
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
         constants,
@@ -1627,7 +1418,8 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = 256u32;
+    let mut yields_left = 16u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1648,11 +1440,15 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
+        // Spin briefly for normal concurrent writes (~100-500 ns), yield a few
+        // times for same-core handoff, and only sleep(1ms) if a lower-priority
+        // writer is genuinely preempted (Windows sleep(1ms) can take 1-15 ms).
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if yields_left > 0 {
+            yields_left -= 1;
+            std::thread::yield_now();
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
