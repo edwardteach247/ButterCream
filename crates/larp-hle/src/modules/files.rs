@@ -251,6 +251,48 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+// The title's opens for reading go through the host's file cache (`LARP_FILES_BUFFERED=0`: off).
+const NO_BUFFERING: u32 = 0x2000_0000;
+const RANDOM_ACCESS: u32 = 0x1000_0000;
+const SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+
+fn buffered() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = buffered_asked(std::env::var("LARP_FILES_BUFFERED").ok().as_deref());
+        tracing::info!(
+            on,
+            "files: the title's opens for reading go through the file cache (LARP_FILES_BUFFERED=0: not)"
+        );
+        on
+    })
+}
+
+fn buffered_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn for_reading(access: u32) -> bool {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const FILE_READ_DATA: u32 = 0x1;
+    const FILE_WRITE_DATA: u32 = 0x2;
+    const FILE_APPEND_DATA: u32 = 0x4;
+    let reads = access & (GENERIC_READ | FILE_READ_DATA) != 0;
+    let writes = access & (GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    reads && !writes
+}
+
+fn flags_for(access: u32, flags: u32, buffered: bool) -> u32 {
+    if !buffered || !for_reading(access) {
+        return flags;
+    }
+    let flags = flags & !NO_BUFFERING;
+    if flags & RANDOM_ACCESS != 0 { flags } else { flags | SEQUENTIAL_SCAN }
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -263,6 +305,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = flags_for(access, flags, buffered());
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -283,6 +326,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let flags = flags_for(access, flags, buffered());
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -317,7 +361,19 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
     let p = wide(path);
+    let mut own = None;
+    if !params.is_null() {
+        // SAFETY: the title's params, a struct of this layout.
+        let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+        let given = flags_for(access, copy.dwFileFlags, buffered());
+        if given != copy.dwFileFlags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
