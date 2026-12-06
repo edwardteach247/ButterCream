@@ -1,0 +1,66 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+
+set "ROOT=%~dp0"
+set "BIN=%ROOT%target\diag"
+set "LARP=%BIN%\larp.exe"
+set "LOG_DIR=C:\projects\GTAVI CL\runs\varp-diag"
+
+if not defined LARP_GAME_DIR set "LARP_GAME_DIR=C:\projects\GTAVI CL\GTAVI XboxCL\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+set "LARP_SHADER_REPLACE=%BIN%\shader-replace"
+set "LARP_FSR_PATH=%BIN%\fsr"
+set "LARP_DLSS_PATH=%BIN%"
+
+rem Diagnostics defaults (override by setting them before calling this script):
+rem   LARP_LOG=info,larp=debug  -> periodic counter reports (allocators, memory, pipelines, copies, barriers, RT, etc.)
+rem   LARP_CARD_TIMES=1         -> GPU timestamp sums per pass/shader (heaviest 40) without stalling CPU/GPU
+rem   LARP_PERF_OVERLAY=1       -> show F9 perf/VRAM/RAM/CPU-prep overlay from boot
+rem Optional heavier flags you can set before running:
+rem   set LARP_GPU_TIMING=1     -> per-list CPU/GPU sync timing (slows FPS, exact per-command GPU breakdown)
+rem   set LARP_ASK_WHY=1        -> classify every Shadow::update/take_exact refresh
+rem   set LARP_D3D12_DEBUG=1    -> enable D3D12 debug layer
+rem   set LARP_D3D12_DRED=1     -> enable DRED breadcrumbs/page-fault data on device removal
+if not defined LARP_LOG set "LARP_LOG=info,larp=debug"
+if not defined LARP_CARD_TIMES set "LARP_CARD_TIMES=1"
+if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"
+if not defined LARP_PIPELINE_WAIT_MS set "LARP_PIPELINE_WAIT_MS=6"
+
+if not exist "%LARP%" (
+  echo Missing %LARP% - run: cargo build --profile diag -p larp --features diagnostics
+  pause
+  exit /b 1
+)
+if not exist "%BIN%\D3D12\D3D12Core.dll" (
+  echo Missing %BIN%\D3D12\D3D12Core.dll ^(D3D12 Agility SDK 1.620.2^)
+  pause
+  exit /b 1
+)
+if not exist "%LARP_GAME_DIR%\game_scarlett_master.exe" (
+  echo Missing "%LARP_GAME_DIR%\game_scarlett_master.exe"
+  echo Set LARP_GAME_DIR to your game directory.
+  pause
+  exit /b 2
+)
+
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
+for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%T"
+set "LOG_FILE=%LOG_DIR%\varp-diag-%TS%.log"
+
+echo Launching EdwardTeach-Varp DIAGNOSTICS build...
+echo   Exe  : %LARP%
+echo   Game : %LARP_GAME_DIR%\game_scarlett_master.exe
+echo   Log  : %LOG_FILE%
+echo   Env  : LARP_LOG=%LARP_LOG%  LARP_CARD_TIMES=%LARP_CARD_TIMES%  LARP_PERF_OVERLAY=%LARP_PERF_OVERLAY%
+echo   Keys : F9 = perf overlay ^(FPS / 1%% / 0.1%% / CPU prep^), F10 = settings menu
+echo.
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%scripts\launch-varp.ps1" -ExePath "%LARP%" -GameExe "%LARP_GAME_DIR%\game_scarlett_master.exe" -LogFile "%LOG_FILE%" %*
+set "RC=%ERRORLEVEL%"
+
+echo.
+echo Diagnostics log saved to: %LOG_FILE%
+if not "%RC%"=="0" (
+  echo EdwardTeach-Varp diag exited with code %RC%.
+  pause
+)
+exit /b %RC%
