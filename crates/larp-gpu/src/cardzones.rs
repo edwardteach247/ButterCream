@@ -399,6 +399,17 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    layer_inner(list, ahead, None, name);
+}
+
+/// Like [`layer`] with `ahead = false`, placing the layer list directly at
+/// run position `at` (used when helper copy lists are batched ahead of the
+/// submission's title lists in one `ExecuteCommandLists` call).
+pub(crate) fn layer_at(list: &ID3D12GraphicsCommandList, at: usize, name: &'static str) {
+    layer_inner(list, false, Some(at), name);
+}
+
+fn layer_inner(list: &ID3D12GraphicsCommandList, ahead: bool, at: Option<usize>, name: &'static str) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -416,7 +427,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, at);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));

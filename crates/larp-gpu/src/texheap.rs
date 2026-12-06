@@ -42,16 +42,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 /// Target number of pre-allocated spare 64 MiB texture heaps kept ready off-thread
 /// (`LARP_TEXHEAP_SPARES`, default 2; set 0 to disable). Eliminates synchronous
 /// 13-23 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
-/// streaming bursts.
+/// streaming bursts without pushing VRAM near budget.
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
@@ -60,6 +62,19 @@ fn spare_target() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
             .min(8)
+    })
+}
+
+/// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
+/// D3D12MA 64 MiB heaps via `CreatePlacedResource2` instead of WDDM-blocking
+/// `CreateCommittedResource3` (`LARP_PLACED_TITLE_TEXTURES`, default ON).
+pub(crate) fn placed_title_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PLACED_TITLE_TEXTURES").ok().as_deref(),
+            Some("0" | "false" | "off")
+        )
     })
 }
 
@@ -185,7 +200,15 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             heap.into_raw()
         }
         None => {
-            SPARE_MISSES.fetch_add(1, Ordering::Relaxed);
+            let misses = SPARE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+            if SPARE_HITS.load(Ordering::Relaxed) > 0 && crate::hitch::enabled() && misses <= 32 {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    misses,
+                    may_grow = crate::cardmem::may_grow(BLOCK),
+                    "texheap_spare_miss: synchronous CreateHeap(64 MiB) fallback"
+                );
+            }
             std::ptr::null_mut()
         }
     }
@@ -206,6 +229,22 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_alloc(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        grow: i32,
+        allow_4k: i32,
+        out_heap: *mut *mut c_void,
+        out_offset: *mut u64,
+        out_piece: *mut *mut c_void,
+        out_bytes: *mut u64,
+        out_alignment: *mut u64,
+        out_how: *mut u32,
+        out_saved: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_attach_piece(texture: *mut c_void, piece: *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_release_piece(piece: *mut c_void);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -285,7 +324,18 @@ pub(crate) fn texture(
         )
     };
     if let Some(t0) = t0 {
-        crate::hitch::record_extra(crate::hitch::Extra::CreateTex, t0.elapsed().as_micros() as u64, bytes);
+        let us = t0.elapsed().as_micros() as u64;
+        crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
+        if us >= 5_000 && crate::hitch::world_frames_drawn() >= 10 {
+            tracing::warn!(
+                target: "larp_gpu::hitch",
+                ms = format_args!("{:.1}", us as f64 / 1000.0),
+                bytes,
+                how,
+                frame = crate::frame::current(),
+                "slow_tex what=d3d12ma_tex"
+            );
+        }
     }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -313,7 +363,117 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
-/// The bytes of the heaps on the card and, of them, those in pieces taken
+/// Places a single-sample title texture object inside D3D12MA's 64 MiB heaps
+/// via `ID3D12Device10::CreatePlacedResource2` (preserving enhanced-barrier
+/// initial layout, clear value, and castable format list). Eliminates 5-8 ms
+/// WDDM kernel `CreateCommittedResource3` stalls during streaming bursts.
+/// Returns `None` cleanly so the caller falls back to `CreateCommittedResource3`.
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_texture2(
+    host: &crate::host::Host,
+    device10: &ID3D12Device10,
+    plain: &D3D12_RESOURCE_DESC,
+    desc1: &D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear_value: Option<*const D3D12_CLEAR_VALUE>,
+    casts: Option<&[DXGI_FORMAT]>,
+) -> Option<ID3D12Resource> {
+    if !placed_title_enabled() || plain.SampleDesc.Count != 1 {
+        return None;
+    }
+    let allocator = allocator(host)?;
+    let grow = crate::cardmem::may_grow(BLOCK);
+    let allow_4k = casts.is_none();
+    let mut heap_raw = std::ptr::null_mut();
+    let mut offset = 0u64;
+    let mut piece = std::ptr::null_mut();
+    let (mut bytes, mut alignment, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
+    let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+    // SAFETY: live allocator/device and valid out pointers.
+    let alloc_hr = unsafe {
+        larp_d3d12ma_alloc(
+            allocator.0,
+            host.device.as_raw(),
+            plain,
+            grow.into(),
+            allow_4k.into(),
+            &mut heap_raw,
+            &mut offset,
+            &mut piece,
+            &mut bytes,
+            &mut alignment,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if alloc_hr.is_err() || heap_raw.is_null() || piece.is_null() {
+        return None;
+    }
+    let mut placed_desc = *desc1;
+    if alignment != 0 {
+        placed_desc.Alignment = alignment;
+    }
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: `heap_raw` is non-owning (kept alive by `piece` until attached or
+    // released below); wrap in `ManuallyDrop` so Rust never calls `Release()`.
+    let created = unsafe {
+        let heap_ref = std::mem::ManuallyDrop::new(ID3D12Heap::from_raw(heap_raw));
+        device10.CreatePlacedResource2(
+            &*heap_ref,
+            offset,
+            &placed_desc,
+            layout,
+            clear_value,
+            casts,
+            &mut texture,
+        )
+    };
+    let Some(tex) = created.ok().and(texture) else {
+        // SAFETY: `piece` was returned by `larp_d3d12ma_alloc` and not attached.
+        unsafe { larp_d3d12ma_release_piece(piece) };
+        return None;
+    };
+    // SAFETY: `tex` is live; `larp_d3d12ma_attach_piece` attaches `piece` to
+    // `tex` private data and drops our temporary ref on `piece`.
+    if unsafe { larp_d3d12ma_attach_piece(tex.as_raw(), piece) }.is_err() {
+        return None;
+    }
+    if let Some(t0) = t0 {
+        let us = t0.elapsed().as_micros() as u64;
+        crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, bytes);
+        if us >= 5_000 && crate::hitch::world_frames_drawn() >= 10 {
+            tracing::warn!(
+                target: "larp_gpu::hitch",
+                ms = format_args!("{:.1}", us as f64 / 1000.0),
+                bytes,
+                how,
+                frame = crate::frame::current(),
+                "slow_tex what=d3d12ma_tex2"
+            );
+        }
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "placed textures: title texture objects sub-allocated in D3D12MA heaps via CreatePlacedResource2 (LARP_PLACED_TITLE_TEXTURES=1)"
+        );
+    });
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & 4 != 0 {
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    crate::made::at("title texture placed in a heap", bytes);
+    Some(tex)
+}
+
+/// The bytes of the allocator's heaps on the card and, of them, those in pieces taken
 /// (the allocator's own counts); `None` before the first texture. A piece
 /// given back is free space of its heap, for the next texture: the heap
 /// itself goes back to the system only when it is empty, so letting

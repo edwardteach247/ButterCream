@@ -2326,6 +2326,20 @@ fn host_texture(
                 }
             }
         }
+        if in_pool.is_none()
+            && let Some(t) = crate::texheap::place_texture2(
+                host,
+                device,
+                &plain,
+                &desc1,
+                D3D12_BARRIER_LAYOUT(state as i32),
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                (!formats.is_empty()).then_some(formats.as_slice()),
+            )
+        {
+            pooled.set(true);
+            return Ok(Some(t));
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
         // SAFETY: a description of the host's layout, a clear value of the
@@ -2344,7 +2358,20 @@ fn host_texture(
             )
         };
         if let Some(t0) = t0 {
-            crate::hitch::record_extra(crate::hitch::Extra::CreateTex, t0.elapsed().as_micros() as u64, d.width);
+            let us = t0.elapsed().as_micros() as u64;
+            crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, d.width);
+            if us >= 5_000 && crate::hitch::world_frames_drawn() >= 10 {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    ms = format_args!("{:.1}", us as f64 / 1000.0),
+                    w = d.width,
+                    h = d.height,
+                    fmt = d.format,
+                    flags = format_args!("{:#x}", d.flags),
+                    frame = crate::frame::current(),
+                    "slow_tex what=committed_tex"
+                );
+            }
         }
         made.map(|()| texture)
     };
