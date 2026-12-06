@@ -530,14 +530,14 @@ fn depth_now() -> (usize, usize) {
 
 /// Large or BCPack-compressed reads routed off the dedicated urgent fast-lane
 /// workers so small/medium urgent streaming reads never suffer HoL stalls.
-/// Thresholds raised to 2 MiB raw / 1 MiB zlib so mid-size vehicle/terrain chunks
-/// are not starved behind multi-MB BCPack decodes on the bulk lane.
+/// Thresholds at 1 MiB raw / 512 KiB zlib avoid HoL stalls for medium reads
+/// without pulling multi-MB terrain chunks onto NORMAL-priority fast workers.
 #[inline]
 fn is_bulk_request(r: &Request) -> bool {
     (r.options & BCPACK) != 0
-        || ((r.options & ZLIB) != 0 && r.destination_size >= (1 << 20))
-        || r.source_size >= (2 << 20)
-        || r.destination_size >= (2 << 20)
+        || ((r.options & ZLIB) != 0 && r.destination_size >= (512 << 10))
+        || r.source_size >= (1 << 20)
+        || r.destination_size >= (1 << 20)
 }
 
 /// A worker: runs the next read of the most deserving queue.

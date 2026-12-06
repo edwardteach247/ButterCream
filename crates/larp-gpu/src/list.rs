@@ -284,9 +284,9 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]). The
 /// pool is bounded by both state count and estimated retained allocation bytes.
-// Keep ordinary list state warm without letting outlier lists pin a large heap.
-const SPARE_STATE_BYTES_MOST: usize = 1 << 20;
-const SPARE_STATES_BYTES_MOST: usize = 64 << 20;
+// Keep normal heavy-scene list states warm without letting outlier leaks pin memory.
+const SPARE_STATE_BYTES_MOST: usize = 16 << 20;
+const SPARE_STATES_BYTES_MOST: usize = 256 << 20;
 
 #[derive(Default)]
 struct SpareStates {
