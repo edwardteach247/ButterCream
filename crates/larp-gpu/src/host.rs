@@ -14531,6 +14531,82 @@ impl Host {
     /// first byte ([`Host::uav_buffer_from`]). Zeroed, as a committed buffer
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
+    /// Whether the fed graphics heap (`Shadow::fed_copy`) attempts to place its
+    /// card buffer in `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR CPU-visible VRAM) so
+    /// `heapfeed::written` writes directly without staging arenas or copy-queue
+    /// fence waits (`LARP_FED_HEAP_DIRECT`, default ON; `0`/`off` disables).
+    fn fed_heap_direct_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_FED_HEAP_DIRECT").ok().as_deref(),
+                Some("0" | "false" | "off")
+            )
+        })
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], but placed in `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// and persistently CPU-mapped when ReBAR `GPUUploadHeapSupported` is available
+    /// and `LARP_FED_HEAP_DIRECT` is enabled. Falls back (`None`) cleanly when
+    /// unsupported so the caller uses the default VRAM + copy-queue path.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_heap_direct(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !Self::fed_heap_direct_enabled() {
+            return None;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: plain feature query into a struct of its size.
+        let ok = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok();
+        if !ok || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a GPU_UPLOAD heap.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::info!(size, "fed graphics heap: GPU_UPLOAD heap creation failed, falling back to DEFAULT + copy queue");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, 0, size) else {
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: buffer is placed in a GPU_UPLOAD heap.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "fed graphics heap: GPU_UPLOAD Map failed, falling back to DEFAULT + copy queue");
+            return None;
+        }
+        crate::made::at("card buffer (GPU_UPLOAD direct)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
