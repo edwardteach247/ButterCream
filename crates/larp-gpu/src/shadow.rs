@@ -1554,31 +1554,58 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    const SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+    static SWEEP_START: AtomicU64 = AtomicU64::new(0);
+    static SWEEP_LEN: AtomicU64 = AtomicU64::new(0);
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        // Non-blocking try_lock: if a recording thread currently holds LOOSE,
+        // skip this 1 s sweep tick instead of stalling the submit thread.
+        // Held from the look to the removal: `loose` hands a copy out under
+        // the same lock, so none is handed out in between.
+        let mut map = match LOOSE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
         if map.is_empty() {
+            SWEEP_START.store(0, Ordering::Relaxed);
+            SWEEP_LEN.store(0, Ordering::Relaxed);
             return;
         }
+        let started = std::time::Instant::now();
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
         let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let cursor = (SWEEP_START.load(Ordering::Relaxed), SWEEP_LEN.load(Ordering::Relaxed));
+        let mut idle: Vec<(u64, u64)> = Vec::new();
+        let mut next_cursor: Option<(u64, u64)> = None;
+        let range_start = if cursor == (0, 0) {
+            std::ops::Bound::Unbounded
+        } else {
+            std::ops::Bound::Excluded(cursor)
+        };
+        for (i, (&key, s)) in map.range((range_start, std::ops::Bound::Unbounded)).enumerate() {
+            // Bound each sweep tick to 2 ms so a large LOOSE map never hitches
+            // the submit thread; resume from `key` on the next tick.
+            if i & 63 == 63 && started.elapsed() >= SLICE_BUDGET {
+                next_cursor = Some(key);
+                break;
+            }
+            // A window of memory the GPU owns holds its bytes alone: kept.
+            let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+            if !s.owned
+                && Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+            {
+                idle.push(key);
+            }
+        }
+        let (ns, nl) = next_cursor.unwrap_or((0, 0));
+        SWEEP_START.store(ns, Ordering::Relaxed);
+        SWEEP_LEN.store(nl, Ordering::Relaxed);
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
