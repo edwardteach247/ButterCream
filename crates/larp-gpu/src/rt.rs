@@ -2261,6 +2261,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
+            l.mark_gpu_work();
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
@@ -2910,6 +2911,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
+                l.mark_gpu_work();
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);

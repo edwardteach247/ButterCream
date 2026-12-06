@@ -1349,40 +1349,43 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let in_play = worker_count();
-        // All-core startup prewarm (from gimzzy-larp-src): spawn up to every logical
-        // processor at NORMAL priority while the title holds input during startup, then
-        // park extra workers and drop in-play workers to BELOW_NORMAL during gameplay.
-        let all = std::thread::available_parallelism()
-            .map_or(in_play, |n| n.get())
-            .clamp(in_play, 32);
-        for i in 0..all {
+        // Keep at least 2 logical CPUs free during startup prewarm and NEVER raise
+        // shader compilers to NORMAL priority: otherwise 100%-CPU shader compiles
+        // starve title boot loading and DirectStorage workers on Windows' strict-
+        // priority scheduler. During gameplay, drop active workers to LOWEST so
+        // they stay strictly below both NORMAL recording/render threads and
+        // BELOW_NORMAL DirectStorage/pager threads.
+        let logical = std::thread::available_parallelism().map_or(in_play, |n| n.get());
+        let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, 30);
+        tracing::info!(in_play, startup, "host pipeline workers: pool sized (BELOW_NORMAL boot, LOWEST play)");
+        for i in 0..startup {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                // Below the title's own threads (loading, recording).
+                // Start at BELOW_NORMAL (strictly below NORMAL title/dstorage boot threads).
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                let mut raised = false;
+                let mut boot_prio = true;
                 loop {
                     let holding = holding_input();
                     if i >= in_play && !holding {
                         std::thread::sleep(Duration::from_millis(200));
                         continue;
                     }
-                    if holding != raised {
-                        raised = holding;
+                    if holding != boot_prio {
+                        boot_prio = holding;
                         // SAFETY: a plain call on our own thread.
                         unsafe {
                             use windows::Win32::System::Threading::*;
-                            let prio = if raised {
-                                THREAD_PRIORITY_NORMAL
-                            } else {
+                            let prio = if boot_prio {
                                 THREAD_PRIORITY_BELOW_NORMAL
+                            } else {
+                                THREAD_PRIORITY_LOWEST
                             };
                             let _ = SetThreadPriority(GetCurrentThread(), prio);
                         }

@@ -9444,6 +9444,7 @@ impl Host {
                     }
                 }
             }
+            let was_untouched = list.untouched();
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
@@ -9465,9 +9466,9 @@ impl Host {
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_empty_lists()
                 && !crate::cardzones::active()
-                && list.untouched()
+                && was_untouched
                 && !list.has_gpu_work()
-                && list.take_hudless() == 0
+                && list.hudless() == 0
             {
                 crate::allocators::skipped();
             } else {
@@ -10519,6 +10520,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.mark_gpu_work();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -10902,6 +10904,7 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
+        self.mark_gpu_work();
         unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
