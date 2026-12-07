@@ -2007,7 +2007,13 @@ impl<'a> Tracer<'a> {
             return Err(SELECT);
         }
         let reach = (lanes.reach[b], true);
-        let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
+        let meet = |conditions: &[(Bool, bool)]| {
+            let local: Vec<_> = conditions.iter().copied().filter(|&c| c != reach).collect();
+            if !local.is_empty() && !self.meet(lanes, &local) {
+                return false;
+            }
+            self.meet(lanes, conditions)
+        };
         let mut out = Waterfall::default();
         let mut required = vec![(remaining, true)];
         for (i, inst) in block.insts[..access].iter().enumerate() {
