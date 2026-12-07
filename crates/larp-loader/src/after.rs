@@ -12,14 +12,14 @@
 //! no function's.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
 use crate::detour::{DetourError, call_site};
 
 /// A site: the function its call named, and what runs after it (with the
-/// call's rcx and the site's cookie).
+/// call's rcx and the site's cookie). Leaked once at detour install so `enter`
+/// and `leave` never touch a global mutex.
 #[derive(Clone, Copy)]
 struct Site {
     callee: usize,
@@ -27,21 +27,21 @@ struct Site {
     cookie: usize,
 }
 
-static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
-
 thread_local! {
-    /// The calls under way on this thread: site, return address, rcx.
-    static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// The calls under way on this thread: site pointer, return address, rcx.
+    static UNDER_WAY: RefCell<Vec<(*const Site, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
+extern "C" fn enter(site: *const Site, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+    // SAFETY: `site` is a leaked `&'static Site` created in `call_after`.
+    unsafe { (*site).callee }
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
+    // SAFETY: `site` is a leaked `&'static Site` created in `call_after`.
+    let site = unsafe { *site };
     (site.after)(first, site.cookie);
     back
 }
@@ -59,22 +59,22 @@ larp_after_thunk:
     push rdx
     push r8
     push r9
-    sub rsp, 0x68
-    movups [rsp + 0x20], xmm0
-    movups [rsp + 0x30], xmm1
-    movups [rsp + 0x40], xmm2
-    movups [rsp + 0x50], xmm3
-    mov [rsp + 0x60], r10
+    sub rsp, 0xA8
+    vmovdqu [rsp + 0x20], ymm0
+    vmovdqu [rsp + 0x40], ymm1
+    vmovdqu [rsp + 0x60], ymm2
+    vmovdqu [rsp + 0x80], ymm3
+    mov [rsp + 0xA0], r10
     mov r8, rcx
-    mov rdx, [rsp + 0x88]
+    mov rdx, [rsp + 0xC8]
     mov rcx, r11
     call {enter}
-    movups xmm0, [rsp + 0x20]
-    movups xmm1, [rsp + 0x30]
-    movups xmm2, [rsp + 0x40]
-    movups xmm3, [rsp + 0x50]
-    mov r10, [rsp + 0x60]
-    add rsp, 0x68
+    vmovdqu ymm0, [rsp + 0x20]
+    vmovdqu ymm1, [rsp + 0x40]
+    vmovdqu ymm2, [rsp + 0x60]
+    vmovdqu ymm3, [rsp + 0x80]
+    mov r10, [rsp + 0xA0]
+    add rsp, 0xA8
     pop r9
     pop r8
     pop rdx
@@ -83,14 +83,14 @@ larp_after_thunk:
     mov [rsp], r11
     jmp rax
 2:
-    sub rsp, 0x40
+    sub rsp, 0x50
     mov [rsp + 0x20], rax
-    movups [rsp + 0x28], xmm0
+    vmovdqu [rsp + 0x28], ymm0
     call {leave}
     mov r11, rax
     mov rax, [rsp + 0x20]
-    movups xmm0, [rsp + 0x28]
-    add rsp, 0x40
+    vmovdqu ymm0, [rsp + 0x28]
+    add rsp, 0x50
     jmp r11
     ",
     enter = sym enter,
@@ -108,15 +108,11 @@ larp_after_thunk:
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
-    };
-    // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
+    let site: *const Site = Box::leak(Box::new(Site { callee, after, cookie }));
+    // `mov r11, site_ptr; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
-    code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
+    code[2..10].copy_from_slice(&(site as usize as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);

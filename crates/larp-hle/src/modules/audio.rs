@@ -77,13 +77,21 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
     created: false,
     sizes: [0; 2],
 });
+
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> std::sync::RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -153,7 +161,7 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
@@ -184,7 +192,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
@@ -319,7 +327,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -336,7 +344,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -347,7 +355,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -357,7 +365,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     (offset + len <= heap.blocks[&host].size)
@@ -421,7 +429,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -505,11 +513,15 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.slots = (0..counts[4])
+    let count = counts[4] as usize;
+    xma.slots = (0..count)
         .map(|_| Slot {
             voice: Mutex::new(None),
             ring: Mutex::new(Taken::default()),
         })
+        .collect();
+    xma.active_mask = (0..count.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
     S_OK
 }
@@ -732,12 +744,16 @@ struct Xma {
     array: usize,
     /// One entry per context.
     slots: Vec<Slot>,
+    /// Lock-free 1-bit-per-voice active mask so the 500 Hz `TIME_CRITICAL`
+    /// decoder thread only locks currently enabled voices.
+    active_mask: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         slots: Vec::new(),
+        active_mask: Vec::new(),
     };
 }
 
@@ -890,6 +906,9 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        if let Some(word) = self.active_mask.get((index as usize) >> 6) {
+            word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+        }
         drop(voice);
         wake_decoder();
     }
@@ -901,6 +920,9 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let (voice, taken, words) = {
             let mut voice = lock(&slot.voice);
+            if let Some(word) = self.active_mask.get((index as usize) >> 6) {
+                word.fetch_and(!(1u64 << (index & 63)), std::sync::atomic::Ordering::Release);
+            }
             let ring = lock(&slot.ring);
             (voice.take(), *ring, context.snapshot(&ring))
         };
@@ -964,7 +986,20 @@ impl Xma {
     fn pump_with(&self, busy: &mut Vec<u32>) {
         let start = Instant::now();
         busy.clear();
-        busy.extend(0..self.slots.len() as u32);
+        for (word_idx, word) in self.active_mask.iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                let idx = (word_idx as u32) * 64 + bit;
+                if (idx as usize) < self.slots.len() {
+                    busy.push(idx);
+                }
+                bits &= bits - 1;
+            }
+        }
+        if busy.is_empty() {
+            return;
+        }
         let mut active = 0u32;
         let mut first = true;
         let lead_ms = tuning().lead_ms;
@@ -1493,10 +1528,14 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(std::sync::atomic::Ordering::Relaxed) & bit == 0
+            && SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0
+        {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1664,7 +1703,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)

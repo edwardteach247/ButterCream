@@ -1,3 +1,8 @@
+[target.x86_64-pc-windows-msvc]
+# Target AVX2 / BMI2 / FMA (x86-64-v3) for all Rust crates; all mid-function
+# asm hooks preserve full 256-bit YMM registers.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

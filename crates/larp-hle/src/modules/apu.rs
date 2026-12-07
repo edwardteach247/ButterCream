@@ -318,8 +318,8 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut result);
+                Some(Stream { decoder: Some(d), converter: None, pcm }) => {
+                    process(d, pcm, connection.options, &command, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut result),
                 None => result.error = INVALID_STREAM,
@@ -384,6 +384,9 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    /// Reusable PCM decode scratch buffer (avoids allocating and zero-filling
+    /// 46 KiB on every single Opus packet).
+    pcm: Vec<f32>,
 }
 
 impl Stream {
@@ -396,8 +399,13 @@ impl Stream {
             CONVERT_PCM => None,
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
+        let pcm = if decoder.is_some() {
+            vec![0f32; MAX_FRAMES * channels]
+        } else {
+            Vec::new()
+        };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream { decoder, converter, pcm })
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -434,14 +442,17 @@ impl Stream {
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
         let frames: Vec<f32> = match &mut self.decoder {
             Some(decoder) => {
-                let mut pcm = vec![0f32; MAX_FRAMES * channels];
-                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
+                let need = MAX_FRAMES * channels;
+                if self.pcm.len() < need {
+                    self.pcm.resize(need, 0.0);
+                }
+                let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut self.pcm[..need]) else {
                     result.error = BAD_PACKET;
                     return;
                 };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
-                pcm[first * channels..(first + count) * channels].to_vec()
+                self.pcm[first * channels..(first + count) * channels].to_vec()
             }
             None => {
                 let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
@@ -597,7 +608,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, pcm: &mut Vec<f32>, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -610,8 +621,11 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let need = MAX_FRAMES * channels;
+    if pcm.len() < need {
+        pcm.resize(need, 0.0);
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..need]) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;

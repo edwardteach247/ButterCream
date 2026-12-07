@@ -169,6 +169,9 @@ impl Loc {
 /// longer in `map` at that start (dropped as bad, or stored again) goes.
 fn evict(map: &mut HashMap<u64, Loc>, by_off: &mut BTreeMap<u64, u64>, at: u64, end: u64) {
     let before = by_off.range(..at).next_back().map(|(&o, &h)| (o, h));
+    if before.is_none() && by_off.range(at..end).next().is_none() {
+        return;
+    }
     let inside: Vec<(u64, u64)> = by_off.range(at..end).map(|(&o, &h)| (o, h)).collect();
     for (offset, hash) in before.into_iter().chain(inside) {
         match map.get(&hash).filter(|l| l.offset == offset).map(|l| offset + l.record_len()) {
@@ -218,13 +221,15 @@ pub(crate) fn open(dir: PathBuf) {
             use windows_sys::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
             };
-            // SAFETY: this thread's own priority. The workers never wait for
-            // a lock it holds long (index writes are single inserts and removes).
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let Some(store) = STORE.get() else { return };
+            // Run startup index load at NORMAL priority so the cache becomes READY
+            // faster during boot, then drop to BELOW_NORMAL for background writes.
             match load(store, &dir) {
                 Ok(files) => {
                     STATE.store(READY, Relaxed);
+                    // SAFETY: this thread's own priority. The workers never wait for
+                    // a lock it holds long (index writes are single inserts and removes).
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                     write(store, files);
                 }
                 Err(error) => {

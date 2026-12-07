@@ -244,7 +244,10 @@ fn staging_override() -> Option<u64> {
 
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    // Keep at least 128 MiB staging headroom by default on PC unless explicitly
+    // overridden so concurrent streaming bursts never stall on console 32 MiB limits.
+    const DEFAULT_STAGING_FLOOR: u64 = 128 << 20;
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(DEFAULT_STAGING_FLOOR));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -367,6 +370,7 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
+#[cfg_attr(not(test), allow(dead_code))]
 const STAGING: u64 = 32 << 20;
 
 struct Lanes {
@@ -441,7 +445,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or(128 << 20),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -454,10 +458,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // Cap default workers below full logical-CPU count so split-lane DirectStorage
-        // plus BCPack helpers do not oversubscribe 8-core CPUs against the title's
-        // 8 recording threads and GPU submit thread (override with LARP_DSTORAGE_WORKERS).
-        let default_workers = (cpus * 3 / 4).clamp(4, 10);
+        // Cap default workers to half logical CPUs (e.g. 8 on 8C/16T: 2 fast + 6 bulk)
+        // so streaming/BCPack bursts do not oversubscribe physical cores against
+        // the 8 recording threads and GPU submit thread (override with LARP_DSTORAGE_WORKERS).
+        let default_workers = (cpus / 2).clamp(4, 8);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -1067,7 +1071,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // Into a transient mip buffer (`Destination::Buffer`), read directly from
+        // the file without a bounce buffer or extra memcpy. Title addresses keep
+        // the bounce copy so the kernel never hits our write-watch guard pages.
+        let need_bounce = (options & MEMORY_SOURCE == 0) && !matches!(into, Some(Destination::Buffer(_)));
+        let bytes = if need_bounce {
             let mut data = bounce_slot.get(size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
@@ -1103,7 +1111,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             let bytes = stored.bytes();
             if store::check() {
                 let mut decoded = vec![0; size];
-                let n = unpacked_source(request, bc, &mut reuse::Slot::fresh())
+                let n = unpacked_source(request, bc, &mut reuse::Slot::fresh(), &mut reuse::Slot::fresh())
                     .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, None))
                     .ok();
                 found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1118,7 +1126,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Ok(Served::Stored);
         }
     }
-    let source = unpacked_source(request, bc, &mut source_slot)?;
+    let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
     let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
     let mut kept = None;
     stats::timed(Phase::Write, || {
@@ -1158,13 +1166,17 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 /// A compressed request's source as the last stage takes it: read (into
 /// `slot`'s buffer from a file), and with zlib before BCPack (the console's
 /// order) inflated.
-fn unpacked_source<'a>(request: &Request, bc: u8, slot: &'a mut reuse::Slot<'_>) -> Result<reuse::Source<'a>, HRESULT> {
+fn unpacked_source<'a>(
+    request: &Request,
+    bc: u8,
+    slot: &'a mut reuse::Slot<'_>,
+    inflate_slot: &'a mut reuse::Slot<'_>,
+) -> Result<reuse::Source<'a>, HRESULT> {
     let source = read_source(request, slot).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = inflate_slot.get(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(reuse::Source::Inflated(packed));
+        return Ok(reuse::Source::Inflated(packed, n));
     }
     Ok(source)
 }
