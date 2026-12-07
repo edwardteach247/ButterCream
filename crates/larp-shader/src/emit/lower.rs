@@ -10446,7 +10446,11 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" | "v_mac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_mac_f32" => {
+                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
+                    }
                     _ => {
                         let m = self.legacy_mul(inst, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
@@ -10456,12 +10460,12 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name == "v_mad_legacy_f32" {
-                    let m = self.legacy_mul(inst, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
                 } else {
-                    self.fmad(a, bb, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
