@@ -4796,10 +4796,34 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// Hardware `FMax` / `FMin`: direct DXIL binary op without the 10-op `-0.0`
-    /// vs `+0.0` sign tie-break sequence.
+    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
+    /// FMax/FMin, preserving RDNA2 `-0.0 < +0.0` ordering whenever both
+    /// operands could be zero; skips the sign tie-break when either operand is
+    /// a known non-zero float constant.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        self.binary(if max { 35 } else { 36 }, a, b)
+        let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let non_zero_const = |v: V| -> bool {
+            self.s
+                .m
+                .float_const_bits(v)
+                .map(f32::from_bits)
+                .is_some_and(|x| x != 0.0 && !x.is_nan())
+        };
+        if non_zero_const(a) || non_zero_const(b) {
+            return r;
+        }
+        let c = self.cur;
+        let (ia, ib) = (self.as_int(a), self.as_int(b));
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let magnitude = self.s.m.i32(0x7FFF_FFFF);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.i32(0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        let op = if max { Bin::And } else { Bin::Or };
+        let sign = self.s.m.bin(c, op, ia, ib);
+        let signed = self.as_float(sign);
+        self.s.m.select(c, zeros, signed, r)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -4828,15 +4852,33 @@ impl<'a> Lower<'a> {
     }
 
     /// Hardware `dx.op.legacyF32ToF16` (opcode 130) instead of ~45-op software
-    /// bit-manipulation fp16 packing.
-    fn f16_bits(&mut self, f: V, _rtz: bool) -> V {
+    /// bit-manipulation fp16 packing. For `rtz` (`v_cvt_pkrtz_f16_f32` and
+    /// `MODE=3`), saturates finite overflows (`|f| > 65504.0`) to `±65504.0`
+    /// (`0x7BFF`/`0xFBFF`) while preserving `±Inf` and `NaN`, matching RDNA2
+    /// hardware so HDR specular/radiance values never turn into `±Inf` -> NaN.
+    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        let v = if rtz {
+            let c = self.cur;
+            let hi = self.s.m.f32(65504.0f32.to_bits());
+            let lo = self.s.m.f32((-65504.0f32).to_bits());
+            let clamped = self.binary(36, f, hi);
+            let clamped = self.binary(35, clamped, lo);
+            let fi = self.as_int(f);
+            let mask = self.s.m.i32(0x7FFF_FFFF);
+            let inf = self.s.m.i32(0x7F80_0000);
+            let abs = self.s.m.bin(c, Bin::And, fi, mask);
+            let inf_or_nan = self.s.m.cmp(c, pred::IUGE, abs, inf);
+            self.s.m.select(c, inf_or_nan, f, clamped)
+        } else {
+            f
+        };
         self.s.op(
             self.cur,
             "legacyF32ToF16",
             Attr::ReadNone,
             self.s.t.i32,
             130,
-            &[f],
+            &[v],
         )
     }
 
@@ -10282,7 +10324,12 @@ impl<'a> Lower<'a> {
                     && let Some(w) = inst.write(Reg::S(code))
                 {
                     self.lane_bits.insert(w, flag);
-                    if let Some(&m) = self.x.st.masks.get(&w) {
+                    if v.neg == 0
+                        && v.abs == 0
+                        && !v.clamp
+                        && v.omod == 0
+                        && let Some(&m) = self.x.st.masks.get(&w)
+                    {
                         self.div_scale_vcc.insert(m, (den, num));
                     }
                 }
@@ -10311,7 +10358,11 @@ impl<'a> Lower<'a> {
                 let scale = self.s.m.select(c, exp_ge, k_up, k_dn);
                 let scaled = self.s.m.bin(c, Bin::Mul, tmp, scale);
                 let r = self.s.m.select(c, vcc, scaled, tmp);
-                if let Some(pair) = matched_div
+                if v.neg == 0
+                    && v.abs == 0
+                    && !v.clamp
+                    && v.omod == 0
+                    && let Some(pair) = matched_div
                     && let Some(Operand::Vector { reg, .. }) = v.dst
                     && let Some(w) = inst.write(Reg::V(reg))
                 {
