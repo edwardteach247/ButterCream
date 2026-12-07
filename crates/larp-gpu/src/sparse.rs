@@ -78,6 +78,15 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+const IDLE_PRESSURE_US: u64 = 250_000;
+
+fn current_idle_us() -> u64 {
+    if crate::cardmem::over_target() || crate::cardmem::low_vram() {
+        IDLE_PRESSURE_US
+    } else {
+        IDLE_US
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -493,8 +502,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_us = current_idle_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -527,7 +537,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         PENDING.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_us)),
             Ordering::Release,
         );
     }

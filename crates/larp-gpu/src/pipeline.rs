@@ -60,12 +60,39 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: crate::memman::Spillable,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
+    counted: bool,
+}
+
+impl Drop for Shader {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        KEPT[0].fetch_sub(1, Relaxed);
+        KEPT[1].fetch_sub(self.container.len() as u64, Relaxed);
+        if let Some(Some(translated)) = self.translated.get() {
+            KEPT[2].fetch_sub(1, Relaxed);
+            KEPT[3].fetch_sub(translated.dxil_len() as u64, Relaxed);
+        }
+    }
+}
+
+impl Shader {
+    /// Opt-in `LARP_MEM`: exposes spillable container and DXIL slots to the RAM manager.
+    pub(crate) fn mem_parts(&self) -> [Option<(crate::memman::Kind, &crate::memman::Slot)>; 3] {
+        use crate::memman::Kind;
+        let container = self.container.slot().map(|s| (Kind::Container, s));
+        let dxil = self.translated.get().and_then(Option::as_ref).and_then(|t| t.dxil.slot()).map(|s| (Kind::Dxil, s));
+        let quad = self.quad.get().and_then(Option::as_ref).and_then(|t| t.dxil.slot()).map(|s| (Kind::Dxil, s));
+        [container, dxil, quad]
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -76,6 +103,29 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+
+/// Opt-in `LARP_MEM`: snapshot of all cached shaders without blocking active compiles.
+pub(crate) fn mem_shaders() -> Option<Vec<Arc<Shader>>> {
+    let g = SHADERS.try_lock().ok()?;
+    Some(g.as_ref().map_or_else(Vec::new, |m| m.values().cloned().collect()))
+}
+
+/// Opt-in `LARP_MEMORY_EXPERIMENT`: forgets shaders and pipelines owned only by the cache.
+pub(crate) fn trim_unused() {
+    make::trim_unused();
+    let mut released = Vec::new();
+    if let Some(shaders) = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let unused: Vec<_> = shaders
+            .iter()
+            .filter(|(_, shader)| Arc::strong_count(shader) == 1)
+            .map(|(key, _)| *key)
+            .collect();
+        released.extend(unused.into_iter().filter_map(|key| shaders.remove(&key)));
+    }
+    if !released.is_empty() {
+        tracing::debug!(shaders = released.len(), "memory trim: cache-only shaders released");
+    }
+}
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -111,10 +161,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: crate::memman::Spillable::keyed(bytes.to_vec(), *full.as_bytes()),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                counted: true,
             })
         })
         .clone()
@@ -123,6 +174,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Host DXIL bytecode (plain `Vec<u8>` when `LARP_MEM` is off; spillable when on).
+    dxil: crate::memman::Spillable,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -140,6 +193,22 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+impl Translated {
+    #[inline]
+    pub(crate) fn dxil(&self) -> crate::memman::Code<'_> {
+        self.dxil.get(crate::memman::Kind::Dxil)
+    }
+
+    #[inline]
+    pub(crate) fn dxil_len(&self) -> usize {
+        self.dxil.len()
+    }
+
+    fn seal_dxil(&mut self) {
+        self.dxil = crate::memman::Spillable::new(std::mem::take(&mut self.host.dxil));
+    }
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -147,14 +216,15 @@ impl Shader {
         timed(
             &self.translated,
             || {
+                let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -171,7 +241,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -189,7 +259,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -207,8 +277,9 @@ impl Shader {
                              since they met"
                         );
                     }
+                    t.seal_dxil();
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil_len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -235,7 +306,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -246,7 +317,7 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
@@ -279,12 +350,14 @@ impl Shader {
                     }
                     return None;
                 }
+                let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
+                    Ok(mut t) => {
+                        t.seal_dxil();
+                        let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -359,16 +432,19 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = first.translated()?.dxil();
+    let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
+    let dxil = crate::memman::Spillable::new(std::mem::take(&mut host.dxil));
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        dxil,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -380,10 +456,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: crate::memman::Spillable::empty(),
         translated,
         quad: OnceLock::new(),
         cull: first.cull,
+        counted: false,
     }))
 }
 
@@ -439,7 +516,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        dxil: crate::memman::Spillable::empty(),
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -454,7 +540,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container.get(crate::memman::Kind::Container);
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)

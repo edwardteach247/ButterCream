@@ -104,6 +104,25 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Opt-in `LARP_MEM`: trims free reset command allocators down to `keep` per kind.
+pub(crate) fn ram_trim_free(keep: usize) -> u64 {
+    let dropped: Vec<Arc<Pooled>> = {
+        let Ok(mut free) = FREE.try_lock() else { return 0 };
+        let mut out = Vec::new();
+        for kind in free.iter_mut() {
+            while kind.len() > keep {
+                if let Some(a) = kind.pop() {
+                    out.push(a);
+                }
+            }
+        }
+        out
+    };
+    let n = dropped.len() as u64;
+    drop(dropped);
+    n
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {

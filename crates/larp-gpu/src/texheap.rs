@@ -288,7 +288,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         };
         let popped = st.buckets[idx].heaps.pop();
         if popped.is_some() {
-            let _ = SPARE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(spec.size))
             });
         }
@@ -309,7 +309,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             if hits == 1 {
                 tracing::info!(
                     target,
-                    block_mb = BLOCK >> 20,
+                    block_mb = block_size() >> 20,
                     "placed textures: async spare texture heap pool active (LARP_TEXHEAP_SPARES)"
                 );
             }
@@ -321,8 +321,8 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 tracing::warn!(
                     target: "larp_gpu::hitch",
                     misses,
-                    may_grow = crate::cardmem::may_grow(BLOCK),
-                    "texheap_spare_miss: synchronous CreateHeap(64 MiB) fallback"
+                    may_grow = crate::cardmem::may_grow(block_size()),
+                    "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
             }
             std::ptr::null_mut()
@@ -366,6 +366,11 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK_LOW_VRAM: u64 = 32 << 20;
+
+pub(crate) fn block_size() -> u64 {
+    if crate::cardmem::low_vram() { BLOCK_LOW_VRAM } else { BLOCK }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -387,7 +392,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let block = block_size();
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -396,7 +402,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block_size() >> 20
                     );
                     Some(allocator)
                 }
@@ -422,7 +428,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
@@ -499,7 +505,7 @@ pub(crate) fn place_texture2(
         return None;
     }
     let allocator = allocator(host)?;
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     let allow_4k = casts.is_none();
     let mut heap_raw = std::ptr::null_mut();
     let mut offset = 0u64;

@@ -424,7 +424,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if !was_empty && now_empty {
             pool.empty_count += 1;
         }
-        let spare_cap = if kind == Kind::Upload as usize { 2 } else { 1 };
+        let spare_cap = if kind == Kind::Upload as usize {
+            2
+        } else if kind == Kind::Card as usize && crate::cardmem::low_vram() {
+            0
+        } else {
+            1
+        };
         if now_empty && pool.empty_count > spare_cap {
             pool.total_free -= HEAP;
             pool.empty_count -= 1;
@@ -440,6 +446,39 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Opt-in `LARP_MEM`: releases extra empty PC-memory placed-buffer heaps
+/// (keeping at least 1 spare per kind) and returns `(bytes, heaps)`.
+pub(crate) fn ram_release_spare_pc() -> (u64, u64) {
+    let mut dropped = Vec::new();
+    for kind in [Kind::Upload as usize, Kind::ReadBack as usize, Kind::Shared as usize] {
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count <= 1 {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if p.empty_count <= 1 {
+                break;
+            }
+            if slot.as_ref().is_some_and(Heap::empty) {
+                if let Some(h) = slot.take() {
+                    p.total_free -= HEAP;
+                    p.empty_count -= 1;
+                    dropped.push(h);
+                }
+            }
+        }
+    }
+    let n = dropped.len() as u64;
+    let bytes = n * HEAP;
+    for h in dropped {
+        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    (bytes, n)
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

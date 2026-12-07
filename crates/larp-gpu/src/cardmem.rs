@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,47 +241,106 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
+/// overridden with `LARP_LOW_VRAM=1`/`0`). Latched once budget figures exist.
+pub(crate) fn low_vram() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_LOW_VRAM").as_deref().map(str::trim) {
+            Ok("1" | "on" | "true") => Some(true),
+            Ok("0" | "off" | "false") => Some(false),
+            _ => None,
+        });
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&low) => low,
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| budget_triggers_low_vram(f.budget))),
+    })
+}
+
+/// Whether card memory use currently exceeds the layer's target.
+pub(crate) fn over_target() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
+    if low_vram { budget / 2 } else { budget / 10 * 8 }
+}
+
+pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
+    match placeline::percent() {
+        Some(p) => budget / 100 * p,
+        None => placeable_cap(budget, low_vram()),
+    }
+}
+
+pub(crate) fn placed_since() -> u64 {
+    PLACED_SINCE.load(Relaxed)
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// memory instead of the PC's (`crate::shadow`): under half of budget on
+/// low-VRAM cards (`< 10 GiB`), four fifths on larger cards, or the explicit
+/// `LARP_PLACE_LINE` percentage.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let cap = effective_placeable_cap(f.budget);
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
 }
 
-/// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
+/// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures`, or auto below [`SHARE_UNDER`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AliasMode {
+    Off,
+    All,
+    Textures,
+}
+
+pub(crate) fn alias_mode() -> AliasMode {
+    static ASKED: std::sync::LazyLock<Option<AliasMode>> = std::sync::LazyLock::new(|| {
+        match std::env::var("LARP_ALIAS_SHARE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Ok("1" | "on" | "all") => Some(AliasMode::All),
+            Ok("textures") => Some(AliasMode::Textures),
+            Ok("0" | "off") => Some(AliasMode::Off),
             _ => None,
-        });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        }
+    });
+    static BY_BUDGET: std::sync::OnceLock<AliasMode> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        Some(&m) => m,
+        None => figures().map_or(AliasMode::Off, |f| {
+            *BY_BUDGET.get_or_init(|| if budget_triggers_share(f.budget) { AliasMode::All } else { AliasMode::Off })
+        }),
     })
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// Whether the host copies of the title's alias pool share memory (textures, or all).
+pub(crate) fn share_pool() -> bool {
+    alias_mode() != AliasMode::Off
+}
+
+/// Whether alias-pool buffers also share memory (false under `LARP_ALIAS_SHARE=textures`).
+pub(crate) fn share_buffers() -> bool {
+    alias_mode() == AliasMode::All
+}
+
+/// Budget under which aggressive 8 GB low-VRAM caps engage (`< 10 GiB` DXGI budget).
+const LOW_VRAM_UNDER: u64 = 10 << 30;
+
+/// Budget under which alias-pool sharing engages (`< 12 GiB` DXGI budget, so 12 GB GPUs
+/// with ~10.7–11.2 GiB Windows budget reclaim ~700–1,170 MiB VRAM while 16 GB+ stay unshared).
+const SHARE_UNDER: u64 = 12 << 30;
+
+fn budget_triggers_low_vram(budget: u64) -> bool {
+    budget < LOW_VRAM_UNDER
+}
+
+fn budget_triggers_share(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -333,7 +394,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -357,4 +418,31 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{budget_triggers_low_vram, budget_triggers_share, placeable_cap};
+
+    #[test]
+    fn low_vram_placeable_cap_reserves_half_budget() {
+        let budget = 8u64 << 30;
+        assert_eq!(placeable_cap(budget, true), budget / 2);
+        assert_eq!(placeable_cap(budget, false), budget / 10 * 8);
+    }
+
+    #[test]
+    fn twelve_gb_shares_alias_pool_without_enabling_8gb_mode() {
+        let b8 = 7_200u64 << 20;
+        assert!(budget_triggers_low_vram(b8));
+        assert!(budget_triggers_share(b8));
+
+        let b12 = (10u64 << 30) + (716u64 << 20);
+        assert!(!budget_triggers_low_vram(b12));
+        assert!(budget_triggers_share(b12));
+
+        let b16 = (14u64 << 30) + (800u64 << 20);
+        assert!(!budget_triggers_low_vram(b16));
+        assert!(!budget_triggers_share(b16));
+    }
 }

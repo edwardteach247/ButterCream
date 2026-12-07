@@ -20,6 +20,8 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    // Hold virtual-address room under 4 GiB before driver DLLs/caches map there (LARP_LOW_ROOM_MB).
+    larp_hle::modules::xmem::low_room::hold();
     println!("ButterCreme    a performance fork of larp (by EdwardTeach)");
     tracing::info!("ButterCreme: a performance fork of larp");
     let cfg = larp_core::Config::load()?;

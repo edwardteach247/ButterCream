@@ -319,7 +319,19 @@ pub struct Range {
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
     pub content: Option<Content>,
+    /// Title mip-slot index & level count for `LARP_KEPT_ORDER` priority eviction.
+    pub slot: Option<TitleSlot>,
 }
+
+/// Title's mip slot (`g_tex_mip_slots[index]`) and total level entries for the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleSlot {
+    pub index: u16,
+    pub entries: u32,
+}
+
+mod keptorder;
+pub use keptorder::order_signals;
 
 /// A mip texture's content but its first level: the hash of its mip file's
 /// path (the file record's +36) and the texinfo's index in that file.
@@ -1527,7 +1539,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), r.range.slot).then_some(name),
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
@@ -1601,6 +1613,8 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+    /// Title's mip slot for `LARP_KEPT_ORDER`.
+    slot: Option<TitleSlot>,
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -1659,7 +1673,14 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        hosted: &Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        slot: Option<TitleSlot>,
+    ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1670,7 +1691,7 @@ impl Store {
             KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot });
         true
     }
 
@@ -1728,25 +1749,51 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+        let free = heaps.saturating_sub(taken) + going;
+        if free < asked {
+            self.drop_for(asked - free, frame);
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
-                break;
-            }
+        if self.limit == 0 {
+            while self.drop_oldest(frame).is_some() {}
+        } else if self.kept_bytes > self.limit {
+            self.drop_for(self.kept_bytes - self.limit, frame);
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    /// Drops kept textures until `need` bytes are freed: in title mip-slot
+    /// priority order (`LARP_KEPT_ORDER`) when available, falling back to FIFO.
+    fn drop_for(&mut self, need: u64, frame: u64) -> u64 {
+        let mut freed = 0u64;
+        if let Some(base) = keptorder::use_base() {
+            let by_name = &self.by_name;
+            let order = keptorder::victims(
+                base,
+                self.kept.iter().filter_map(|(&since, name)| {
+                    by_name.get(name).map(|s| (since, s.bytes, s.slot, name.first))
+                }),
+                need,
+            );
+            for (_, since) in order {
+                if freed >= need {
+                    break;
+                }
+                if let Some(bytes) = self.drop_at(since, frame) {
+                    freed += bytes;
+                }
+            }
+        }
+        while freed < need {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            freed += bytes;
+        }
+        freed
+    }
+
+    fn drop_at(&mut self, since: u64, frame: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1756,6 +1803,13 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_at(since, frame)
     }
 }
 
@@ -1975,6 +2029,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         cpu_read: false,
         shifted: false,
         content: None,
+        slot: None,
     };
     let mut record = Record {
         range,

@@ -29,6 +29,7 @@ use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 #[cfg(not(feature = "diagnostics"))]
 mod cardwait;
+mod heap_copies;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -220,10 +221,12 @@ pub(crate) enum CopyClass {
     Taken = 2,
     /// Pieces' bytes (`crate::pieces`, [`Host::pieces_send`]).
     Pieces = 3,
+    /// Changed staged address-table entries (`crate::memory`, DelusionUMFIX).
+    Directory = 4,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 4;
+const COPY_CLASSES: usize = 5;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -241,6 +244,7 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -293,6 +297,33 @@ fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
         let c = &copies[i];
         (c.to.as_raw() as usize, c.at, c.len)
     })
+}
+
+/// Opt-in `LARP_HEAP_COPY_COMPACT`: merges/shadows overlapping fed-heap uploads
+/// targeting a single destination buffer into disjoint last-writer chunks.
+fn compact_heap_copies<'a>(copies: &[CopyRef<'a>], heap_start: usize) -> Option<Vec<CopyRef<'a>>> {
+    let (other, heap) = copies.split_at(heap_start);
+    let target = heap.first()?.to.as_raw();
+    if other.iter().any(|copy| copy.to.as_raw() == target)
+        || heap
+            .iter()
+            .any(|copy| copy.to.as_raw() != target || copy.offset.checked_add(copy.len).is_none())
+    {
+        return None;
+    }
+    let chunks = heap_copies::plan(heap.len(), |i| (heap[i].at, heap[i].len))?;
+    let mut compacted = Vec::with_capacity(other.len() + chunks.len());
+    compacted.extend_from_slice(other);
+    compacted.extend(chunks.into_iter().map(|chunk| {
+        let copy = heap[chunk.copy];
+        CopyRef {
+            at: copy.at + chunk.skip,
+            offset: copy.offset + chunk.skip,
+            len: chunk.len,
+            ..copy
+        }
+    }));
+    Some(compacted)
 }
 
 #[derive(Default)]
@@ -571,11 +602,18 @@ pub(crate) fn copy_line(frames: f64) {
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let [h, o, t, w, d] = [
+        CopyClass::Heap,
+        CopyClass::Object,
+        CopyClass::Taken,
+        CopyClass::Pieces,
+        CopyClass::Directory,
+    ]
+    .map(class);
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of address tables {:.1} ({:.2}); {:.1} lists, \
+         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -584,6 +622,8 @@ pub(crate) fn copy_line(frames: f64) {
         t.1,
         w.0,
         w.1,
+        d.0,
+        d.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
@@ -799,6 +839,18 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    if crate::perf_flags::memory_experiment() {
+        static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last_trim = TRIMMED.load(Ordering::Relaxed);
+        if now >= 120_000
+            && now.saturating_sub(last_trim) >= 30_000
+            && TRIMMED
+                .compare_exchange(last_trim, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::pipeline::trim_unused();
+        }
+    }
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -3034,7 +3086,9 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if (!crate::cardmem::low_vram() || crate::cardmem::may_place(size))
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -3652,6 +3706,8 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    /// Staged VRAM address tables bound by this recording (DelusionUMFIX).
+    staged_directories: Vec<std::sync::Arc<crate::memory::StagedDirectory>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -3729,6 +3785,7 @@ impl Deferred {
             copies_held,
             held_spans,
             held,
+            staged_directories,
             refreshed,
             textures,
             writes,
@@ -3757,6 +3814,7 @@ impl Deferred {
         copies_held.reuse();
         held_spans.reuse();
         held.reuse();
+        staged_directories.reuse();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -7169,6 +7227,56 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
+    /// Uploads changed staged address-table entries via the copy queue before
+    /// the consuming lists execute (DelusionUMFIX). Zero work when inactive.
+    fn stage_memory_directories(
+        &self,
+        runs: &[&HostList],
+        number: u64,
+    ) -> Vec<std::sync::Arc<crate::memory::StagedDirectory>> {
+        let mut directories = Vec::new();
+        if !crate::memory::staging_active() {
+            return directories;
+        }
+        for list in runs {
+            for directory in &list.deferred().staged_directories {
+                if !directories.iter().any(|other| std::sync::Arc::ptr_eq(other, directory)) {
+                    directories.push(directory.clone());
+                }
+            }
+        }
+        for directory in &directories {
+            let Some(upload) = directory.prepare(self) else { continue };
+            for (fence, value) in self.fences.iter().zip(upload.readers) {
+                // SAFETY: live queue and fences; each value was signalled by an earlier submission.
+                if value != 0
+                    && unsafe { fence.GetCompletedValue() } < value
+                    && let Err(e) = unsafe { self.copy_queue.Wait(fence, value) }
+                {
+                    fail(format_args!(
+                        "DelusionUMFIX: copy queue could not wait for address-table readers ({e})"
+                    ));
+                }
+            }
+            let copies: Vec<_> = upload
+                .spans
+                .iter()
+                .map(|span| CopyRef {
+                    class: CopyClass::Directory,
+                    to: &directory.buffer,
+                    from: &upload.buffer,
+                    at: span.to,
+                    offset: span.from,
+                    len: span.len,
+                })
+                .collect();
+            self.copy_send_refs(number, &copies);
+            drop(copies);
+            retire_release(upload.bytes, upload.buffer);
+        }
+        directories
+    }
+
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         if copies.is_empty() {
             return;
@@ -7193,7 +7301,29 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let mut runs = copy_runs(copies);
+        let compacted = if crate::perf_flags::heap_copy_compact() {
+            let heap_start = copies
+                .iter()
+                .rposition(|c| !matches!(c.class, CopyClass::Heap))
+                .map_or(0, |i| i + 1);
+            if copies.len() - heap_start > 1 {
+                compact_heap_copies(copies, heap_start).map(|c| (heap_start, c))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (copies, mut runs) = if let Some((heap_start, compacted)) = &compacted {
+            let mut runs = copy_runs(&compacted[..*heap_start]);
+            if runs.is_empty() {
+                runs.push(Vec::new());
+            }
+            runs[0].extend(*heap_start..compacted.len());
+            (compacted.as_slice(), runs)
+        } else {
+            (copies, copy_runs(copies))
+        };
         if runs.is_empty() {
             return;
         }
@@ -10214,6 +10344,7 @@ impl Host {
                 self.compute_lists(t, after[crate::queues::GRAPHICS], floor, setup);
             }
         }
+        let staged_directories = self.stage_memory_directories(runs, this_submission);
         if late {
             let mut pre_count = 0usize;
             let mut pre_marked = false;
@@ -10263,6 +10394,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            for directory in staged_directories {
+                directory.read_by(queue, fence);
+            }
             if pre_count > 0 {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
                 self.sends_at.store(pre_fence, Ordering::Release);
@@ -12238,6 +12372,13 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    pub(crate) fn use_staged_directory(&self, directory: &std::sync::Arc<crate::memory::StagedDirectory>) {
+        let mut deferred = self.deferred();
+        if !deferred.staged_directories.iter().any(|other| std::sync::Arc::ptr_eq(other, directory)) {
+            deferred.staged_directories.push(directory.clone());
+        }
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
