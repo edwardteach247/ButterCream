@@ -38,7 +38,7 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -124,13 +124,41 @@ struct SparePool {
 static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
 static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
 static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
+static SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
+static TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Extra headroom below `cardmem::Figures::target()` required before the
+/// background prewarmer mints another idle 64 MiB spare heap, preventing
+/// mint/trim oscillation near the VRAM budget ceiling on 10-12 GiB GPUs.
+const PREWARM_HEADROOM: u64 = 2 * BLOCK;
 
 #[inline]
-fn bucket_target(spec: SpareSpec, effective_base: usize) -> usize {
-    if (spec.flags & (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32)) != 0 {
+fn is_rtds(spec: SpareSpec) -> bool {
+    (spec.flags & (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32)) != 0
+}
+
+#[inline]
+fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
+    if is_rtds(spec) {
         effective_base.min(1)
+    } else if has_rtds && effective_base > 1 {
+        effective_base - 1
     } else {
         effective_base
+    }
+}
+
+/// Signals the background prewarmer thread to drop idle spare 64 MiB heaps when
+/// VRAM exceeds `cardmem::Figures::target()`. Never blocks the caller and drops
+/// `ID3D12Heap` COM handles off-thread so the render/submit thread never stalls.
+pub(crate) fn request_trim() {
+    if SPARE_BYTES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    TRIM_REQUESTED.store(true, Ordering::Release);
+    if let Some(pool) = SPARE_POOL.get() {
+        let _guard = pool.state.try_lock();
+        pool.wake.notify_one();
     }
 }
 
@@ -148,13 +176,34 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 let (spec, target) = {
                     let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
+                        if TRIM_REQUESTED.swap(false, Ordering::AcqRel) {
+                            let mut to_drop = Vec::new();
+                            for b in &mut st.buckets {
+                                to_drop.append(&mut b.heaps);
+                            }
+                            SPARE_BYTES.store(0, Ordering::Relaxed);
+                            if !to_drop.is_empty() {
+                                st.warming = false;
+                                drop(st);
+                                // Drop idle COM heaps outside the lock on this background thread.
+                                drop(to_drop);
+                                st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                        }
                         let effective = effective_spare_target(base_target);
-                        let needed = st.buckets.iter().find_map(|b| {
-                            let t = bucket_target(b.spec, effective);
-                            (b.heaps.len() < t).then_some((b.spec, t))
-                        });
+                        let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+                        let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+                        let needed = if total_heaps < effective {
+                            st.buckets.iter().find_map(|b| {
+                                let t = bucket_target(b.spec, effective, has_rtds);
+                                (b.heaps.len() < t).then_some((b.spec, t))
+                            })
+                        } else {
+                            None
+                        };
                         if let Some((spec, target)) = needed
-                            && crate::cardmem::may_grow(spec.size)
+                            && crate::cardmem::may_grow(spec.size + PREWARM_HEADROOM)
                         {
                             st.warming = true;
                             break (spec, target);
@@ -181,12 +230,23 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
                 match (made, heap) {
                     (Ok(()), Some(h)) => {
-                        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
-                            && b.heaps.len() < target
+                        let mut drop_outside = None;
                         {
-                            b.heaps.push(h);
+                            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let effective = effective_spare_target(base_target);
+                            let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+                            if !TRIM_REQUESTED.load(Ordering::Acquire)
+                                && total_heaps < effective
+                                && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
+                                && b.heaps.len() < target
+                            {
+                                b.heaps.push(h);
+                                SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
+                            } else {
+                                drop_outside = Some(h);
+                            }
                         }
+                        drop(drop_outside);
                     }
                     _ => {
                         // Avoid hot-looping if WDDM refuses heap creation under pressure.
@@ -227,8 +287,16 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
             }
         };
         let popped = st.buckets[idx].heaps.pop();
-        let cap = bucket_target(spec, effective_spare_target(target));
-        let need_wake = st.buckets[idx].heaps.len() < cap && !st.warming;
+        if popped.is_some() {
+            let _ = SPARE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(spec.size))
+            });
+        }
+        let effective = effective_spare_target(target);
+        let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+        let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+        let cap = bucket_target(spec, effective, has_rtds);
+        let need_wake = total_heaps < effective && st.buckets[idx].heaps.len() < cap && !st.warming;
         drop(st);
         if need_wake {
             pool.wake.notify_one();
