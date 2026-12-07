@@ -3472,12 +3472,14 @@ impl Module {
     fn narrow_guarded_selects(&mut self) -> bool {
         let effects = self.effects();
         let reached = self.reached();
+        let mut in_reached = vec![false; self.insts.len()];
         let mut uses = vec![0u32; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &id in blk.phis.iter().chain(&blk.body) {
+                in_reached[id as usize] = true;
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(u) = v {
                         uses[u as usize] += 1;
@@ -3506,11 +3508,17 @@ impl Module {
             )
         };
         let mut dead_q = Vec::new();
+        let mut dropped = vec![false; self.insts.len()];
         let drop_dead_uses = |dead_q: &mut Vec<u32>,
                               uses: &mut [u32],
+                              dropped: &mut [bool],
+                              in_reached: &[bool],
                               insts: &[Inst],
                               funcs: &[Func]| {
             while let Some(d) = dead_q.pop() {
+                if !in_reached[d as usize] || dropped[d as usize] {
+                    continue;
+                }
                 let is_pure = match &insts[d as usize].op {
                     Op::Call(f, _) => effect(&funcs[*f as usize]) == Effect::Pure,
                     Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
@@ -3519,6 +3527,7 @@ impl Module {
                 if !is_pure {
                     continue;
                 }
+                dropped[d as usize] = true;
                 for_each_operand(&insts[d as usize].op, |v| {
                     if let V::Inst(op) = v
                         && uses[op as usize] > 0
@@ -3531,6 +3540,24 @@ impl Module {
                 });
             }
         };
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if uses[id as usize] == 0 {
+                    dead_q.push(id);
+                }
+            }
+        }
+        drop_dead_uses(
+            &mut dead_q,
+            &mut uses,
+            &mut dropped,
+            &in_reached,
+            &self.insts,
+            &self.funcs,
+        );
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -3540,6 +3567,9 @@ impl Module {
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
                 let s_id = self.blocks[b].body[idx];
+                if uses[s_id as usize] == 0 || dropped[s_id as usize] {
+                    continue;
+                }
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
@@ -3550,6 +3580,7 @@ impl Module {
                         continue;
                     };
                     if uses[u as usize] != 1
+                        || dropped[u as usize]
                         || !seen.insert(u)
                         || !is_safe_passthrough(u, &self.insts, &effects, &self.funcs)
                     {
@@ -3574,7 +3605,6 @@ impl Module {
                                 if let V::Inst(cn) = chosen {
                                     uses[cn as usize] += 1;
                                 }
-                                drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
                                 local_changed = true;
                                 next.push(chosen);
                                 return chosen;
@@ -3585,6 +3615,14 @@ impl Module {
                     });
                     if local_changed {
                         self.insts[u as usize].op = op;
+                        drop_dead_uses(
+                            &mut dead_q,
+                            &mut uses,
+                            &mut dropped,
+                            &in_reached,
+                            &self.insts,
+                            &self.funcs,
+                        );
                         changed = true;
                     }
                     for nv in next {
@@ -6985,6 +7023,61 @@ mod tests {
         assert_eq!(selects, 1, "expected intermediate guarded selects to collapse");
         for ((a, b), want) in [(0u32, 7u32), (1065353216, 99)].into_iter().zip(expected) {
             assert_eq!(run(&m, &[a, b])[0].1[0], want);
+        }
+    }
+
+    #[test]
+    fn dead_select_in_narrow_guarded_selects_does_not_corrupt_live_operand() {
+        let build = || {
+            let Kit {
+                mut m,
+                b: entry,
+                pure: _,
+                reads,
+                writes,
+            } = kit();
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let k2 = m.i32(2);
+            let k3 = m.i32(3);
+            let k4 = m.i32(4);
+
+            let flag = m.call(entry, reads, vec![k0, k0]);
+            let v_new = m.call(entry, reads, vec![k1, k1]);
+            let v_old = m.call(entry, reads, vec![k2, k2]);
+            let v_other = m.call(entry, reads, vec![k3, k3]);
+            let base = m.call(entry, reads, vec![k4, k4]);
+            let cond = m.cmp(entry, pred::NE, flag, k0);
+
+            // `u` wraps `s_inner` and is used both on `cond == true` (by `out1`) and
+            // on `cond == false` (by `s_mid`, which becomes dead once `out2` narrows).
+            let s_inner = m.select(entry, cond, v_new, v_old);
+            let u = m.bin(entry, Bin::Add, s_inner, k1);
+            let live_sum = m.bin(entry, Bin::Add, base, u);
+            let out1 = m.select(entry, cond, live_sum, base);
+
+            let s_mid = m.select(entry, cond, v_other, u);
+            let mid_sum = m.bin(entry, Bin::Add, s_mid, k3);
+            let out2 = m.select(entry, cond, mid_sum, k0);
+
+            m.call(entry, writes, vec![out1, k0]);
+            m.call(entry, writes, vec![out2, k1]);
+            m.terminate(entry, Term::Ret);
+            m
+        };
+
+        let cases = [
+            [0u32, 10, 99, 50, 100],
+            [1u32, 10, 99, 50, 100],
+        ];
+        let baseline = build();
+        let expected: Vec<_> = cases.iter().map(|c| run(&baseline, c)).collect();
+        for passes in [WAVE_OPT, ALL] {
+            let mut m = build();
+            m.optimise(passes);
+            for (c, want) in cases.iter().zip(&expected) {
+                assert_eq!(&run(&m, c), want, "passes {passes} corrupted live operand");
+            }
         }
     }
 
