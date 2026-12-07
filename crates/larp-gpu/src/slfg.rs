@@ -291,7 +291,16 @@ fn load_and_init() -> Result<(), String> {
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let dir_wide = wide(&dir);
-    let paths = [dir_wide.as_ptr()];
+    let dlss_wide = std::env::var_os("LARP_DLSS_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p != &dir)
+        .map(|p| wide(&p));
+    let mut paths = Vec::with_capacity(2);
+    paths.push(dir_wide.as_ptr());
+    if let Some(ref w) = dlss_wide {
+        paths.push(w.as_ptr());
+    }
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
@@ -300,7 +309,7 @@ fn load_and_init() -> Result<(), String> {
         show_console: false,
         log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
-        num_paths_to_plugins: 1,
+        num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
@@ -651,13 +660,13 @@ fn index(frame: u64) -> u32 {
 // marker kinds: SL's PCL markers are NVAPI's).
 
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
-pub(crate) fn reflex_set(mode: u32) -> i32 {
+pub(crate) fn reflex_set(mode: u32, frame_limit_us: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        frame_limit_us: 0,
-        use_markers_to_optimize: false,
+        frame_limit_us,
+        use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
     };
@@ -690,8 +699,6 @@ struct State {
     generated: u32,
     /// The most the card generates, as DLSS-G said (0 not asked yet).
     most: u32,
-    /// The input copies tagged last: kept until a later present.
-    kept: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -702,15 +709,122 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Describes a live 2D texture for `sl::Resource` (with `GetDesc()` filled in
+/// so Streamline plugins have dimensions, format and mip/array counts).
+fn describe_resource(texture: &ID3D12Resource, state: u32) -> abi::Resource {
+    // SAFETY: a live texture of ours.
+    let desc = unsafe { texture.GetDesc() };
+    let mut r = abi::Resource::texture(texture.as_raw(), state);
+    r.width = desc.Width as u32;
+    r.height = desc.Height;
+    r.native_format = desc.Format.0 as u32;
+    r.mip_levels = u32::from(desc.MipLevels);
+    r.array_layers = u32::from(desc.DepthOrArraySize);
+    r.flags = desc.Flags.0 as u32;
+    r
+}
+
+/// Optional HUD-less colour resource to tag for Streamline on the open present
+/// command list (`ONLY_VALID_NOW`): the texture, its legacy D3D12 state on the
+/// list right now, and the extent that holds the picture.
+pub(crate) struct HudlessTag<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub state: u32,
+    pub extent: [u32; 2],
+}
+
+/// Records Streamline's constants and resource tags (`depth`, `motion_vectors`,
+/// and optional `hudless`) onto `list` with `ONLY_VALID_NOW` before `list` is
+/// closed and submitted ahead of `Present`. Returns `(tagged, keep)` where
+/// `keep` holds the input copies alive until `list` finishes executing.
+pub(crate) fn tag_on_list(
+    frame: u64,
+    size: [u32; 2],
+    list: &ID3D12GraphicsCommandList,
+    hudless: Option<HudlessTag<'_>>,
+) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
+    if !live() {
+        return (false, None);
+    }
+    let Some(sl) = SL.get() else { return (false, None) };
+    let wanted = crate::dlssfg::asked_count();
+    if frame == 0 {
+        return (false, None);
+    }
+    let Some(token) = frame_token(sl, index(frame)) else {
+        once!(warn, frame, "Streamline: no frame token");
+        return (false, None);
+    };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    match inputs {
+        Some(f) => {
+            let constants = f.constants();
+            // SAFETY: constants for this frame and viewport.
+            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+            if code != 0 {
+                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+            }
+            let mut depth = describe_resource(&f.depth, INPUT_STATE);
+            let mut vectors = describe_resource(&f.vectors, INPUT_STATE);
+            let mut hudless_res = hudless.as_ref().map(|h| describe_resource(h.texture, h.state));
+            let mut tags = [
+                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::ONLY_VALID_NOW, abi::Extent::sized(f.render)),
+                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::ONLY_VALID_NOW, abi::Extent::sized(f.vectors_size)),
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)),
+            ];
+            let count = if let (Some(h), Some(res)) = (&hudless, hudless_res.as_mut()) {
+                tags[2] = abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(h.extent));
+                3
+            } else {
+                2
+            };
+            // SAFETY: tags of live textures of ours in their declared states on
+            // the open command list `list`, which runs before `Present`.
+            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, list.as_raw()) };
+            if code != 0 {
+                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+            }
+            once!(
+                info,
+                render = ?f.render,
+                motion_vectors = ?f.vectors_size,
+                back_buffer = ?size,
+                hudless = hudless.is_some(),
+                camera = f.camera,
+                near = constants.camera_near,
+                far = constants.camera_far,
+                fov = constants.camera_fov,
+                depth_inverted = constants.depth_inverted,
+                jitter = ?constants.jitter_offset,
+                mvec_scale = ?constants.mvec_scale,
+                "Streamline: the first frame with depth, motion vectors and hudless tagged"
+            );
+            (code == 0, Some(f.keep))
+        }
+        None => {
+            let was_on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
+            if was_on {
+                // No upscaling this frame (a menu, a load): clear previous tags.
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                // SAFETY: null tags.
+                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            }
+            (false, None)
+        }
+    }
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
+/// `size` (the back buffer's): updates frame generation options based on
+/// whether [`tag_on_list`] tagged this frame's inputs. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], tagged: bool) {
     if !live() {
         return;
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(functions) = FUNCTIONS.get() else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,67 +837,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         switch(functions, state, false, wanted, size);
         return;
     }
-    let Some(token) = frame_token(sl, index(frame)) else {
-        once!(warn, frame, "Streamline: no frame token");
-        return;
-    };
-    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
-    let tagged = match &inputs {
-        Some(f) => {
-            let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
-            );
-            code == 0
-        }
-        None => {
-            if state.on {
-                // No upscaling this frame (a menu, a load): what was tagged
-                // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                // SAFETY: null tags.
-                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            }
-            false
-        }
-    };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
-        }
-    }
     switch(functions, state, tagged, wanted, size);
 }
 
@@ -831,8 +885,9 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
-/// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present() {
+/// After the present: what DLSS-G says it showed, plus foreground-aware
+/// recovery if Streamline silently stops adding frames while in focus.
+pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
     if !live() {
         return;
     }
@@ -856,6 +911,15 @@ pub(crate) fn after_present() {
             status = format_args!("{:#x}", state.status),
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
+    }
+    static RECOVERY: Mutex<crate::dlssfg::StreamlineRecovery> = Mutex::new(crate::dlssfg::StreamlineRecovery::new());
+    if RECOVERY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retry(swap_chain, state.num_frames_actually_presented, state.status)
+    {
+        tracing::info!("Streamline: generation stopped adding frames in the foreground; restarting DLSS-G");
+        resizing();
     }
 }
 
@@ -888,6 +952,15 @@ pub(crate) fn window_closed() {
 /// generated).
 pub fn shown_per_frame() -> u32 {
     if live() { FG_PER.load(Relaxed) } else { 1 }
+}
+
+/// Frames Streamline DLSS-G is currently configured to generate per title frame.
+#[allow(dead_code)]
+pub(crate) fn generating() -> u32 {
+    if !live() {
+        return 0;
+    }
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.generated)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
