@@ -2643,6 +2643,41 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `LARP_RT_FAST_TRACE` (default `1`): rewrite `PREFER_FAST_BUILD` (`0x8`) ->
+/// `PREFER_FAST_TRACE` (`0x4`) on TLAS and non-`ALLOW_UPDATE` BLAS (`0` off,
+/// `1` static BLAS + TLAS, `2` / `all` every structure). Applied in
+/// [`host_inputs`] so prebuild and build sizes always match.
+fn rt_fast_trace_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_RT_FAST_TRACE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => 0,
+            Some("2" | "all") => 2,
+            _ => 1,
+        };
+        if mode != 0 {
+            tracing::info!(
+                mode = if mode == 2 { "all" } else { "static+tlas" },
+                "host ray tracing: PREFER_FAST_TRACE enabled (LARP_RT_FAST_TRACE)"
+            );
+        }
+        mode
+    })
+}
+
+#[inline]
+fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
+    const ALLOW_UPDATE: u32 = 0x1;
+    const PREFER_FAST_TRACE: u32 = 0x4;
+    const PREFER_FAST_BUILD: u32 = 0x8;
+    let on = match mode {
+        1 => top || flags & ALLOW_UPDATE == 0,
+        2 => true,
+        _ => false,
+    };
+    if on { (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE } else { flags }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2652,6 +2687,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = fast_trace_flags(rt_fast_trace_mode(), top, flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -2667,6 +2703,22 @@ fn host_inputs(
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() }
         },
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fast_trace_flags_rewrites_fast_build_consistently() {
+    const ALLOW_UPDATE: u32 = 0x1;
+    const PREFER_FAST_TRACE: u32 = 0x4;
+    const PREFER_FAST_BUILD: u32 = 0x8;
+    // Mode 0: untouched.
+    assert_eq!(fast_trace_flags(0, true, PREFER_FAST_BUILD), PREFER_FAST_BUILD);
+    // Mode 1: TLAS and static BLAS get FAST_TRACE; refittable BLAS stays FAST_BUILD.
+    assert_eq!(fast_trace_flags(1, true, PREFER_FAST_BUILD | ALLOW_UPDATE), PREFER_FAST_TRACE | ALLOW_UPDATE);
+    assert_eq!(fast_trace_flags(1, false, PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+    assert_eq!(fast_trace_flags(1, false, PREFER_FAST_BUILD | ALLOW_UPDATE), PREFER_FAST_BUILD | ALLOW_UPDATE);
+    // Mode 2 (all): every build gets FAST_TRACE.
+    assert_eq!(fast_trace_flags(2, false, PREFER_FAST_BUILD | ALLOW_UPDATE), PREFER_FAST_TRACE | ALLOW_UPDATE);
 }
 
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,

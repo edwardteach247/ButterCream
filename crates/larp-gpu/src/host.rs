@@ -14188,24 +14188,39 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            let sl_valid_hwnd = streamline
+                && p.swap_chain
+                    .GetHwnd()
+                    .ok()
+                    .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
+            let mut composed = false;
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
+                composed = !whole
+                    && !sl_valid_hwnd
+                    && match &over[..] {
+                        [(ui, viewed, _, _)] => crate::planes::record_composite(
+                            self,
+                            list,
+                            &back,
+                            [width, height],
+                            format,
+                            (texture, format),
+                            (&ui.texture, *viewed),
+                        ),
+                        _ => false,
+                    };
+                if !composed && !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
             }
             // Streamline: tag depth, motion vectors, and HUD-less colour right
             // on `copy` (`ONLY_VALID_NOW`) while `back` holds the scene before
             // separate UI planes (`over`) or our F9 panel are drawn over it.
-            let sl_valid_hwnd = streamline
-                && p.swap_chain
-                    .GetHwnd()
-                    .ok()
-                    .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
             let sl_reflex_frame = if sl_valid_hwnd { crate::reflex::presenting() } else { 0 };
             let sl_tagged = if sl_valid_hwnd {
                 let hudless_tag = if !over.is_empty() {
@@ -14235,7 +14250,7 @@ impl Host {
             } else {
                 false
             };
-            if drawn {
+            if drawn && !composed {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }

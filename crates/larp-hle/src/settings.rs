@@ -937,6 +937,9 @@ pub unsafe fn applying(block: *mut u8) {
         ) {
             None => {
                 o.title = Some(was);
+                if o.def.env == Some("LARP_FRAME_RATE") {
+                    larp_gpu::reflex::set_frame_cap(was);
+                }
                 if matches!(o.def.target, Target::OutputSize { .. }) {
                     let (w, h) = size_of(was);
                     if w > 0 && h > 0 {
@@ -960,6 +963,7 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") {
                     larp_gpu::frame::set_cap_fps(v.round() as u32);
+                    larp_gpu::reflex::set_frame_cap(v);
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
@@ -1063,6 +1067,7 @@ pub unsafe fn asking(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             if o.def.env == Some("LARP_FRAME_RATE") {
                 larp_gpu::frame::set_cap_fps(v.round() as u32);
+                larp_gpu::reflex::set_frame_cap(v);
             }
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
