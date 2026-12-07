@@ -1773,8 +1773,11 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
-/// use), while the settings have DLSS or FSR as the title last took them
-/// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// use), while the settings have DLSS, FSR or DittoSR as the title last took
+/// them (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When none answers and the title picked FidelityFX (7, Series S's
+/// `FFX_FSR4`), fall back to its own temporal upscaler (6) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1782,7 +1785,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !larp_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1981,6 +1990,26 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Detours `frame_upscaler_pick_mode` alone when no external upscaler is
+/// active, so Series S (`FFX_FSR4`) falls back cleanly to native TAAU (6).
+pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 

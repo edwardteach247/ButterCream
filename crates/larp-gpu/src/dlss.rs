@@ -54,12 +54,14 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-/// The title's upscaler is answered by DLSS or FSR where the host has one
-/// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// The title's upscaler can be answered by DLSS, FSR or DittoSR where the host
+/// has one (checked when the title loads; with none, the title keeps its own).
+/// `LARP_UPSCALER_UNHOOK=1` leaves the title's own completely unhooked
+/// (`LARP_UPSCALER=off` starts with TAAU via `ask_upscaler(OWN)` while keeping
+/// hooks live for F10 toggling).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| std::env::var("LARP_UPSCALER_UNHOOK").as_deref() != Ok("1"))
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -714,8 +716,25 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The model's folder, searched after the program's own (including
+    // bundled Streamline folders when `LARP_DLSS_PATH` is unset).
+    let model = std::env::var("LARP_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            let mut candidates = Vec::new();
+            if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
+                candidates.push(std::path::PathBuf::from(dir));
+            }
+            if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+                candidates.push(exe_dir.join("streamline"));
+                candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
+            }
+            candidates
+                .into_iter()
+                .find(|d| d.join("nvngx_dlss.dll").is_file())
+                .map(|d| d.to_string_lossy().into_owned())
+        });
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
