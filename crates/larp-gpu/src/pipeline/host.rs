@@ -91,6 +91,15 @@ impl Default for GraphicsState {
     }
 }
 
+impl GraphicsState {
+    /// Whether this pipeline renders depth-tested world geometry or depth-only
+    /// shadow maps (safe to compile asynchronously during warm gameplay, unlike
+    /// fullscreen no-depth lighting/post-process passes).
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(

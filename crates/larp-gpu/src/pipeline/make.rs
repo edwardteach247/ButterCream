@@ -285,6 +285,22 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Graphics state for this pipeline, following quad-mask variants back to
+    /// their base pipeline's state.
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.graphics
+            .as_deref()
+            .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+    }
+
+    /// Depth-tested world geometry or depth-only shadow PSO that can compile
+    /// asynchronously during warm gameplay without breaking fullscreen lighting
+    /// or one-time persistent caches.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && self.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -421,17 +437,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         } else if !cull
-            && !p.lasting()
+            && p.is_async_geometry()
+            && !wait_all_graphics()
             && crate::hitch::world_frames_drawn() >= 180
-            && let Some(budget) = unseen_gfx_wait_budget()
+            && unseen_gfx_wait_budget().is_some()
             && p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(2_000)
         {
-            // Warm gameplay past world entry (including first runs with no
-            // prior used-pipelines.txt): never block recording threads for
-            // 40-7000 ms compiling a brand-new unseen non-lasting graphics
-            // shader set. A worker compiles it asynchronously while fast
-            // cached blob loads (<= budget) still finish same-frame.
-            wait_budgeted(p, frame, budget);
+            // Warm gameplay past world entry: compile brand-new unseen
+            // depth-tested world geometry and shadow PSOs asynchronously
+            // (0 ms wait) so recording threads never hitch on new meshes while
+            // keeping no-depth fullscreen lighting/post-process passes
+            // synchronous to avoid frame flashes.
         } else if waits_for_all() || cull {
             wait_for(p, frame);
         } else {
@@ -442,6 +458,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+fn wait_all_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -611,7 +632,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let made_here_flag = claim(p);
+    if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
@@ -633,6 +655,27 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if waited >= Duration::from_millis(50) {
+        let kind = if p.computes() {
+            "compute"
+        } else if p.lasting() {
+            "bake"
+        } else if p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry) {
+            "graphics_depth"
+        } else {
+            "graphics_no_depth"
+        };
+        let rts = p.graphics_state().map_or(0, |g| g.targets.NumRenderTargets);
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            kind,
+            rts,
+            made_here = made_here_flag,
+            frame,
+            being_made = waiting(),
+            "pipeline: stall on draw/dispatch"
+        );
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
