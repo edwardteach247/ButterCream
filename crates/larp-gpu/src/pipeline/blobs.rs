@@ -42,8 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -77,6 +76,11 @@ pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
     pub(crate) pix: bool,
+    /// The D3D12 runtime's SDK version (`ID3D12DeviceConfiguration`): a
+    /// blob made under one runtime is refused by another with
+    /// `D3D12_ERROR_DRIVER_VERSION_MISMATCH`, so runs with and without a
+    /// preview runtime must keep separate folders.
+    pub(crate) sdk: u32,
 }
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
@@ -109,7 +113,7 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk)))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -171,14 +175,24 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
+        let adopt = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
         let store = Store::new(dir, scope);
         if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            let adopted = adopt && adopt_legacy(dir, entries);
+            tracing::debug!(folder = %entries.display(), adopted_legacy_blobs = adopted, "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
+}
+
+/// The first native scope opened takes over the unscoped `blobs` folder
+/// of earlier builds (renamed, nothing copied), so the update costs no
+/// cold start.
+fn adopt_legacy(root: &Path, entries: &Path) -> bool {
+    let legacy = root.join("blobs");
+    !entries.exists() && legacy.is_dir() && std::fs::rename(&legacy, entries).is_ok()
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -528,6 +542,23 @@ static COUNTS: Counts = Counts {
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
+/// Startup totals for an opt-in compile benchmark or offline `larp precompile`.
+pub(crate) fn report_warmup() {
+    tracing::info!(
+        cold_compute = %COUNTS.without[0].text(),
+        cold_graphics = %COUNTS.without[1].text(),
+        cold_mesh = %COUNTS.without[2].text(),
+        cached_compute = %COUNTS.with_blob[0].text(),
+        cached_graphics = %COUNTS.with_blob[1].text(),
+        cached_mesh = %COUNTS.with_blob[2].text(),
+        read_blobs = %COUNTS.read.text(),
+        extract_blobs = %COUNTS.get_blob.text(),
+        write_blobs = %COUNTS.write.text(),
+        queued_writes = COUNTS.queue.load(Relaxed),
+        "pipeline warmup: calls and summed milliseconds by stage"
+    );
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -536,13 +567,15 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+/// its blob then queued for the writer. `cache` must be false when the
+/// pipeline's static sampler slots are not stable across runs.
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
+    cache: bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(cache.then(store).flatten(), name, kind, create, cached_blob)
 }
 
 fn pipeline_in<T>(
@@ -663,14 +696,56 @@ enum Job {
     Created,
 }
 
-/// Publishes the blob for this process and, when scoped, for later runs.
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    pending.insert(name.to_owned(), blob.clone());
-    if let Some(index) = store.disk_index.get() {
-        index.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+const MAX_WRITER_BYTES: u64 = 128 << 20;
+const MAX_WRITER_JOBS: usize = 1024;
+static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+static OFFLINE_WRITER: Mutex<()> = Mutex::new(());
+
+/// Unlike gameplay, the offline `larp precompile` command can wait for room
+/// in the bounded writer so no newly compiled blob is skipped.
+pub(super) fn offline_writes() -> Result<(), &'static str> {
+    if store().is_none_or(|s| s.entries.is_none()) {
+        return Err("the driver-scoped pipeline cache is not available");
     }
-    let Some(dir) = &store.entries else { return };
+    OFFLINE.store(true, Relaxed);
+    Ok(())
+}
+
+fn reserve_bytes(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
+    counter
+        .try_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|&total| total <= limit))
+        .is_ok()
+}
+
+/// Publishes the blob for this process and, when scoped, queues it for the
+/// bounded async disk writer (capped at `MAX_WRITER_BYTES` / `MAX_WRITER_JOBS`).
+fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let Some(dir) = &store.entries else {
+        // Incomplete native identity: retain in-process only.
+        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
+        return;
+    };
+    let bytes = blob.len() as u64;
+    let _offline = OFFLINE.load(Relaxed).then(|| OFFLINE_WRITER.lock().unwrap_or_else(|e| e.into_inner()));
+    if _offline.is_some() && bytes <= MAX_WRITER_BYTES {
+        let until = Instant::now() + Duration::from_secs(30);
+        // Never wait with `store.pending` locked: the writer removes completed
+        // entries from `pending` to return their byte budget.
+        while (WRITER_BYTES.load(Relaxed) + bytes > MAX_WRITER_BYTES
+            || COUNTS.queue.load(Relaxed) as usize >= MAX_WRITER_JOBS)
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    if !reserve_bytes(&WRITER_BYTES, bytes, MAX_WRITER_BYTES) {
+        WRITER_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let earlier = pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
@@ -679,8 +754,16 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         blob,
         replace,
     }) {
-        pending.remove(name);
+        if let Some(earlier) = earlier {
+            pending.insert(name.to_owned(), earlier);
+        } else {
+            pending.remove(name);
+        }
+        WRITER_BYTES.fetch_sub(bytes, Relaxed);
+        WRITER_SKIPPED.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
+    } else if let Some(index) = store.disk_index.get() {
+        index.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
     }
 }
 
@@ -691,13 +774,14 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    WRITER_BYTES.fetch_sub(blob.len() as u64, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+/// Sends `job` to the bounded writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    static WRITER: OnceLock<Option<Mutex<std::sync::mpsc::SyncSender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
+        let (sender, jobs) = std::sync::mpsc::sync_channel::<Job>(MAX_WRITER_JOBS);
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
@@ -728,7 +812,7 @@ fn send(job: Job) -> bool {
     });
     writer
         .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).try_send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -796,9 +880,10 @@ pub(crate) fn save_soon() {
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
-    LAST.store(now, Relaxed);
-    WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    if send(Job::Created) {
+        LAST.store(now, Relaxed);
+        WRITTEN.store(written, Relaxed);
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -812,6 +897,20 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+}
+
+pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
+    let until = Instant::now() + Duration::from_secs(30);
+    while COUNTS.queue.load(Relaxed) != 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if COUNTS.queue.load(Relaxed) != 0
+        || WRITER_SKIPPED.load(Relaxed) != 0
+        || COUNTS.write_failed.load(Relaxed) != 0
+    {
+        return Err("some pipeline blobs were not saved; rerun precompile to resume");
+    }
+    Ok(())
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -847,6 +946,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queued_mb = WRITER_BYTES.load(Relaxed) >> 20,
+        skipped_at_writer_limit = WRITER_SKIPPED.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

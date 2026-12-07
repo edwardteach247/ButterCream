@@ -106,6 +106,12 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Compile recorded shaders and pipelines into the cache without opening the game.
+    Precompile {
+        /// Compile previously drawn graphics pipelines and all compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -209,6 +215,14 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::Precompile { used_only } => {
+            let cfg = larp_core::Config::load()?;
+            larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+            larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+            let completed = larp_hle::modules::d3d12x::precompile(used_only).map_err(anyhow::Error::msg)?;
+            println!("precompile: {completed} recorded pipelines processed");
+            Ok(())
         }
         Command::Run {
             exe,
