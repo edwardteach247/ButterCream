@@ -2596,7 +2596,10 @@ fn record_plane_pass(
         if sub[5] > 0 && sub[4] > 0 {
             return;
         }
-        (sub[2]..(sub[2] + sub[3]).min(slices), sub[0]..(sub[0] + sub[1]).min(mips))
+        (
+            sub[2]..sub[2].saturating_add(sub[3]).min(slices),
+            sub[0]..sub[0].saturating_add(sub[1]).min(mips),
+        )
     };
     if slice_range.is_empty() || mip_range.is_empty() {
         return;
@@ -11270,18 +11273,10 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-                let mut seen_shadows: Vec<*mut core::ffi::c_void> = Vec::new();
-                for (_, _, shadow, _, _) in &fills {
-                    let raw = shadow.buffer.as_raw();
-                    if !seen_shadows.contains(&raw) {
-                        seen_shadows.push(raw);
-                        uav_barriers.push(uav_barrier_for(&shadow.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -11521,15 +11516,19 @@ impl HostList {
         // them (checked above).
         self.mark_gpu_work();
         unsafe {
-            // Order any prior shader UAV writes to `shadow.buffer` and move our
-            // constants buffer to COPY_DEST in a single ResourceBarrier call.
             if *readable {
                 self.list.ResourceBarrier(&[
                     transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav_barrier_for(&shadow.buffer),
+                    D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    },
                 ]);
             } else {
-                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
@@ -15287,19 +15286,6 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
-}
-
-pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
-    }
 }
 
 pub(crate) fn transition(
