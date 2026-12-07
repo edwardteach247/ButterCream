@@ -636,7 +636,8 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let auto = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
+        return (auto > BUILT).then_some(auto);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,

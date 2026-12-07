@@ -63,6 +63,9 @@ use std::sync::{Mutex, OnceLock};
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
+#[path = "recordside.rs"]
+mod recordside;
+
 /// `GROUP_AFFINITY`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -266,6 +269,101 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    larp_gpu::on_bulk_thread(bulk_thread);
+}
+
+/// What `LARP_BULK_CORES` asks for bulk workers (DStorage bulk, pipeline workers,
+/// blob writer): defaults to `after_warm` on hybrid CPUs so cold startup keeps
+/// all cores while gameplay pins background bulk work to E-cores (`=0`/`off` disables).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BulkMode {
+    Off,
+    On,
+    AfterWarm,
+}
+
+pub fn bulk_mode() -> BulkMode {
+    static MODE: OnceLock<BulkMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_BULK_CORES").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => BulkMode::Off,
+        Some("1" | "on") => BulkMode::On,
+        None | Some("") | Some("after_warm") => BulkMode::AfterWarm,
+        Some(other) => {
+            tracing::warn!("bulk cores: LARP_BULK_CORES={other} unknown; using after_warm");
+            BulkMode::AfterWarm
+        }
+    })
+}
+
+/// Slow (E-core) logical CPU mask on hybrid hosts within the process affinity mask.
+/// Returns `None` on uniform (non-hybrid) CPUs.
+pub fn slow_cores() -> Option<usize> {
+    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let fastest = cores.iter().map(|core| core.0).max()?;
+        if cores.iter().all(|core| core.0 == fastest) {
+            return None;
+        }
+        let slow = cores.iter().filter(|core| core.0 != fastest).fold(0u64, |all, core| all | core.1) & allowed as u64;
+        (slow != 0 && slow != allowed as u64).then_some(slow as usize)
+    })
+}
+
+fn warm_over() -> bool {
+    static SEEN_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if larp_gpu::pipeline::holding_input() {
+        SEEN_HOLD.store(true, Relaxed);
+        return false;
+    }
+    SEEN_HOLD.load(Relaxed)
+}
+
+/// Pins the calling bulk worker thread of `pool` to E-cores (`slow_cores()`)
+/// according to `LARP_BULK_CORES` (default `after_warm`). Zero cost once pinned
+/// or on non-hybrid CPUs.
+pub fn bulk_thread(pool: &'static str) {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.get() {
+        return;
+    }
+    let mode = bulk_mode();
+    let Some(mask) = slow_cores().filter(|_| matches!(mode, BulkMode::On | BulkMode::AfterWarm)) else {
+        DONE.set(true);
+        return;
+    };
+    if mode == BulkMode::AfterWarm && !warm_over() {
+        return;
+    }
+    DONE.set(true);
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let before = set(current_thread(), mask);
+    if before != 0 {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&pool) {
+            said.push(pool);
+            tracing::info!(
+                pool,
+                before = listed(before as u64),
+                now = listed(mask as u64),
+                "bulk cores: pinned pool workers to slow/E-cores (LARP_BULK_CORES=0 disables)"
+            );
+        }
+    }
+}
+
+/// Optional priority override from `LARP_RECORD_SIDE=1` for `kernel::SetThreadPriority`.
+pub(crate) fn recordside_priority_override(thread: *mut c_void, asked: i32) -> Option<i32> {
+    recordside::priority_override(thread, asked)
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -319,9 +417,7 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+fn bind_mask(thread: *mut c_void, side: Side, mask: usize) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -333,6 +429,12 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    let Some(mask) = bound_to() else { return };
+    bind_mask(thread, side, mask);
 }
 
 fn current_thread() -> *mut c_void {
@@ -394,13 +496,22 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
     console_float_mode();
-    bind(current_thread(), Side::Title);
+    let me = current_thread();
+    recordside::register(me, recordside::Class::Main);
+    bind(me, Side::Title);
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    let me = current_thread();
+    let class = recordside::frame_thread_class();
+    recordside::register(me, class);
+    if let Some(mask) = recordside::live_mask(class) {
+        bind_mask(me, Side::Layer, mask);
+    } else {
+        bind(me, Side::Layer);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -437,6 +548,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let original = (start as usize, parameter as usize);
     // The title's start routine behind ours, which sets the console's
     // floating point mode first ([`title_start`]).
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
@@ -456,14 +568,25 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() {
+    if bound_to().is_none() && !recordside::on() {
         return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    let class = if recordside::on() {
+        let c = recordside::title_class(original.0, original.1);
+        recordside::register(thread, c);
+        Some(c)
+    } else {
+        None
+    };
+    if let Some(mask) = class.and_then(recordside::live_mask) {
+        bind_mask(thread, Side::Title, mask);
+    } else {
+        bind(thread, Side::Title);
+    }
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }

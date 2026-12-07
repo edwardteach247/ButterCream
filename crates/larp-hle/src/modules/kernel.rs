@@ -489,7 +489,8 @@ fn reshape_title_priority(asked: i32) -> i32 {
 
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static LOGGED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-    let given = reshape_title_priority(priority);
+    let given = crate::modules::placement::recordside_priority_override(thread, priority)
+        .unwrap_or_else(|| reshape_title_priority(priority));
     if let Ok(mut seen) = LOGGED.lock()
         && !seen.contains(&priority)
     {

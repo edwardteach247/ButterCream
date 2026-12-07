@@ -12,10 +12,26 @@
 //! no function's.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
 use crate::detour::{DetourError, call_site};
+
+/// Panics of a routine run after a call, caught so `extern "C"` never aborts.
+static ROUTINE_PANICS: AtomicU64 = AtomicU64::new(0);
+/// Returns met with no call entered on their thread (must be 0).
+static UNPAIRED: AtomicU64 = AtomicU64::new(0);
+
+/// Panics caught in routines run after a call (must be 0).
+pub fn after_routine_panics() -> u64 {
+    ROUTINE_PANICS.load(Ordering::Relaxed)
+}
+
+/// Returns met with no call entered on their thread (must be 0).
+pub fn after_unpaired() -> u64 {
+    UNPAIRED.load(Ordering::Relaxed)
+}
 
 /// A site: the function its call named, and what runs after it (with the
 /// call's rcx and the site's cookie). Leaked once at detour install so `enter`
@@ -39,11 +55,42 @@ extern "C" fn enter(site: *const Site, back: usize, first: usize) -> usize {
 }
 
 extern "C" fn leave() -> usize {
-    let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
+    let Some((site, back, first)) =
+        UNDER_WAY.try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.pop())).ok().flatten()
+    else {
+        UNPAIRED.fetch_add(1, Ordering::Relaxed);
+        let text = "larp: after-call stub reached with no call entered on this thread (larp-loader after.rs); aborting";
+        eprintln!("{text}");
+        tracing::error!("{text}");
+        std::process::abort();
+    };
     // SAFETY: `site` is a leaked `&'static Site` created in `call_after`.
     let site = unsafe { *site };
-    (site.after)(first, site.cookie);
+    // Our routine only: the title's function has returned already. A panic in
+    // it is caught and logged so the title continues instead of aborting across
+    // the `extern "C"` boundary.
+    if let Err(p) = std::panic::catch_unwind(move || (site.after)(first, site.cookie)) {
+        routine_panicked(site.callee, p);
+    }
     back
+}
+
+#[cold]
+#[inline(never)]
+fn routine_panicked(callee: usize, p: Box<dyn std::any::Any + Send>) {
+    let n = ROUTINE_PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+    let what = p
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string panic)".into());
+    if n <= 16 {
+        let text = format!(
+            "hook guard: after-call routine for callee {callee:#x} panicked ({what}); skipped (count {n})"
+        );
+        eprintln!("{text}");
+        tracing::error!("{text}");
+    }
 }
 
 unsafe extern "C" {

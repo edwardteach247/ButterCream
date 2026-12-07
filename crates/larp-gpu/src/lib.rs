@@ -59,6 +59,7 @@ mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
+pub mod cpus;
 mod cullfirst;
 mod drivercache;
 #[cfg(feature = "diagnostics")]
@@ -134,7 +135,8 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{alt_enter, on_bulk_thread, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use stall::our_wait_open;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

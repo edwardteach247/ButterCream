@@ -227,6 +227,10 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         {
             Some(Op::Replaced)
         }
+        // What replaces a wait or a zeroing loop (`LARP_PATCH_*=1`): another
+        // thread wrote it after this one faulted on the old bytes.
+        Code::Jmp_rel32_64 | Code::Pause if patches_live() => Some(Op::Replaced),
+        Code::Nop_rm32 if ins.len() == 3 && patches_live() => Some(Op::Replaced),
         _ => None,
     };
     Decoded { op, next, short }
@@ -510,8 +514,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else { return 0 };
+    let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
     // SAFETY: forwarded from the caller.
-    if !unsafe { apply(ctx, op, decoded.next) } {
+    if !unsafe { apply(ctx, op, decoded.next, bytes.get(..len).unwrap_or(&[])) } {
         return 0;
     }
     let (name, bit) = op.kind();
@@ -539,7 +544,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 /// # Safety
 /// As [`emulate`].
 #[cfg(windows)]
-unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
     match op {
         Op::Clzero { addr32 } => {
             let address = if addr32 {
@@ -559,6 +564,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
+            if PATCH_CLZERO.load(Relaxed) == LIVE {
+                // SAFETY: the title's code, where the loop's `clzero` just faulted.
+                unsafe { patch_clzero(ctx.Rip, code) };
+            }
             // SAFETY: forwarded from the caller.
             return unsafe { zero(ctx, limit, next) };
         }
@@ -581,8 +590,19 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx => {
+            if PATCH_WAITS.load(Relaxed) == LIVE {
+                // SAFETY: the title's code, where `monitorx` just faulted.
+                unsafe { patch_wait(op, ctx.Rip, code) };
+            }
+        }
+        Op::Mwaitx => {
+            if PATCH_WAITS.load(Relaxed) == LIVE {
+                // SAFETY: the title's code, where `mwaitx` just faulted.
+                unsafe { patch_wait(op, ctx.Rip, code) };
+            }
+            std::hint::spin_loop();
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -810,7 +830,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
-            let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+            let _ = cell.try_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
             VirtualProtect(word as *const _, 8, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
         }
@@ -818,4 +838,261 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+// ---------------------------------------------------------------------------
+// `LARP_PATCH_CLZERO` and `LARP_PATCH_WAITS` (default ON; `=0`/`off` disables).
+// Atomically patches Intel-unsupported 12-byte `clzero` zeroing loops (via
+// near-jump 256 KiB RWX trampoline) and `monitorx`/`mwaitx` instructions on
+// first `#UD` fault using `cmpxchg16b`, eliminating thousands of VEH faults/s.
+// ---------------------------------------------------------------------------
+
+const OFF: u8 = 0;
+const LIVE: u8 = 1;
+
+static PATCH_CLZERO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(OFF);
+static PATCH_WAITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(OFF);
+
+fn patches_live() -> bool {
+    use std::sync::atomic::Ordering::Relaxed as R;
+    PATCH_CLZERO.load(R) == LIVE || PATCH_WAITS.load(R) == LIVE
+}
+
+/// Enables in-place atomic patching of `clzero` loops (`LARP_PATCH_CLZERO`,
+/// default ON) and `monitorx`/`mwaitx` (`LARP_PATCH_WAITS`, default ON).
+/// Call once with the title image's base address before title code runs.
+#[cfg(windows)]
+pub fn patches_start(image: usize) {
+    fn read(name: &str) -> u8 {
+        match std::env::var(name).ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => OFF,
+            _ => LIVE,
+        }
+    }
+    let (mut zero, mut waits) = (read("LARP_PATCH_CLZERO"), read("LARP_PATCH_WAITS"));
+    if zero == OFF && waits == OFF {
+        return;
+    }
+    if !std::is_x86_feature_detected!("cmpxchg16b") {
+        tracing::warn!("console instruction patches: processor lacks cmpxchg16b; leaving patches off");
+        return;
+    }
+    if zero == LIVE {
+        match near(image as u64) {
+            Some(room) => ROOM_AT.store(room, Relaxed),
+            None => {
+                tracing::warn!("console instruction patches: no trampoline room near title image; clzero patching off");
+                zero = OFF;
+            }
+        }
+    }
+    PATCH_CLZERO.store(zero, Relaxed);
+    PATCH_WAITS.store(waits, Relaxed);
+    if zero == LIVE || waits == LIVE {
+        tracing::info!(
+            clzero = zero == LIVE,
+            waits = waits == LIVE,
+            room = format_args!("{:#x}", ROOM_AT.load(Relaxed)),
+            "console instruction patches: active (LARP_PATCH_CLZERO/LARP_PATCH_WAITS=0 disables)"
+        );
+    }
+    let _ = &mut waits;
+}
+
+#[cfg(windows)]
+static ZERO_PATCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static WAIT_PATCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ROOM_AT: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static ROOM_USED: AtomicU64 = AtomicU64::new(0);
+
+const ROOM_LEN: u64 = 256 << 10;
+const STUB_SLOT: u64 = 96;
+
+#[cfg(windows)]
+fn near(at: u64) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+    let at = at & !0xffff;
+    (0x10_0000..0x7000_0000u64)
+        .step_by(0x10_0000)
+        .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
+        .flatten()
+        .find_map(|place| {
+            // SAFETY: reserves free memory at that address or fails.
+            let got = unsafe {
+                VirtualAlloc(place as *const _, ROOM_LEN as usize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            } as u64;
+            (got != 0).then_some(got)
+        })
+}
+
+fn wait_patch(op: Op) -> Option<[u8; 3]> {
+    match op {
+        Op::Monitorx => Some([0x0f, 0x1f, 0x00]), // nop dword [rax]
+        Op::Mwaitx => Some([0xf3, 0x90, 0x90]),   // pause; nop
+        _ => None,
+    }
+}
+
+fn jump(at: u64, to: u64) -> Option<[u8; 5]> {
+    let rel = i32::try_from((to as i64).wrapping_sub((at as i64).wrapping_add(5))).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xe9, a, b, c, d])
+}
+
+/// Replaces the 12-byte zeroing loop (`clzero; add rax, 0x40; cmp rax, reg; jb -12`)
+/// with an equivalent plain-store loop in a near trampoline.
+fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<([u8; STUB_SLOT as usize], usize)> {
+    if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
+        return None;
+    }
+    fn put(code: &mut [u8], n: &mut usize, bytes: &[u8]) {
+        if let Some(to) = code.get_mut(*n..*n + bytes.len()) {
+            to.copy_from_slice(bytes);
+        }
+        *n += bytes.len();
+    }
+    let mut code = [0u8; STUB_SLOT as usize];
+    let mut n = 0;
+    put(&mut code, &mut n, &[0x51]); // push rcx
+    put(&mut code, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
+    put(&mut code, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+    for k in 0..8u8 {
+        put(&mut code, &mut n, &[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+    }
+    put(&mut code, &mut n, &[0x59]); // pop rcx
+    put(&mut code, &mut n, &[0x48, 0x83, 0xc0, 0x40]); // add rax, 40h
+    put(&mut code, &mut n, &cmp);
+    let back = i8::try_from(-(n as i64 + 2)).ok()?;
+    put(&mut code, &mut n, &[0x72, back as u8]); // jb start
+    let end = stub + n as u64;
+    put(&mut code, &mut n, &jump(end, at + 12)?); // jmp after loop
+    (n <= code.len()).then_some((code, n))
+}
+
+fn with_patch(word: u128, at: u64, patch: &[u8]) -> Option<u128> {
+    let offset = (at & 15) as usize;
+    let mut bytes = word.to_le_bytes();
+    bytes.get_mut(offset..offset + patch.len())?.copy_from_slice(patch);
+    Some(u128::from_le_bytes(bytes))
+}
+
+fn clzero_can_patch(at: u64, code: &[u8]) -> bool {
+    let &[0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, x, y, z, 0x72, 0xf4] = code else {
+        return false;
+    };
+    clzero_stub(at, at, [x, y, z]).is_some() && (at & 15) + 5 <= 16
+}
+
+#[cfg(windows)]
+unsafe fn patch_clzero(at: u64, code: &[u8]) {
+    if !clzero_can_patch(at, code) {
+        return;
+    }
+    let room = ROOM_AT.load(Relaxed);
+    if room == 0 || jump(at, room).is_none() || jump(at, room + ROOM_LEN).is_none() {
+        return;
+    }
+    let offset = ROOM_USED.fetch_add(STUB_SLOT, Relaxed);
+    if offset + STUB_SLOT > ROOM_LEN {
+        return;
+    }
+    let stub = room + offset;
+    let (Some((body, n)), Some(to_stub), Some(was)) = (
+        clzero_stub(at, stub, [code[7], code[8], code[9]]),
+        jump(at, stub),
+        code.first_chunk::<5>(),
+    ) else {
+        return;
+    };
+    // SAFETY: our own RWX trampoline buffer, published atomically by `patch` below.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, n);
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, n);
+    }
+    // SAFETY: `at` is mapped title code; `to_stub` performs the identical loop.
+    if unsafe { patch(at, *was, to_stub) } && ZERO_PATCHED.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(at = format_args!("{at:#x}"), stub = format_args!("{stub:#x}"), "console_insn: patched first clzero loop");
+    }
+}
+
+#[cfg(windows)]
+unsafe fn patch_wait(op: Op, at: u64, code: &[u8]) {
+    let (&[a, b, c], Some(new)) = (code, wait_patch(op)) else {
+        return;
+    };
+    // SAFETY: `at` is mapped title code; `new` matches the emulation semantics.
+    if unsafe { patch(at, [a, b, c], new) } && WAIT_PATCHED.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(at = format_args!("{at:#x}"), op = op.kind().0, "console_insn: patched first wait instruction");
+    }
+}
+
+#[cfg(windows)]
+unsafe fn patch<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+    if (at & 15) as usize + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+        return false;
+    }
+    if REPLACING.swap(true, Acquire) {
+        return false;
+    }
+    let word = (at & !15) as *mut u128;
+    let here = (at & 15) as usize..(at & 15) as usize + N;
+    let mut old = 0;
+    // SAFETY: aligned 16 bytes in one mapped code page, patched atomically with cmpxchg16b.
+    let done = unsafe {
+        if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            false
+        } else {
+            let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
+            let done = loop {
+                let bytes = &now.to_le_bytes()[here.clone()];
+                if bytes == new {
+                    break true;
+                }
+                let Some(next) = (bytes == was).then(|| with_patch(now, at, &new)).flatten() else {
+                    break false;
+                };
+                let there = std::arch::x86_64::cmpxchg16b(word, now, next, SeqCst, SeqCst);
+                if there == now {
+                    break true;
+                }
+                now = there;
+            };
+            VirtualProtect(word.cast(), 16, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+            done
+        }
+    };
+    REPLACING.store(false, Release);
+    done
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn clzero_stub_validates_cmp_and_fits_slot() {
+        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
+        assert!(clzero_can_patch(0x14000_0000, &code));
+        // Crossing a 16-byte boundary at offset 12 cannot fit 5-byte jmp in one cmpxchg16b.
+        assert!(!clzero_can_patch(0x14000_000c, &code));
+        let (buf, len) = clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xd0]).unwrap();
+        assert!(len <= STUB_SLOT as usize);
+        assert_eq!(buf[0], 0x51); // push rcx
+        // Reject cmp rax, rax.
+        assert!(clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xc0]).is_none());
+    }
+
+    #[test]
+    fn wait_patches_and_with_patch_work() {
+        assert_eq!(wait_patch(Op::Monitorx), Some([0x0f, 0x1f, 0x00]));
+        assert_eq!(wait_patch(Op::Mwaitx), Some([0xf3, 0x90, 0x90]));
+        let patched = with_patch(0u128, 4, &[0xf3, 0x90, 0x90]).unwrap();
+        assert_eq!(&patched.to_le_bytes()[4..7], &[0xf3, 0x90, 0x90]);
+        assert!(with_patch(0u128, 14, &[0xf3, 0x90, 0x90]).is_none());
+    }
 }

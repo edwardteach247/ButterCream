@@ -457,11 +457,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // Cap default workers to half logical CPUs (e.g. 8 on 8C/16T: 2 fast + 6 bulk)
-        // so streaming/BCPack bursts do not oversubscribe physical cores against
-        // the 8 recording threads and GPU submit thread (override with LARP_DSTORAGE_WORKERS).
-        let default_workers = (cpus / 2).clamp(4, 8);
+        let default_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -582,6 +578,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         idle_since = None;
         drop(lanes);
         if drop_in_play {
+            crate::modules::placement::bulk_thread("dstorage");
             let want_below = !larp_gpu::pipeline::holding_input();
             if want_below != is_below_normal {
                 is_below_normal = want_below;

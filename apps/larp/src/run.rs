@@ -40,9 +40,11 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
-    // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
+    // pipeline (`larp_gpu::pipeline`) or during long layer waits (`stallfeed`).
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
     quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -251,6 +253,12 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
+    // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
+    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
+    #[cfg(windows)]
+    larp_loader::patches_start(image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
