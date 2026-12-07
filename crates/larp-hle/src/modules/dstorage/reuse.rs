@@ -33,12 +33,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-/// The most bytes all workers keep together: about 2 MiB a worker for 32
-/// at the load's usual sizes, not a full set at the cap for each.
-pub(super) const BUDGET: usize = 64 << 20;
+/// The most bytes all workers keep together across reusable source/bounce/records buffers.
+pub(super) const BUDGET: usize = 128 << 20;
 
 /// The largest buffer kept; a larger request allocates its own.
-pub(super) const CAP: usize = 4 << 20;
+pub(super) const CAP: usize = 16 << 20;
 
 /// Kept buffers grow in steps of this.
 pub(super) const STEP: usize = 64 << 10;
@@ -320,7 +319,7 @@ impl DerefMut for Buf<'_> {
 pub(super) enum Source<'a> {
     Title(&'a [u8]),
     Read(Buf<'a>),
-    Inflated(Vec<u8>),
+    Inflated(Buf<'a>, usize),
 }
 
 impl Deref for Source<'_> {
@@ -329,7 +328,7 @@ impl Deref for Source<'_> {
         match self {
             Source::Title(bytes) => bytes,
             Source::Read(buf) => buf,
-            Source::Inflated(bytes) => bytes,
+            Source::Inflated(buf, len) => &buf[..*len],
         }
     }
 }

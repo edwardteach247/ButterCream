@@ -52,12 +52,14 @@ struct Queue {
 }
 
 /// A chunk's packing: `pieces` calls of `work`, taken one at a time by
-/// whoever comes (helpers, and the thread that handed it out).
+/// whoever comes (helpers, and the thread that handed it out). Uses an atomic
+/// completion counter so workers never contend on a mutex until the final piece.
 struct Job {
     work: Box<dyn Fn(usize) + Send + Sync>,
     pieces: usize,
     next: AtomicUsize,
-    done: Mutex<usize>,
+    done: AtomicUsize,
+    wait_lock: Mutex<()>,
     finished: Condvar,
     panicked: AtomicBool,
 }
@@ -72,9 +74,8 @@ impl Job {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.work)(piece))).is_err() {
             self.panicked.store(true, Ordering::Relaxed);
         }
-        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        *done += 1;
-        if *done == self.pieces {
+        if self.done.fetch_add(1, Ordering::AcqRel) + 1 == self.pieces {
+            let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.finished.notify_all();
         }
         true
@@ -135,7 +136,8 @@ impl Pool {
             work,
             pieces,
             next: AtomicUsize::new(0),
-            done: Mutex::new(0),
+            done: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
             finished: Condvar::new(),
             panicked: AtomicBool::new(false),
         });
@@ -203,13 +205,15 @@ impl Pending {
 
     fn wait(&self) -> bool {
         while self.job.help() {}
-        let mut done = self.job.done.lock().unwrap_or_else(|e| e.into_inner());
-        while *done < self.job.pieces {
-            done = self
-                .job
-                .finished
-                .wait(done)
-                .unwrap_or_else(|e| e.into_inner());
+        if self.job.done.load(Ordering::Acquire) < self.job.pieces {
+            let mut g = self.job.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.job.done.load(Ordering::Acquire) < self.job.pieces {
+                g = self
+                    .job
+                    .finished
+                    .wait(g)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
         self.job.panicked.load(Ordering::Relaxed)
     }

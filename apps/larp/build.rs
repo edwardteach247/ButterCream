@@ -135,6 +135,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -169,10 +170,30 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
-                failed.push(e);
-            }
+            jobs.push((path.clone(), to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })));
         }
+    }
+    if !jobs.is_empty() {
+        let dxc_path = compiler.get_or_insert_with(dxc).clone();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).clamp(1, 8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let errs = std::sync::Mutex::new(Vec::<String>::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let dxc_path = &dxc_path;
+                let jobs = &jobs;
+                let next = &next;
+                let errs = &errs;
+                s.spawn(move || loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((from, to, profile, heap_size)) = jobs.get(i) else { break };
+                    if let Err(e) = compile(dxc_path, from, to, profile, *heap_size) {
+                        errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                    }
+                });
+            }
+        });
+        failed.extend(errs.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

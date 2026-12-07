@@ -657,23 +657,41 @@ fn pager_windows() -> larp_hle::streamed::Windows {
 
 /// The physical chunks of a resource map as the title lays it out: counts
 /// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
+/// A resource map's physical chunks: count of virtual chunks at +0, of
+/// physical chunks at +1, then an array of 24-byte entries
 /// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// virtual ones; calls `f` with `(destination, size)` slice using a stack
+/// buffer for the common `<= 16` chunk case.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn with_physical_chunks<R>(map: *const u8, f: impl FnOnce(&[(usize, usize)]) -> R) -> R {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
+        if physicals <= 16 {
+            let mut stack = [(0usize, 0usize); 16];
+            for (slot, i) in stack[..physicals].iter_mut().zip(virtuals..virtuals + physicals) {
                 let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
+                *slot = (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize);
+            }
+            f(&stack[..physicals])
+        } else {
+            let chunks: Vec<(usize, usize)> = (virtuals..virtuals + physicals)
+                .map(|i| {
+                    let chunk = map.add(16 + 24 * i).cast::<u64>();
+                    (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+                })
+                .collect();
+            f(&chunks)
+        }
     }
+}
+
+unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+    // SAFETY: by the contract.
+    unsafe { with_physical_chunks(map, |chunks| chunks.to_vec()) }
 }
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
@@ -685,8 +703,11 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    unsafe {
+        with_physical_chunks(map, |chunks| {
+            larp_hle::streamed::placed(pager_windows(), chunks);
+        });
+    }
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -1272,11 +1293,13 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const GLOBAL_TABLE_STRIPES: usize = 64;
+static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; GLOBAL_TABLE_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_STRIPES];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
+    /// This thread is inside a bind that holds a stripe lock (a block's setter
+    /// may bind another block; skipping nested locking prevents cross-stripe deadlocks).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1307,7 +1330,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let stripe = &GLOBAL_TABLE_LOCKS[index & (GLOBAL_TABLE_STRIPES - 1)];
+    let held = match stripe.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1319,7 +1343,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            stripe.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -2323,21 +2347,21 @@ extern "C" fn first_person_select() {
         "push r9",
         "push r10",
         "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
+        "sub rsp, 0xE8",
+        "vmovdqu [rsp + 0x20], ymm0",
+        "vmovdqu [rsp + 0x40], ymm1",
+        "vmovdqu [rsp + 0x60], ymm2",
+        "vmovdqu [rsp + 0x80], ymm3",
+        "vmovdqu [rsp + 0xA0], ymm4",
+        "vmovdqu [rsp + 0xC0], ymm5",
         "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
+        "vmovdqu ymm0, [rsp + 0x20]",
+        "vmovdqu ymm1, [rsp + 0x40]",
+        "vmovdqu ymm2, [rsp + 0x60]",
+        "vmovdqu ymm3, [rsp + 0x80]",
+        "vmovdqu ymm4, [rsp + 0xA0]",
+        "vmovdqu ymm5, [rsp + 0xC0]",
+        "add rsp, 0xE8",
         "pop r11",
         "pop r10",
         "pop r9",
@@ -2574,18 +2598,35 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
-    for plane in 0..planes {
-        // SAFETY: as above: the set's planes, 16 bytes each.
-        let (buffer, allocate) = unsafe {
-            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
-            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
-        };
-        if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+    if planes <= 8 {
+        let mut stack = [(0u32, 0usize); 8];
+        let mut count = 0usize;
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                stack[count] = (plane as u32, buffer as usize);
+                count += 1;
+            }
         }
+        larp_hle::texevents::video_written(pager_windows(), player as usize, set, &stack[..count]);
+    } else {
+        let mut present = Vec::with_capacity(planes);
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                present.push((plane as u32, buffer as usize));
+            }
+        }
+        larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     }
-    larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result
 }
 
