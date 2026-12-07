@@ -35,6 +35,7 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_512: usize = 512;
 const BLOCK_SIZE: usize = 1024;
+#[cfg(test)]
 const FFT_SIZE: usize = 2048;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 #[cfg(test)]
