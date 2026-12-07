@@ -42,7 +42,7 @@ use super::{
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
-const TICK: Duration = Duration::from_millis(4);
+const TICK: Duration = Duration::from_millis(1);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -138,28 +138,43 @@ api! {
 }
 
 impl Api {
-    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
-    /// path.
+    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's (`SDL3.dll`
+    /// or `D3D12\SDL3.dll`), and its path.
     fn load() -> Result<(Api, PathBuf), String> {
-        let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
-            Some(folder) => PathBuf::from(folder),
-            None => std::env::current_exe()
-                .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+        let candidates = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
+            Some(folder) => vec![PathBuf::from(folder).join("SDL3.dll")],
+            None => {
+                let exe_dir = std::env::current_exe()
+                    .map_err(|e| format!("no SDL3.dll: the executable's folder is not known ({e})"))?
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                vec![exe_dir.join("SDL3.dll"), exe_dir.join("D3D12").join("SDL3.dll")]
+            }
         };
-        let path = folder.join("SDL3.dll");
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: a terminated path.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if module.is_null() {
-            return Err(format!(
-                "SDL3.dll not loaded from {} ({}; LARP_SDL_PATH names its folder)",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
+        let mut loaded = None;
+        let mut last_err = None;
+        for path in &candidates {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a terminated path.
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if !module.is_null() {
+                loaded = Some((module, path.clone()));
+                break;
+            }
+            last_err = Some((path.clone(), std::io::Error::last_os_error()));
         }
+        let (module, path) = match loaded {
+            Some(found) => found,
+            None => {
+                let (path, err) = last_err.expect("non-empty candidate list");
+                return Err(format!(
+                    "SDL3.dll not loaded from {} ({}; LARP_SDL_PATH names its folder)",
+                    path.display(),
+                    err
+                ));
+            }
+        };
         let api = Api::bind(|name| {
             // SAFETY: a loaded module and a terminated name.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }

@@ -645,6 +645,7 @@ pub fn load(path: PathBuf) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
             larp_gpu::set_present_size(width, height);
+            larp_gpu::overlay::perf::set_game_resolution(width, height);
         }
         let given = match (&o.env, o.running) {
             (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -839,6 +840,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::Field { at, kind } => write(block, at, kind, v),
             Target::OutputSize { width_at, height_at } => {
                 let (w, h) = size_of(v);
+                if w > 0 && h > 0 {
+                    larp_gpu::overlay::perf::set_game_resolution(w, h);
+                }
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
@@ -931,7 +935,15 @@ pub unsafe fn applying(block: *mut u8) {
             external_upscaler,
             keep_taa,
         ) {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if matches!(o.def.target, Target::OutputSize { .. }) {
+                    let (w, h) = size_of(was);
+                    if w > 0 && h > 0 {
+                        larp_gpu::overlay::perf::set_game_resolution(w, h);
+                    }
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
