@@ -29,14 +29,17 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod hookguard;
 mod host;
 pub mod mousehook;
 pub mod modules;
+pub mod recguard;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod stallfeed;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -44,6 +47,7 @@ pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
+pub use larp_gpu::cpus;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;

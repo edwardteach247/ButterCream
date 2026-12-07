@@ -790,6 +790,7 @@ fn send(job: Job) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             for job in jobs {
+                crate::host::bulk_thread("pipeline-blobs");
                 match job {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);

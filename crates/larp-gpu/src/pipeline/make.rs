@@ -1773,7 +1773,7 @@ fn next_urgent_blob() -> Arc<Pending> {
 /// processors, 2 to 24 (capped at 2..=6 on AMD to avoid amdxc64 compiler
 /// crashes), overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS`.
 fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = crate::cpus::usable();
     let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
@@ -1817,7 +1817,7 @@ fn workers() -> bool {
         let mut running = false;
         let in_play = worker_count();
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
-        let logical = std::thread::available_parallelism().map_or(in_play, |n| n.get());
+        let logical = crate::cpus::usable();
         let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, 30);
         tracing::info!(
             in_play,
@@ -1868,6 +1868,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             }
             let asked = Instant::now();
             let (p, requested) = next();
+            crate::host::bulk_thread("pipelines");
             compile_memory_wait();
             let boosted = requested && !boot_prio;
             if boosted {

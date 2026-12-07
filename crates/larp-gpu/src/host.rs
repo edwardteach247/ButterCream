@@ -27,6 +27,9 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+#[cfg(not(feature = "diagnostics"))]
+mod cardwait;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1795,6 +1798,21 @@ pub fn on_frame_thread(start: fn()) {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// What each of the layer's background bulk worker threads (pipeline compiles,
+/// blob writer) calls so `larp-hle` placement can pin it to E-cores on hybrid
+/// CPUs (`LARP_BULK_CORES=after_warm|1`).
+static ON_BULK_THREAD: OnceLock<fn(&'static str)> = OnceLock::new();
+
+pub fn on_bulk_thread(bind: fn(&'static str)) {
+    let _ = ON_BULK_THREAD.set(bind);
+}
+
+pub(crate) fn bulk_thread(pool: &'static str) {
+    if let Some(bind) = ON_BULK_THREAD.get() {
+        bind(pool);
     }
 }
 
@@ -13161,9 +13179,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        cardwait::wait(event, what);
     }
 }
 
