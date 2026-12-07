@@ -896,14 +896,17 @@ impl HostPipeline {
             combined.extend_from_slice(&sampler_places);
             std::borrow::Cow::Owned(combined)
         };
+        let codes: Vec<Option<crate::memman::Code<'_>>> = stages
+            .iter()
+            .map(|&(s, _, quad)| translation(s, quad).map(|t| t.dxil()))
+            .collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            codes.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |c| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
+                }
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1044,9 +1047,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps_dxil = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(|t| t.dxil());
+            let vs_dxil = stages[0].0.translated()?.dxil();
+            match larp_shader::emit::rect_list_gs(&vs_dxil, ps_dxil.as_deref()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

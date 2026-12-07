@@ -37,8 +37,12 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Arc, Mutex};
+mod staged;
+
+pub(crate) use staged::{StagedDirectory, active as staging_active};
+
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -63,11 +67,17 @@ const PAGE: u64 = 1 << 16;
 const SECTION: u64 = crate::pieces::LARGE;
 
 struct Memory {
-    /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
+    /// Legacy CPU-mapped buffer, its mapping, and GPU address. When `None`,
+    /// each host view heap owns a staged device-local directory (`StagedRun`).
+    directory: Option<(ID3D12Resource, *mut u32, u64)>,
     /// CPU mirror of directory copy numbers only. Zero means no copy;
-    /// page offsets live only in the GPU-facing directory.
+    /// page offsets live in the GPU-facing directory (or `staged_offsets` when staged).
     copy_numbers: Vec<CopyNumber>,
+    /// Page byte offsets, allocated only when staged directory mode is active
+    /// (zero bytes on ReBAR GPUs).
+    staged_offsets: Vec<u32>,
+    /// Nonzero entries, populated only when staged directory mode is active.
+    occupied: BTreeSet<u32>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
@@ -126,9 +136,60 @@ impl Numbered {
 }
 
 struct HeapRun {
+    life: Weak<()>,
     base: u32,
     shown: Vec<u64>,
     handed: u64,
+    staged: Option<StagedRun>,
+}
+
+struct StagedRun {
+    directory: Arc<StagedDirectory>,
+    retired: Vec<Arc<StagedDirectory>>,
+    dirty: BTreeSet<u32>,
+    reaped_at: Option<u64>,
+}
+
+// Each version is a 16 MiB VRAM buffer; cap versions so old recordings don't grow unbounded.
+const STAGED_VERSIONS: usize = 4;
+
+impl StagedRun {
+    fn can_replace(&self) -> bool {
+        Arc::strong_count(&self.directory) == 1
+            || self.retired.len() + 1 < STAGED_VERSIONS
+            || self.retired.iter().any(|dir| Arc::strong_count(dir) == 1)
+    }
+
+    fn replace(
+        &mut self,
+        heap: &HostHeap,
+        occupied: &BTreeSet<u32>,
+        copy_numbers: &[CopyNumber],
+        offsets: &[u32],
+    ) -> Option<()> {
+        let next = if let Some(i) = self.retired.iter().position(|dir| Arc::strong_count(dir) == 1) {
+            let next = self.retired.swap_remove(i);
+            next.release_views(heap);
+            next
+        } else if self.retired.len() + 1 < STAGED_VERSIONS {
+            StagedDirectory::new(host()?, heap)?
+        } else {
+            return None;
+        };
+        next.reseed(occupied, copy_numbers, offsets);
+        self.retired.push(std::mem::replace(&mut self.directory, next));
+        self.dirty.clear();
+        Some(())
+    }
+
+    fn reap_idle_views(&mut self, heap: &HostHeap, frame: u64) {
+        if self.reaped_at != Some(frame) {
+            self.reaped_at = Some(frame);
+            for dir in self.retired.iter().filter(|dir| Arc::strong_count(dir) == 1) {
+                dir.release_views(heap);
+            }
+        }
+    }
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -244,26 +305,43 @@ impl Memory {
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
         // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
-            Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
-                // SAFETY: a fresh mapping of that many bytes.
-                unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                tracing::debug!("title memory by address: the directory is in the card's memory");
-                (buffer, data.cast::<u32>(), gpu)
-            }
-            None => {
-                tracing::debug!(
-                    "title memory by address: the host maps no buffer in the card's memory; the directory is in the PC's"
-                );
-                make(dwords, "directory")?
-            }
+        let staged_mode = match std::env::var("LARP_STAGED_MEMORY_DIRECTORY")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("1" | "on" | "true" | "yes") => 1u8,    // force staged VRAM
+            Ok("0" | "off" | "false" | "no") => 0u8,   // legacy mapped (PC fallback)
+            _ => 2u8,                                   // auto: ReBAR if available, else staged VRAM
+        };
+        let directory = if staged_mode == 1 {
+            tracing::debug!("title memory by address: forced staged VRAM directory (LARP_STAGED_MEMORY_DIRECTORY=1)");
+            None
+        } else if let Some((buffer, data)) = host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
+            crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
+            // SAFETY: a fresh mapping of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::debug!("title memory by address: the directory is in the card's memory");
+            Some((buffer, data.cast::<u32>(), gpu))
+        } else if staged_mode == 2 {
+            tracing::debug!(
+                "title memory by address: no CPU-visible VRAM mapping; using staged VRAM directory (DelusionUMFIX)"
+            );
+            None
+        } else {
+            tracing::debug!(
+                "title memory by address: the host maps no buffer in the card's memory; the directory is in the PC's"
+            );
+            Some(make(dwords, "directory")?)
         };
         #[cfg(feature = "diagnostics")]
         DIRECTORY_ON_CARD.store(
-            if crate::host::heap_kind(&directory.0).contains("PC memory") { 1 } else { 2 },
+            if directory.as_ref().is_some_and(|(buffer, _, _)| crate::host::heap_kind(buffer).contains("PC memory")) {
+                1
+            } else {
+                2
+            },
             std::sync::atomic::Ordering::Relaxed,
         );
         // The faults: in the PC's memory. Shaders store to them only for a
@@ -272,9 +350,12 @@ impl Memory {
         // bus).
         let fault_dwords = u64::from(MEMORY_FAULTS);
         let faults = make(fault_dwords, "faults")?;
+        let staged_offsets = if directory.is_none() { vec![0; MEMORY_PAGES as usize] } else { Vec::new() };
         Some(Memory {
             directory,
             copy_numbers: vec![0; MEMORY_PAGES as usize],
+            staged_offsets,
+            occupied: BTreeSet::new(),
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -419,9 +500,15 @@ impl Memory {
         let page = page as usize;
         let at = page * 2;
         self.copy_numbers[page] = n;
+        let Some((_, mapping, _)) = &self.directory else {
+            self.staged_offsets[page] = offset;
+            self.occupied.insert(page as u32);
+            self.directory_changed(page as u32);
+            return;
+        };
         // SAFETY: inside the directory's mapping.
         unsafe {
-            let entry = self.directory.1.add(at);
+            let entry = mapping.add(at);
             entry.add(1).write_volatile(offset);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             entry.write_volatile(u32::from(n));
@@ -434,12 +521,24 @@ impl Memory {
         let page = page as usize;
         let at = page * 2;
         self.copy_numbers[page] = 0;
+        let Some((_, mapping, _)) = &self.directory else {
+            self.staged_offsets[page] = 0;
+            self.occupied.remove(&(page as u32));
+            self.directory_changed(page as u32);
+            return;
+        };
         // SAFETY: inside the directory's mapping.
         unsafe {
-            let entry = self.directory.1.add(at);
+            let entry = mapping.add(at);
             entry.write_volatile(0);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             entry.add(1).write_volatile(0);
+        }
+    }
+
+    fn directory_changed(&mut self, page: u32) {
+        for run in self.heaps.values_mut().filter_map(|run| run.staged.as_mut()) {
+            run.dirty.insert(page);
         }
     }
 
@@ -453,6 +552,11 @@ impl Memory {
         if self.copies.len() < COPIES as usize {
             self.copies.push(None);
             return Some(self.copies.len() - 1);
+        }
+        // Don't invalidate a canonical mapping if a heap would have to
+        // overwrite a descriptor still named by an older recording.
+        if self.heaps.values().filter_map(|run| run.staged.as_ref()).any(|run| !run.can_replace()) {
+            return None;
         }
         if self.idle_candidates_frame != self.now {
             collect_idle_candidates(
@@ -663,9 +767,12 @@ pub(crate) fn where_text() -> String {
             format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
         })
         .collect();
+    let dir_kind = match &m.directory {
+        Some((buf, _, _)) => crate::host::heap_kind(buf),
+        None => "staged VRAM (DelusionUMFIX)".to_string(),
+    };
     format!(
-        "directory {}, fault notes {}, numbered copies by placement: {}",
-        crate::host::heap_kind(&m.directory.0),
+        "directory {dir_kind}, fault notes {}, numbered copies by placement: {}",
         crate::host::heap_kind(&m.faults.0),
         copies.join(", ")
     )
@@ -737,6 +844,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.heaps.retain(|_, run| run.life.strong_count() != 0);
         m.take_faults();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
@@ -759,16 +867,53 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
+    let key = Arc::as_ptr(&heap.directory_life) as usize;
     if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        let (base, staged) = if m.directory.is_none() {
+            let directory = StagedDirectory::new(host()?, heap)?;
+            directory.reseed(&m.occupied, &m.copy_numbers, &m.staged_offsets);
+            (
+                directory.base,
+                Some(StagedRun {
+                    directory,
+                    retired: Vec::new(),
+                    dirty: BTreeSet::new(),
+                    reaped_at: None,
+                }),
+            )
+        } else {
+            // Held for the heap's life: not given back with a list's slots.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            (base, None)
+        };
+        m.heaps.insert(
+            key,
+            HeapRun {
+                life: Arc::downgrade(&heap.directory_life),
+                base,
+                shown: Vec::new(),
+                handed: 0,
+                staged,
+            },
+        );
     }
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
+    if let Some(stage) = &mut run.staged {
+        stage.reap_idle_views(heap, frame);
+    }
     if run.handed != handed {
+        if let Some(stage) = run.staged.as_mut()
+            && Arc::strong_count(&stage.directory) != 1
+            && run.shown.iter().copied().enumerate().any(|(n, old)| {
+                old != 0 && copies.get(n).and_then(Option::as_ref).is_none_or(|copy| copy.id != old)
+            })
+        {
+            stage.replace(heap, &m.occupied, &m.copy_numbers, &m.staged_offsets)?;
+            run.base = stage.directory.base;
+            run.shown.clear();
+        }
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.
         run.shown.resize(copies.len(), 0);
@@ -787,9 +932,25 @@ pub(crate) fn ready(
             }
             run.shown[n] = id;
         }
+        if let Some(stage) = run.staged.as_mut() {
+            stage.directory.hold_copies(
+                copies.iter().enumerate().filter_map(|(n, copy)| copy.as_ref().map(|copy| (n as u32, copy.shadow.clone()))),
+            );
+            stage.directory.changed(&mut stage.dirty, &m.copy_numbers, &m.staged_offsets);
+        }
         run.handed = handed;
+    } else if let Some(stage) = run.staged.as_mut()
+        && !stage.dirty.is_empty()
+    {
+        stage.directory.changed(&mut stage.dirty, &m.copy_numbers, &m.staged_offsets);
     }
     let base = run.base;
+    let directory = if let Some(stage) = &run.staged {
+        list.use_staged_directory(&stage.directory);
+        stage.directory.gpu
+    } else {
+        m.directory.as_ref()?.2
+    };
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
     // Each copy once per list, whichever list numbered it. The title records
@@ -852,10 +1013,12 @@ pub(crate) fn ready(
         }
     }
     if first_read {
-        list.keep(&m.directory.0);
+        if let Some((buffer, _, _)) = &m.directory {
+            list.keep(buffer);
+        }
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some(Ready { directory, faults: m.faults.2, base })
 }
 
 #[cfg(test)]

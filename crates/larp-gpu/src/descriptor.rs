@@ -13,6 +13,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
+mod setnames;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -836,6 +837,35 @@ fn shape_number(shape: Shape) -> Option<u32> {
     Some(n)
 }
 
+/// Checks whether `shape` already has a permanent shape number without allocating one.
+fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
+    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, shape)) {
+        return cached;
+    }
+    if let Ok(n) = shape_indexed(shape, h) {
+        remember_shape_number(*shape, at, n);
+        return Some(n);
+    }
+    None
+}
+
+/// (`LARP_VIEW_SHAPES`) Names a placed buffer view of per-frame memory using an
+/// epoch-guarded ring slot until its shape recurs across multiple frames.
+fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
+    let h = shape_hash(&shape);
+    if let Some(n) = shape_known(&shape, h) {
+        return Some(placed_words(n, address));
+    }
+    if !stage::per_frame(view) || setnames::recurring(h) {
+        return shape_number(shape).map(|n| placed_words(n, address));
+    }
+    if let Some(name) = setnames::name(view) {
+        return Some(placed_words(setnames::FRAMED_SHAPE, name));
+    }
+    shape_number(shape).map(|n| placed_words(n, address))
+}
+
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line of a diagnostics
 /// build; the title's recording threads name tens of thousands a frame,
@@ -943,11 +973,21 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Whether the record words `i`, `generation` name a view via the `LARP_VIEW_SHAPES` ring.
+pub(crate) fn is_ring_named(i: u32, generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
+        && setnames::on()
+}
+
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if is_ring_named(i, generation) {
+        return setnames::view(bits);
+    }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
@@ -994,7 +1034,8 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        let limit = if setnames::on() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
+        if self.shapes >= limit {
             return None;
         }
         let at = self.shapes;
@@ -1098,6 +1139,15 @@ fn words_for(view: View) -> [u32; 2] {
                 && let Some(shape) = shape_number(shape)
             {
                 return mip_words(shape, address);
+            }
+            if setnames::on()
+                && address >> PLACED_ADDRESS_BITS == 0
+                && resource[0] == 1
+                && let Some(words) = named_words(&view, shape, address)
+            {
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return words;
             }
             if address >> PLACED_ADDRESS_BITS == 0
                 && let Some(shape) = shape_number(shape)

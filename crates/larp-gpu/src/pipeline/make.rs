@@ -119,6 +119,8 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// Last time the cache saw a use outside its own reference (`LARP_MEMORY_EXPERIMENT`).
+    cache_used_ms: AtomicU64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -218,6 +220,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
+            cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
@@ -244,6 +247,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
+            cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
@@ -444,7 +448,10 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                let c = s.container.get(crate::memman::Kind::Container);
+                format!("{} {} {}", s.stage, s.hash, entry_name(&c).unwrap_or("?"))
+            })
             .collect();
         named.join(", ")
     }
@@ -1162,7 +1169,42 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let p = shared
+        .get_or_insert_with(HashMap::new)
+        .entry(p.key.clone())
+        .or_insert_with(|| Arc::new(p));
+    if crate::perf_flags::memory_experiment() {
+        p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+    }
+    p.clone()
+}
+
+/// Opt-in `LARP_MEMORY_EXPERIMENT`: removes cache-only pipelines unused >= 120 s.
+pub(crate) fn trim_unused() {
+    let now = crate::host::now_ms();
+    let mut released = Vec::new();
+    if let Some(shared) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let unused: Vec<_> = shared
+            .iter()
+            .filter_map(|(key, p)| {
+                if Arc::strong_count(p) > 1 {
+                    p.cache_used_ms.store(now, Ordering::Relaxed);
+                    return None;
+                }
+                (now.saturating_sub(p.cache_used_ms.load(Ordering::Relaxed)) >= 120_000).then(|| key.clone())
+            })
+            .collect();
+        released.extend(unused.into_iter().filter_map(|key| shared.remove(&key)));
+    }
+    if !released.is_empty() {
+        for p in &released {
+            if matches!(p.made.get(), Some(Some(_))) {
+                let kept = if p.computes() { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+                kept.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        tracing::debug!(pipelines = released.len(), "memory trim: cache-only pipelines released");
+    }
 }
 
 /// Hands `p` to the workers unless it is queued or made, deferred by `LARP_WARM`,
