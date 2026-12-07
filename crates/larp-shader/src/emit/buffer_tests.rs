@@ -731,12 +731,12 @@ mod gpu {
     }
 
     /// Validates Wave 5 DXIL emissions against `dxil.dll` and executes them on GPU + WARP:
-    /// - `v_rcp_f32` (`fdiv arcp` fast-math flag in LLVM 3.7 bitcode record 2),
-    /// - `v_max_f32` (direct `dx.op.binary.f32` FMax),
-    /// - `v_cvt_f16_f32` (hardware `dx.op.legacyF32ToF16`),
+    /// - `v_rcp_f32` (strict IEEE `fdiv 1.0, a`),
+    /// - `v_max_f32` (`dx.op.binary.f32` FMax with `-0.0` ordering),
+    /// - `v_cvt_f16_f32` (exact software RNE f32-to-f16 conversion),
     /// - exact `dx.viewIdState` dependency table on a multi-input/output vertex shader.
     #[test]
-    fn wave5_arcp_f16_max_and_view_id_validate() {
+    fn wave5_f16_max_and_view_id_validate() {
         // v_rcp_f32 v0, v1; v_max_f32 v0, v0, v2; v_cvt_f16_f32 v0, v0
         // VOP2 encoding: (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
         let v_max_v0_v0_v2: u32 = (0x10 << 25) | (0 << 17) | (2 << 9) | u32::from(vgpr(0));

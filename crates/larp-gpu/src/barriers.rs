@@ -810,18 +810,17 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
+            // The shaders' unordered access is the twin's, a texture the
+            // entry does not name: its sync and access also as a global
+            // barrier, which orders the twin's writes and reads as the
+            // entry orders the depth texture's.
+            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
             // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
             // explicitly discarded by the title, so copying them is a no-op.
             let discard = (r.flags & 1) != 0;
             let elide = crate::perf_flags::opt_twin_elide();
             let asked = twin.uav_asked();
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: emit the global barrier only if a twin
-            // UAV has actually been created (or elision is disabled).
-            if !elide || asked.0 || asked.1 {
-                self.take(Global { sync: r.sync, access: r.access });
-            }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 let seen = twin.note_barrier();
                 let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));

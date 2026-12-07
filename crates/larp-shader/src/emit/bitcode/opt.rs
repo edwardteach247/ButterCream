@@ -101,7 +101,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, u8, V, V),
+    Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -220,23 +220,6 @@ impl BarrierState {
             },
             PtrRoot::Unknown => self.rar = RarState::None,
         }
-    }
-
-    fn on_non_lds_read(&mut self) {
-        self.adj = None;
-        // A resource load (CBV/SRV/UAV/texture) or wave op does not read or
-        // write TGSM (`lds`). Keep read-after-read TGSM barrier tracking alive
-        // when the tracked barriers only fence TGSM (no UAV/global fence bits),
-        // so intervening buffer/cbuffer reads do not defeat RAR barrier removal.
-        self.rar = match self.rar {
-            RarState::AfterAnchor { anchor_mode, .. } if anchor_mode & !(1 | 8) == 0 => self.rar,
-            RarState::AfterMid {
-                anchor_mode,
-                mid_mode,
-                ..
-            } if (anchor_mode | mid_mode) & !(1 | 8) == 0 => self.rar,
-            _ => RarState::None,
-        };
     }
 
     fn on_non_lds_sink_store(&mut self) {
@@ -823,9 +806,6 @@ impl Module {
                     && self.funcs[f as usize].name == "dx.op.binary.i32"
                     && self.int_k(args[0]) == Some((32, 40)) =>
             {
-                // `dx.op.binary.i32(40 /* UMin */, a, b)`: fold constant clamps,
-                // proven-in-range values (AND masks, LShr, ZExt, nested UMin),
-                // and tighten nested `UMin(UMin(x, k1), k2)` when `k2 < k1`.
                 let (a, b) = (args[1], args[2]);
                 if a == b {
                     return Some(a);
@@ -845,7 +825,7 @@ impl Module {
                         && self.funcs[inf as usize].name == "dx.op.binary.i32"
                         && self.int_k(in_args[0]) == Some((32, 40))
                         && let Some((_, k1)) = self.int_k(in_args[2])
-                        && u64::from(limit) < k1
+                        && limit < (k1 as u32)
                     {
                         let inner_x = in_args[1];
                         if let Op::Call(_, ref mut cur_args) = self.insts[i as usize].op {
@@ -963,7 +943,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, inst.fmf, a, b)
+                Key::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
@@ -1161,7 +1141,7 @@ impl Module {
                             barriers.reset();
                         }
                         Op::Call(f, args) => match class {
-                            Effect::Reads | Effect::Lanes => barriers.on_non_lds_read(),
+                            Effect::Reads | Effect::Lanes => barriers.reset(),
                             Effect::Pure => {
                                 if self.funcs[*f as usize].attr != Some(Attr::ReadNone) {
                                     barriers.adj = None;
