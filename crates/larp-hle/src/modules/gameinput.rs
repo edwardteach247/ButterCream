@@ -977,6 +977,9 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Event-driven wakeup for the rumble thread so it sleeps completely when idle.
+    rumble_pending: Mutex<bool>,
+    rumble_wake: Condvar,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1009,6 +1012,8 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_pending: Mutex::new(false),
+            rumble_wake: Condvar::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1047,7 +1052,16 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                {
+                    let mut pending = lock(&hub.rumble_pending);
+                    while !*pending {
+                        pending = hub
+                            .rumble_wake
+                            .wait(pending)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    *pending = false;
+                }
                 hub.rumble();
             }
         });
@@ -1673,7 +1687,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let hub = device.hub();
+    hub.rumble[device.index].store(wanted, Ordering::Relaxed);
+    {
+        let mut pending = lock(&hub.rumble_pending);
+        if !*pending {
+            *pending = true;
+            hub.rumble_wake.notify_one();
+        }
+    }
     stats::rumble(asked.elapsed());
 }
 
@@ -1997,27 +2019,32 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
+        static SCAN_CODES: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+        let scan_codes = SCAN_CODES.get_or_init(|| {
+            // SAFETY: plain read-only layout queries cached once per process.
+            std::array::from_fn(|vk| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) })
+        });
+        let mut out = Vec::new();
         if focused() {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
-        }
-        down.into_iter()
-            .map(|vk| KeyState {
+            for vk in 0x08..=0xFE_u8 {
+                if (0x10..=0x12).contains(&vk) {
+                    continue;
+                }
                 // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+                if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                    out.push(KeyState {
+                        scan_code: scan_codes[usize::from(vk)],
+                        virtual_key: vk,
+                        // shortcut: no characters (code point 0);
+                        // the title reads scan codes and virtual keys only.
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
