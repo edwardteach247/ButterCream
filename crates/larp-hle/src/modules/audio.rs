@@ -523,6 +523,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     xma.active_mask = (0..count.div_ceil(64))
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
+    // Pre-allocate voice PCM & frame buffers once up front so the audio and
+    // decoder threads never contend on the process heap while playing.
+    *lock(&BUFFERS) = (0..count).map(|_| new_buffers()).collect();
     S_OK
 }
 
@@ -530,6 +533,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            lock(&BUFFERS).clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -701,12 +705,27 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reusable per-frame PCM scratch buffer (avoids per-frame heap alloc).
+    frame: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     /// Both inputs ran out at this time and the tail is held back (`LARP_XMA_HOLD_MS`).
     dry_since: Option<Instant>,
+    /// A frame that began in the previous input and needs the next one (`LARP_XMA_CARRY`).
+    head: Option<FrameHead>,
     trace: Trace,
+}
+
+struct FrameHead {
+    packets: Vec<u8>,
+    start: usize,
+    input: u32,
+}
+
+fn carry_split_frames() -> bool {
+    static CARRY: OnceLock<bool> = OnceLock::new();
+    *CARRY.get_or_init(|| std::env::var_os("LARP_XMA_CARRY").is_none_or(|v| v != "0"))
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -759,6 +778,34 @@ impl Xma {
 
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
+
+/// Reusable sample buffers of disabled voices so enabling, disabling, and
+/// decoding voices never allocate on the process heap in long sessions.
+static BUFFERS: Mutex<Vec<(VecDeque<i16>, Vec<i16>)>> = Mutex::new(Vec::new());
+
+/// Room for a frame and a block on their way out, per channel, plus 60 ms
+/// decode-ahead at 48 kHz.
+const VOICE_SAMPLES: usize = 2 * (xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK) + 48 * 60;
+
+fn new_buffers() -> (VecDeque<i16>, Vec<i16>) {
+    (VecDeque::with_capacity(2 * VOICE_SAMPLES), Vec::with_capacity(2 * xma::FRAME_SAMPLES))
+}
+
+fn take_buffers() -> (VecDeque<i16>, Vec<i16>) {
+    lock(&BUFFERS).pop().unwrap_or_else(new_buffers)
+}
+
+fn give_buffers(mut pcm: VecDeque<i16>, mut frame: Vec<i16>) {
+    pcm.clear();
+    frame.clear();
+    let mut spare = lock(&BUFFERS);
+    if spare.len() < spare.capacity() {
+        spare.push((pcm, frame));
+    } else {
+        drop(spare);
+        drop((pcm, frame));
+    }
+}
 
 fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
@@ -891,12 +938,23 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        let (pcm, frame) = match voice.take() {
+            Some(old) => {
+                let (mut pcm, mut frame) = (old.pcm, old.frame);
+                pcm.clear();
+                frame.clear();
+                (pcm, frame)
+            }
+            None => take_buffers(),
+        };
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm,
+            frame,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -929,7 +987,8 @@ impl Xma {
         let Some(voice) = voice else {
             return;
         };
-        let t = &voice.trace;
+        let Voice { pcm, frame, trace: t, .. } = voice;
+        give_buffers(pcm, frame);
         tracing::debug!(
             index,
             ms = t.since.elapsed().as_millis(),
@@ -1161,6 +1220,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
+            voice.head = None;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -1174,21 +1234,38 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
+    let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
+    if let Some(head) = head
+        && head.input != current
+        && at < 32
+        && decode_across(context, voice, current, data, head)
+    {
+        return true;
+    }
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame(data, at) else {
         // This input is used up.
+        if carry_split_frames() && context.field(0, 12, 8) == 0 && xma::crosses_end(data, at) {
+            let packet = at / (xma::PACKET_BYTES * 8);
+            voice.head = Some(FrameHead {
+                packets: data[packet * xma::PACKET_BYTES..].to_vec(),
+                start: at % (xma::PACKET_BYTES * 8),
+                input: current,
+            });
+        }
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let mut pcm = std::mem::take(&mut voice.frame);
+    pcm.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -1227,6 +1304,36 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
+    if next == 0 {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, next as u32);
+    voice.frame = pcm;
+    true
+}
+
+/// Reassembles an XMA frame spanning adjacent input buffers (`LARP_XMA_CARRY`),
+/// reusing `voice.frame` to avoid per-frame allocations.
+fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u32, data: &[u8], head: FrameHead) -> bool {
+    let seam = head.packets.len() / xma::PACKET_BYTES;
+    let mut joined = head.packets;
+    joined.extend_from_slice(data);
+    let Ok(frame) = xma::read_frame_across(&joined, head.start, seam) else {
+        return false;
+    };
+    let channels = context.channels();
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let pcm = &mut voice.frame;
+    pcm.clear();
+    voice.trace.frames += 1;
+    if let Err(error) = decoder.decode(&frame.data, frame.bits, pcm) {
+        voice.trace.bad_frames += 1;
+        tracing::debug!(%error, "XMA frame spanning two inputs did not decode");
+    }
+    let skip = (voice.skip * channels).min(pcm.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&pcm[skip..]);
+    let next = frame.next.and_then(|at| at.checked_sub(seam * xma::PACKET_BYTES * 8)).unwrap_or(0);
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
@@ -1326,6 +1433,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
+                    // Fading voices decode to denormal floats otherwise.
+                    super::placement::console_float_mode();
                     if let Some(priority) = explicit {
                         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
                         #[cfg(windows)]
@@ -2039,9 +2148,11 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2110,9 +2221,11 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2243,9 +2356,11 @@ mod tests {
         Voice {
             decoder: None,
             pcm: (1..=samples as i16).collect(),
+            frame: Vec::new(),
             skip: 0,
             ended: false,
             dry_since: None,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

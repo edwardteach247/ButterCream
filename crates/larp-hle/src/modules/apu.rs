@@ -144,6 +144,10 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<Stream>>,
+    /// Deactivated Opus decoders and scratch buffers pooled for reuse so
+    /// stream activation/deactivation avoids heap traffic on the audio thread.
+    spare: Vec<OpusDecoder>,
+    spare_pcm: Vec<Vec<f32>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -218,8 +222,10 @@ pub extern "system" fn XApuConnect(
         chunk: input.frames_per_output as usize,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            spare: Vec::with_capacity(streams),
+            spare_pcm: Vec::with_capacity(streams),
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
@@ -281,7 +287,13 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let slot = &mut state.streams[stream];
+    let State {
+        streams,
+        spare,
+        spare_pcm,
+        ..
+    } = &mut *state;
+    let slot = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -291,7 +303,7 @@ pub extern "system" fn XApuEnqueueCommand(
             result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else {
-                match Stream::new(connection.process, channels, start_pitch) {
+                match Stream::new(connection.process, channels, start_pitch, spare, spare_pcm) {
                     Some(s) => {
                         *slot = Some(s);
                         S_OK
@@ -304,7 +316,16 @@ pub extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
-            *slot = None;
+            if let Some(old) = slot.take() {
+                if let Some(d) = old.decoder
+                    && spare.len() < spare.capacity()
+                {
+                    spare.push(d);
+                }
+                if !old.pcm.is_empty() && spare_pcm.len() < spare_pcm.capacity() {
+                    spare_pcm.push(old.pcm);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, None);
         }
@@ -390,17 +411,38 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(process: u32, channels: u32, start_pitch: f32) -> Option<Stream> {
+    fn new(
+        process: u32,
+        channels: u32,
+        start_pitch: f32,
+        spare: &mut Vec<OpusDecoder>,
+        spare_pcm: &mut Vec<Vec<f32>>,
+    ) -> Option<Stream> {
         if !(1..=2).contains(&channels) {
             return None;
         }
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => {
+                if let Some(at) = spare.iter().rposition(|d| d.channels() == channels) {
+                    let mut d = spare.swap_remove(at);
+                    let _ = d.reset_state();
+                    Some(d)
+                } else {
+                    Some(OpusDecoder::new(48_000, channels).ok()?)
+                }
+            }
         };
         let pcm = if decoder.is_some() {
-            vec![0f32; MAX_FRAMES * channels]
+            let need = MAX_FRAMES * channels;
+            if let Some(at) = spare_pcm.iter().rposition(|b| b.len() >= need) {
+                let mut b = spare_pcm.swap_remove(at);
+                b.resize(need, 0.0);
+                b
+            } else {
+                vec![0f32; need]
+            }
         } else {
             Vec::new()
         };
