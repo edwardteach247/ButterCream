@@ -445,3 +445,13 @@ pub(crate) fn brief_snapshot() -> String {
     }
     parts.join("; ")
 }
+
+/// True when any layer thread is currently blocked inside a noted wait
+/// (`CardWait`, `LineWait`, `PipelineWait`, `PipelineMake`, `WideWait`, locks).
+/// Used by `larp-hle::stallfeed` to feed the title watchdog ONLY during our own waits.
+pub fn our_wait_open() -> bool {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken]
+        .iter()
+        .any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}
