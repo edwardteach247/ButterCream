@@ -280,6 +280,14 @@ enum SettledDrop {
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
 
+/// A copy not yet taken by a submission, identified by the allocation
+/// generation so release cannot cancel a later owner's upload.
+struct PendingCopy {
+    address: u64,
+    id: u64,
+    copy: crate::host::CopyUp,
+}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -295,7 +303,7 @@ struct State {
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
+    copies: Vec<PendingCopy>,
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -528,6 +536,22 @@ impl State {
         }
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
+        }
+        // Bad3r's stale-upload fix: remove unsent copies before the units
+        // can return to the allocator. Submitted copies still retire by
+        // their submission number.
+        let mut cancelled = 0;
+        self.copies.retain(|pending| {
+            let keep = pending.address != address || pending.id != p.id;
+            if !keep {
+                cancelled += pending.copy.len;
+            }
+            keep
+        });
+        if cancelled != 0 {
+            self.bytes = self.bytes.saturating_sub(cancelled);
+            HAS_COPIES.store(!self.copies.is_empty(), Ordering::Release);
+            DRAINED.notify_all();
         }
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
@@ -813,16 +837,21 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
+        DRAINED.notify_all();
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer,
-        offset,
-        at: offset_in + at,
-        len: len as u64,
+    s.copies.push(PendingCopy {
+        address,
+        id,
+        copy: crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to,
+            from: buffer,
+            offset,
+            at: offset_in + at,
+            len: len as u64,
+        },
     });
     HAS_COPIES.store(true, Ordering::Release);
 }
@@ -850,6 +879,7 @@ fn wait_for_room(len: u64) {
 fn release_room(len: u64) {
     if let Some(s) = state().as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        DRAINED.notify_all();
     }
 }
 
@@ -866,16 +896,18 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    let taken_bytes: u64 = copies.iter().map(|p| p.copy.len).sum();
+    // The remaining bytes are reserved by recorders that have not queued
+    // their copies yet.
+    s.bytes = s.bytes.saturating_sub(taken_bytes);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if taken_bytes != 0 {
         DRAINED.notify_all();
     }
-    copies
+    copies.into_iter().map(|p| p.copy).collect()
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -192,6 +192,19 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+impl Queued {
+    pub(crate) fn copy_to<'a>(&'a self, buffer: &'a ID3D12Resource) -> CopyRef<'a> {
+        CopyRef {
+            class: CopyClass::Heap,
+            to: buffer,
+            from: &self.buffer,
+            offset: self.offset,
+            at: self.at,
+            len: self.len,
+        }
+    }
 }
 
 /// The card buffer and what it is of.
@@ -1698,11 +1711,14 @@ pub(crate) fn queued() -> bool {
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// can batch them with disjoint `small_send` copies in one `copy_send_refs` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
+        if feed.queued.is_empty() {
+            return None;
+        }
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
@@ -1710,9 +1726,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
-    if queued.is_empty() {
-        return None;
-    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1720,38 +1733,15 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
+/// to the copy queue (`Host::copy_send_refs`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
+    let Some((queued, buffer)) = take_for_send(number) else {
         return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send(number, &copies);
+    };
+    let copies: Vec<CopyRef<'_>> = queued.iter().map(|q| q.copy_to(&buffer)).collect();
+    host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

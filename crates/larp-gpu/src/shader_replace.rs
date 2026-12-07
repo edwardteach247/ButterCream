@@ -41,7 +41,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
@@ -132,6 +132,30 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A file's canonical short hash, kept inline rather than allocated at
+/// every lookup, including shaders with no replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            u64::from_str_radix(hash, 16).ok().map(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for ReplacementHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+type ReplacementKey = (ReplacementHash, &'static str);
+type Replacements = HashMap<ReplacementKey, File>;
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -152,7 +176,7 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -163,7 +187,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: RwLock<Option<crate::host::FastSet<ReplacementHash>>> = RwLock::new(None);
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -183,9 +207,9 @@ struct Interface {
 }
 
 /// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
+fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let file = files().get(&(hash.to_owned(), stage))?;
+    let file = files().get(&(hash, stage))?;
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         return file.wide.as_deref();
     }
@@ -219,7 +243,7 @@ fn switched_off() -> bool {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -253,7 +277,7 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -359,11 +383,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
-fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
-    name.strip_suffix(suffix)
-        .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, ShaderKind)> {
+    let (hash, stage) = name.strip_suffix(suffix)?.split_once('.')?;
+    let hash = ReplacementHash::parse(hash)?;
+    let &(stage, kind) = STAGES.iter().find(|s| s.0 == stage)?;
+    Some((hash, stage, kind))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -466,7 +490,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -684,7 +708,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if skip_nvidia_shadow_oom(hash, stage) {
         return None;
     }
-    let file = file(hash, stage)?;
+    let replacement_hash = ReplacementHash::parse(hash)?;
+    let file = file(replacement_hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -735,10 +760,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
-        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
-        }
+        HEAP.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(replacement_hash);
     }
     tracing::info!(
         hash,
@@ -760,7 +782,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
-    let Some(file) = file(hash, stage) else {
+    let Some(file) = ReplacementHash::parse(hash).and_then(|hash| file(hash, stage)) else {
         return;
     };
     if file.interface.is_some() {
@@ -793,7 +815,7 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
-    let file = file(hash, stage)?;
+    let file = file(ReplacementHash::parse(hash)?, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -890,7 +912,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
+    let Some(heap) = heap.as_ref() else { return false };
+    ReplacementHash::parse(hash).is_some_and(|hash| heap.contains(&hash))
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -913,4 +937,22 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_lookup_keeps_the_same_filename_rules() {
+        let (hash, stage, kind) = key("0000023456789abc.compute.dxil", ".dxil").unwrap();
+        assert_eq!(hash.0, 0x0000_0234_5678_9abc);
+        assert_eq!(hash.to_string(), "0000023456789abc");
+        assert_eq!(stage, "compute");
+        assert_eq!(kind, ShaderKind::Compute);
+        assert!(key("0000023456789abc.compute.views", ".views").is_some());
+        assert!(key("0000023456789abC.compute.dxil", ".dxil").is_none());
+        assert!(key("23456789abc.compute.dxil", ".dxil").is_none());
+        assert!(key("0000023456789abc.Compute.dxil", ".dxil").is_none());
+    }
 }

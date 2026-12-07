@@ -220,6 +220,10 @@ fn start_warmer() {
                         continue;
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
+                    // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps.
+                    if kind == Kind::Card && !crate::cardmem::may_grow(HEAP) {
+                        continue;
+                    }
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
                     // Re-check under the per-kind pool lock before allocating: skip if space freed or already have an empty spare.
@@ -258,6 +262,9 @@ fn start_warmer() {
 
 fn request_warm(kind: Kind) {
     if !prewarm_enabled() {
+        return;
+    }
+    if kind == Kind::Card && !crate::cardmem::may_grow(HEAP) {
         return;
     }
     start_warmer();
@@ -417,7 +424,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if !was_empty && now_empty {
             pool.empty_count += 1;
         }
-        if now_empty && pool.empty_count >= 2 {
+        let spare_cap = if kind == Kind::Upload as usize { 2 } else { 1 };
+        if now_empty && pool.empty_count > spare_cap {
             pool.total_free -= HEAP;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -541,12 +549,74 @@ pub(crate) fn buffer(
         });
         return None;
     };
+    attach_piece(&buffer, pool, kind, number, at, len);
+    Some(buffer)
+}
+
+/// Like [`buffer`], but places the resource via `ID3D12Device10::CreatePlacedResource2`
+/// with `D3D12_BARRIER_LAYOUT_UNDEFINED` so callers using enhanced barriers keep
+/// the resource in the enhanced-barrier layout model.
+#[track_caller]
+pub(crate) fn buffer_enhanced(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    let len = size.max(1).next_multiple_of(STEP);
+    if len > MOST {
+        return None;
+    }
+    let device10 = device.cast::<ID3D12Device10>().ok()?;
+    let (heap, number, at) = take(device, kind, len)?;
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a heap of ours and a piece of it nothing else lies in.
+    let placed = unsafe {
+        device10.CreatePlacedResource2(&heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut made)
+    };
+    let Some(buffer) = placed.as_ref().ok().and(made) else {
+        give(kind as usize, number, at, len);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = ?placed.err(),
+                size,
+                kind = kind as usize,
+                "an enhanced-barrier buffer could not be placed in a heap of ours: committed instead (said once)"
+            );
+        });
+        return None;
+    };
+    attach_piece(&buffer, pool, kind, number, at, len);
+    Some(buffer)
+}
+
+fn attach_piece(
+    buffer: &ID3D12Resource,
+    pool: crate::hostmem::Pool,
+    kind: Kind,
+    heap: usize,
+    at: u64,
+    len: u64,
+) {
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
         refs: AtomicU32::new(1),
         pool,
         kind,
-        heap: number,
+        heap,
         at,
         len,
     }));
@@ -565,7 +635,6 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved

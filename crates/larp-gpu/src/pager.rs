@@ -498,12 +498,12 @@ impl State {
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at
-    /// `page`. Asks the scheduler's destination index with the allocator's
+    /// `address`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
-    fn written(&self, page: u32, order: usize) -> bool {
+    fn written(address: usize, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
-        let written = f(self.address(page), PAGE << order);
+        let written = f(address, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
         add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
         written
@@ -513,28 +513,31 @@ impl State {
     /// committed, goes back to the free ones and its pages to the system,
     /// unless a storage read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
-        if self.written(page, order) {
+        let address = self.address(page);
+        if Self::written(address, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            Self::decommit(address, committed);
             self.buddy.give(page, order);
         }
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
-        }
-        let resting = std::mem::take(&mut self.resting);
-        for (page, order, committed) in resting {
-            if self.written(page, order) {
-                self.resting.push((page, order, committed));
-            } else {
-                self.decommit(page, committed);
-                self.buddy.give(page, order);
+        let base = self.base;
+        let buddy = &mut self.buddy;
+        self.resting.retain(|&(page, order, committed)| {
+            let address = base + page as usize * PAGE;
+            if Self::written(address, order) {
+                return true;
             }
+            Self::decommit(address, committed);
+            buddy.give(page, order);
+            false
+        });
+        if self.resting.is_empty() {
+            crate::host::Reuse::reuse(&mut self.resting);
         }
     }
 
@@ -562,15 +565,15 @@ impl State {
         true
     }
 
-    /// The `pages` committed pages from `page`, of a block that goes back
+    /// The `pages` committed pages from `at`, of a block that goes back
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
+    fn decommit(at: usize, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
+        let len = pages as usize * PAGE;
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;

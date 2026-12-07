@@ -4462,6 +4462,108 @@ impl Seen {
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+/// Single-flight shadow-copy creation dedup (`LARP_ONE_MAKER`, default ON;
+/// `0`/`off`/`false` disables): when multiple recording threads concurrently
+/// miss on the same title buffer, followers wait up to 200 ms for the leader
+/// to store the copy instead of issuing redundant D3D12 buffer allocations
+/// and discarding the loser.
+mod one_maker {
+    use std::cell::RefCell;
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type MakeKey = (u64, u64, usize, bool);
+
+    struct Making {
+        keys: Mutex<crate::host::FastMap<MakeKey, u32>>,
+        done: Condvar,
+    }
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_ONE_MAKER").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off")
+            )
+        })
+    }
+
+    fn making() -> &'static Making {
+        static M: OnceLock<Making> = OnceLock::new();
+        M.get_or_init(|| Making {
+            keys: Mutex::new(crate::host::FastMap::default()),
+            done: Condvar::new(),
+        })
+    }
+
+    thread_local! {
+        /// Keys this thread is currently making (nested asks never wait on self).
+        static MINE: RefCell<Vec<MakeKey>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) struct Guard {
+        key: MakeKey,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let m = making();
+            {
+                let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(n) = keys.get_mut(&self.key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        keys.remove(&self.key);
+                    }
+                }
+            }
+            MINE.with(|v| {
+                let mut v = v.borrow_mut();
+                if let Some(at) = v.iter().rposition(|k| *k == self.key) {
+                    v.remove(at);
+                }
+            });
+            m.done.notify_all();
+        }
+    }
+
+    pub(super) enum Turn {
+        Make(Option<Guard>),
+        Waited,
+    }
+
+    pub(super) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn {
+        if !enabled() {
+            return Turn::Make(None);
+        }
+        let key = (start, end, object, in_class);
+        if MINE.with(|v| v.borrow().contains(&key)) {
+            return Turn::Make(None);
+        }
+        let m = making();
+        let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if keys.contains_key(&key) {
+            let began = Instant::now();
+            let most = Duration::from_millis(200);
+            while keys.contains_key(&key) {
+                let left = most.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                keys = m.done.wait_timeout(keys, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if !keys.contains_key(&key) {
+                return Turn::Waited;
+            }
+        }
+        *keys.entry(key).or_insert(0) += 1;
+        drop(keys);
+        MINE.with(|v| v.borrow_mut().push(key));
+        Turn::Make(Some(Guard { key }))
+    }
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy
@@ -4545,6 +4647,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        let object_id = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+        let _maker_guard = match one_maker::turn(key.0, seen.end, object_id, seen.in_class) {
+            one_maker::Turn::Make(guard) => guard,
+            one_maker::Turn::Waited => continue 'ask,
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
