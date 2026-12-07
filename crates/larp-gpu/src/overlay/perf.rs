@@ -70,11 +70,19 @@ static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 static PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static OUTPUT_W: AtomicU32 = AtomicU32::new(0);
 static OUTPUT_H: AtomicU32 = AtomicU32::new(0);
+static GAME_W: AtomicU32 = AtomicU32::new(0);
+static GAME_H: AtomicU32 = AtomicU32::new(0);
 
 /// Records the swapchain output resolution for the performance panel.
 pub(crate) fn output(width: u32, height: u32) {
     OUTPUT_W.store(width, Ordering::Relaxed);
     OUTPUT_H.store(height, Ordering::Relaxed);
+}
+
+/// Records the title's 3D scene output resolution for the performance panel.
+pub fn set_game_resolution(width: u32, height: u32) {
+    GAME_W.store(width, Ordering::Relaxed);
+    GAME_H.store(height, Ordering::Relaxed);
 }
 
 /// The frame line's figures of the second just counted (`host`'s meter).
@@ -93,7 +101,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, OUTPUT_H, OUTPUT_W, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, GAME_H, GAME_W, OUTPUT_H, OUTPUT_W, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -381,7 +389,12 @@ mod sampler {
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));
             }
-            let (ow, oh) = (OUTPUT_W.load(Ordering::Relaxed), OUTPUT_H.load(Ordering::Relaxed));
+            let (gw, gh) = (GAME_W.load(Ordering::Relaxed), GAME_H.load(Ordering::Relaxed));
+            let (ow, oh) = if gw > 0 && gh > 0 {
+                (gw, gh)
+            } else {
+                (OUTPUT_W.load(Ordering::Relaxed), OUTPUT_H.load(Ordering::Relaxed))
+            };
             if ow > 0 && oh > 0 {
                 rows.push(line("Output", format!("{ow}x{oh}"), Tone::Value));
             }
