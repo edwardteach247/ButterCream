@@ -708,6 +708,17 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if skip_nvidia_shadow_oom(hash, stage) {
         return None;
     }
+    if stage == "pixel" && hash == "7c649c422f6208e4" && larp_shader::emit::no_vignette() {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                hash,
+                stage,
+                "LARP_NO_VIGNETTE=1: skipping replacement PS_Composite so the vignette-free translated shader runs"
+            );
+        }
+        return None;
+    }
     let replacement_hash = ReplacementHash::parse(hash)?;
     let file = file(replacement_hash, stage)?;
     let with = match with_views(host, &file.views) {
