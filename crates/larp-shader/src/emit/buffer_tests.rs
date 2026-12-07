@@ -729,4 +729,104 @@ mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// Validates Wave 5 DXIL emissions against `dxil.dll` and executes them on GPU + WARP:
+    /// - `v_rcp_f32` (`fdiv arcp` fast-math flag in LLVM 3.7 bitcode record 2),
+    /// - `v_max_f32` (direct `dx.op.binary.f32` FMax),
+    /// - `v_cvt_f16_f32` (hardware `dx.op.legacyF32ToF16`),
+    /// - exact `dx.viewIdState` dependency table on a multi-input/output vertex shader.
+    #[test]
+    fn wave5_arcp_f16_max_and_view_id_validate() {
+        // v_rcp_f32 v0, v1; v_max_f32 v0, v0, v2; v_cvt_f16_f32 v0, v0
+        // VOP2 encoding: (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+        let v_max_v0_v0_v2: u32 = (0x10 << 25) | (0 << 17) | (2 << 9) | u32::from(vgpr(0));
+        let body = [
+            vop1(0x02a, 0, vgpr(1)),
+            v_max_v0_v0_v2,
+            vop1(0x00a, 0, vgpr(0)),
+        ];
+        let shader = build_valu_cs(&body);
+        // Case 1: rcp(4.0) = 0.25, max(0.25, 0.5) = 0.5 -> f16 0x3800
+        // Case 2: rcp(0.5) = 2.0,  max(2.0,  1.0) = 2.0 -> f16 0x4000
+        let cases = [
+            [4.0f32.to_bits(), 0.5f32.to_bits(), 0, 0],
+            [0.5f32.to_bits(), 1.0f32.to_bits(), 0, 0],
+        ];
+        run_cases(&shader, &cases, |backend, [a, b, ..], got| {
+            let want = if a == 4.0f32.to_bits() { 0x3800 } else { 0x4000 };
+            assert_eq!(got & 0xFFFF, want, "{backend}: a={a:#x} b={b:#x} got={got:#x} want_lo={want:#x}");
+        });
+
+        // Also validate exact `dx.viewIdState` on a 2-input / 2-output vertex shader
+        // where output 0 depends ONLY on input 0 and output 1 depends ONLY on input 1.
+        use super::super::bitcode::Attr;
+        use super::super::container::SigElement;
+        use super::super::shader::Shader;
+        let mut s = Shader::new(false);
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0x1,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0x1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0x1,
+            half: false,
+        });
+        let b = s.entry;
+        let z = s.m.i32(0);
+        let one = s.m.i32(1);
+        let col0 = s.m.i8(0);
+        let u = s.m.undef(s.t.i32);
+        let in0 = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[z, z, col0, u]);
+        let in1 = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[one, z, col0, u]);
+        for c in 0..4u8 {
+            let col = s.m.i8(c);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[z, z, col, in0]);
+        }
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[one, z, col0, in1]);
+        s.m.terminate(b, super::super::bitcode::Term::Ret);
+        let mut dxil = s.finish();
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("Wave 5 VS viewIdState DXIL validation failed");
+        }
+    }
 }
