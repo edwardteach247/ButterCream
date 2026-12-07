@@ -37,11 +37,16 @@
 //! Nothing that would grow `data.bin` is written while its drive has under
 //! 20 GB free (the page file's room).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::OpenOptions;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -77,6 +82,12 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
+/// Maximum buffer capacity retained in per-thread read/write scratch buffers.
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+/// Payloads up to this size are merged with the record header into one write.
+const WRITE_MERGE_MAX: usize = 16 << 10;
+/// Index records read per startup chunk (~64 KiB).
+const INDEX_CHUNK_RECORDS: usize = 65_536 / INDEX_RECORD;
 /// DILIH ran 4 GB at ~90 % hits while turning (AO261/AO262); 8 leaves room
 /// for more of the map.
 const DEFAULT_CAP_GB: u64 = 8;
@@ -122,19 +133,45 @@ static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
+
 struct Store {
     data: PathBuf,
     cap: u64,
-    /// By the hash of the key: where the entry's data record is.
-    index: RwLock<HashMap<u64, Loc>>,
+    /// By the exact 48-byte request key: where the entry's data record is.
+    index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
 
-/// Where an entry's data record is (its key kept for rewriting the index).
+/// Where an entry's data record is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Loc {
-    key: Key,
     offset: u64,
     path_len: u32,
     len: u32,
@@ -151,15 +188,16 @@ impl Loc {
         self.len as usize
     }
 
-    /// Its index record.
-    fn index_record(&self) -> Vec<u8> {
-        let mut record = Vec::with_capacity(INDEX_RECORD);
-        record.extend_from_slice(&self.key.0);
-        record.extend_from_slice(&self.offset.to_le_bytes());
-        for word in [self.path_len, self.len, self.crc] {
-            record.extend_from_slice(&word.to_le_bytes());
-        }
-        record.extend_from_slice(&zlib_rs::crc32::crc32(0, &record).to_le_bytes());
+    /// Its fixed-size 72-byte index record (stack-allocated).
+    fn index_record(&self, key: &Key) -> [u8; INDEX_RECORD] {
+        let mut record = [0u8; INDEX_RECORD];
+        record[..KEY].copy_from_slice(&key.0);
+        record[KEY..KEY + 8].copy_from_slice(&self.offset.to_le_bytes());
+        record[KEY + 8..KEY + 12].copy_from_slice(&self.path_len.to_le_bytes());
+        record[KEY + 12..KEY + 16].copy_from_slice(&self.len.to_le_bytes());
+        record[KEY + 16..KEY + 20].copy_from_slice(&self.crc.to_le_bytes());
+        let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+        record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
         record
     }
 }
@@ -167,16 +205,16 @@ impl Loc {
 /// Lets go of the entries whose data records meet `[at, end)` (about to be
 /// written over). `by_off` names each record by its start; one there no
 /// longer in `map` at that start (dropped as bad, or stored again) goes.
-fn evict(map: &mut HashMap<u64, Loc>, by_off: &mut BTreeMap<u64, u64>, at: u64, end: u64) {
-    let before = by_off.range(..at).next_back().map(|(&o, &h)| (o, h));
+fn evict(map: &mut IndexMap, by_off: &mut BTreeMap<u64, Key>, at: u64, end: u64) {
+    let before = by_off.range(..at).next_back().map(|(&o, &k)| (o, k));
     if before.is_none() && by_off.range(at..end).next().is_none() {
         return;
     }
-    let inside: Vec<(u64, u64)> = by_off.range(at..end).map(|(&o, &h)| (o, h)).collect();
-    for (offset, hash) in before.into_iter().chain(inside) {
-        match map.get(&hash).filter(|l| l.offset == offset).map(|l| offset + l.record_len()) {
+    let inside: Vec<(u64, Key)> = by_off.range(at..end).map(|(&o, &k)| (o, k)).collect();
+    for (offset, key) in before.into_iter().chain(inside) {
+        match map.get(&key).filter(|l| l.offset == offset).map(|l| offset + l.record_len()) {
             Some(reach) if reach > at => {
-                map.remove(&hash);
+                map.remove(&key);
                 by_off.remove(&offset);
                 EVICTED.fetch_add(1, Relaxed);
             }
@@ -207,14 +245,14 @@ pub(crate) fn open(dir: PathBuf) {
     let store = Store {
         data: dir.join("data.bin"),
         cap,
-        index: RwLock::new(HashMap::new()),
+        index: RwLock::new(IndexMap::default()),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
     };
     if STORE.set(store).is_err() {
         return;
     }
-    STATE.store(LOADING, Relaxed);
+    STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
@@ -226,20 +264,20 @@ pub(crate) fn open(dir: PathBuf) {
             // faster during boot, then drop to BELOW_NORMAL for background writes.
             match load(store, &dir) {
                 Ok(files) => {
-                    STATE.store(READY, Relaxed);
+                    STATE.store(READY, Release);
                     // SAFETY: this thread's own priority. The workers never wait for
                     // a lock it holds long (index writes are single inserts and removes).
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Relaxed);
+                    STATE.store(FAILED, Release);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Relaxed);
+        STATE.store(FAILED, Release);
     }
 }
 
@@ -274,7 +312,7 @@ struct Files {
     head: u64,
     data_len: u64,
     index_end: u64,
-    by_off: BTreeMap<u64, u64>,
+    by_off: BTreeMap<u64, Key>,
     /// The drive's room, as last asked.
     room: Option<(Instant, bool)>,
 }
@@ -383,35 +421,42 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = files.data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut records = vec![0u8; whole * INDEX_RECORD];
-    read_all_at(&index, &mut records, HEADER)?;
-    let mut map = HashMap::with_capacity(whole);
+    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
     let mut bad = 0u64;
-    for record in records.chunks_exact(INDEX_RECORD) {
-        let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
-        let own = word(INDEX_RECORD - 4);
-        let loc = Loc {
-            key: Key(record[..KEY].try_into().unwrap_or([0; KEY])),
-            offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
-            path_len: word(KEY + 8),
-            len: word(KEY + 12),
-            crc: word(KEY + 16),
-        };
-        let end = loc.offset.saturating_add(loc.record_len());
-        if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
-            || loc.offset < HEADER
-            || end > data_len.min(store.cap)
-        {
-            bad += 1;
-            continue;
+    let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
+    let mut remaining = whole;
+    let mut at = HEADER;
+    while remaining > 0 {
+        let take = remaining.min(INDEX_CHUNK_RECORDS);
+        let bytes = take * INDEX_RECORD;
+        read_all_at(&index, &mut chunk[..bytes], at)?;
+        for record in chunk[..bytes].chunks_exact(INDEX_RECORD) {
+            let word = |off: usize| u32::from_le_bytes(record[off..off + 4].try_into().unwrap_or_default());
+            let own = word(INDEX_RECORD - 4);
+            let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
+            let loc = Loc {
+                offset: u64::from_le_bytes(record[KEY..KEY + 8].try_into().unwrap_or_default()),
+                path_len: word(KEY + 8),
+                len: word(KEY + 12),
+                crc: word(KEY + 16),
+            };
+            let end = loc.offset.saturating_add(loc.record_len());
+            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+                || loc.offset < HEADER
+                || end > data_len.min(store.cap)
+            {
+                bad += 1;
+                continue;
+            }
+            // Replayed in order: a record drops those its data was written over,
+            // and a later record of a key (stored again after a bad read) wins.
+            evict(&mut map, &mut files.by_off, loc.offset, end);
+            map.insert(key, loc);
+            files.by_off.insert(loc.offset, key);
+            files.head = end;
         }
-        // Replayed in order: a record drops those its data was written over,
-        // and a later record of a key (stored again after a bad read) wins.
-        let hash = loc.key.hash();
-        evict(&mut map, &mut files.by_off, loc.offset, end);
-        map.insert(hash, loc);
-        files.by_off.insert(loc.offset, hash);
-        files.head = end;
+        remaining -= take;
+        at += bytes as u64;
     }
     EVICTED.store(0, Relaxed);
     files.index_end = HEADER + (whole * INDEX_RECORD) as u64;
@@ -445,10 +490,15 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
 /// `index.tmp`, then renamed over (the old one stays whole until then).
 /// The index is open again afterwards either way (`None`: it could not be).
 fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
-    let mut bytes = header().to_vec();
-    for loc in store.index.read().unwrap_or_else(|e| e.into_inner()).values() {
-        bytes.extend_from_slice(&loc.index_record());
-    }
+    let bytes = {
+        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = Vec::with_capacity(HEADER as usize + index.len() * INDEX_RECORD);
+        bytes.extend_from_slice(&header());
+        for (key, loc) in index.iter() {
+            bytes.extend_from_slice(&loc.index_record(key));
+        }
+        bytes
+    };
     let tmp = files.dir.join("index.tmp");
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
         std::io::Write::write_all(&mut f, &bytes)?;
@@ -465,22 +515,29 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
     renamed
 }
 
-/// The writer: stores each queued entry.
+/// The writer: stores each queued entry, reusing a scratch buffer across writes.
 fn write(store: &Store, mut files: Files) {
+    let mut write_buf = Vec::new();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
+                if !WRITING.load(Acquire) {
+                    queue.clear();
+                    return;
+                }
                 match queue.pop_front() {
                     Some(entry) => break entry,
                     None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         };
-        if let Err(error) = write_one(store, &mut files, &entry) {
-            WRITING.store(false, Relaxed);
+        if let Err(error) = write_one(store, &mut files, &entry, &mut write_buf) {
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+            WRITING.store(false, Release);
+            queue.clear();
+            return;
         }
     }
 }
@@ -488,15 +545,13 @@ fn write(store: &Store, mut files: Files) {
 /// Stores one entry not already stored: data record first (at the head, or
 /// back at the start past the cap, the entries it overwrites let go before),
 /// then its index record, then makes it visible.
-fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
-    let hash = entry.key.hash();
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&hash) {
+fn write_one(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
         DUPLICATES.fetch_add(1, Relaxed);
         return Ok(());
     }
     let bytes = &entry.bytes.0;
     let mut loc = Loc {
-        key: entry.key,
         offset: 0,
         path_len: entry.path.len() as u32,
         len: bytes.len() as u32,
@@ -528,21 +583,32 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result
     let Some(index_file) = &files.index else {
         return Err(std::io::ErrorKind::NotFound.into());
     };
-    let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
-    head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    head.extend_from_slice(&loc.path_len.to_le_bytes());
-    head.extend_from_slice(&entry.key.0);
-    head.extend_from_slice(entry.path.as_bytes());
-    write_all_at(&files.data, &head, loc.offset)?;
-    write_all_at(&files.data, bytes, loc.offset + head.len() as u64)?;
-    write_all_at(index_file, &loc.index_record(), files.index_end)?;
+    let head_len = RECORD_HEAD + entry.path.len();
+    let merge = bytes.len() <= WRITE_MERGE_MAX;
+    write_buf.clear();
+    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+    write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+    write_buf.extend_from_slice(&entry.key.0);
+    write_buf.extend_from_slice(entry.path.as_bytes());
+    if merge {
+        write_buf.extend_from_slice(bytes);
+        write_all_at(&files.data, write_buf, loc.offset)?;
+    } else {
+        write_all_at(&files.data, write_buf, loc.offset)?;
+        write_all_at(&files.data, bytes, loc.offset + head_len as u64)?;
+    }
+    write_all_at(index_file, &loc.index_record(&entry.key), files.index_end)?;
+    if write_buf.capacity() > SCRATCH_RETAIN_CAP {
+        *write_buf = Vec::new();
+    }
     files.head = end;
     files.data_len = files.data_len.max(end);
     files.index_end += INDEX_RECORD as u64;
-    files.by_off.insert(loc.offset, hash);
+    files.by_off.insert(loc.offset, entry.key);
     let entries = {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        index.insert(hash, loc);
+        index.insert(entry.key, loc);
         index.len()
     };
     STORED.fetch_add(1, Relaxed);
@@ -579,8 +645,17 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key([u8; KEY]);
+
+impl Hash for Key {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for chunk in self.0.chunks_exact(8) {
+            state.write_u64(u64::from_le_bytes(chunk.try_into().unwrap_or_default()));
+        }
+    }
+}
 
 impl Key {
     pub(crate) fn of(file: &FileId, request: &Request) -> Key {
@@ -596,15 +671,6 @@ impl Key {
             key[32 + i * 4..36 + i * 4].copy_from_slice(&w.to_le_bytes());
         }
         Key(key)
-    }
-
-    fn hash(&self) -> u64 {
-        fnv(&self.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(bytes: [u8; KEY]) -> Key {
-        Key(bytes)
     }
 }
 
@@ -622,7 +688,7 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     if request.options & BCPACK == 0 {
         return None;
     }
-    match STATE.load(Relaxed) {
+    match STATE.load(Acquire) {
         LOADING | READY => {}
         _ => return None,
     }
@@ -640,15 +706,71 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
-/// A stored result read back: the data record, the decoded bytes at its end.
+/// Per-thread reader handle and reusable scratch buffer for cache hits.
+struct Reader {
+    open: Option<(PathBuf, std::fs::File)>,
+    scratch: Vec<u8>,
+}
+
+impl Reader {
+    const fn new() -> Self {
+        Self { open: None, scratch: Vec::new() }
+    }
+
+    fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
+        let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
+        if !matches {
+            self.open = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(path)
+                .ok()
+                .map(|file| (path.to_path_buf(), file));
+        }
+        self.open.as_ref().map(|(_, file)| file)
+    }
+
+    fn take_scratch(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_scratch(&mut self, buf: Vec<u8>) {
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > self.scratch.capacity() {
+            self.scratch = buf;
+        }
+    }
+}
+
+thread_local! {
+    static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
+}
+
+/// A stored result read back: the thread-local scratch buffer returned on
+/// drop, and the slice of decoded bytes inside it.
 pub(crate) struct Stored {
     record: Vec<u8>,
     start: usize,
+    end: usize,
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
+        &self.record[self.start..self.end]
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.record);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            let _ = READER.try_with(|cell| {
+                if let Ok(mut reader) = cell.try_borrow_mut() {
+                    reader.return_scratch(buf);
+                }
+            });
+        }
     }
 }
 
@@ -672,12 +794,12 @@ impl Drop for Kept {
 impl Wanted<'_> {
     /// Where the stored result is, if there is one (a miss costs no read).
     pub(crate) fn find(&self) -> Option<Loc> {
-        if STATE.load(Relaxed) != READY {
+        if STATE.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
         let store = STORE.get()?;
-        let found = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key.hash()).copied();
+        let found = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied();
         if found.is_none() {
             MISSES.fetch_add(1, Relaxed);
         }
@@ -711,32 +833,13 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let hash = self.key.hash();
                 let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-                if index.get(&hash) == Some(&loc) {
-                    index.remove(&hash);
+                if index.get(&self.key) == Some(&loc) {
+                    index.remove(&self.key);
                 }
                 None
             }
         }
-    }
-
-    /// `f` on this thread's own handle on the data file (`None`: none).
-    fn with_reader<T>(store: &Store, f: impl FnOnce(&std::fs::File) -> T) -> Option<T> {
-        thread_local! {
-            static READER: std::cell::RefCell<Option<(PathBuf, std::fs::File)>> = const { std::cell::RefCell::new(None) };
-        }
-        READER.with_borrow_mut(|reader| {
-            if reader.as_ref().is_none_or(|(path, _)| *path != store.data) {
-                *reader = OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .open(&store.data)
-                    .ok()
-                    .map(|file| (store.data.clone(), file));
-            }
-            reader.as_ref().map(|(_, file)| f(file))
-        })
     }
 
     /// Whether a record's head (magic, path length, key, path) is this
@@ -749,32 +852,53 @@ impl Wanted<'_> {
             && head[RECORD_HEAD..] == *self.file.path.as_bytes()
     }
 
-    /// Reads and checks the record at `loc`.
+    /// Reads and checks the record at `loc` using per-thread scratch reuse.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
-        let mut record = vec![0u8; loc.record_len() as usize];
-        let read = Self::with_reader(store, |f| read_all_at(f, &mut record, loc.offset).is_ok()).ok_or(Unread::NoReader)?;
+        let total = loc.record_len() as usize;
         let start = RECORD_HEAD + loc.path_len as usize;
-        let ok = read && self.head_is_mine(&record[..start], loc) && zlib_rs::crc32::crc32(0, &record[start..]) == loc.crc;
-        if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
+        READER.with_borrow_mut(|reader| {
+            let mut record = reader.take_scratch(total);
+            let Some(f) = reader.file_for(&store.data) else {
+                reader.return_scratch(record);
+                return Err(Unread::NoReader);
+            };
+            let ok = read_all_at(f, &mut record[..total], loc.offset).is_ok()
+                && self.head_is_mine(&record[..start], loc)
+                && zlib_rs::crc32::crc32(0, &record[start..total]) == loc.crc;
+            if ok {
+                Ok(Stored { record, start, end: total })
+            } else {
+                reader.return_scratch(record);
+                Err(Unread::Bad)
+            }
+        })
     }
 
-    /// Reads the record at `loc`, its decoded bytes into `out`, and checks it.
+    /// Reads the record at `loc`, its decoded bytes into `out`, and checks it
+    /// using per-thread scratch for the record header.
     fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
         let n = loc.len as usize;
         let out = out.get_mut(..n).ok_or(Unread::NoReader)?;
-        let mut head = vec![0u8; RECORD_HEAD + loc.path_len as usize];
-        let body = loc.offset + head.len() as u64;
-        let read = Self::with_reader(store, |f| {
-            read_all_at(f, &mut head, loc.offset).is_ok() && read_all_at(f, out, body).is_ok()
+        let head_len = RECORD_HEAD + loc.path_len as usize;
+        let body = loc.offset + head_len as u64;
+        READER.with_borrow_mut(|reader| {
+            let mut head = reader.take_scratch(head_len);
+            let Some(f) = reader.file_for(&store.data) else {
+                reader.return_scratch(head);
+                return Err(Unread::NoReader);
+            };
+            let ok = read_all_at(f, &mut head[..head_len], loc.offset).is_ok()
+                && read_all_at(f, out, body).is_ok()
+                && self.head_is_mine(&head[..head_len], loc)
+                && zlib_rs::crc32::crc32(0, out) == loc.crc;
+            reader.return_scratch(head);
+            if ok { Ok(n) } else { Err(Unread::Bad) }
         })
-        .ok_or(Unread::NoReader)?;
-        let ok = read && self.head_is_mine(&head, loc) && zlib_rs::crc32::crc32(0, out) == loc.crc;
-        if ok { Ok(n) } else { Err(Unread::Bad) }
     }
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Relaxed) || STATE.load(Relaxed) == FAILED {
+        if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
         let n = bytes.len() as u64;
@@ -873,7 +997,7 @@ mod tests {
         Store {
             data: dir.join("data.bin"),
             cap,
-            index: RwLock::new(HashMap::new()),
+            index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -917,13 +1041,14 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(data.to_vec()),
         };
-        write_one(store, files, &entry).unwrap();
+        let mut write_buf = Vec::new();
+        write_one(store, files, &entry, &mut write_buf).unwrap();
     }
 
     /// The stored bytes of the request at `offset` (by both reads).
     fn get(store: &Store, file: &FileId, offset: u64, n: u32) -> Option<Vec<u8>> {
         let wanted = Wanted { key: Key::of(file, &request(offset, n)), file };
-        let loc = store.index.read().unwrap().get(&wanted.key.hash()).copied()?;
+        let loc = store.index.read().unwrap().get(&wanted.key).copied()?;
         let copied = wanted.read(store, loc).ok().map(|s| s.bytes().to_vec());
         let mut direct = vec![0xee; loc.decoded_len() + 3];
         let into = wanted.read_into(store, loc, &mut direct).ok().map(|n| direct[..n].to_vec());
@@ -1029,22 +1154,23 @@ mod tests {
 
     #[test]
     fn evicting_takes_the_overlapping_and_the_stale() {
-        let loc = |offset: u64, len: u32| Loc { key: Key([offset as u8; KEY]), offset, path_len: 0, len, crc: 0 };
-        let mut map = HashMap::new();
+        let loc = |offset: u64, len: u32| Loc { offset, path_len: 0, len, crc: 0 };
+        let key = |id: u8| Key([id; KEY]);
+        let mut map = IndexMap::default();
         let mut by_off = BTreeMap::new();
         // Records [100, 156+40), [200, 256+40), [300, 356+40); and a stale one at 500.
-        for (h, at) in [(1u64, 100u64), (2, 200), (3, 300)] {
-            map.insert(h, loc(at, 40));
-            by_off.insert(at, h);
+        for (id, at) in [(1u8, 100u64), (2, 200), (3, 300)] {
+            map.insert(key(id), loc(at, 40));
+            by_off.insert(at, key(id));
         }
-        by_off.insert(500, 9);
+        by_off.insert(500, key(9));
         // [150, 210): the first reaches into it, the second starts inside; the third stays.
         evict(&mut map, &mut by_off, 150, 210);
-        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [key(3)]);
         evict(&mut map, &mut by_off, 450, 600);
-        assert!(!by_off.contains_key(&500) && map.contains_key(&3));
+        assert!(!by_off.contains_key(&500) && map.contains_key(&key(3)));
         // Ending where the third starts leaves it.
         evict(&mut map, &mut by_off, 0, 300);
-        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&key(3)));
     }
 }
