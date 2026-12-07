@@ -168,10 +168,16 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let over = l.figures.is_some_and(|f| f.used > f.target());
+    if over {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let out = (l.figures, l.heaps);
+    drop(l);
+    if over {
+        crate::texheap::request_trim();
+    }
+    out
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
