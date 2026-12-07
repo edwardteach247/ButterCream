@@ -717,16 +717,6 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    let host_readonly_srv = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
-                        && matches!(
-                            slot,
-                            larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
-                        );
-                    let desc_flags = if host_readonly_srv {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                    } else {
-                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                    };
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -734,7 +724,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: desc_flags,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },
                         ShaderVisibility: visibility,
