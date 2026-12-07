@@ -141,8 +141,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         h = ((h - 1u) & 0xffffu) + 1u;          // 0xe0, 0xf4, 0xfc
         float fy = float(y);                    // 0x110
         float fx = float(x);                    // 0x118
-        precise float rh = 1.0f / float(h);     // 0x120
-        precise float rw = 1.0f / float(w);     // 0x128
+        float rh = 1.0f / float(h);     // 0x120
+        float rw = 1.0f / float(w);     // 0x128
         uint cm = table_entry(0xc0u);           // 0xd4
         ByteAddressBuffer mv = cbv_view(cm);
         uint mb = cbv_base(cm);
@@ -150,8 +150,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         float4 r1 = asfloat(mv.Load4(min(mb + 16u, MAX_BYTE)));
         float4 r2 = asfloat(mv.Load4(min(mb + 32u, MAX_BYTE)));
         float4 r3 = asfloat(mv.Load4(min(mb + 48u, MAX_BYTE)));
-        precise float sy = fy * rh;             // 0x138
-        precise float sx = fx * rw;             // 0x13c
+        float sy = fy * rh;             // 0x138
+        float sx = fx * rw;             // 0x13c
         float v = mad(sy, -2.0f, 1.0f);         // 0x140
         float u = mad(sx, 2.0f, -1.0f);         // 0x148
         float px = mad(r3.w, mad(r0.x, u, mad(r0.y, v, r0.z)), r3.x);                   // 0x154-0x188

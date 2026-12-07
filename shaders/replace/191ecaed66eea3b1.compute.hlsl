@@ -195,60 +195,60 @@ Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOT
 // ---------------------------------------------------------------------------------------------------
 // The console's operations, as the translation computes them (larp-shader emit/lower.rs).
 
-float fadd(float a, float b) { precise float r = a + b; return r; }
-float fsub(float a, float b) { precise float r = a - b; return r; }
-float fmul(float a, float b) { precise float r = a * b; return r; }
-float fneg(float a) { precise float r = -0.0f - a; return r; }
-float fmad(float a, float b, float c) { precise float r = mad(a, b, c); return r; }
+float fadd(float a, float b) { float r = a + b; return r; }
+float fsub(float a, float b) { float r = a - b; return r; }
+float fmul(float a, float b) { float r = a * b; return r; }
+float fneg(float a) { float r = -0.0f - a; return r; }
+float fmad(float a, float b, float c) { float r = mad(a, b, c); return r; }
 // v_mul_legacy_f32: 0 times anything is +0.
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
 // v_max_f32 / v_min_f32: -0 orders below +0.
 float vmax(float a, float b)
 {
-    precise float r = max(a, b);
+    float r = max(a, b);
     uint ia = asuint(a), ib = asuint(b);
     return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia & ib) : r;
 }
 float vmin(float a, float b)
 {
-    precise float r = min(a, b);
+    float r = min(a, b);
     uint ia = asuint(a), ib = asuint(b);
     return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia | ib) : r;
 }
 // Where the two zeros of opposite sign cannot both come (0x...: the header, "Float forms").
-float pmax(float a, float b) { precise float r = max(a, b); return r; }
-float pmin(float a, float b) { precise float r = min(a, b); return r; }
+float pmax(float a, float b) { float r = max(a, b); return r; }
+float pmin(float a, float b) { float r = min(a, b); return r; }
 // v_max_f32 of +0 and x: +0 for -0, +0, a NaN and every x below 0.
-float max_zero(float x) { precise float r = x > 0.0f ? x : 0.0f; return r; }
+float max_zero(float x) { float r = x > 0.0f ? x : 0.0f; return r; }
 bool is_nan(float x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; }
 // v_med3_f32: with a NaN among them, the least of the three.
 float med3_f32(float a, float b, float c)
 {
-    precise float lo = min(a, b);
-    precise float hi = max(a, b);
-    precise float median = max(lo, min(hi, c));
-    precise float least = min(lo, c);
+    float lo = min(a, b);
+    float hi = max(a, b);
+    float median = max(lo, min(hi, c));
+    float least = min(lo, c);
     return (is_nan(a) || is_nan(b) || is_nan(c)) ? least : median;
 }
-float rcp_(float a) { precise float r = 1.0f / a; return r; }
-float rsq_(float a) { precise float r = rsqrt(a); return r; }
-float sqrt_(float a) { precise float r = sqrt(a); return r; }
-float exp2_(float a) { precise float r = exp2(a); return r; }
-float log2_(float a) { precise float r = log2(a); return r; }
-float trunc_(float a) { precise float r = trunc(a); return r; }
+float rcp_(float a) { float r = 1.0f / a; return r; }
+float rsq_(float a) { float r = rsqrt(a); return r; }
+float sqrt_(float a) { float r = sqrt(a); return r; }
+float exp2_(float a) { float r = exp2(a); return r; }
+float log2_(float a) { float r = log2(a); return r; }
+float trunc_(float a) { float r = trunc(a); return r; }
 // v_fract_f32: never 1.0.
-float fract_(float a) { precise float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffffu) : r; }
+float fract_(float a) { float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffffu) : r; }
 // v_sin_f32 / v_cos_f32 of an angle in turns.
 float sin_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = sin(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = sin(part * 6.28318548f);
     return abs(part) == 0.5f ? 0.0f : r;
 }
 float cos_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = cos(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = cos(part * 6.28318548f);
     return abs(part) == 0.25f ? 0.0f : r;
 }
 uint bfe_u32(uint a, uint off, uint w)
