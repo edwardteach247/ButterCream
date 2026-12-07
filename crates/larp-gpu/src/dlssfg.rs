@@ -668,6 +668,22 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+    let index = pending.iter().position(|(key, _)| *key == list)?;
+    Some(pending.remove(index).1)
+}
+
+/// The title discards this recording on list reset or destruction. Inputs
+/// already moved to `SUBMITTED` still belong to the upcoming present.
+pub(crate) fn discard_recording(list: This) {
+    if !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    let mut pending = held(&PENDING);
+    let _ = take_pending(&mut pending, list as usize);
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
 /// The title submits `lists`, in this order, on the thread that presents:
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
@@ -677,8 +693,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -686,6 +701,15 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+    let mut pending = vec![(1, "discarded recording"), (2, "another list")];
+    assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
+    assert_eq!(take_pending(&mut pending, 1), None);
+    assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
 type M4 = [[f64; 4]; 4];
@@ -879,6 +903,56 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
         skipped += 1;
     }
     None
+}
+
+/// Schedule within the next title interval. If catch-up just showed the
+/// previous real frame, reserve a slot before the first generated one and
+/// shorten the steps so this real frame still has time to be presented.
+fn schedule_pictures(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant, interval: Duration, each: u32, recovering: bool) {
+    let extra_slot = u32::from(recovering);
+    let step = interval / (each + 1 + extra_slot);
+    for index in (1 - extra_slot)..each {
+        waiting.push_back((now + step * (index + extra_slot), Shown::Generated(index as usize)));
+    }
+    waiting.push_back((now + step * (each + extra_slot), Shown::Kept));
+}
+
+/// Keep the real frame's deadline while recovering or pacing three
+/// generated pictures. Fit the pending pictures into the remaining time
+/// rather than extending the batch into the next title interval.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let recovering = matches!(waiting.front(), Some((_, Shown::Generated(0))));
+    if recovering || waiting.len() == 3 {
+        let last = waiting.back().expect("pending pictures").0;
+        let first = (start + shift).min(last);
+        let span = last - first;
+        let count = waiting.len() as u32;
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / count;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_anchor_preserves_the_title_deadline() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    assert_eq!(pending.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [at(12), at(18), at(24)]);
+
+    let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    assert_eq!(two_x.front().unwrap().0, at(22));
 }
 
 #[cfg(test)]
@@ -1112,7 +1186,8 @@ impl Presenting {
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    fn catch_up(&mut self, host: &Host) -> bool {
+        let mut showed_late = false;
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1123,9 +1198,11 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    showed_late = true;
                 }
             }
         }
+        showed_late
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1277,10 +1354,14 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", picture.0);
     map.set_u32(c"Height", picture.1);
+    map.set_u32(c"DLSSG.Width", picture.0);
+    map.set_u32(c"DLSSG.Height", picture.1);
     map.set_u32(c"DLSSG.BackbufferFormat", picture.2 as u32);
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", 0);
+    map.set_u32(c"DLSSG.LiteCandidateBlendingEnabled", 0);
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
@@ -1308,9 +1389,20 @@ struct Evaluation<'a> {
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    frame_id: u64,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
+}
+
+/// Checks whether a captured hudless texture matches the kept picture's size
+/// and format so NGX / FSR / MVFG do not reject mismatched inputs.
+fn hudless_fit<'a>(hudless: Option<&'a ID3D12Resource>, kept: &ID3D12Resource) -> Option<&'a ID3D12Resource> {
+    hudless.filter(|h| {
+        // SAFETY: both are live D3D12 resources for this call.
+        let (a, b) = unsafe { (h.GetDesc(), kept.GetDesc()) };
+        (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+    })
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -1324,6 +1416,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
+    let picture = [e.pictures.made_for.0, e.pictures.made_for.1];
+    let hudless_size = if e.hudless.is_some() { picture } else { [0, 0] };
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
@@ -1341,6 +1435,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
     map.set_u32(c"DLSSG.MultiFrameIndex", index);
+    map.set_u64(c"DLSSG.BackbufferFrameID", e.frame_id);
     map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
@@ -1372,15 +1467,27 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+    map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
+    map.set_f32(c"DLSSG.MvecInvalidValue", f32::MAX);
     map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
-    // The title's textures may be larger than the part a frame uses.
+    map.set_u32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.IsLowPrecision", 0);
+    map.set_f32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.Bias", 0.0);
+    map.set_f32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.Scale", 0.0);
+    map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0);
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
         ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
+        ([c"DLSSG.HUDLessSubrectBaseX", c"DLSSG.HUDLessSubrectBaseY"], [c"DLSSG.HUDLessSubrectWidth", c"DLSSG.HUDLessSubrectHeight"], hudless_size),
+        ([c"DLSSG.UISubrectBaseX", c"DLSSG.UISubrectBaseY"], [c"DLSSG.UISubrectWidth", c"DLSSG.UISubrectHeight"], [0, 0]),
+        ([c"DLSSG.UIAlphaSubrectBaseX", c"DLSSG.UIAlphaSubrectBaseY"], [c"DLSSG.UIAlphaSubrectWidth", c"DLSSG.UIAlphaSubrectHeight"], [0, 0]),
+        ([c"DLSSG.BidirectionalDistortionFieldSubrectBaseX", c"DLSSG.BidirectionalDistortionFieldSubrectBaseY"], [c"DLSSG.BidirectionalDistortionFieldSubrectWidth", c"DLSSG.BidirectionalDistortionFieldSubrectHeight"], [0, 0]),
+        ([c"DLSSG.InputBackbufferSubrectBaseX", c"DLSSG.InputBackbufferSubrectBaseY"], [c"DLSSG.InputBackbufferSubrectWidth", c"DLSSG.InputBackbufferSubrectHeight"], picture),
+        ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], picture),
+        ([c"DLSSG.OutputRealSubrectBaseX", c"DLSSG.OutputRealSubrectBaseY"], [c"DLSSG.OutputRealSubrectWidth", c"DLSSG.OutputRealSubrectHeight"], [0, 0]),
     ] {
         map.set_u32(base[0], 0);
         map.set_u32(base[1], 0);
@@ -1389,7 +1496,27 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     }
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
-    unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+    let result = unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) };
+    if !succeeded(result) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let depth_key = inputs.copies.made_for[0];
+            let vectors_key = inputs.copies.made_for[1];
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                picture = format_args!("{}x{} fmt {}", picture[0], picture[1], e.pictures.made_for.2),
+                depth = format_args!("{}x{} fmt {} sub {}x{}", depth_key.0, depth_key.1, depth_key.2, inputs.render[0], inputs.render[1]),
+                vectors = format_args!("{}x{} fmt {} sub {}x{}", vectors_key.0, vectors_key.1, vectors_key.2, inputs.vectors_size[0], inputs.vectors_size[1]),
+                hudless = e.hudless.is_some(),
+                frame_id = e.frame_id,
+                count = e.count,
+                index,
+                reset = e.reset,
+                "DLSS frame generation: NGX evaluate parameters on first failure"
+            );
+        }
+    }
+    result
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1514,16 +1641,13 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    let late = p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        p.interval = smooth_step(p.interval, p.step);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -1589,12 +1713,40 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
+    // steps below the created ceiling reuse the existing context without
+    // destroying and recreating it.
+    let feature_fits = |f: &Feature| match wanted.generator {
+        Generator::Dlss => f.made_for == wanted,
+        Generator::Fsr | Generator::Ditto | Generator::Mvfg => {
+            f.made_for.generator == wanted.generator
+                && f.made_for.picture == wanted.picture
+                && f.made_for.flags == wanted.flags
+                && wanted.render[0] <= f.made_for.render[0]
+                && wanted.render[1] <= f.made_for.render[1]
+        }
+    };
+    let mut feature = p.feature.clone().filter(|f| feature_fits(f));
+    if feature.is_none() && p.feature.is_some() {
+        // Reclaim completed retiring work and drop the replaced FG context
+        // before allocating its replacement so old and new contexts do not
+        // overlap in VRAM.
+        // SAFETY: our fence.
+        let finished = unsafe { p.fence.GetCompletedValue() };
+        p.retiring.retain(|(value, _)| *value > finished);
+        if let Some(old) = p.feature.take() {
+            if Arc::strong_count(&old) == 1 {
+                drop(old);
+            } else {
+                p.retire(Box::new(old));
+            }
+        }
+    }
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -1623,29 +1775,42 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                // Batch `kept`, generated outputs, and optional `hudless`
+                // transitions into one stack-allocated `ResourceBarrier` call.
+                let mut pre_barriers =
+                    [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
+                let mut pre_len = 0usize;
+                pre_barriers[pre_len].write(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ));
+                pre_len += 1;
+                for g in &pictures.generated {
+                    pre_barriers[pre_len].write(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    pre_len += 1;
+                }
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    pre_barriers[pre_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    ));
+                    pre_len += 1;
+                }
+                let pre_slice = std::slice::from_raw_parts(pre_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), pre_len);
+                list.ResourceBarrier(pre_slice);
+                for b in &mut pre_barriers[..pre_len] {
+                    b.assume_init_drop();
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        static NGX_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+                        let frame_id = NGX_FRAME_ID.fetch_add(1, Relaxed);
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
@@ -1655,7 +1820,8 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            frame_id,
+                            hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -1670,12 +1836,10 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
+                        let bare = crate::mvfg::interface_ready()
+                            .then(|| hudless_fit(hudless.as_ref(), &pictures.kept))
+                            .flatten()
+                            .filter(|_| context.library() == crate::ffx::Library::Ditto);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -1696,7 +1860,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -1710,10 +1874,13 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        let bare = crate::mvfg::interface_ready()
+                            .then(|| hudless_fit(hudless.as_ref(), &pictures.kept))
+                            .flatten();
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -1724,23 +1891,52 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare) {
+                            if let Err(why) =
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                            {
+                                static SAID: AtomicBool = AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                }
+                            }
+                        }
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                let mut post_barriers =
+                    [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
+                let mut post_len = 0usize;
+                for g in &pictures.generated {
+                    post_barriers[post_len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+                    post_len += 1;
+                }
                 if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
+                    post_barriers[post_len].write(transition(
                         hudless,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                    ));
+                    post_len += 1;
                 }
+                post_barriers[post_len].write(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                ));
+                post_len += 1;
+                let post_slice =
+                    std::slice::from_raw_parts(post_barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), post_len);
+                list.ResourceBarrier(post_slice);
+                for b in &mut post_barriers[..post_len] {
+                    b.assume_init_drop();
+                }
+            } else {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    PICTURE_REST,
+                )]);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
@@ -1785,19 +1981,57 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    // Show the first generated frame immediately unless catch-up just
+    // presented the previous real frame. Queue the rest in either case.
+    if !late {
+        p.show(host, Shown::Generated(0));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.anchor = pace_from_made().then_some((p.sent, now));
+    let interval = p.interval;
+    schedule_pictures(&mut p.waiting, now, interval, each, late);
     drop(presenting);
     WAITING.notify_one();
     true
+}
+
+/// Foreground-aware Streamline watchdog: restarts DLSS-G if Streamline stops
+/// adding frames for 90 consecutive foreground presents with status 0, while
+/// ignoring intentional background throttling.
+#[derive(Default)]
+pub(crate) struct StreamlineRecovery {
+    single: u32,
+    tries: u32,
+    next_try: Option<Instant>,
+}
+
+impl StreamlineRecovery {
+    pub(crate) const fn new() -> Self {
+        Self { single: 0, tries: 0, next_try: None }
+    }
+
+    pub(crate) fn retry(&mut self, swap_chain: &IDXGISwapChain3, presented: u32, status: u32) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
+        if presented > 1 {
+            *self = Self::default();
+            return false;
+        }
+        // SAFETY: live swap chain and plain Win32 window queries.
+        let foreground = unsafe {
+            swap_chain.GetHwnd().is_ok_and(|window| {
+                let root = GetAncestor(window, GA_ROOT);
+                !root.0.is_null() && root == GetForegroundWindow()
+            })
+        };
+        self.single = if foreground && status == 0 { self.single.saturating_add(1) } else { 0 };
+        let now = Instant::now();
+        if self.single < 90 || self.next_try.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.single = 0;
+        self.tries = self.tries.saturating_add(1);
+        self.next_try = (self.tries >= 3).then(|| now + Duration::from_secs(30));
+        true
+    }
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -1821,6 +2055,25 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+fn clamp_step(step: Duration) -> Duration {
+    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+fn smooth_step(previous: Duration, measured: Duration) -> Duration {
+    (clamp_step(previous) * 3 + clamp_step(measured)) / 4
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+///
+/// Bound the wait using the actual deadline of the queued real frame;
+/// recovery uses shorter steps than a normal batch.
+fn anchor_wait_cap(interval: Duration, last: Duration) -> Duration {
+    let slack = interval.saturating_sub(last);
+    let margin = Duration::from_millis(1).min(slack / 4);
+    slack.saturating_sub(margin)
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -1830,22 +2083,19 @@ fn pacer() {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // millisecond; the wait and shift are bounded by the real frame's
+        // scheduled slack so a late batch doesn't overrun the next interval.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
+            let last = p.waiting.back().map_or(p.interval, |(at, _)| at.saturating_duration_since(since));
+            let most = anchor_wait_cap(p.interval, last);
             if made || took >= most {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2060,7 +2310,7 @@ impl ForStreamline {
             camera_far: self.view.far,
             camera_fov: self.view.fov,
             camera_aspect_ratio: self.view.aspect,
-            motion_vectors_invalid_value: 0.0,
+            motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
@@ -2069,6 +2319,72 @@ impl ForStreamline {
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{
+        Duration, Instant, Shown, VecDeque, anchor_deadlines, anchor_wait_cap, clamp_step, schedule_pictures,
+        smooth_step, take_due,
+    };
+
+    #[test]
+    fn clamp_step_bounds_low_fps_and_spikes() {
+        assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+        assert_eq!(smooth_step(Duration::from_millis(24), Duration::from_millis(40)), Duration::from_millis(28));
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present() {
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            for each in 1..=3 {
+                let step = interval / (each + 1);
+                let last = step * each;
+                let cap = anchor_wait_cap(interval, last);
+                let kept_at = last + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), Duration::from_millis(33)), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), Duration::from_millis(17)), Duration::from_millis(16));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), Duration::from_millis(48)), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn catch_up_reserves_time_before_the_next_title_frame() {
+        let now = Instant::now();
+        let interval = Duration::from_micros(33_333);
+        for each in 1..=3 {
+            let mut waiting = VecDeque::new();
+            schedule_pictures(&mut waiting, now, interval, each, true);
+            assert_eq!(waiting.len(), each as usize + 1);
+            assert!(waiting.front().unwrap().0 > now);
+            let last = waiting.back().unwrap().0;
+            let shift = anchor_wait_cap(interval, last - now);
+            anchor_deadlines(&mut waiting, now, shift);
+            assert_eq!(waiting.back().unwrap().0, last);
+            assert!(last < now + interval);
+            for index in 0..each {
+                let due = waiting.front().unwrap().0;
+                assert!(take_due(&mut waiting, due) == Some((Shown::Generated(index as usize), 0)));
+            }
+            assert!(take_due(&mut waiting, last) == Some((Shown::Kept, 0)));
+            assert!(waiting.is_empty());
         }
     }
 }

@@ -292,7 +292,7 @@ pub(crate) fn on() -> bool {
 /// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
 /// ready to answer instead of the title's built-in temporal upscaler.
 pub fn external_active() -> bool {
-    NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+    wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -313,7 +313,7 @@ pub fn resetting() {
 /// DLSS or FSR answers in place of the title's own upscaler (for the
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
-    upscaler_of(taken()) != OWN
+    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -406,6 +406,7 @@ pub(crate) struct Params {
 /// is found at start ([`probe`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
+    set_u64: usize,
     set_u32: usize,
     set_i32: usize,
     set_f32: usize,
@@ -419,6 +420,7 @@ pub(crate) struct Layout {
 
 const LAYOUTS: [Layout; 2] = [
     Layout {
+        set_u64: 7,
         set_u32: 4,
         set_i32: 3,
         set_f32: 6,
@@ -430,6 +432,7 @@ const LAYOUTS: [Layout; 2] = [
         name: "overloads in reverse order",
     },
     Layout {
+        set_u64: 0,
         set_u32: 3,
         set_i32: 4,
         set_f32: 1,
@@ -454,6 +457,14 @@ impl Map {
         // SAFETY: a live map from the core; its table has 17 entries and
         // every index here is below that.
         unsafe { (*self.params).vtable.add(index).read() }
+    }
+
+    pub(crate) fn set_u64(&self, name: &std::ffi::CStr, value: u64) {
+        // SAFETY: as `set_u32`.
+        let f: unsafe extern "C" fn(*mut Params, *const u8, u64) =
+            unsafe { std::mem::transmute(self.slot(self.layout.set_u64)) };
+        // SAFETY: as `set_u32`.
+        unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
@@ -716,8 +727,8 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (including
-    // bundled Streamline folders when `LARP_DLSS_PATH` is unset).
+    // The model's folder, searched after the program's own (plus Streamline's
+    // folder if present, where `nvngx_dlssg.dll` often lives).
     let model = std::env::var("LARP_DLSS_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
@@ -735,9 +746,17 @@ pub fn prepare() -> Result<String, String> {
                 .find(|d| d.join("nvngx_dlss.dll").is_file())
                 .map(|d| d.to_string_lossy().into_owned())
         });
+    let streamline_dir = crate::slfg::dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| model.as_deref() != Some(p.as_str()));
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model
+            .as_deref()
+            .into_iter()
+            .chain(streamline_dir.as_deref())
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -835,6 +854,74 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    history: History,
+}
+
+/// Only the dispatch following a successful evaluation can reproject from
+/// the feature's history: the title's motion vectors span one frame. One
+/// that never reached NGX (no host list or inputs) leaves the next to
+/// start the history again.
+#[derive(Default)]
+struct History {
+    /// The dispatch that follows the last good evaluation; 0, no history.
+    next_dispatch: AtomicU64,
+}
+
+impl History {
+    /// Under the NGX lock, with the evaluation.
+    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    }
+
+    /// A history that `dispatch` does not follow: one or more dispatches
+    /// since the last evaluation never reached NGX.
+    fn skipped(&self, dispatch: u64) -> bool {
+        let next = self.next_dispatch.load(Relaxed);
+        next != 0 && next != dispatch
+    }
+
+    fn evaluated(&self, dispatch: u64, result: u32) {
+        self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{History, LAYOUTS};
+
+    const NGX_SUCCESS: u32 = 1;
+    const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn layout_u64_slots_match_overload_order() {
+        let [reverse, declared] = LAYOUTS;
+        assert_eq!((reverse.set_u64, reverse.set_pointer, reverse.set_d3d12, reverse.set_i32), (7, 0, 1, 3));
+        assert_eq!((declared.set_u64, declared.set_pointer, declared.set_d3d12, declared.set_i32), (0, 7, 6, 4));
+    }
+
+    #[test]
+    fn a_missed_dispatch_resets_history_once() {
+        let h = History::default();
+        assert!(h.needs_reset(1, false));
+        h.evaluated(1, NGX_SUCCESS);
+        assert!(!h.needs_reset(2, false));
+        assert!(h.needs_reset(3, false));
+        h.evaluated(3, NGX_SUCCESS);
+        assert!(!h.needs_reset(4, false));
+    }
+
+    #[test]
+    fn a_failed_evaluation_resets_the_next() {
+        let h = History::default();
+        h.evaluated(1, NGX_SUCCESS);
+        assert!(h.needs_reset(2, true));
+        h.evaluated(2, NGX_FAIL);
+        assert!(h.needs_reset(3, false));
+        h.evaluated(3, NGX_SUCCESS);
+        assert!(!h.needs_reset(4, false));
+        assert!(!h.skipped(4));
+        assert!(h.skipped(5));
+    }
 }
 
 impl Drop for Feature {
@@ -866,6 +953,9 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+    /// Dispatches so far, those the title's list or inputs were missing for
+    /// included.
+    dispatches: AtomicU64,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -994,6 +1084,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         refused: Mutex::new(None),
         fsr,
+        dispatches: AtomicU64::new(0),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1232,7 +1323,14 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
+    Some(Feature {
+        handle: handle as usize,
+        params: params as usize,
+        render,
+        output,
+        auto_exposure,
+        history: History::default(),
+    })
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1297,6 +1395,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -1430,8 +1529,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let result = {
+        let (result, reset) = {
             let _held = lock();
+            if feature.history.skipped(dispatch) && !reset {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch,
+                        "DLSS: history restarted, the dispatch before this one never reached it (said 3 times at most)"
+                    );
+                }
+            }
+            let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1449,7 +1558,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
-            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            feature.history.evaluated(dispatch, result);
+            (result, reset)
         };
         // NGX left the list in a state of its own.
         state.after_foreign(list);

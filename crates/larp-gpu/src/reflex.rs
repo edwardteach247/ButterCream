@@ -234,7 +234,7 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+                crate::slfg::reflex_set(u32::from(on) + u32::from(boost), 0)
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
