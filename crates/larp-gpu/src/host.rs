@@ -66,6 +66,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    pub(crate) dynamic_depth_bias: bool,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
@@ -1913,7 +1914,7 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
         let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
         hash.update(&unit.to_le_bytes());
     }
-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix, sdk: 0 })
 }
 
 #[cfg(test)]
@@ -1997,10 +1998,13 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Before Streamline, built-in passes, or title pipelines create static samplers.
+        crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        enhanced_barriers(&device)?;
+        let dynamic_depth_bias = enhanced_barriers(&device)?;
+        tracing::info!(dynamic_depth_bias, "host shadow pipelines");
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -2047,10 +2051,17 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         if native {
-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+            let sdk = device.cast::<ID3D12DeviceConfiguration>().map_or(0, |c| c.GetDesc().SDKVersion);
+            set_windows_identity(
+                adapter
+                    .as_ref()
+                    .and_then(|adapter| windows_pipeline_identity(adapter, pix))
+                    .map(|identity| WindowsIdentity { sdk, ..identity }),
+            );
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            dynamic_depth_bias,
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -2083,7 +2094,7 @@ fn create() -> windows::core::Result<Host> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {
@@ -2105,16 +2116,27 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
              layer requires",
         )
     })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
+    let list = crate::allocators::closed_list(crate::allocators::DIRECT, device)?;
+    list.cast::<ID3D12GraphicsCommandList7>().map_err(|e| {
+        windows::core::Error::new(
+            e.code(),
+            "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
+             which the layer requires",
+        )
+    })?;
+    let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: writes `options16` of the given size.
+    let dynamic_bias = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options16).cast(),
+                size_of_val(&options16) as u32,
             )
-        })
+            .is_ok()
+    } && options16.DynamicDepthBiasSupported.as_bool()
+        && list.cast::<ID3D12GraphicsCommandList9>().is_ok();
+    Ok(dynamic_bias)
 }
 
 /// Places of a list's `held_lately`.
@@ -2127,6 +2149,9 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The same list as `ID3D12GraphicsCommandList9`, for dynamic depth bias
+    /// (`RSSetDepthBias`).
+    pub(crate) list9: Option<ID3D12GraphicsCommandList9>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -6577,9 +6602,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let list9 = list.cast::<ID3D12GraphicsCommandList9>().ok();
             Ok(HostList {
                 list,
                 list7,
+                list9,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -14641,6 +14668,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD, `0x8086` Intel).
+    pub(crate) fn adapter_vendor(&self) -> Option<u32> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| d.VendorId)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).

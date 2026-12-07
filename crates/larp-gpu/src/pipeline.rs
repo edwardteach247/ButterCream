@@ -919,6 +919,13 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod samplers;
+
+/// Compiles recorded shaders and pipelines into the cache offline
+/// (`larp precompile [--used-only]`).
+pub fn precompile(used_only: bool) -> Result<u64, &'static str> {
+    make::precompile(used_only)
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
