@@ -1056,6 +1056,14 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        self.run_inner(host, false, record)
+    }
+
+    fn run_on_present_queue(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        self.run_inner(host, crate::host::presentq::present_live(), record)
+    }
+
+    fn run_inner(&mut self, host: &Host, on_present_queue: bool, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1093,7 +1101,12 @@ impl Presenting {
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                if on_present_queue {
+                    crate::host::presentq::execute_present_list(host, &own.list, Some((&self.fence, self.sent + 1)), false)?;
+                    Ok(())
+                } else {
+                    host.run_own(&own.list, &self.fence, self.sent + 1)
+                }
             })()
         };
         match ran {
@@ -1122,12 +1135,14 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        crate::host::presentq::behind(host);
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
         let Ok(back) = back else { return };
+        crate::host::presentq::back_buffer_written(host);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1135,7 +1150,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run_on_present_queue(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1184,19 +1199,23 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
+        crate::host::presentq::back_buffer_sent(host);
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            crate::host::presentq::handed(D3D12_RESOURCE_STATE_PRESENT);
+            self.present(host);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        crate::host::presentq::before_present(host);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presentq::after_present(host);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
