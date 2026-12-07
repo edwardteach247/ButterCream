@@ -156,10 +156,15 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+/// LLVM 3.7 `FastMathMap` bitcode flags on float binary operations.
+pub(crate) const FMF_ARCP: u8 = 1 << 4;
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
     op: Op,
+    /// Optional LLVM fast-math flags for float [`Op::Bin`] (0 = strict IEEE).
+    fmf: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -389,8 +394,12 @@ impl Module {
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        self.push_fmf(block, ty, op, 0)
+    }
+
+    fn push_fmf(&mut self, block: usize, ty: Ty, op: Op, fmf: u8) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, fmf });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -399,6 +408,10 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_fmf(&mut self, block: usize, op: Bin, a: V, b: V, fmf: u8) -> V {
+        let ty = self.type_of(a);
+        self.push_fmf(block, ty, Op::Bin(op, a, b), fmf)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -434,6 +447,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            fmf: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -470,6 +484,251 @@ impl Module {
         let pair = self.ty(TypeDef::Struct(None, vec![i32t, i1]));
         let r = self.push(block, pair, Op::CmpXchg(ptr, expected, new));
         self.extract(block, r, 0)
+    }
+
+    /// Returns a float constant's bits if `v` is a `Const::Float`.
+    pub fn float_const_bits(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match self.consts[i as usize].1 {
+            Const::Float(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Computes a sound `dx.viewIdState` input-to-output scalar dependency table
+    /// for a graphics shader (`ni` input scalars, `no` output scalars, up to 128
+    /// each). Each `loadInput` / `attributeAtVertex` seeds its input scalar bit(s),
+    /// dataflow + conservative control-flow (`CondBr`) and memory (`Store`/`Load`)
+    /// propagation collects the input mask reaching every `storeOutput`, and the
+    /// result is transposed into DXIL's `[input][output_word]` bitfield.
+    ///
+    /// Returns `None` if `ni > 128` or any unsupported output/dynamic form falls
+    /// back to conservative all-ones.
+    pub fn view_id_deps(
+        &self,
+        ni: u32,
+        no: u32,
+        input_ranges: &[Option<(u32, u32)>],
+        output_ranges: &[Option<(u32, u32)>],
+    ) -> Option<Vec<u32>> {
+        if ni == 0 || no == 0 || ni > 128 {
+            return None;
+        }
+        let all_in: u128 = if ni == 128 { u128::MAX } else { (1u128 << ni) - 1 };
+        let int_const = |v: V| -> Option<u32> {
+            let V::Const(i) = v else { return None };
+            match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            }
+        };
+        // Collect live instruction indices (post-opt dead instructions remain in `self.insts`).
+        let mut live_insts: Vec<usize> = Vec::new();
+        for blk in &self.blocks {
+            for &idx in blk.phis.iter().chain(&blk.body) {
+                live_insts.push(idx as usize);
+            }
+        }
+
+        let mut deps = vec![0u128; self.insts.len()];
+        let mut mem_deps = 0u128;
+        let mut ctrl_deps = 0u128;
+
+        // Seed input reads (opcodes 4 = loadInput, 137 = attributeAtVertex).
+        // Any other eval/viewID intrinsic conservatively marks all inputs.
+        for &idx in &live_insts {
+            let inst = &self.insts[idx];
+            if let Op::Call(f, args) = &inst.op {
+                let name = self.funcs[*f as usize].name.as_str();
+                if let Some(op) = args.first().and_then(|&a| int_const(a)) {
+                    if (op == 4 || op == 137)
+                        && (name.starts_with("dx.op.loadInput")
+                            || name.starts_with("dx.op.attributeAtVertex"))
+                    {
+                        let mask = if let Some(sig) = args.get(1).and_then(|&a| int_const(a))
+                            && let Some(Some((start, count))) = input_ranges.get(sig as usize)
+                        {
+                            if let (Some(row_off), Some(col_off)) = (
+                                args.get(2).and_then(|&a| int_const(a)),
+                                args.get(3).and_then(|&a| int_const(a)),
+                            ) {
+                                let scalar = *start + row_off * 4 + col_off;
+                                if scalar < ni {
+                                    1u128 << scalar
+                                } else {
+                                    all_in
+                                }
+                            } else {
+                                let end = (*start + *count).min(ni);
+                                let mut m = 0u128;
+                                for bit in *start..end {
+                                    m |= 1u128 << bit;
+                                }
+                                m
+                            }
+                        } else {
+                            all_in
+                        };
+                        deps[idx] = mask;
+                    } else if matches!(op, 87 | 88 | 89 | 138) {
+                        deps[idx] = all_in;
+                    }
+                }
+            }
+        }
+
+        // Propagate input scalar bitmasks through live SSA values, memory, discard, and branches.
+        let dep_of = |deps: &[u128], v: V| -> u128 {
+            match v {
+                V::Inst(i) => deps[i as usize],
+                _ => 0,
+            }
+        };
+        loop {
+            let mut changed = false;
+            for &idx in &live_insts {
+                let inst = &self.insts[idx];
+                let mut d = deps[idx];
+                match &inst.op {
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                        d |= dep_of(&deps, *a) | dep_of(&deps, *b);
+                    }
+                    Op::Cast(_, a) | Op::Extract(a, _) => {
+                        d |= dep_of(&deps, *a);
+                    }
+                    Op::Select(c, t, f) => {
+                        d |= dep_of(&deps, *c) | dep_of(&deps, *t) | dep_of(&deps, *f);
+                    }
+                    Op::Call(f, args) => {
+                        for &a in args {
+                            d |= dep_of(&deps, a);
+                        }
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.discard" {
+                            if (ctrl_deps | d) != ctrl_deps {
+                                ctrl_deps |= d;
+                                changed = true;
+                            }
+                        } else if name.starts_with("dx.op.rawBufferStore")
+                            || name.starts_with("dx.op.bufferStore")
+                            || name.starts_with("dx.op.textureStore")
+                            || name.starts_with("dx.op.atomic")
+                        {
+                            if (mem_deps | d) != mem_deps {
+                                mem_deps |= d;
+                                changed = true;
+                            }
+                        } else if name.starts_with("dx.op.rawBufferLoad")
+                            || name.starts_with("dx.op.bufferLoad")
+                            || name.starts_with("dx.op.textureLoad")
+                        {
+                            d |= mem_deps;
+                        }
+                    }
+                    Op::Phi(inc) => {
+                        for &(v, _) in inc {
+                            d |= dep_of(&deps, v);
+                        }
+                    }
+                    Op::Gep(_, p, idxs) => {
+                        d |= dep_of(&deps, *p);
+                        for &a in idxs {
+                            d |= dep_of(&deps, a);
+                        }
+                    }
+                    Op::Load(p) => {
+                        d |= dep_of(&deps, *p) | mem_deps;
+                    }
+                    Op::Store(p, v) | Op::AtomicRmw(_, p, v) => {
+                        let sd = dep_of(&deps, *p) | dep_of(&deps, *v);
+                        if (mem_deps | sd) != mem_deps {
+                            mem_deps |= sd;
+                            changed = true;
+                        }
+                        d |= sd;
+                    }
+                    Op::CmpXchg(p, c, n) => {
+                        let sd = dep_of(&deps, *p) | dep_of(&deps, *c) | dep_of(&deps, *n);
+                        if (mem_deps | sd) != mem_deps {
+                            mem_deps |= sd;
+                            changed = true;
+                        }
+                        d |= sd;
+                    }
+                }
+                if d != deps[idx] {
+                    deps[idx] = d;
+                    changed = true;
+                }
+            }
+            for blk in &self.blocks {
+                if let Some(Term::CondBr(c, _, _)) = blk.term {
+                    let cd = dep_of(&deps, c);
+                    if (ctrl_deps | cd) != ctrl_deps {
+                        ctrl_deps |= cd;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Collect input scalar dependencies for each live `storeOutput`.
+        let mut out_deps = vec![0u128; no as usize];
+        for &idx in &live_insts {
+            let inst = &self.insts[idx];
+            if let Op::Call(f, args) = &inst.op
+                && self.funcs[*f as usize].name.starts_with("dx.op.storeOutput")
+                && args.first().and_then(|&a| int_const(a)) == Some(5)
+            {
+                let d = args
+                    .iter()
+                    .skip(2)
+                    .fold(ctrl_deps, |acc, &a| acc | dep_of(&deps, a));
+                if let Some(sig) = args.get(1).and_then(|&a| int_const(a))
+                    && let Some(range) = output_ranges.get(sig as usize)
+                {
+                    let Some((start, count)) = *range else {
+                        continue; // non-row system value (e.g. SV_Depth)
+                    };
+                    if let (Some(row_off), Some(col_off)) = (
+                        args.get(2).and_then(|&a| int_const(a)),
+                        args.get(3).and_then(|&a| int_const(a)),
+                    ) {
+                        let scalar = start + row_off * 4 + col_off;
+                        if (scalar as usize) < out_deps.len() {
+                            out_deps[scalar as usize] |= d;
+                        }
+                    } else {
+                        let end = (start + count).min(no);
+                        for s in start..end {
+                            out_deps[s as usize] |= d;
+                        }
+                    }
+                } else {
+                    for slot in &mut out_deps {
+                        *slot |= d;
+                    }
+                }
+            }
+        }
+
+        // Transpose into DXIL viewIdState bitfield: for each input scalar, words of outputs.
+        let words_per_in = no.div_ceil(32) as usize;
+        let mut bits = vec![0u32; (ni as usize) * words_per_in];
+        for (o, &mask) in out_deps.iter().enumerate() {
+            let word = o / 32;
+            let bit = 1u32 << (o % 32);
+            let mut m = mask;
+            while m != 0 {
+                let inp = m.trailing_zeros() as usize;
+                bits[inp * words_per_in + word] |= bit;
+                m &= m - 1;
+            }
+        }
+        Some(bits)
     }
 
     pub fn set_phi(&mut self, phi: V, incoming: Vec<(V, usize)>) {
@@ -1004,7 +1263,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.fmf)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

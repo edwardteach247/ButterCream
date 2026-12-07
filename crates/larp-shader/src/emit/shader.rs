@@ -962,9 +962,8 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut view_deps: Option<Vec<u32>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -977,14 +976,34 @@ impl Shader {
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
-                for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+            view_deps = if self.geometry.is_none() && self.mesh.is_none() && ni > 0 && no > 0 {
+                let ranges = |els: &[SigElement]| -> Vec<Option<(u32, u32)>> {
+                    els.iter()
+                        .map(|e| {
+                            e.row.map(|r| {
+                                let start = r * 4 + u32::from(e.col);
+                                (start, u32::from(e.cols))
+                            })
+                        })
+                        .collect()
+                };
+                self.m
+                    .view_id_deps(ni, no, &ranges(&self.inputs), &ranges(&self.outputs))
+            } else {
+                None
+            };
+            if let Some(ref deps) = view_deps {
+                view.extend_from_slice(deps);
+            } else {
+                for _ in 0..ni {
+                    for k in 0..no.div_ceil(32) {
+                        let bits = (no - 32 * k).min(32);
+                        view.push(if bits == 32 {
+                            u32::MAX
+                        } else {
+                            (1 << bits) - 1
+                        });
+                    }
                 }
             }
             // A geometry shader lists four streams: the other three have
@@ -1156,6 +1175,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            view_deps: view_deps.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
