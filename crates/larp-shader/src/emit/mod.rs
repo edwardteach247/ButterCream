@@ -187,7 +187,12 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it; 128 loop-invariant code motion (LICM);
+///   256 intra-block barrier deduplication; 512 instruction sinking;
+///   1024 coalescing contiguous raw SRV loads and cooperative wave scans;
+///   2048 dominated cross-block raw SRV load reuse;
+///   4096 wave-uniformity cleanup, waterfall loop collapse, LCA handle
+///   hoisting and guarded-select narrowing.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
