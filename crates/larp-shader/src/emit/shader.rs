@@ -2,6 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use std::collections::HashMap;
+
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
@@ -309,6 +311,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
+    const_handles: HashMap<(V, bool, (u32, u32)), V>,
 }
 
 impl Shader {
@@ -395,6 +399,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            const_handles: HashMap::new(),
         }
     }
 
@@ -662,14 +667,20 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let hoist = matches!(index, V::Const(_)) && !nonuniform;
+        if hoist
+            && let Some(&cached) = self.const_handles.get(&(index, sampler, props))
+        {
+            return cached;
+        }
+        let emit_block = if hoist { self.entry } else { block };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let clamped = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+            self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
@@ -678,8 +689,7 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+            self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
         } else {
             index
         };
@@ -690,12 +700,12 @@ impl Shader {
         };
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
-            block,
+            emit_block,
             "createHandleFromHeap",
             Attr::ReadNone,
             self.t.handle,
             218,
-            &[index, s, n],
+            &[clamped, s, n],
         );
         // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
         let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
@@ -704,7 +714,11 @@ impl Shader {
         } else {
             props.0
         };
-        self.annotate(block, h, props0, props.1)
+        let annotated = self.annotate(emit_block, h, props0, props.1);
+        if hoist {
+            self.const_handles.insert((index, sampler, props), annotated);
+        }
+        annotated
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -775,6 +789,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;

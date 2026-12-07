@@ -376,6 +376,10 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// `v_mbcnt_lo_u32_b32(-1, src1)` results by written SSA `Value` (`None` if `src1 == 0`).
+    mbcnt_lo_full: HashMap<Value, Option<V>>,
+    /// Raw IR guard of the VALU instruction currently being lowered (`None` with DPP).
+    cur_guard: Option<Option<Bool>>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2762,6 +2766,8 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            mbcnt_lo_full: HashMap::new(),
+            cur_guard: None,
             halves,
             wave_base: None,
             flat: None,
@@ -5184,6 +5190,14 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
+        }
+        if self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= self.s.wave_size.unwrap_or(32))
+        {
+            self.s.flags |= flags::WAVE_OPS;
+            return lane;
         }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
@@ -9826,7 +9840,9 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.cur_guard = v.dpp.is_none().then(|| self.x.st.guards[b][i]);
         let r = self.valu_op(inst, guard);
+        self.cur_guard = None;
         self.free_on = false;
         self.src0 = None;
         r
@@ -11863,29 +11879,26 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                // IMax 37, IMin 38, UMax 39, UMin 40
+                let (min_code, max_code) = if signed { (38, 37) } else { (40, 39) };
+                let i32t = self.s.t.i32;
+                let bin = |l: &mut Self, code, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = bin(self, min_code, a, b);
+                        bin(self, min_code, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = bin(self, max_code, a, b);
+                        bin(self, max_code, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = bin(self, min_code, a, b);
+                        let hi = bin(self, max_code, a, b);
+                        let t = bin(self, min_code, hi, d);
+                        bin(self, max_code, lo, t)
                     }
                 }
             }
@@ -12015,15 +12028,16 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
                     let host = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Literal(u32::MAX)) => true,
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -12038,7 +12052,62 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
+                let mask_imm = match v.src.first() {
+                    Some(&Operand::Const(code)) => crate::resource::inline(code),
+                    Some(&Operand::Literal(lit)) => Some(lit),
+                    _ => None,
+                };
+                if mask_imm == Some(0) {
+                    return Ok(b);
+                }
                 let lane = self.console_lane();
+                let zero_addend =
+                    matches!(v.src.get(1), Some(&Operand::Const(128)) | Some(&Operand::Literal(0)));
+                if mask_imm == Some(u32::MAX) {
+                    let small_group = self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let count = if small_group {
+                            lane
+                        } else {
+                            let k32 = k(self, 32);
+                            self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k32])
+                        };
+                        if self.cur_guard == Some(None)
+                            && let Some(&(_, dst)) = inst.writes.first()
+                        {
+                            self.mbcnt_lo_full
+                                .insert(dst, if zero_addend { None } else { Some(b) });
+                        }
+                        return Ok(if zero_addend {
+                            count
+                        } else {
+                            self.s.m.bin(c, Bin::Add, count, b)
+                        });
+                    }
+                    if small_group {
+                        return Ok(b);
+                    }
+                    if self.cur_guard == Some(None)
+                        && let Some(&Operand::Vector { reg, .. }) = v.src.get(1)
+                        && let Some(lo_val) = inst.read(Reg::V(reg))
+                        && self.def_block.get(&lo_val) == Some(&self.cur_ir)
+                        && let Some(&orig_addend) = self.mbcnt_lo_full.get(&lo_val)
+                    {
+                        return Ok(match orig_addend {
+                            None => lane,
+                            Some(addend) => self.s.m.bin(c, Bin::Add, lane, addend),
+                        });
+                    }
+                    let (k32, z) = (k(self, 32), k(self, 0));
+                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = self.s.m.select(c, low, z, t);
+                    return Ok(if zero_addend {
+                        count
+                    } else {
+                        self.s.m.bin(c, Bin::Add, count, b)
+                    });
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
