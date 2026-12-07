@@ -14250,11 +14250,26 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
-                }
+                let sl_ok = if streamline {
+                    // Guard against Streamline querying `getRefreshRate` on a
+                    // destroyed window during shutdown.
+                    let valid_hwnd = p
+                        .swap_chain
+                        .GetHwnd()
+                        .ok()
+                        .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
+                    if valid_hwnd {
+                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                        true
+                    } else {
+                        crate::slfg::window_closed();
+                        false
+                    }
+                } else {
+                    false
+                };
                 presented(p.swap_chain.Present(0, present_flags()));
-                if streamline {
+                if sl_ok {
                     crate::slfg::after_present();
                 }
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
