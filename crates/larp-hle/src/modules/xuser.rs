@@ -56,7 +56,21 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
-const GAMERTAG: &str = "Player";
+/// The user's name (`LARP_GAMERTAG`, "Player" when unset): ASCII letters,
+/// digits and spaces, up to 15 characters.
+fn gamertag() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let asked: String = std::env::var("LARP_GAMERTAG")
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+            .take(15)
+            .collect();
+        let asked = asked.trim().to_owned();
+        if asked.is_empty() { "Player".to_owned() } else { asked }
+    })
+}
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -168,7 +182,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => gamertag(),
     };
     put_string(text, size, buffer, used)
 }
