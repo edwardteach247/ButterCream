@@ -10,6 +10,7 @@ const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
     pix: false,
+    sdk: 0,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
 const BLOB_B: &[u8] = b"driver blob made by B";
@@ -169,6 +170,11 @@ fn driver_change_preserves_both_blob_sets() {
 #[test]
 fn pix_change_preserves_both_blob_sets() {
     a_b_a(WindowsIdentity { pix: true, ..A });
+}
+
+#[test]
+fn sdk_change_preserves_both_blob_sets() {
+    a_b_a(WindowsIdentity { sdk: 614, ..A });
 }
 
 #[test]
