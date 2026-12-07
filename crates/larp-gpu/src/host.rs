@@ -14136,6 +14136,10 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // When Streamline owns frame generation, `dlssfg::present` was skipped;
+        // still consume any HUD-less capture submitted for `shown` so it can be
+        // tagged on `copy` (and never leaks to a later frame).
+        let sl_hudless = if streamline { crate::hudless::presented(&shown.texture) } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -14193,6 +14197,45 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
+            }
+            // Streamline: tag depth, motion vectors, and HUD-less colour right
+            // on `copy` (`ONLY_VALID_NOW`) while `back` holds the scene before
+            // separate UI planes (`over`) or our F9 panel are drawn over it.
+            let sl_valid_hwnd = streamline
+                && p.swap_chain
+                    .GetHwnd()
+                    .ok()
+                    .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
+            let sl_reflex_frame = if sl_valid_hwnd { crate::reflex::presenting() } else { 0 };
+            let sl_tagged = if sl_valid_hwnd {
+                let hudless_tag = if !over.is_empty() {
+                    Some(crate::slfg::HudlessTag {
+                        texture: &back,
+                        state: state.0 as u32,
+                        extent: [width, height],
+                    })
+                } else {
+                    sl_hudless.as_ref().map(|h| {
+                        let d = h.GetDesc();
+                        crate::slfg::HudlessTag {
+                            texture: h,
+                            state: D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+                            extent: [d.Width as u32, d.Height],
+                        }
+                    })
+                };
+                let (tagged, keep) = crate::slfg::tag_on_list(sl_reflex_frame, [width, height], list, hudless_tag);
+                if let Some(keep) = keep {
+                    copy.hold(keep);
+                }
+                if let Some(h) = sl_hudless {
+                    copy.hold(Box::new(h));
+                }
+                tagged
+            } else {
+                false
+            };
+            if drawn {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
@@ -14253,13 +14296,13 @@ impl Host {
                 let sl_ok = if streamline {
                     // Guard against Streamline querying `getRefreshRate` on a
                     // destroyed window during shutdown.
-                    let valid_hwnd = p
-                        .swap_chain
-                        .GetHwnd()
-                        .ok()
-                        .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
+                    let valid_hwnd = sl_valid_hwnd
+                        && p.swap_chain
+                            .GetHwnd()
+                            .ok()
+                            .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
                     if valid_hwnd {
-                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                        crate::slfg::before_present(sl_reflex_frame, [width, height], sl_tagged);
                         true
                     } else {
                         crate::slfg::window_closed();
@@ -14268,9 +14311,10 @@ impl Host {
                 } else {
                     false
                 };
-                presented(p.swap_chain.Present(0, present_flags()));
-                if sl_ok {
-                    crate::slfg::after_present();
+                let result = p.swap_chain.Present(0, present_flags());
+                presented(result);
+                if sl_ok && result.is_ok() {
+                    crate::slfg::after_present(&p.swap_chain);
                 }
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
