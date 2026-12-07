@@ -30,6 +30,9 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+/// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
+#[path = "meshcounts.rs"]
+mod meshcounts;
 
 type Why = &'static str;
 
@@ -361,6 +364,10 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Per IR block whether every lane runs it ([`all_lane_blocks`]); None with an indirect
+    /// exit. A descriptor joined where a predecessor is not such a block can differ between
+    /// lanes ([`Self::joined_alike`]).
+    whole_blocks: Option<Vec<bool>>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -504,6 +511,12 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// `LARP_MESH_EXACT` mode for this lowering (off for non-mesh stages).
+    mesh_mode: super::meshexact::MeshExact,
+    /// Mesh program exact-count plan (`LARP_MESH_EXACT`).
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Mesh program exact `(vertices, primitives)` counts emitted at `mesh_plan`'s block exit.
+    mesh_counts: Option<(V, V)>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -657,70 +670,72 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
 pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succ = vec![([0, 0], 0usize); n];
+    let mut branches = Vec::new();
     for (b, e) in st.exits.iter().enumerate() {
         match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
-            LaneExit::Branch { taken, not_taken, .. } => {
-                succ[b].push(taken);
-                succ[b].push(not_taken);
+            LaneExit::Jump(t) => succ[b] = ([t, 0], 1),
+            LaneExit::Branch { taken, not_taken, when } => {
+                succ[b] = ([taken, not_taken], 2);
+                if every
+                    || !(st.wide.contains(&b) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+                {
+                    branches.push(b);
+                }
             }
             LaneExit::End => {}
             LaneExit::Indirect => return None,
         }
     }
-    // post-dominators (bitsets; a virtual exit after every End)
+    if branches.is_empty() {
+        return Some(Vec::new());
+    }
+    let successors = |b: usize| &succ[b].0[..succ[b].1];
+    // One flat table of post-dominator bitsets; reuse the row checked on
+    // each pass instead of allocating once per block per iteration.
     let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
+    let mut pdom = vec![u64::MAX; n * words];
+    for b in 0..n {
+        if successors(b).is_empty() {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] = 1 << (b % 64);
+        }
+    }
+    let mut scratch = vec![0; words];
     let mut changed = true;
     while changed {
         changed = false;
         for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
+            let Some((&first, rest)) = successors(b).split_first() else { continue };
+            scratch.copy_from_slice(&pdom[first * words..(first + 1) * words]);
+            for &t in rest {
+                for (word, &next) in scratch.iter_mut().zip(&pdom[t * words..(t + 1) * words]) {
+                    *word &= next;
                 }
             }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
+            scratch[b / 64] |= 1 << (b % 64);
+            let row = &mut pdom[b * words..(b + 1) * words];
+            if row != scratch.as_slice() {
+                row.copy_from_slice(&scratch);
                 changed = true;
             }
         }
     }
-    let mut regions = Vec::new();
-    for (d, e) in st.exits.iter().enumerate() {
-        let LaneExit::Branch { when, .. } = *e else { continue };
-        if !every && (st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))) {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
-        }
+    let mut regions = Vec::with_capacity(branches.len());
+    let mut stack = Vec::new();
+    let own = CONSOLE_BRANCHES.get();
+    for d in branches {
         // blocks reachable from the lane branch that do not post-dominate it
-        let own = CONSOLE_BRANCHES.get();
         let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
+        stack.extend_from_slice(successors(d));
         while let Some(b) = stack.pop() {
-            if seen[b] || !(own && b == d) && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || !(own && b == d) && pdom[d * words + b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
-            stack.extend(succ[b].iter().copied());
+            stack.extend_from_slice(successors(b));
         }
-        // [`with_console_branches`]: a branch that is reached again that way closes a loop the
-        // lanes go around on their own, so after the first round its own block holds only the
-        // lanes still going around. What else is not whole depends on the side the console's
-        // wave takes as soon as one lane asks for it ([`Structured::wave_any`]), carrying the
-        // other lanes along masked. If that side stays in the loop (a loop each lane leaves on
-        // its own), the lanes that left wait where the loop ends and the wave arrives there
-        // whole, once. If it is the side that leaves the loop (lanes that step out and come
-        // back: a `continue` with work, a `break` that may yet return), the console runs that
-        // side's blocks once per round with every lane, but here only the lanes that asked
-        // come, each in its own round: those blocks, as far as they lead back to the
-        // branch, are not whole either.
         if own && seen[d] {
             seen[d] = true;
             let reach = |from: usize, inside: Option<&[bool]>, back: bool| {
@@ -731,14 +746,14 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         continue;
                     }
                     if back {
-                        stack.extend((0..n).filter(|&q| succ[q].contains(&b)));
+                        stack.extend((0..n).filter(|&q| successors(q).contains(&b)));
                     } else {
-                        stack.extend(succ[b].iter().copied());
+                        stack.extend_from_slice(successors(b));
                     }
                 }
                 r
             };
-            let LaneExit::Branch { taken, not_taken, .. } = *e else { unreachable!() };
+            let LaneExit::Branch { taken, not_taken, .. } = st.exits[d] else { unreachable!() };
             let sides = match st.wave_any.get(d).copied().flatten() {
                 Some(true) => vec![taken],
                 Some(false) => vec![not_taken],
@@ -952,7 +967,7 @@ pub(super) fn branches_around_of(
     needs: &[usize],
 ) -> Option<Vec<usize>> {
     if super::by_hash::current_lowering().alike {
-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(st, needs);
+        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
     }
     branches_around(st, needs)
 }
@@ -961,6 +976,25 @@ pub(super) fn branches_around_of(
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+}
+
+thread_local! {
+    /// [`with_split_joins`].
+    static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a descriptor joined where lanes that took a per-lane branch meet again made
+/// each lane's own, a non-uniform handle ([`Lower::split_join`]), not asked of the retry that
+/// takes the branch wave-wide: the form after that retry failed.
+pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SPLIT_JOINS.set(self.0);
+        }
+    }
+    let _restore = Restore(SPLIT_JOINS.replace(true));
+    f()
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -2673,7 +2707,13 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let (mut mesh_mode, mut mesh_plan) = (super::meshexact::MeshExact::Off, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            mesh_mode = super::mesh_exact();
+            if mesh_mode != super::meshexact::MeshExact::Off {
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                mesh_plan = super::meshexact::plan(p, &blocks, GS_ALLOC_REQ).ok();
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -2810,6 +2850,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
+            whole_blocks: all_lane_blocks(x.st),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -2889,6 +2930,9 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            mesh_mode,
+            mesh_plan,
+            mesh_counts: None,
         }
     }
 
@@ -3576,6 +3620,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -4860,16 +4907,25 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
-        let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        self.f16_narrow_exact(f, false)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
+        let rtz = self.mode16 == Some(3);
+        self.f16_bits_exact(f, rtz, exact)
+    }
+
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        self.f16_bits_exact(f, rtz, false)
+    }
+
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
+    ///
+    /// When `rtz == true`, preserves ButterCreme's 9-op `legacyF32ToF16` sequence with
+    /// `±65504.0` finite saturation (preserving ±Inf and NaN). When `rtz == false`, emits
+    /// the bit-exact 24-op (19-op when `exact`) [`Self::f16_short`] RNE sequence verified
+    /// against IEEE binary16 and the legacy 43-op bit emulation in [`super::f16short`].
+    fn f16_bits_exact(&mut self, f: V, rtz: bool, exact: bool) -> V {
         if rtz {
             let c = self.cur;
             let hi = self.s.m.f32(65504.0f32.to_bits());
@@ -4891,19 +4947,26 @@ impl<'a> Lower<'a> {
                 &[v],
             );
         }
+        self.f16_short(f, exact)
+    }
+
+    /// Bit-exact RNE `f32 -> f16` narrowing (24 ops general, 19 ops when `exact`):
+    /// normal halves rebased & rounded to nearest even; subnormals computed via
+    /// `fptoui(Round_ne(|x| * 2^24))` (exponent += 24); NaNs keep top 10 payload bits quieted.
+    fn f16_short(&mut self, f: V, exact: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
+        let (k13, k16) = (k(self, 13), k(self, 16));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
         let m = k(self, 0x8000);
         let sign = self.s.m.bin(c, Bin::And, t, m);
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
+        // Normal halves: the exponent rebased, the mantissa rounded (skipped when exact).
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if exact {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -4914,45 +4977,21 @@ impl<'a> Lower<'a> {
             let up = self.s.m.bin(c, Bin::Add, up, lsb);
             self.s.m.bin(c, Bin::LShr, up, k13)
         };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
+        let inf = k(self, 0x7C00);
         let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
+        let normal = self.s.m.select(c, over, inf, normal);
+        // Below the smallest normal half: |x| * 2^24 (exponent moved up by 24), rounded
+        // to nearest even integer, is the half's bits; an f32 denormal gives 0.
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let scaled = self.as_float(scaled);
+        let scaled = if exact { scaled } else { self.unary(26, scaled) };
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
         let r = self.s.m.select(c, small, den, normal);
+        // NaN: the top of its payload, quieted (as RDNA2 converts).
+        let infinity = k(self, 0x7F80_0000);
         let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, a, k13);
         let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
@@ -6267,6 +6306,11 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
+        // `LARP_MESH_EXACT=1` with a plan: the count call and pre-culls go at
+        // the plan's block exit, with the program's own counts (`mesh_counts_at`).
+        if self.mesh_exact_live() {
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -6275,6 +6319,17 @@ impl<'a> Lower<'a> {
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_pre_cull(mesh, p, false);
+        Ok(())
+    }
+
+    /// Mesh: the culls of every primitive of the declared count before any
+    /// lane exports its own, in the current block; under `index < p` where
+    /// lanes reach past `p` (or, with `always`, everywhere: `p` the
+    /// program's own count).
+    fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6290,7 +6345,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -6303,7 +6358,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -9182,14 +9236,16 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -9199,6 +9255,56 @@ impl<'a> Lower<'a> {
                 let index = self.listed(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+        }
+    }
+
+    /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
+    /// ([`Self::joined_alike`]). Where it can, in a widenable single-wave compute shader, asks
+    /// [`super::widen`] to take the per-lane branches wave-wide; otherwise marks the handle
+    /// non-uniform (`NonUniformResourceIndex`).
+    fn split_join(&self, src: &Source) -> Result<bool, Why> {
+        if self.joined_alike(src) {
+            return Ok(false);
+        }
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+            && !(self.x.native.wave64 && host_uses_wave32())
+            && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+            && self.whole_blocks.is_some();
+        if !widenable || SPLIT_JOINS.get() {
+            return Ok(true);
+        }
+        fn split_preds(p: &Program, whole: Option<&[bool]>, src: &Source, out: &mut Vec<usize>) {
+            match src {
+                Source::Phi { block, args } => {
+                    for &q in &p.blocks[*block].preds {
+                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
+                            out.push(q);
+                        }
+                    }
+                    args.iter().for_each(|a| split_preds(p, whole, a, out));
+                }
+                Source::Select { args, .. } => args.iter().for_each(|a| split_preds(p, whole, a, out)),
+                _ => {}
+            }
+        }
+        let mut preds = Vec::new();
+        split_preds(self.x.p, self.whole_blocks.as_deref(), src, &mut preds);
+        preds.into_iter().for_each(need);
+        Err(LANE_MASK)
+    }
+
+    /// Whether every lane that reaches a use of the scalar descriptor `src` holds the same one.
+    fn joined_alike(&self, src: &Source) -> bool {
+        match src {
+            Source::Phi { block, args } => {
+                let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
+                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+            }
+            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
         }
     }
 
@@ -9362,8 +9468,14 @@ impl<'a> Lower<'a> {
                 // each lane's own entry (see `resource::Waterfall`).
                 (entry, self.x.res.waterfall.loads.contains(load))
             }
-            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, false),
-            Source::Select { scc, args } => (self.select_index(*scc, args, false)?, false),
+            Source::Phi { block, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+            }
+            Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.select_index(*scc, args, false)?, per_lane)
+            }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, false)?, true)
             }
@@ -11488,8 +11600,10 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow_exact`]); results that are already a
+            // half (with no output modifier) skip rounding in `f16_short`.
+            let exact = v.omod == 0 && super::f16short::EXACT_KINDS.contains(&name);
+            let h = l.f16_narrow_exact(f, exact);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -11819,7 +11933,8 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                let exact = matches!(op, "min_f16" | "max_f16");
+                self.f16_narrow_exact(f, exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -14345,6 +14460,18 @@ impl<'a> Lower<'a> {
             } else {
                 guard
             };
+            // `LARP_MESH_EXACT=1`: a lane at or past the program's own count writes nothing
+            // (a write past the count is undefined on the host).
+            let mesh_guard = match self.mesh_counts {
+                Some((v, p)) if self.mesh_mode == super::meshexact::MeshExact::Live => {
+                    let inside = self.s.m.cmp(self.cur, pred::IULT, flat, if primitive { p } else { v });
+                    Some(match mesh_guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                        None => inside,
+                    })
+                }
+                _ => mesh_guard,
+            };
             self.begin_guarded(mesh_guard)
         } else {
             None
@@ -14426,6 +14553,17 @@ impl<'a> Lower<'a> {
         } else {
             guard
         };
+        // `LARP_MESH_EXACT=1`: a lane at or past the program's own primitive count writes none.
+        let guard = match self.mesh_counts {
+            Some((_, p)) if self.mesh_mode == super::meshexact::MeshExact::Live => {
+                let inside = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(self.cur, Bin::And, g, inside),
+                    None => inside,
+                })
+            }
+            _ => guard,
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
@@ -14449,6 +14587,10 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
+        // `LARP_MESH_EXACT`: a primitive naming a vertex at or past the program's own vertex
+        // count is culled.
+        let culled = self.mesh_check_primitive(culled, indices);
+        let c = self.cur;
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
