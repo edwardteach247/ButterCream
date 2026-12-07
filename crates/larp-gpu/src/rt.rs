@@ -99,6 +99,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod buildq;
 mod cache;
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -2335,6 +2336,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
+    buildq::reader(list);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
@@ -3071,12 +3073,41 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
         return;
     }
     let Some(ready) = made() else { return };
+    let mode = buildq::mode();
+    let movable = mode == buildq::COMPUTE && buildq::movable(&jobs);
+    if mode == buildq::COMPUTE && !movable {
+        buildq::reader(list);
+    }
+    let mut jobs = Some(jobs);
     let mut after = Some(after);
+    if movable {
+        let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
+            let Some(p) = buildq::pending_at(next_host) else { return false };
+            buildq::with_list(&p, |c| {
+                let Some(jobs) = jobs.take() else { return false };
+                for (copy, at, len) in &copies {
+                    copy.refresh(t, *at, *len, Ask::sized(Who::RtRange, *len));
+                }
+                c.hold(Box::new(copies.iter().map(|(copy, ..)| copy.clone()).collect::<Vec<_>>()));
+                record_jobs(ready, c, jobs, rehydrate, true);
+                if let Some(f) = after.take() {
+                    f(t);
+                }
+                true
+            })
+            .unwrap_or(false)
+        });
+        if moved == Some(true) {
+            return;
+        }
+        buildq::reader(list);
+    }
+    let Some(jobs) = jobs.take() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, false);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3090,8 +3121,10 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
     }
 }
 
-/// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+/// [`record`] on the host list `l` (`compute`: true when recording onto the dedicated
+/// `LARP_RT_BUILD_QUEUE=compute` list, so layer-owned scratch is used instead of transient
+/// title scratch); whether a pass of ours ran.
+fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, compute: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3344,8 +3377,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
-                None => {
+                // On the dedicated RT build compute queue, use layer-owned scratch because the
+                // title's transient scratch may be reused by graphics work running in parallel.
+                Some((at, _)) if !compute => scratch_at.push(Ok(at)),
+                _ => {
                     scratch_at.push(Err(scratch_len));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }

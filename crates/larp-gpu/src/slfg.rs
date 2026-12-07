@@ -132,8 +132,8 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 static WHY_NOT: OnceLock<String> = OnceLock::new();
 
 struct Proxies {
-    _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    device: ID3D12Device,
+    queue: Option<ID3D12CommandQueue>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -569,15 +569,25 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);
-    let queue = if have { proxied_queue(sl, device) } else { None };
-    FG_READY.store(queue.is_some(), Release);
-    if queue.is_none() {
+    let (fg_ok, queue) = if have {
+        match proxied_queue(sl, device) {
+            Some(q) => (true, q),
+            None => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    FG_READY.store(fg_ok, Release);
+    if !fg_ok {
         tracing::warn!("Streamline: DLSS Frame Generation stays off: the device hand-over did not complete");
     }
     queue
 }
 
-fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+/// Returns `Some(Some(native_graphics_queue))` in normal mode, `Some(None)` when
+/// `LARP_PRESENT_QUEUE=1` is active (the present queue will be created through the
+/// proxy device later while the main graphics queue stays native), or `None` on failure.
+fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<Option<ID3D12CommandQueue>> {
     let mut raw = device.as_raw();
     // SAFETY: an owned reference of ours; on success `raw` is a new proxy
     // that holds its own reference to the device.
@@ -588,6 +598,13 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     // SAFETY: the proxy's one reference, now ours.
     let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
+    if crate::host::presentq::present_live() {
+        tracing::info!(
+            "Streamline: device upgraded; deferring proxied queue creation to LARP_PRESENT_QUEUE=1"
+        );
+        let _ = PROXIES.set(Proxies { device: proxy_device, queue: None });
+        return Some(None);
+    }
     let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
     // SAFETY: plain queue creation through the proxy.
     let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
@@ -607,18 +624,51 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
-    Some(native)
+    let _ = PROXIES.set(Proxies { device: proxy_device, queue: Some(proxy_queue) });
+    Some(Some(native))
 }
 
-/// Streamline's proxy of `factory` and its proxy of the direct queue, for
-/// the swap chain; `None` where frame generation through it is not ready.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+/// For `LARP_PRESENT_QUEUE=1`: creates a Streamline-proxied direct command queue
+/// for the swap chain and returns `(proxy_queue, native_queue)` so `presentq` can
+/// wait/signal on `native_queue` while DXGI/Streamline owns `proxy_queue`.
+pub(crate) fn create_present_queue() -> Option<(ID3D12CommandQueue, ID3D12CommandQueue)> {
     if !FG_READY.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
+    let proxies = PROXIES.get()?;
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    // SAFETY: plain queue creation through Streamline's device proxy.
+    let proxy_queue: ID3D12CommandQueue = match unsafe { proxies.device.CreateCommandQueue(&desc) } {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: present queue creation through proxy device failed");
+            return None;
+        }
+    };
+    let mut native = std::ptr::null_mut();
+    // SAFETY: query native queue behind Streamline's proxy queue.
+    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native queue behind proxied present queue: {} ({code})", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: owns the reference returned by `slGetNativeInterface`.
+    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    Some((proxy_queue, native))
+}
+
+/// Streamline's proxy of `factory` and the direct queue (or `present_queue` override
+/// from `LARP_PRESENT_QUEUE=1`), for the swap chain; `None` where Streamline FG is not ready.
+pub(crate) fn swap_chain_factory(
+    factory: &IDXGIFactory2,
+    present_queue: Option<ID3D12CommandQueue>,
+) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+    if !FG_READY.load(Acquire) {
+        return None;
+    }
+    let sl = SL.get()?;
+    let queue = present_queue.or_else(|| PROXIES.get()?.queue.clone())?;
     let mut raw = factory.as_raw();
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };

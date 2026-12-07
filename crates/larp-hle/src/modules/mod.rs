@@ -17,6 +17,7 @@ pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+pub(crate) mod heapkeep;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;

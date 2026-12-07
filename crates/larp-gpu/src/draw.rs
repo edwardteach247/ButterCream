@@ -2738,6 +2738,13 @@ impl State {
         };
     }
 
+    /// `LARP_RT_BUILD_QUEUE=compute`: whether the currently bound pipeline has
+    /// any stage that traces or reads host ray-tracing acceleration structures.
+    pub(crate) fn traces_structures(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| s.heap_structures || s.plan.structures))
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
