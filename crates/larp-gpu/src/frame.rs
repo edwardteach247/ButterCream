@@ -36,6 +36,36 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static TITLE_US: AtomicU32 = AtomicU32::new(16_667);
 static CAP_FPS: AtomicU32 = AtomicU32::new(0);
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Opt-in (`LARP_EVEN_PACING=1`): don't shorten a frame-start interval to
+/// catch up after a late frame.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
+}
+
+/// Hybrid sleep + yield + spin so capped framerates avoid 1-15 ms Windows
+/// `Sleep` timer jitter.
+#[inline]
+fn precise_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    const SPIN_LEAD: Duration = Duration::from_micros(1500);
+    const YIELD_LEAD: Duration = Duration::from_micros(250);
+    let target = Instant::now() + dur;
+    if dur > SPIN_LEAD {
+        std::thread::sleep(dur - SPIN_LEAD);
+    }
+    while let Some(left) = target.checked_duration_since(Instant::now()) {
+        if left > YIELD_LEAD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
     let base = match title_us {
@@ -65,6 +95,9 @@ pub fn set_cap_fps(fps: u32) {
         interval,
         first,
     });
+    if even_pacing() {
+        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -95,6 +128,9 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
+    if even_pacing() {
+        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     S_OK
 }
 
@@ -174,9 +210,18 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
+    let even = origin && limit >= interval && even_pacing();
+    let target = if even {
+        let target = LAST_BEGIN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or_else(Instant::now, |begun| begun + interval);
+        wait = target.saturating_duration_since(Instant::now());
+        Some(target)
+    } else {
+        None
+    };
+    if !even && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -184,15 +229,22 @@ pub(crate) extern "system" fn wait(
     crate::framewaits::slept(sleep_dur.as_micros() as u64);
     let sleep_t0 = crate::hitch::enabled().then(std::time::Instant::now);
     let hr = if wait > limit {
-        if !limit.is_zero() {
-            std::thread::sleep(limit);
-        }
+        precise_sleep(limit);
         TIMEOUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
+        precise_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if let Some(target) = target {
+            let now = Instant::now();
+            // Carry the target over for ordinary timer overshoot, but
+            // begin a new cadence after an actual missed frame start.
+            let chosen = if now.saturating_duration_since(target) < Duration::from_millis(2) {
+                target
+            } else {
+                now
+            };
+            *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
+        }
         S_OK
     };
     if let Some(t0) = sleep_t0 {
