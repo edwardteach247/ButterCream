@@ -136,7 +136,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let alloc = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -144,13 +144,18 @@ pub extern "system" fn XMemVirtualAlloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                parameter
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = alloc(&mut parameter);
+    if at.is_null() && constrained && highest <= LOW_END && low_room::give_up() {
+        at = alloc(&mut parameter);
+        low_room::hold();
+    }
     if base.is_null() {
         tracing::debug!(
             size,
@@ -1424,7 +1429,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = larp_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();
@@ -1451,5 +1456,98 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+/// End of the 32-bit virtual address space.
+const LOW_END: usize = 0xffff_ffff;
+
+/// Virtual-address-only reservation under 4 GiB held before D3D12 device
+/// creation so large driver mappings (e.g. AMD's `DxcCache`) cannot crowd out
+/// the title's 32-bit graphics allocations. Controlled by `LARP_LOW_ROOM_MB`
+/// (default `1024`, `0` disables); costs 0 bytes of physical RAM.
+pub mod low_room {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
+        VirtualFree, VirtualQuery,
+    };
+
+    use super::{LOW_END, MIB};
+
+    static HELD: Mutex<Option<usize>> = Mutex::new(None);
+
+    fn wanted() -> usize {
+        std::env::var("LARP_LOW_ROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            * MIB
+    }
+
+    fn largest() -> (usize, usize) {
+        let mut at = 0x1_0000usize;
+        let mut best = (0, 0);
+        while at < LOW_END {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our own process address space into `info`.
+            let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let size = info.RegionSize.min(LOW_END + 1 - at);
+            if info.State == MEM_FREE && size > best.1 {
+                best = (at, size);
+            }
+            at += info.RegionSize;
+        }
+        best
+    }
+
+    /// Reserves the largest free VA run under 4 GiB, up to `LARP_LOW_ROOM_MB`.
+    pub fn hold() {
+        let wanted = wanted();
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if wanted == 0 || held.is_some() {
+            return;
+        }
+        let (start, free) = largest();
+        let base = (start + 0xffff) & !0xffff;
+        let size = free.saturating_sub(base - start).min(wanted) & !0xffff;
+        if size == 0 {
+            return;
+        }
+        // SAFETY: reserving a free VA range in our own process (no physical commit).
+        let at = unsafe { VirtualAlloc(base as *const c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
+        if at.is_null() {
+            // SAFETY: no arguments.
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            tracing::warn!(
+                error,
+                base = format_args!("{base:#x}"),
+                mb = size / MIB,
+                "memory: room under 4 GiB not held"
+            );
+            return;
+        }
+        *held = Some(at as usize);
+        tracing::info!(
+            base = format_args!("{:#x}", at as usize),
+            mb = size / MIB,
+            "memory: room under 4 GiB held for 32-bit graphics memory (LARP_LOW_ROOM_MB)"
+        );
+    }
+
+    /// Releases the held reservation for a 32-bit allocation retry.
+    pub(crate) fn give_up() -> bool {
+        let Some(base) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return false;
+        };
+        // SAFETY: our own reservation, released whole.
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+        tracing::info!("memory: room under 4 GiB given up to a 32-bit request");
+        true
     }
 }

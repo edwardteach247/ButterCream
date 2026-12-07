@@ -540,6 +540,8 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         cpu_read,
         shifted,
         content: t.content(texinfo),
+        // SAFETY: live title texinfo; u16 at +6 is its index in `g_tex_mip_slots`.
+        slot: Some(layer::TitleSlot { index: unsafe { get::<u16>(texinfo + 6) }, entries: class.entries() }),
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
@@ -2684,6 +2686,8 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ));
     }
     let _ = AT.set(At { m, base });
+    let counts = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts);
+    layer::order_signals(base, m.globals.slots, counts.map(|c| c.slots));
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.

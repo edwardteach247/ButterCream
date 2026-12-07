@@ -68,6 +68,34 @@ pub(crate) fn opt_skip_empty_lists() -> bool {
     )
 }
 
+/// Opt-in (`LARP_HEAP_COPY_COMPACT=1`, default OFF): sweep-line last-writer
+/// compaction for overlapping fed graphics-heap copy batches.
+#[inline]
+pub(crate) fn heap_copy_compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_HEAP_COPY_COMPACT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("perf: graphics heap copy compaction enabled (LARP_HEAP_COPY_COMPACT=1)");
+        }
+        on
+    })
+}
+
+/// Opt-in (`LARP_MEMORY_EXPERIMENT=1`, default OFF): periodically release
+/// cache-only shaders and pipelines idle for >= 120 s.
+#[inline]
+pub(crate) fn memory_experiment() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MEMORY_EXPERIMENT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("perf: idle shader/pipeline cache trimming enabled (LARP_MEMORY_EXPERIMENT=1)");
+        }
+        on
+    })
+}
+
 /// Whether heavy `#[cfg(feature = "diagnostics")]` invariant-verification sweeps
 /// run (`LARP_DIAG_CHECKS=1` / `on` / `true`, default OFF).
 ///

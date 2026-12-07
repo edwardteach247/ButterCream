@@ -283,7 +283,7 @@ fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> io::Result<u64> {
+fn append<B: AsRef<[u8]>>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = B>) -> io::Result<u64> {
     let mut out = buffered_writer(open_at(path, whole)?);
     let end = write_records(&mut out, whole, tag, bodies).and_then(|end| {
         out.flush()?;
@@ -297,17 +297,18 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
     Ok(end)
 }
 
-fn write_records<'a>(
+fn write_records<B: AsRef<[u8]>>(
     out: &mut impl Write,
     mut whole: u64,
     tag: &[u8; 8],
-    bodies: impl Iterator<Item = &'a [u8]>,
+    bodies: impl Iterator<Item = B>,
 ) -> io::Result<u64> {
     if whole == 0 {
         out.write_all(tag)?;
         whole = tag.len() as u64;
     }
     for body in bodies {
+        let body = body.as_ref();
         let len = u32::try_from(body.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipeline catalog record exceeds u32 length"))?;
         out.write_all(&len.to_le_bytes())?;
@@ -318,7 +319,12 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append(
+        path,
+        whole,
+        SHADERS_TAG,
+        shaders.iter().map(|shader| shader.container.get(crate::memman::Kind::Container)),
+    )
 }
 
 /// Appends what was put aside and the files lack: the containers first,

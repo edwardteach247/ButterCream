@@ -67,6 +67,7 @@ fn is_driver_cache(path: &str) -> bool {
 
 /// Starts the thread once (the frame line's second calls this).
 pub(crate) fn second() {
+    crate::memman::start();
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let every = every();
@@ -132,6 +133,21 @@ fn run(every: u64) {
 /// The views of `found` whose base is not among those taken out already.
 fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
     found.into_iter().filter(|v| !done.contains(&v.0)).collect()
+}
+
+/// Takes every currently mapped driver cache view out of the working set
+/// immediately (used by opt-in `LARP_MEM`), returning approximate bytes trimmed.
+pub(crate) fn trim_now() -> u64 {
+    let views = find();
+    if views.is_empty() {
+        return 0;
+    }
+    let before = working_set();
+    for &(base, len) in &views {
+        take_out(base, len, Duration::from_millis(1));
+    }
+    let after = working_set();
+    before.saturating_sub(after)
 }
 
 /// The views of the driver's shader cache in the process: base and length.
