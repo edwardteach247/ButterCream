@@ -80,10 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -1114,6 +1111,90 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // `LARP_COMPUTE_QUEUE=compute`: narrow graphics-stage sync/access bits and
+    // drop direct-only layouts on compute command lists.
+    // SAFETY: plain query on an open command list.
+    if crate::queues::compute_queue() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        let globals: Vec<Global> = globals
+            .iter()
+            .map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) })
+            .collect();
+        let mut kept = Vec::with_capacity(textures.len());
+        for t in textures {
+            if !t.layout.iter().all(|&l| compute_layout(l)) {
+                crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
+                continue;
+            }
+            kept.push(Texture { sync: t.sync.map(compute_sync), access: t.access.map(compute_access), ..*t });
+        }
+        if !globals.is_empty() || !kept.is_empty() {
+            record_plain(list7, &globals, &kept);
+        }
+        return;
+    }
+    record_plain(list7, globals, textures);
+}
+
+const GRAPHICS_SYNC: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32
+    | D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32
+    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32
+    | D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32
+    | D3D12_BARRIER_SYNC_RESOLVE.0 as u32
+    | D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+
+fn compute_sync(sync: u32) -> u32 {
+    if sync & GRAPHICS_SYNC == 0 {
+        return sync;
+    }
+    crate::queues::guard(crate::queues::WIDENED);
+    if sync & D3D12_BARRIER_SYNC_DRAW.0 as u32 != 0 {
+        return D3D12_BARRIER_SYNC_ALL.0 as u32;
+    }
+    (sync & !GRAPHICS_SYNC) | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+}
+
+const GRAPHICS_ACCESS: u32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32
+    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32
+    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32
+    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32
+    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32
+    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+
+fn compute_access(access: u32) -> u32 {
+    if access & D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 != 0 || access & GRAPHICS_ACCESS == 0 {
+        return access;
+    }
+    crate::queues::guard(crate::queues::WIDENED);
+    access & !GRAPHICS_ACCESS
+}
+
+fn compute_layout(layout: u32) -> bool {
+    [
+        D3D12_BARRIER_LAYOUT_UNDEFINED,
+        D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST,
+    ]
+    .iter()
+    .any(|l| l.0 as u32 == layout)
+}
+
+fn record_plain(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

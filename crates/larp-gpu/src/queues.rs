@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,77 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_COMPUTE_QUEUE=compute`: host queue [`COMPUTE`] is a true
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (and the title's compute lists use
+/// compute allocators/lists); unset or `direct` (default) keeps it as a second
+/// direct queue. Disabled when `LARP_ONE_QUEUE=1`.
+pub(crate) fn compute_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let text = std::env::var("LARP_COMPUTE_QUEUE").unwrap_or_default();
+        let on = match text.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "direct" | "off" => false,
+            "compute" | "1" => !one(),
+            other => {
+                tracing::warn!("host queues: LARP_COMPUTE_QUEUE={other} is not compute or direct; using direct");
+                false
+            }
+        };
+        if on {
+            tracing::info!(
+                "host queues: LARP_COMPUTE_QUEUE=compute; title compute queues run on a D3D12 compute queue"
+            );
+        }
+        on
+    })
+}
+
+/// The D3D12 command queue/list type for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if compute_queue() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// The allocator kind (`crate::allocators`) for a title command list of `kind`
+/// (`D3D12_COMMAND_LIST_TYPE`: 2 = compute).
+pub(crate) fn title_allocator_kind(kind: u32) -> usize {
+    if kind == 2 && compute_queue() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
+
+/// Must-be-zero & diagnostic guard slots for `LARP_COMPUTE_QUEUE=compute`.
+pub(crate) const WRONG_TYPE: usize = 0;
+pub(crate) const ILLEGAL_LAYOUT: usize = 1;
+pub(crate) const DRAW_ON_COMPUTE: usize = 2;
+pub(crate) const EARLY_USE: usize = 3;
+pub(crate) const WIDENED: usize = 4;
+
+static COMPUTE_GUARDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn guard(which: usize) {
+    let n = COMPUTE_GUARDS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if which != WIDENED && n < 16 {
+        let label = match which {
+            WRONG_TYPE => "list of wrong type skipped on compute queue",
+            ILLEGAL_LAYOUT => "direct-only texture barrier layout skipped on compute list",
+            DRAW_ON_COMPUTE => "draw recorded on a compute list",
+            EARLY_USE => "cross-queue fence wait failed during compute split",
+            _ => "unknown guard",
+        };
+        tracing::error!("host queues (LARP_COMPUTE_QUEUE=compute): must-be-zero violated: {label}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_swaps_graphics_and_compute() {
+        assert_eq!(other(GRAPHICS), COMPUTE);
+        assert_eq!(other(COMPUTE), GRAPHICS);
+        assert_eq!(name(GRAPHICS), "graphics");
+        assert_eq!(name(COMPUTE), "compute");
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

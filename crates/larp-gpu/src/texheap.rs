@@ -37,6 +37,8 @@
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
 
+pub(crate) mod make;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

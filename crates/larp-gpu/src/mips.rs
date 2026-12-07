@@ -591,6 +591,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
             let h = shape.as_deref().and_then(Hosted::for_handle);
             if let Some(hosted) = &h {
                 crate::texevents::prewarm_texture(hosted.clone());
+                crate::texheap::make::ahead(hosted);
             }
             (h, false, None)
         }
@@ -1749,7 +1750,13 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken) + going;
+        // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures before dropping kept textures.
+        while free < asked {
+            let Some(bytes) = crate::texheap::make::evict_for_budget() else { break };
+            self.going.push_back((crate::host::started(), frame, bytes));
+            free += bytes;
+        }
         if free < asked {
             self.drop_for(asked - free, frame);
         }

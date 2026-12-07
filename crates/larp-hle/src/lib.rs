@@ -45,6 +45,7 @@ pub mod vehicle;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
+pub use larp_gpu::queue::ahead;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::cpus;

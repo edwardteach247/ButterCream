@@ -1284,6 +1284,123 @@ pub fn reflex(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+    frame_ahead(blake3_hex, base);
+}
+
+// `LARP_FRAME_AHEAD` (`larp_gpu::queue::ahead`, exported via `larp_hle::ahead`):
+// render thread's frame-end wait, using ButterCreme's YMM-safe `callhook` / `call_site`.
+const AHEAD_LOOP: usize = 0x0247_4799;
+const AHEAD_LOOP_BYTES: [u8; 22] = [
+    0x89, 0xf8, 0x83, 0xe0, 0x01, 0x48, 0x8b, 0x0c, 0xc3, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x07, 0xb2, 0x01, 0xe8, 0xa1,
+    0xc2, 0xb3, 0x02,
+];
+const AHEAD_WAIT_CALL: usize = 0x0247_47aa;
+const AHEAD_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0xa1, 0xc2, 0xb3, 0x02];
+const AHEAD_WAIT: usize = 0x04fb_0a50;
+const AHEAD_WAIT_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x41, 0x89, 0xd0];
+const AHEAD_ARM_FROM: usize = 0x0248_48bd;
+const AHEAD_ARM_BYTES: [u8; 14] = [0x48, 0x8B, 0x0E, 0xE8, 0x7B, 0xFE, 0xFE, 0xFF, 0x41, 0xBF, 0x01, 0x00, 0x00, 0x00];
+const AHEAD_FRAME_WAIT: usize = 0x0247_4740;
+const AHEAD_POLL: usize = 0x04da_d000;
+const AHEAD_POLL_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xca];
+
+static AHEAD_BASE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn ahead_frame_end_wait(value: u64, flag: u32) -> u64 {
+    let early = larp_hle::hookguard::guard("Frame_WaitPrevFrameFence (LARP_FRAME_AHEAD)", || {
+        larp_hle::ahead::frame_end(value)
+    });
+    let result = if early {
+        0
+    } else {
+        // SAFETY: verified entry of `Gfx_FenceWaitTagged`.
+        let original: extern "system" fn(u64, u32) -> u64 =
+            unsafe { std::mem::transmute(AHEAD_BASE.load(Ordering::Acquire) + AHEAD_WAIT) };
+        larp_hle::ahead::our_wait(true);
+        let result = original(value, flag);
+        larp_hle::ahead::our_wait(false);
+        result
+    };
+    larp_hle::hookguard::guard("Frame_WaitPrevFrameFence (LARP_FRAME_AHEAD)", || {
+        larp_hle::ahead::frame_end_returned(value, early)
+    });
+    result
+}
+
+unsafe extern "C" fn ahead_armed(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: YMM-safe callhook thunk's saved registers.
+    let param = unsafe { (*regs).rcx };
+    larp_hle::hookguard::guard("Frame_RenderEndOfFrame (LARP_FRAME_AHEAD)", || {
+        larp_hle::ahead::armed(param)
+    });
+}
+
+unsafe extern "C" fn ahead_other_wait(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: YMM-safe callhook thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    larp_hle::hookguard::guard("Gfx_FenceWaitTagged (LARP_FRAME_AHEAD)", || {
+        larp_hle::ahead::other_read(0, tagged)
+    });
+}
+
+unsafe extern "C" fn ahead_other_poll(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: YMM-safe callhook thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    larp_hle::hookguard::guard("Gfx_FenceIsComplete (LARP_FRAME_AHEAD)", || {
+        larp_hle::ahead::other_read(1, tagged)
+    });
+}
+
+fn frame_ahead(blake3_hex: &str, base: usize) {
+    if !larp_hle::ahead::on() {
+        return;
+    }
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        tracing::warn!("frame ahead (LARP_FRAME_AHEAD): unknown build; not hooked");
+        larp_hle::ahead::frame_end_hooked(false);
+        return;
+    }
+    // SAFETY: mapped title image at `base`, verified by hash before any title code runs.
+    let holds =
+        |at: usize, expected: &[u8]| unsafe { std::slice::from_raw_parts((base + at) as *const u8, expected.len()) } == expected;
+    AHEAD_BASE.store(base, Ordering::Release);
+    larp_hle::ahead::image(base);
+    for (name, at, prologue, routine) in [
+        ("Gfx_FenceWaitTagged", AHEAD_WAIT, &AHEAD_WAIT_PROLOGUE, ahead_other_wait as larp_loader::callhook::Before),
+        ("Gfx_FenceIsComplete", AHEAD_POLL, &AHEAD_POLL_PROLOGUE, ahead_other_poll as larp_loader::callhook::Before),
+    ] {
+        // SAFETY: verified prologue bytes; uses ButterCreme's YMM-safe `hook_entry`.
+        match unsafe { larp_loader::callhook::hook_entry(base + at, prologue, routine) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{at:#x} (LARP_FRAME_AHEAD)"),
+            Err(e) => tracing::warn!("hook: {name} at title+{at:#x} not placed: {e} (LARP_FRAME_AHEAD)"),
+        }
+    }
+    let mut frame_end = false;
+    if holds(AHEAD_LOOP, &AHEAD_LOOP_BYTES) && holds(AHEAD_ARM_FROM, &AHEAD_ARM_BYTES) {
+        // SAFETY: verified 5-byte `call rel32` instruction.
+        match unsafe {
+            larp_loader::call_site(base + AHEAD_WAIT_CALL, &AHEAD_WAIT_CALL_BYTES, ahead_frame_end_wait as *const () as usize)
+        } {
+            Ok(()) => {
+                // SAFETY: verified `call Frame_WaitPrevFrameFence`; uses YMM-safe `redirect_call`.
+                match unsafe {
+                    larp_loader::callhook::redirect_call(base + AHEAD_ARM_FROM + 3, base + AHEAD_FRAME_WAIT, ahead_armed)
+                } {
+                    Ok(()) => frame_end = true,
+                    Err(e) => tracing::warn!("frame ahead (LARP_FRAME_AHEAD): redirect_call failed: {e}"),
+                }
+            }
+            Err(e) => tracing::warn!("frame ahead (LARP_FRAME_AHEAD): call_site patch failed: {e}"),
+        }
+    } else {
+        tracing::warn!("frame ahead (LARP_FRAME_AHEAD): frame-end wait bytes mismatch; not hooked");
+    }
+    larp_hle::ahead::frame_end_hooked(frame_end);
+    tracing::info!(
+        frame_end,
+        "frame ahead (LARP_FRAME_AHEAD): frame-end wait {}",
+        if frame_end { "hooked" } else { "not hooked" }
+    );
 }
 
 /// The two functions that bind a global block's shared table, as they

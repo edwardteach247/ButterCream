@@ -1739,6 +1739,54 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    /// `LARP_TEX_BEFORE_LOCK=1`: materializes an unmade registry texture outside
+    /// the descriptor stripe lock so `CreatePlacedResource` does not stall sibling slots.
+    fn make_ahead(&self, index: u32, handle: u64, again: bool) {
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        if tag != VIEW_TAG {
+            return;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if !again && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key {
+            return;
+        }
+        let Some(view) = view_at(i, generation) else { return };
+        if !crate::texevents::takes(&view) {
+            return;
+        }
+        if let Some(hosted) = crate::texevents::unmade_for(&view) {
+            let _ = hosted.texture(crate::texevents::Maker::Slot);
+        }
+    }
+
+    /// `LARP_VIEW_OUTSIDE_LOCK=1`: fetches/creates non-registry view resources
+    /// before taking the descriptor stripe lock and keeps them alive across the lock.
+    fn fetch_ahead(&self, index: u32, handle: u64, by: By, again: bool) -> Option<Box<dyn std::any::Any>> {
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        if tag != VIEW_TAG {
+            return None;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if !again && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key {
+            return None;
+        }
+        if !again && crate::viewhold::ahead_seen(key) {
+            return None;
+        }
+        let view = view_at(i, generation)?;
+        if crate::texevents::takes(&view) || super::structure_address(&view).is_some() {
+            return None;
+        }
+        if by != By::Draw && (view.is_buffer() || view.waiting_texture().is_some()) {
+            return None;
+        }
+        let fetched = fetch_resource(&view);
+        if fetched.is_some() {
+            crate::viewhold::ahead_remember(key);
+        }
+        fetched
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         self.make_from_with(index, handle, by, again, true, None)
     }
@@ -1778,6 +1826,14 @@ impl HostHeap {
             }
             return None;
         }
+        if crate::viewhold::before_lock() {
+            self.make_ahead(index, handle, again);
+        }
+        let _fetched_ahead = if crate::viewhold::outside_ahead() {
+            self.fetch_ahead(index, handle, by, again)
+        } else {
+            None
+        };
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -3389,6 +3445,51 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
+/// `LARP_VIEW_OUTSIDE_LOCK=1`: fetches/materializes the host resource for `view`
+/// outside the descriptor stripe lock without creating a descriptor or triggering
+/// unnecessary depth/stencil twin creation.
+fn fetch_resource(view: &View) -> Option<Box<dyn std::any::Any>> {
+    let buffer = |address: u64, len: u64| -> Option<Box<dyn std::any::Any>> {
+        let shadow = crate::shadow::found(address, len)?.shared();
+        Some(Box::new(shadow))
+    };
+    match view {
+        &View::Constant(address, size) => Some(Box::new(crate::shadow::find(address, u64::from(size))?)),
+        View::Shader(resource, desc) => {
+            let resource = *resource as crate::object::This;
+            if let Some(copy) = crate::resource::host_copy(resource) {
+                return Some(Box::new(copy));
+            }
+            match (crate::resource::buffer_bytes(resource), desc) {
+                (Some((data, len)), Some(_)) => buffer(data as u64, len),
+                _ => None,
+            }
+        }
+        View::Unordered(resource, _counter, desc) => {
+            let resource = *resource as crate::object::This;
+            let Some(texture) = crate::resource::host_resource(resource) else {
+                return match (crate::resource::buffer_bytes(resource), desc) {
+                    (Some((data, len)), Some(_)) => buffer(data as u64, len),
+                    _ => None,
+                };
+            };
+            let _ = crate::resource::twin_peek(resource);
+            Some(Box::new(texture.clone()))
+        }
+        View::Placed(_, resource, _) => {
+            if let Some(view) = placed_texture_with(view, false) {
+                return fetch_resource(&view);
+            }
+            if resource[0] != 1 {
+                return None;
+            }
+            let (address, len) = buffer_extent(view)?;
+            buffer(address, len)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     make_with_shadow(view, at, None)
 }

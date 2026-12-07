@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod ahead;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -256,11 +258,14 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     if first > 0 && crate::host::late() {
-        // Sent to the card and not waited for: their host sides are taken
-        // from the title's lists (which it may reset before they have run)
-        // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        let host_queue = crate::queues::for_kind(queue(this).kind);
+        if !crate::host::sendprep::execute(host, &lists[..first], host_queue, this as usize) {
+            // Sent to the card and not waited for: their host sides are taken
+            // from the title's lists (which it may reset before they have run)
+            // and come back, with their tables' slots, when they are settled.
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, host_queue, [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -769,6 +774,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -777,6 +783,9 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     // fence is set when they are settled.
     if crate::host::late_signal(fence as usize, value) {
         return S_OK;
+    }
+    if ahead::on() {
+        ahead::fence_set(fence as usize, value);
     }
     let _ = this;
     crate::fence::signal(fence, value)
@@ -1049,6 +1058,9 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        if ahead::on() {
+            ahead::present_number(reflex);
+        }
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
