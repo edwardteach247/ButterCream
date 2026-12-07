@@ -6875,16 +6875,7 @@ impl Host {
                     });
                 }
                 if let Some((ref queued, ref buffer)) = heap {
-                    for q in queued {
-                        copies.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        });
-                    }
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
@@ -6930,16 +6921,7 @@ impl Host {
                     });
                 }
                 if let Some((ref queued, ref buffer)) = heap {
-                    for q in queued {
-                        copies.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        });
-                    }
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
@@ -15103,6 +15085,22 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        if placement.is_none()
+            && Self::placed_shadows_enabled()
+            && let Some(buffer) = crate::heaps::buffer_enhanced(
+                &self.device,
+                crate::heaps::Kind::Card,
+                Pool::Copies,
+                size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            crate::made::at("card buffer (placed)", size);
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            note_buffer("unordered access placed", &buffer, size);
+            return Some(buffer);
+        }
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
