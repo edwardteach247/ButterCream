@@ -682,6 +682,15 @@ impl HostPipeline {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
                     };
                     if tabled {
+                        let range_flags = if uav {
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                        } else {
+                            // `SLOT_TABLES`: host-written read-only upload scratch view,
+                            // immutable during GPU execution while bound.
+                            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                        };
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
@@ -691,8 +700,7 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -709,6 +717,16 @@ impl HostPipeline {
                         });
                         continue;
                     }
+                    let host_readonly_srv = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && matches!(
+                            slot,
+                            larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+                        );
+                    let desc_flags = if host_readonly_srv {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    } else {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                    };
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -716,7 +734,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: desc_flags,
                             },
                         },
                         ShaderVisibility: visibility,

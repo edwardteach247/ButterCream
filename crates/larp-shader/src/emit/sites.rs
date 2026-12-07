@@ -76,6 +76,7 @@ const FORCE_NON_OPAQUE: u32 = 0x2;
 const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
 /// What a register holds: after X, of the committed hit; at a candidate body's first
 /// instruction, of the candidate.

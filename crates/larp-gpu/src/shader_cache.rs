@@ -15,12 +15,20 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
+
+/// On-disk encoding version of [`HostShader`] (`encode` / `decode` below).
+/// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
+/// source text (which would unnecessarily invalidate the entire shader cache on
+/// unrelated edits to lookup logic or comments).
+const FORMAT_VERSION: u32 = 2;
+/// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
+const CACHE_VERSION: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -58,10 +66,11 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        for source in larp_shader::sources().iter().copied() {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
+        hash.update(&FORMAT_VERSION.to_le_bytes());
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -126,36 +135,6 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
-    }
-}
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
-
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
 /// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
@@ -172,36 +151,36 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    let path = {
+        let _zone = larp_tracy::zone!("shader cache: look up");
+        let key = CacheKey::from_parts(id, CACHE_VERSION, &[&build[..], &flags[..], &rules[..], container]);
+        cache.path_for(&key)
     };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+    if path.is_file() {
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
+    let shader = translate(container)?;
+    let encoded = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader)
+    };
+    if let Err(e) = cache.store_at(&path, &encoded) {
+        tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
+    }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";

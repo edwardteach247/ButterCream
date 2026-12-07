@@ -101,7 +101,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -220,6 +220,23 @@ impl BarrierState {
             },
             PtrRoot::Unknown => self.rar = RarState::None,
         }
+    }
+
+    fn on_non_lds_read(&mut self) {
+        self.adj = None;
+        // A resource load (CBV/SRV/UAV/texture) or wave op does not read or
+        // write TGSM (`lds`). Keep read-after-read TGSM barrier tracking alive
+        // when the tracked barriers only fence TGSM (no UAV/global fence bits),
+        // so intervening buffer/cbuffer reads do not defeat RAR barrier removal.
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, .. } if anchor_mode & !(1 | 8) == 0 => self.rar,
+            RarState::AfterMid {
+                anchor_mode,
+                mid_mode,
+                ..
+            } if (anchor_mode | mid_mode) & !(1 | 8) == 0 => self.rar,
+            _ => RarState::None,
+        };
     }
 
     fn on_non_lds_sink_store(&mut self) {
@@ -567,6 +584,43 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// Upper bound on an unsigned 32-bit integer value, used to fold redundant
+    /// `dx.op.binary.i32` `UMin` (opcode 40) buffer/slot clamps.
+    fn max_u32(&self, v: V, depth: u32) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(idx) = v else {
+            return u32::MAX;
+        };
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                self.max_u32(*a, depth - 1).min(self.max_u32(*b, depth - 1))
+            }
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => self.max_u32(*a, depth - 1) >> (s as u32),
+                _ => u32::MAX,
+            },
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(w) if w < 32 => (1u32 << w) - 1,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self.max_u32(*t, depth - 1).max(self.max_u32(*f, depth - 1)),
+            Op::Call(func, args)
+                if args.len() == 3
+                    && self.funcs[*func as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                self.max_u32(args[1], depth - 1)
+                    .min(self.max_u32(args[2], depth - 1))
+            }
+            _ => u32::MAX,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -764,6 +818,48 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args)
+                if args.len() == 3
+                    && self.funcs[f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                // `dx.op.binary.i32(40 /* UMin */, a, b)`: fold constant clamps,
+                // proven-in-range values (AND masks, LShr, ZExt, nested UMin),
+                // and tighten nested `UMin(UMin(x, k1), k2)` when `k2 < k1`.
+                let (a, b) = (args[1], args[2]);
+                if a == b {
+                    return Some(a);
+                }
+                let ka = self.int_k(a).map(|k| k.1 as u32);
+                let kb = self.int_k(b).map(|k| k.1 as u32);
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    return Some(self.k(ty, 32, u64::from(x.min(y))));
+                }
+                if let Some(limit) = kb {
+                    if self.max_u32(a, 4) <= limit {
+                        return Some(a);
+                    }
+                    if let V::Inst(inner) = a
+                        && let Op::Call(inf, ref in_args) = self.insts[inner as usize].op
+                        && in_args.len() == 3
+                        && self.funcs[inf as usize].name == "dx.op.binary.i32"
+                        && self.int_k(in_args[0]) == Some((32, 40))
+                        && let Some((_, k1)) = self.int_k(in_args[2])
+                        && u64::from(limit) < k1
+                    {
+                        let inner_x = in_args[1];
+                        if let Op::Call(_, ref mut cur_args) = self.insts[i as usize].op {
+                            cur_args[1] = inner_x;
+                            *changed = true;
+                        }
+                    }
+                } else if let Some(limit) = ka
+                    && self.max_u32(b, 4) <= limit
+                {
+                    return Some(b);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -867,7 +963,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.fmf, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
@@ -1065,7 +1161,7 @@ impl Module {
                             barriers.reset();
                         }
                         Op::Call(f, args) => match class {
-                            Effect::Reads | Effect::Lanes => barriers.reset(),
+                            Effect::Reads | Effect::Lanes => barriers.on_non_lds_read(),
                             Effect::Pure => {
                                 if self.funcs[*f as usize].attr != Some(Attr::ReadNone) {
                                     barriers.adj = None;
