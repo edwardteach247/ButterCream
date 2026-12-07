@@ -177,6 +177,7 @@ pub fn dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         candidates.push(exe_dir.join("streamline"));
+        candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
         candidates.push(exe_dir.join("dlss"));
     }
     if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
@@ -205,16 +206,84 @@ pub(crate) fn init() {
     });
 }
 
+/// Loads `dlssg-to-fsr3` / `OptiScaler` before `sl.interposer.dll` when opted
+/// in via `LARP_FG_UNLOCKER=1`, allowing RTX 20/30-series GPUs to run DLSS
+/// Frame Generation through the unlocker shim.
+fn load_fg_unlocker(streamline_dir: &Path) {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if !std::env::var_os("LARP_FG_UNLOCKER").is_some_and(|v| v == "1") {
+        return;
+    }
+    let mut folders = Vec::new();
+    if let Some(custom) = std::env::var_os("LARP_FG_UNLOCKER_PATH").filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            let w = wide(&p);
+            // SAFETY: terminated full path to the configured unlocker DLL.
+            let module = unsafe { LoadLibraryW(w.as_ptr()) };
+            if !module.is_null() {
+                tracing::info!(path = %p.display(), "Streamline: loaded FG unlocker");
+            } else {
+                tracing::warn!(
+                    path = %p.display(),
+                    error = %std::io::Error::last_os_error(),
+                    "Streamline: FG unlocker failed to load"
+                );
+            }
+            return;
+        }
+        folders.push(p);
+    }
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        folders.push(exe_dir.clone());
+        folders.push(exe_dir.join("streamline").join("unlocker"));
+    }
+    if let Some(parent) = streamline_dir.parent().and_then(|p| p.parent()) {
+        folders.push(parent.join("unlocker"));
+    }
+    folders.push(streamline_dir.join("unlocker"));
+    folders.push(streamline_dir.to_path_buf());
+
+    for dir in folders {
+        for dll in ["dlssg_to_fsr3_amd_is_better.dll", "OptiScaler.dll"] {
+            let candidate = dir.join(dll);
+            if !candidate.is_file() {
+                continue;
+            }
+            let w = wide(&candidate);
+            // SAFETY: terminated full path to an unlocker DLL.
+            let module = unsafe { LoadLibraryW(w.as_ptr()) };
+            if !module.is_null() {
+                tracing::info!(path = %candidate.display(), "Streamline: loaded FG unlocker");
+                return;
+            }
+            tracing::warn!(
+                path = %candidate.display(),
+                error = %std::io::Error::last_os_error(),
+                "Streamline: FG unlocker failed to load"
+            );
+        }
+    }
+    tracing::warn!(
+        "Streamline: LARP_FG_UNLOCKER=1 set but no dlssg_to_fsr3_amd_is_better.dll or OptiScaler.dll was found"
+    );
+}
+
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
     })?;
+    load_fg_unlocker(&dir);
     let path = std::path::absolute(dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
-        tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
+    let unlocker = std::env::var_os("LARP_FG_UNLOCKER").is_some_and(|v| v == "1");
+    if unlocker || std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+        tracing::warn!(
+            "Streamline: the interposer's signature is not checked ({})",
+            if unlocker { "LARP_FG_UNLOCKER=1" } else { "LARP_STREAMLINE_VERIFY=0" }
+        );
     } else {
         verify_signature(&path)?;
     }
@@ -807,6 +876,12 @@ pub(crate) fn resizing() {
         s.generated = 0;
         FG_PER.store(1, Relaxed);
     }
+}
+
+/// Turns Streamline DLSS-G off cleanly when the window is closing so
+/// Streamline stops querying `getRefreshRate` on a destroyed HWND.
+pub(crate) fn window_closed() {
+    resizing();
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
