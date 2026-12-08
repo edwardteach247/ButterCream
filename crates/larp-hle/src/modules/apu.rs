@@ -720,101 +720,123 @@ impl Converter {
         let frames = self.input.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
-        let lut = sinc_lut();
-
-        loop {
+        // Bit-exact unity-pitch fast path: at exact integer `pos` with `pitch == 1.0`
+        // and `target == 1.0`, Linear/Cubic/Sinc (`lut[0] = [0,0,0,1,0,0,0,0]`) all
+        // evaluate identically to copying `input[i]` verbatim.
+        if self.pitch == 1.0 && target == 1.0 && self.pos == self.pos.trunc() {
             let lookahead = match mode {
                 SrcMode::Linear => 1usize,
                 SrcMode::Cubic => 2usize,
-                SrcMode::Sinc => {
-                    if self.pitch <= 1.0 {
-                        4usize
-                    } else {
-                        (4.0 * f64::from(self.pitch)).ceil().min(16.0) as usize
-                    }
-                }
+                SrcMode::Sinc => 4usize,
             };
-            let i = self.pos as usize;
-            if flush {
-                if self.pos >= frames as f64 {
+            let start = self.pos as usize;
+            let end = if flush {
+                frames
+            } else {
+                frames.saturating_sub(lookahead)
+            };
+            if start < end {
+                self.output
+                    .extend(&self.input[start * channels..end * channels]);
+                self.pos = end as f64;
+            }
+        } else {
+            let lut = sinc_lut();
+
+            loop {
+                let lookahead = match mode {
+                    SrcMode::Linear => 1usize,
+                    SrcMode::Cubic => 2usize,
+                    SrcMode::Sinc => {
+                        if self.pitch <= 1.0 {
+                            4usize
+                        } else {
+                            (4.0 * f64::from(self.pitch)).ceil().min(16.0) as usize
+                        }
+                    }
+                };
+                let i = self.pos as usize;
+                if flush {
+                    if self.pos >= frames as f64 {
+                        break;
+                    }
+                } else if i + lookahead >= frames {
                     break;
                 }
-            } else if i + lookahead >= frames {
-                break;
-            }
-            let t = self.pos - i as f64;
-            let base = i as isize;
-            match mode {
-                SrcMode::Linear => {
-                    let tf = t as f32;
-                    for c in 0..channels {
-                        let a = self.sample_at(base, c, frames);
-                        let b = self.sample_at(base + 1, c, frames);
-                        self.output.push_back(a + (b - a) * tf);
-                    }
-                }
-                SrcMode::Cubic => {
-                    let tf = t as f32;
-                    for c in 0..channels {
-                        let y0 = self.sample_at(base - 1, c, frames);
-                        let y1 = self.sample_at(base, c, frames);
-                        let y2 = self.sample_at(base + 1, c, frames);
-                        let y3 = self.sample_at(base + 2, c, frames);
-                        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-                        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-                        let a2 = -0.5 * y0 + 0.5 * y2;
-                        self.output.push_back(((a0 * tf + a1) * tf + a2) * tf + y1);
-                    }
-                }
-                SrcMode::Sinc if self.pitch <= 1.0 => {
-                    let scaled = t * 64.0;
-                    let phase = (scaled as usize).min(63);
-                    let frac = (scaled - phase as f64) as f32;
-                    let r0 = &lut[phase];
-                    let r1 = &lut[phase + 1];
-                    let mut w = [0.0f32; 8];
-                    for k in 0..8 {
-                        w[k] = r0[k] + (r1[k] - r0[k]) * frac;
-                    }
-                    for c in 0..channels {
-                        let mut acc = 0.0f32;
-                        for (k, &wk) in w.iter().enumerate() {
-                            acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
-                        }
-                        self.output.push_back(acc);
-                    }
-                }
-                SrcMode::Sinc => {
-                    let fc = (0.95 / f64::from(self.pitch)).min(1.0);
-                    let half = (4.0 * f64::from(self.pitch)).ceil().min(16.0) as isize;
-                    let inv_half = 1.0 / half as f64;
-                    let mut acc = [0.0f64; 2];
-                    let mut w_sum = 0.0f64;
-                    for m in -(half - 1)..=half {
-                        let x = m as f64 - t;
-                        let a = std::f64::consts::PI * x * inv_half;
-                        let win = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
-                        let tap = sinc(fc * x) * win;
-                        w_sum += tap;
-                        for (c, slot) in acc.iter_mut().enumerate().take(channels) {
-                            *slot += f64::from(self.sample_at(base + m, c, frames)) * tap;
+                let t = self.pos - i as f64;
+                let base = i as isize;
+                match mode {
+                    SrcMode::Linear => {
+                        let tf = t as f32;
+                        for c in 0..channels {
+                            let a = self.sample_at(base, c, frames);
+                            let b = self.sample_at(base + 1, c, frames);
+                            self.output.push_back(a + (b - a) * tf);
                         }
                     }
-                    let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
-                    for slot in acc.iter().take(channels) {
-                        self.output.push_back((*slot * inv) as f32);
+                    SrcMode::Cubic => {
+                        let tf = t as f32;
+                        for c in 0..channels {
+                            let y0 = self.sample_at(base - 1, c, frames);
+                            let y1 = self.sample_at(base, c, frames);
+                            let y2 = self.sample_at(base + 1, c, frames);
+                            let y3 = self.sample_at(base + 2, c, frames);
+                            let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+                            let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                            let a2 = -0.5 * y0 + 0.5 * y2;
+                            self.output.push_back(((a0 * tf + a1) * tf + a2) * tf + y1);
+                        }
+                    }
+                    SrcMode::Sinc if self.pitch <= 1.0 => {
+                        let scaled = t * 64.0;
+                        let phase = (scaled as usize).min(63);
+                        let frac = (scaled - phase as f64) as f32;
+                        let r0 = &lut[phase];
+                        let r1 = &lut[phase + 1];
+                        let mut w = [0.0f32; 8];
+                        for k in 0..8 {
+                            w[k] = r0[k] + (r1[k] - r0[k]) * frac;
+                        }
+                        for c in 0..channels {
+                            let mut acc = 0.0f32;
+                            for (k, &wk) in w.iter().enumerate() {
+                                acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
+                            }
+                            self.output.push_back(acc);
+                        }
+                    }
+                    SrcMode::Sinc => {
+                        let fc = (0.95 / f64::from(self.pitch)).min(1.0);
+                        let half = (4.0 * f64::from(self.pitch)).ceil().min(16.0) as isize;
+                        let inv_half = 1.0 / half as f64;
+                        let mut acc = [0.0f64; 2];
+                        let mut w_sum = 0.0f64;
+                        for m in -(half - 1)..=half {
+                            let x = m as f64 - t;
+                            let a = std::f64::consts::PI * x * inv_half;
+                            let win = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
+                            let tap = sinc(fc * x) * win;
+                            w_sum += tap;
+                            for (c, slot) in acc.iter_mut().enumerate().take(channels) {
+                                *slot += f64::from(self.sample_at(base + m, c, frames)) * tap;
+                            }
+                        }
+                        let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
+                        for slot in acc.iter().take(channels) {
+                            self.output.push_back((*slot * inv) as f32);
+                        }
                     }
                 }
+                self.pos += f64::from(self.pitch);
+                // No ramp: straight to the target.
+                self.pitch = if ramp == 0.0 {
+                    target
+                } else if self.pitch < target {
+                    (self.pitch + ramp).min(target)
+                } else {
+                    (self.pitch - ramp).max(target)
+                };
             }
-            self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
         }
 
         let used = (self.pos as usize).min(frames);
