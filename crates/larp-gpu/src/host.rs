@@ -2399,8 +2399,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
 /// 64 slots + multiplicative pointer mixing avoids collisions on 256/512-byte
 /// mimalloc-aligned `Shadow` / COM pointers where `(ptr >> 6) % 8` all fell on slot 0.
 const HELD_LATELY: usize = 64;
-/// Places of a list's lock-free `pipes_lately` cache (power of two).
-const PIPES_LATELY: usize = 32;
+/// Ring slots of interned `u32` pipeline name IDs stored lock-free on each `HostList`
+/// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
+const PIPE_RING: usize = 64;
 /// Places of a list's lock-free `uses_read_lately` cache (power of two).
 /// Compact 16-slot (128-byte / 2-cache-line) footprint keeps `HostList::clear` fast.
 const USES_LATELY: usize = 16;
@@ -2410,65 +2411,57 @@ fn lately_slot(ptr: usize) -> usize {
     ((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (HELD_LATELY - 1)
 }
 
-/// Zero-allocation pipeline label stored on `HostList::pipelines` for slow-submission
-/// and device-removal diagnostics without `String` cloning or B-tree node allocations
-/// on the draw/bind hot path.
-#[derive(Clone)]
-pub(crate) enum PipeName {
-    Static(&'static str),
-    Shared(std::sync::Arc<str>),
+/// Global interner of pipeline shader-name strings (1-based `u32` IDs; `0` = none).
+/// Populated once per unique pipeline at creation time so `HostList::used_pipeline`
+/// records a plain `u32` lock-free with zero `Mutex`, zero `Arc::clone`/`Arc::drop`,
+/// and zero cross-core cache-line bouncing across recording threads.
+struct PipeNameTable {
+    names: Vec<String>,
+    by_str: FastMap<String, u32>,
 }
 
-/// Borrowed pipeline label passed to [`HostList::used_pipeline`] so hot hits avoid
-/// `Arc::clone` atomic refcount bouncing and mutex locking altogether.
-#[derive(Clone, Copy)]
-pub(crate) enum PipeNameRef<'a> {
-    Static(&'static str),
-    Shared(&'a std::sync::Arc<str>),
-}
+static PIPE_NAME_TABLE: std::sync::RwLock<Option<PipeNameTable>> = std::sync::RwLock::new(None);
 
-impl PipeName {
-    #[inline]
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Static(s) => s,
-            Self::Shared(s) => s,
+/// Interns `name` once at pipeline creation and returns a stable non-zero `u32` ID.
+pub(crate) fn intern_pipe_name(name: &str) -> u32 {
+    {
+        let guard = PIPE_NAME_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(table) = guard.as_ref()
+            && let Some(&id) = table.by_str.get(name)
+        {
+            return id;
         }
     }
-
-    #[inline]
-    fn raw_id(&self) -> usize {
-        self.as_str().as_ptr() as usize
+    let mut guard = PIPE_NAME_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    let table = guard.get_or_insert_with(|| PipeNameTable {
+        names: Vec::new(),
+        by_str: FastMap::default(),
+    });
+    if let Some(&id) = table.by_str.get(name) {
+        return id;
     }
-
-    #[cfg(test)]
-    fn ptr_eq(&self, other: &Self) -> bool {
-        self.raw_id() == other.raw_id() && self.as_str().len() == other.as_str().len()
-    }
+    let id = (table.names.len() + 1) as u32;
+    let owned = name.to_owned();
+    table.names.push(owned.clone());
+    table.by_str.insert(owned, id);
+    id
 }
 
-impl PipeNameRef<'_> {
-    #[inline]
-    fn raw_id(self) -> usize {
-        match self {
-            Self::Static(s) => s.as_ptr() as usize,
-            Self::Shared(s) => s.as_ptr() as usize,
+/// Cold-path lookup of interned pipeline names for slow-submission / DRED reports.
+fn resolve_pipe_names(ids: &[u32]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let guard = PIPE_NAME_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(table) = guard.as_ref() else {
+        return out;
+    };
+    for &id in ids {
+        if let Some(idx) = id.checked_sub(1)
+            && let Some(s) = table.names.get(idx as usize)
+        {
+            out.insert(s.clone());
         }
     }
-
-    #[inline]
-    fn to_owned(self) -> PipeName {
-        match self {
-            Self::Static(s) => PipeName::Static(s),
-            Self::Shared(s) => PipeName::Shared(std::sync::Arc::clone(s)),
-        }
-    }
-}
-
-impl std::fmt::Debug for PipeName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self.as_str(), f)
-    }
+    out
 }
 
 /// A host command list, recorded from allocators of the threads that open
@@ -2495,9 +2488,11 @@ pub(crate) struct HostList {
     /// COM interface pointers already kept in `Deferred::kept_ids`: a hit in
     /// `HostList::keep` returns without locking `deferred`.
     kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    /// Pipeline label string pointers already noted in `pipelines`: a hit in
-    /// `HostList::used_pipeline` returns without `Arc::clone` or locking `pipelines`.
-    pipes_lately: [std::sync::atomic::AtomicUsize; PIPES_LATELY],
+    /// Lock-free ring of interned pipeline name IDs bound by this list (for cold
+    /// slow-submission / DRED reports; zero `Mutex`, zero `Vec`, zero `Arc` traffic).
+    pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
+    pipe_count: std::sync::atomic::AtomicU32,
+    last_pipe: std::sync::atomic::AtomicU32,
     /// Texture copy pointers whose last use in `named` is read-only (`TEXTURE_READ`,
     /// no own resting state, no copyback write): a repeat read-only `uses()` hit
     /// returns `false` without locking `named`.
@@ -2540,7 +2535,6 @@ pub(crate) struct HostList {
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
     has_twins: std::sync::atomic::AtomicBool,
-    has_pipelines: std::sync::atomic::AtomicBool,
     has_card_reads: std::sync::atomic::AtomicBool,
     has_card_constants: std::sync::atomic::AtomicBool,
     has_notes: std::sync::atomic::AtomicBool,
@@ -2568,8 +2562,6 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<Vec<PipeName>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -7151,7 +7143,9 @@ impl Host {
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
-                pipes_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; PIPES_LATELY],
+                pipe_ids: [const { std::sync::atomic::AtomicU32::new(0) }; PIPE_RING],
+                pipe_count: std::sync::atomic::AtomicU32::new(0),
+                last_pipe: std::sync::atomic::AtomicU32::new(0),
                 uses_read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY],
                 scratch: Mutex::default(),
                 has_scratch: std::sync::atomic::AtomicBool::new(false),
@@ -7165,7 +7159,6 @@ impl Host {
                 gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
-                has_pipelines: std::sync::atomic::AtomicBool::new(false),
                 has_card_reads: std::sync::atomic::AtomicBool::new(false),
                 has_card_constants: std::sync::atomic::AtomicBool::new(false),
                 has_notes: std::sync::atomic::AtomicBool::new(false),
@@ -7175,7 +7168,6 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -11801,12 +11793,8 @@ impl HostList {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pass_state.store(false, Ordering::Relaxed);
-        if self.has_pipelines.swap(false, Ordering::Relaxed) {
-            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            for pipe in &self.pipes_lately {
-                pipe.store(0, Ordering::Relaxed);
-            }
-        }
+        self.pipe_count.store(0, Ordering::Relaxed);
+        self.last_pipe.store(0, Ordering::Relaxed);
         if self.has_card_reads.swap(false, Ordering::Relaxed) {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -12352,30 +12340,29 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds (lock-free fast path + pointer-deduped Vec;
-    /// zero `Arc::clone`, zero mutex lock, and zero alloc on repeated binds).
-    pub(crate) fn used_pipeline(&self, name: PipeNameRef<'_>) {
-        let id = name.raw_id();
-        let lately = &self.pipes_lately[lately_slot(id) & (PIPES_LATELY - 1)];
-        if lately.load(Ordering::Relaxed) == id {
+    /// Notes a pipeline the list binds (100% lock-free ring of interned `u32` IDs:
+    /// zero `Mutex`, zero `Vec`, zero O(N) dedup scan, zero `Arc` refcount bouncing).
+    #[inline]
+    pub(crate) fn used_pipeline(&self, name_id: u32) {
+        if name_id == 0 || self.last_pipe.load(Ordering::Relaxed) == name_id {
             return;
         }
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.iter().any(|p| p.raw_id() == id) {
-            pipelines.push(name.to_owned());
-        }
-        self.has_pipelines.store(true, Ordering::Relaxed);
-        lately.store(id, Ordering::Relaxed);
+        self.last_pipe.store(name_id, Ordering::Relaxed);
+        let idx = self.pipe_count.fetch_add(1, Ordering::Relaxed) as usize;
+        self.pipe_ids[idx & (PIPE_RING - 1)].store(name_id, Ordering::Relaxed);
     }
 
     /// Cold-path sorted set of pipeline names bound by this list (for slow-submission / DRED reports).
     fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
-        self.pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|p| p.as_str().to_owned())
-            .collect()
+        let count = (self.pipe_count.load(Ordering::Relaxed) as usize).min(PIPE_RING);
+        if count == 0 {
+            return std::collections::BTreeSet::new();
+        }
+        let mut ids = [0u32; PIPE_RING];
+        for (dst, src) in ids[..count].iter_mut().zip(&self.pipe_ids[..count]) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        resolve_pipe_names(&ids[..count])
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -16711,9 +16698,8 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod lately_slot_tests {
-    use super::{HELD_LATELY, PipeName, PipeNameRef, lately_slot};
+    use super::{HELD_LATELY, intern_pipe_name, lately_slot, resolve_pipe_names};
     use std::collections::HashSet;
-    use std::sync::Arc;
 
     #[test]
     fn aligned_512b_pointers_spread_across_lately_slots() {
@@ -16725,18 +16711,16 @@ mod lately_slot_tests {
     }
 
     #[test]
-    fn pipe_name_ptr_eq_dedups_shared_and_static() {
-        let s: Arc<str> = Arc::from("vs+ps");
-        let r = PipeNameRef::Shared(&s);
-        let a = r.to_owned();
-        let b = PipeName::Shared(Arc::clone(&s));
-        assert_eq!(r.raw_id(), a.raw_id());
-        assert_ne!(r.raw_id(), 0);
-        assert!(a.ptr_eq(&b));
-        assert_eq!(a.as_str(), "vs+ps");
-        let st1 = PipeNameRef::Static("[layer]").to_owned();
-        let st2 = PipeName::Static("[layer]");
-        assert!(st1.ptr_eq(&st2));
-        assert!(!a.ptr_eq(&st1));
+    fn pipe_name_interner_dedups_and_resolves() {
+        let a = intern_pipe_name("vs+ps-test-a");
+        let b = intern_pipe_name("vs+ps-test-a");
+        let c = intern_pipe_name("[layer-test]");
+        assert_ne!(a, 0);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        let names = resolve_pipe_names(&[a, b, c, 0]);
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("vs+ps-test-a"));
+        assert!(names.contains("[layer-test]"));
     }
 }
