@@ -664,7 +664,17 @@ trait Source: Send {
     fn rumbler(&self) -> Rumbler;
 }
 
-type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+type Rumbler = Box<dyn FnMut(usize, [u16; 4]) + Send>;
+
+/// Whether Xbox impulse trigger rumble is advertised & forwarded (`LARP_TRIGGER_RUMBLE`, default ON; `0`/`off` disables).
+pub(super) fn trigger_rumble_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TRIGGER_RUMBLE").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
 
 fn fallback(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
@@ -911,9 +921,9 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
+            // Low, high, left-trigger, right-trigger (`0xF`) when trigger rumble or PlayStation is enabled.
             rumble_motors: if index < PADS {
-                if playstation::enabled() { 0xF } else { 0x3 }
+                if trigger_rumble_enabled() || playstation::enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1051,10 +1061,11 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
-    /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
+    /// The 4 motor levels the title asked for last on each pad, packed as
+    /// `low | (high << 16) | (left_trigger << 32) | (right_trigger << 48)`.
     rumble: [AtomicU64; PADS],
+    /// Bitmask of pad slots with an unread rumble update (`1 << slot`).
+    rumble_dirty: std::sync::atomic::AtomicU8,
     /// Event-driven wakeup for the rumble thread so it sleeps completely when idle.
     rumble_pending: Mutex<bool>,
     rumble_wake: Condvar,
@@ -1090,6 +1101,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            rumble_dirty: std::sync::atomic::AtomicU8::new(0),
             rumble_pending: Mutex::new(false),
             rumble_wake: Condvar::new(),
             source: Mutex::new(source),
@@ -1150,21 +1162,32 @@ impl Hub {
     /// time, the newest per pad. When `LARP_MERGE_PADS` is on, slot 0 is the
     /// single merged pad so its rumble reaches whichever host slot holds the pad.
     fn rumble(&self) {
+        let dirty = self.rumble_dirty.swap(0, Ordering::AcqRel);
+        if dirty == 0 {
+            return;
+        }
+        let unpack = |packed: u64| -> [u16; 4] {
+            [
+                packed as u16,
+                (packed >> 16) as u16,
+                (packed >> 32) as u16,
+                (packed >> 48) as u16,
+            ]
+        };
         if merge_pads() {
-            let wanted = self.rumble[0].swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
+            if dirty & 1 != 0 {
+                let motors = unpack(self.rumble[0].load(Ordering::Acquire));
                 let mut rumbler = lock(&self.rumbler);
-                let (low, high) = ((wanted >> 16) as u16, wanted as u16);
                 for slot in 0..PADS {
-                    rumbler(slot, low, high);
+                    rumbler(slot, motors);
                 }
             }
             return;
         }
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+            if dirty & (1 << slot) != 0 {
+                let motors = unpack(wanted.load(Ordering::Acquire));
+                (lock(&self.rumbler))(slot, motors);
             }
         }
     }
@@ -1795,9 +1818,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+    let lt = if trigger_rumble_enabled() { speed(left_trigger) } else { 0 };
+    let rt = if trigger_rumble_enabled() { speed(right_trigger) } else { 0 };
+    let wanted = u64::from(speed(low))
+        | u64::from(speed(high)) << 16
+        | u64::from(lt) << 32
+        | u64::from(rt) << 48;
     let hub = device.hub();
     hub.rumble[device.index].store(wanted, Ordering::Relaxed);
+    hub.rumble_dirty.fetch_or(1 << device.index, Ordering::Release);
     {
         let mut pending = lock(&hub.rumble_pending);
         if !*pending {
@@ -1807,8 +1836,6 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
     stats::rumble(asked.elapsed());
 }
-
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -2108,7 +2135,7 @@ mod host {
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, low, high| {
+            Box::new(|slot, [low, high, _lt, _rt]| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
