@@ -488,7 +488,12 @@ if ($effectiveProfile -eq "diag") {
     $envMap["LARP_LOG"] = "info"
 }
 if ($effectiveProfile -eq "tracy") {
-    $envMap["LARP_TRACY_WAIT"] = "15"
+    # Wait for Tracy on launch only when connecting manually (no tracy-capture.exe).
+    # In automated mode we wait for world entry first, then attach tracy-capture in-world
+    # so the trace measures pure gameplay rather than boot/menu prewarm.
+    if (-not $inv.Tools.tracy_cap) {
+        $envMap["LARP_TRACY_WAIT"] = "15"
+    }
     if ($TracyFine) { $envMap["LARP_TRACY_FINE"] = "1" }
 }
 foreach ($k in $ExtraEnv.Keys) {
@@ -817,11 +822,17 @@ try {
         $tracyOut = Join-Path $runDir "trace.tracy"
         $tracyCsv = Join-Path $runDir "tracy_zones.csv"
         if ($inv.Tools.tracy_cap) {
-            Write-Host "[buttercreme-profile] Starting tracy-capture -> $tracyOut"
-            $tracyProc = Start-Process -FilePath $inv.Tools.tracy_cap -ArgumentList "-a 127.0.0.1 -f -s $($DelaySeconds + $DurationSeconds) -o `"$tracyOut`"" -NoNewWindow -PassThru
-            $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds)
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            Write-Host "[buttercreme-profile] Waiting for world entry before attaching tracy-capture (pure in-world capture)..."
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+                throw "larp.exe did not enter world before Tracy capture window."
+            }
+            Start-Sleep -Seconds 3
+            Write-Host "[buttercreme-profile] World active — attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
+            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 4))
+            $tracyProc = Start-Process -FilePath $inv.Tools.tracy_cap -ArgumentList "-a 127.0.0.1 -f -s $DurationSeconds -o `"$tracyOut`"" -NoNewWindow -PassThru
             $tracyProc.WaitForExit()
+            try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
             try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
             if ((Test-Path -LiteralPath $tracyOut) -and $inv.Tools.tracy_csv) {
                 & $inv.Tools.tracy_csv $tracyOut | Out-File -FilePath $tracyCsv -Encoding UTF8
