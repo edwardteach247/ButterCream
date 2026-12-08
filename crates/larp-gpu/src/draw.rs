@@ -7764,13 +7764,34 @@ impl State {
             return IndirectOutcome::Dropped;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            why("arguments outside title buffers");
+        let Some(signature_raw) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature_raw(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
             return IndirectOutcome::Dropped;
         };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
+        // Lookup + refresh arguments & optional count via `find_ref` (zero cross-core
+        // `Arc<Shadow>` atomic refcount bouncing); `hold_copy` guarantees both host
+        // buffers stay alive for the entire command list past `ExecuteIndirect`.
+        let (args_buf_raw, offset, _args_diag) = {
+            let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
+                why("arguments outside title buffers");
+                return IndirectOutcome::Dropped;
+            };
+            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            #[cfg(feature = "diagnostics")]
+            let diag = (args.id(), args.placement());
+            #[cfg(not(feature = "diagnostics"))]
+            let diag = ();
+            (args.buffer.as_raw(), args.offset(arguments), diag)
+        };
+        let counter_raw = match count {
+            Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect) {
+                Some(s) => {
+                    s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+                    Some((s.buffer.as_raw(), s.offset(at)))
+                }
                 None => {
                     why("count outside title buffers");
                     return IndirectOutcome::Dropped;
@@ -7778,14 +7799,6 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return IndirectOutcome::Dropped;
-        };
-        let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -7798,35 +7811,28 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
-            }
-            // The title's own record is executed where it is, in its host
-            // copy: an indirect execution as the title made it. By the
-            // title's ordering a record holds what its writer put there when
-            // it is executed (its barrier to execute-indirect after the
-            // write, passed through, or its wait for the writer's value: a
-            // barrier at the start of the host list after it, `crate::list`
-            // `cut`), and the title bounds nothing itself;
-            // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
+        // Lazily resolve the split signature only when actually splitting (avoids
+        // eager TLS lookup on every non-split indirect call).
+        let parts = based.filter(|_| exempt.is_none()).and_then(|b| {
+            host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig))
+        });
+        // Keep owned scratch resource alive only on the rare clamped/split path;
+        // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
+        let (owned_bounded, bounded_raw, at) = {
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let (owned_bounded, bounded_raw, at) = if parts.is_some() {
+                // SAFETY: `args_buf_raw` is alive via `list.hold_copy(args)` above.
+                let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
+                    return IndirectOutcome::Dropped;
+                };
+                let Some((buf, at)) = crate::indirect::bound_split(list, (args_buf, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return IndirectOutcome::Dropped;
+                };
+                let raw = buf.as_raw();
+                (Some(buf), raw, at)
             } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return IndirectOutcome::Dropped;
+                (None, args_buf_raw, offset)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -7835,7 +7841,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
+                    .is_some_and(|b| crate::indirect::record_check(list, (b, at), tag.unwrap_or(u32::MAX)))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -7846,8 +7853,9 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (owned_bounded, bounded_raw, at)
         };
+        let _keep_owned = owned_bounded;
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -7875,7 +7883,9 @@ impl State {
                 host: if parts.is_some() {
                     Err("clamped into the scratch buffer in parts: not read".to_owned())
                 } else {
-                    Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
+                    let buf = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
+                        .expect("held indirect buffer");
+                    Ok((buf.clone(), at, format!("copy {} {}", _args_diag.0, _args_diag.1), len))
                 },
             }),
         );
@@ -7886,25 +7896,38 @@ impl State {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
+        // host copies are kept alive by `_keep_owned` / `list.hold_copy`,
+        // and the signature stays alive in thread-local `MINE`.
         list.mark_gpu_work();
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
+                return IndirectOutcome::Dropped;
+            };
+            if let Some(((param, dword), part_sig_raw)) = parts {
+                let Some(part_sig) = ID3D12CommandSignature::from_raw_borrowed(&part_sig_raw) else {
+                    return IndirectOutcome::Dropped;
+                };
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(part_sig, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                self.sent.forget(true, param);
             } else {
+                let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature_raw) else {
+                    return IndirectOutcome::Dropped;
+                };
+                let counter_res = counter_raw
+                    .as_ref()
+                    .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    counter_res,
+                    counter_raw.map_or(0, |(_, off)| off),
                 )
             }
         };
@@ -8012,20 +8035,25 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+/// Returns the raw COM pointer of the cached `ID3D12CommandSignature` for
+/// `(kind, stride)` owned by this thread's TLS cache (never removed while the
+/// thread lives), avoiding cross-core COM `AddRef`/`Release` atomic traffic on
+/// every `ExecuteIndirect`.
+fn host_signature_raw(kind: u32, stride: u32) -> Option<*mut std::ffi::c_void> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.as_raw()));
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
+    let raw = signature.as_raw();
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
+    Some(raw)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
