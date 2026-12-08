@@ -644,6 +644,8 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: Arc<str>,
+    /// Interned 1-based pipeline name ID for lock-free `HostList::used_pipeline`.
+    pub(crate) name_id: u32,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -989,6 +991,8 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let name: Arc<str> = Arc::from(format!("{shaders:?}"));
+            let name_id = crate::host::intern_pipe_name(&name);
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -997,7 +1001,8 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: build_stages(stage_bindings),
-                name: Arc::from(format!("{shaders:?}")),
+                name,
+                name_id,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1093,6 +1098,8 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let name: Arc<str> = Arc::from(format!("{shaders:?}"));
+            let name_id = crate::host::intern_pipe_name(&name);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -1101,7 +1108,8 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: build_stages(stage_bindings),
-                name: Arc::from(format!("{shaders:?}")),
+                name,
+                name_id,
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -1241,6 +1249,8 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let name: Arc<str> = Arc::from(format!("{shaders:?}"));
+        let name_id = crate::host::intern_pipe_name(&name);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -1249,7 +1259,8 @@ impl HostPipeline {
             pso,
             root,
             stages: build_stages(stage_bindings),
-            name: Arc::from(format!("{shaders:?}")),
+            name,
+            name_id,
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

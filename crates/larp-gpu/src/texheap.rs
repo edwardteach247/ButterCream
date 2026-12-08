@@ -60,10 +60,11 @@ use windows::core::{HRESULT, Interface};
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
+        let default = if block_size() <= BLOCK_LOW_VRAM { 6 } else { 5 };
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(5)
+            .unwrap_or(default)
             .min(8)
     })
 }
@@ -501,13 +502,35 @@ unsafe extern "C" {
     fn larp_d3d12ma_release_piece(piece: *mut c_void);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools': 64 MiB on 16+ GB GPUs, and 32 MiB on
+/// <= 12 GB GPUs (doubles empty-block reclamation granularity so fragmented
+/// `heaps' free space` actually drains and recycles back into the spare pool
+/// or returns to WDDM; override via `LARP_TEXHEAP_BLOCK_MB`).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_LOW_VRAM: u64 = 32 << 20;
 
+#[inline]
+fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -> u64 {
+    if let Some(mb) = env_mb {
+        return mb.clamp(16, 128) << 20;
+    }
+    const HIGH_VRAM_BUDGET: u64 = 13 << 30;
+    if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
+        BLOCK_LOW_VRAM
+    } else {
+        BLOCK
+    }
+}
+
 pub(crate) fn block_size() -> u64 {
-    if crate::cardmem::low_vram() { BLOCK_LOW_VRAM } else { BLOCK }
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let env_mb = std::env::var("LARP_TEXHEAP_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = crate::cardmem::figures().map(|f| f.budget);
+        choose_block_size(budget, crate::cardmem::low_vram(), env_mb)
+    })
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -763,7 +786,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, heaps_to_trim, prewarm_headroom};
+    use super::{BLOCK, BLOCK_LOW_VRAM, choose_block_size, heaps_to_trim, prewarm_headroom};
 
     #[test]
     fn first_spare_matches_d3d12ma_grow_gate_and_trim_is_gradual() {
@@ -783,5 +806,11 @@ mod tests {
         assert_eq!(heaps_to_trim(5, 2 * BLOCK, BLOCK), 5);
         assert_eq!(heaps_to_trim(1, 2 * BLOCK, BLOCK), 1);
         assert_eq!(heaps_to_trim(0, 2 * BLOCK, BLOCK), 0);
+
+        // <= 12 GB cards use 32 MiB blocks for higher reclamation granularity; 16+ GB stay 64 MiB.
+        assert_eq!(choose_block_size(Some(10 << 30), false, None), BLOCK_LOW_VRAM);
+        assert_eq!(choose_block_size(Some(14 << 30), false, None), BLOCK);
+        assert_eq!(choose_block_size(Some(14 << 30), true, None), BLOCK_LOW_VRAM);
+        assert_eq!(choose_block_size(Some(10 << 30), false, Some(64)), BLOCK);
     }
 }
