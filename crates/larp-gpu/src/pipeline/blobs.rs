@@ -42,8 +42,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -102,9 +102,12 @@ struct Store {
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
-    /// One-time `read_dir` snapshot of valid blob names on disk so `on_disk()`
-    /// avoids tens of thousands of per-file `stat` syscalls at startup.
-    disk_index: OnceLock<Mutex<crate::host::FastSet<String>>>,
+    /// Number of entries currently in `pending`: lets hot lookups skip the
+    /// `pending` mutex completely when no blob writes are in flight.
+    pending_count: Arc<AtomicUsize>,
+    /// One-time parallel `read_dir` snapshot of valid blob names on disk behind
+    /// a `RwLock` so concurrent warmup workers never serialize on reads.
+    disk_index: OnceLock<RwLock<crate::host::FastSet<String>>>,
 }
 
 impl Store {
@@ -120,20 +123,18 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), disk_index: OnceLock::new() }
+        Self {
+            entries,
+            pending: Arc::default(),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+            disk_index: OnceLock::new(),
+        }
     }
 
-    fn scan_disk(dir: &Path) -> crate::host::FastSet<String> {
-        let mut set = crate::host::FastSet::default();
-        let Ok(top) = std::fs::read_dir(dir) else {
-            return set;
-        };
-        for bucket in top.flatten() {
-            let Ok(prefix) = bucket.file_name().into_string() else { continue };
-            if prefix.len() != 2 {
-                continue;
-            }
-            let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+    fn scan_buckets(buckets: &[(String, PathBuf)]) -> Vec<String> {
+        let mut names = Vec::with_capacity(buckets.len() * 384);
+        for (prefix, bucket_path) in buckets {
+            let Ok(files) = std::fs::read_dir(bucket_path) else { continue };
             for entry in files.flatten() {
                 let Ok(rest) = entry.file_name().into_string() else { continue };
                 if rest.ends_with(".tmp") {
@@ -141,25 +142,83 @@ impl Store {
                 }
                 if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
                     let mut full = String::with_capacity(prefix.len() + rest.len());
-                    full.push_str(&prefix);
+                    full.push_str(prefix);
                     full.push_str(&rest);
-                    set.insert(full);
+                    names.push(full);
                 }
             }
+        }
+        names
+    }
+
+    fn scan_disk(dir: &Path) -> crate::host::FastSet<String> {
+        let Ok(top) = std::fs::read_dir(dir) else {
+            return crate::host::FastSet::default();
+        };
+        let mut buckets: Vec<(String, PathBuf)> = Vec::with_capacity(256);
+        for bucket in top.flatten() {
+            let Ok(prefix) = bucket.file_name().into_string() else { continue };
+            if prefix.len() == 2 {
+                buckets.push((prefix, bucket.path()));
+            }
+        }
+        if buckets.is_empty() {
+            return crate::host::FastSet::default();
+        }
+        let threads = crate::cpus::usable().min(8).min(buckets.len()).max(1);
+        if threads == 1 || buckets.len() < 16 {
+            let names = Self::scan_buckets(&buckets);
+            let mut set = crate::host::FastSet::with_capacity_and_hasher(names.len(), Default::default());
+            set.extend(names);
+            return set;
+        }
+        let chunk_size = buckets.len().div_ceil(threads);
+        let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || Self::scan_buckets(chunk)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut set = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+        for part in parts {
+            set.extend(part);
         }
         set
     }
 
+    fn warm_disk_index(&self) {
+        if let Some(dir) = self.entries.as_ref() {
+            let _ = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+        }
+    }
+
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending_count.load(Acquire) > 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+        {
             return true;
         }
         let Some(dir) = self.entries.as_ref() else {
             return false;
         };
-        let index = self.disk_index.get_or_init(|| Mutex::new(Self::scan_disk(dir)));
-        index.lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+        let index = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
+        index.read().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
+}
+
+/// Starts populating the on-disk blob index asynchronously so the NTFS scan
+/// overlaps with startup catalog loading (`make::listed`).
+pub(crate) fn prewarm_disk_index() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-blob-index".into()).spawn(|| {
+            if let Some(s) = store() {
+                s.warm_disk_index();
+            }
+        });
+    });
 }
 
 fn store() -> Option<&'static Store> {
@@ -351,10 +410,10 @@ fn call(what: &'static str, name: &str) -> Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = calls.iter().rposition(|c| (c.0, c.3) == (self.0, self.1)) {
+            calls.swap_remove(pos);
+        }
     }
 }
 
@@ -436,6 +495,17 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Whether the current thread is warming graphics/mesh pipelines only for
+/// their disk blob (`unless_on_disk(true, ...)`).
+pub(crate) fn is_warming() -> bool {
+    WARMING.get().0
+}
+
+/// Whether `name` already has a cached blob in flight or on disk.
+pub(crate) fn has_blob_on_disk(name: &str) -> bool {
+    store().is_some_and(|s| s.on_disk(name))
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
@@ -448,7 +518,9 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    if store.pending_count.load(Acquire) > 0
+        && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
+    {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
@@ -691,7 +763,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        pending_count: Arc<AtomicUsize>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -724,7 +803,10 @@ fn reserve_bytes(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let Some(dir) = &store.entries else {
         // Incomplete native identity: retain in-process only.
-        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.insert(name.to_owned(), blob).is_none() {
+            store.pending_count.fetch_add(1, Release);
+        }
         return;
     };
     let bytes = blob.len() as u64;
@@ -746,10 +828,14 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let earlier = pending.insert(name.to_owned(), blob.clone());
+    if earlier.is_none() {
+        store.pending_count.fetch_add(1, Release);
+    }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        pending_count: store.pending_count.clone(),
         name: name.to_owned(),
         blob,
         replace,
@@ -758,20 +844,22 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
             pending.insert(name.to_owned(), earlier);
         } else {
             pending.remove(name);
+            store.pending_count.fetch_sub(1, Release);
         }
         WRITER_BYTES.fetch_sub(bytes, Relaxed);
         WRITER_SKIPPED.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
     } else if let Some(index) = store.disk_index.get() {
-        index.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+        index.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
     }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
+        pending_count.fetch_sub(1, Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
     WRITER_BYTES.fetch_sub(blob.len() as u64, Relaxed);
@@ -792,9 +880,9 @@ fn send(job: Job) -> bool {
             for job in jobs {
                 crate::host::bulk_thread("pipeline-blobs");
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, pending_count, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+                        forget(&pending, &pending_count, &name, &blob);
                     }
                     Job::Created => {
                         save_created();

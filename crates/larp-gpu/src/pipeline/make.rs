@@ -130,6 +130,8 @@ pub(crate) struct Pending {
     /// Present in `used-pipelines.txt` from earlier gameplay: load from its
     /// cached blob and keep resident at boot instead of releasing it.
     keep_resident: AtomicBool,
+    /// Part of the minimal base set held before input unlock in `LARP_FAST_PLAY=1`.
+    is_base: AtomicBool,
     /// Deferred by opt-in `LARP_WARM=used|used_only`.
     deferred: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
@@ -228,6 +230,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
+            is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -256,6 +259,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             keep_resident: AtomicBool::new(keep_resident),
+            is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -293,17 +297,13 @@ impl Pending {
                 "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)"
             );
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         }
         let host = || match &self.base {
@@ -338,9 +338,7 @@ impl Pending {
                 !asked
             };
             if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+                notify_done();
                 return;
             }
             made = host();
@@ -361,9 +359,7 @@ impl Pending {
                     "pipeline: refused for want of memory, to be made again"
                 );
             }
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         }
         if self.out_of_memory.load(Ordering::Relaxed) != 0 && made.is_some() {
@@ -392,11 +388,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -541,8 +533,34 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
+/// Signalled whenever a worker has made a pipeline and at least one thread is
+/// waiting in [`wait_for`] or [`until_made`].
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiterGuard;
+
+impl DoneWaiterGuard {
+    fn enter() -> Self {
+        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DoneWaiterGuard {
+    fn drop(&mut self) {
+        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if DONE_WAITERS.load(Ordering::SeqCst) > 0 {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -791,6 +809,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _waiter = DoneWaiterGuard::enter();
         let mut boosted_tid = 0u32;
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,7 +1035,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if state != QUEUED && state != BASE && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1054,27 +1073,25 @@ fn boost_maker_thread(tid: u32) {
 /// Builds `p`, catching panics so counters, waiters, and `WAITING` always settle
 /// and a failure in an `extern "system"` call path cannot abort the process.
 fn run_make(p: &Pending, active: &AtomicU64) -> bool {
-    struct Scope<'a>(&'a AtomicU64, &'a AtomicU32);
+    struct Scope<'a>(&'a Pending, &'a AtomicU64);
     impl Drop for Scope<'_> {
         fn drop(&mut self) {
-            self.1.store(0, Ordering::Release);
-            self.0.fetch_sub(1, Ordering::Relaxed);
-            finished();
+            self.0.maker_tid.store(0, Ordering::Release);
+            self.1.fetch_sub(1, Ordering::Relaxed);
+            finished(self.0);
         }
     }
     // SAFETY: plain Win32 query of current thread ID.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     p.maker_tid.store(tid, Ordering::Release);
     active.fetch_add(1, Ordering::Relaxed);
-    let _scope = Scope(active, &p.maker_tid);
+    let _scope = Scope(p, active);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
     if let Err(payload) = result {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
         if p.made.set(None).is_ok() {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
         }
         return false;
     }
@@ -1188,6 +1205,7 @@ fn until_made(p: &Pending, left: Duration) {
     if tid != 0 {
         boost_maker_thread(tid);
     }
+    let _waiter = DoneWaiterGuard::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1252,7 +1270,7 @@ pub(crate) fn trim_unused() {
 
 /// Hands `p` to the workers unless it is queued or made, deferred by `LARP_WARM`,
 /// or one of its shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) -> bool {
+fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
@@ -1260,7 +1278,8 @@ fn queue(p: &Arc<Pending>) -> bool {
     if warm::defers(p) {
         return false;
     }
-    start(p, QUEUED);
+    let prio = if fast_play_should_base(p, from_title) { BASE } else { QUEUED };
+    start(p, prio);
     true
 }
 
@@ -1271,8 +1290,23 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    queue(&p, true);
     p
+}
+
+/// Compact 128-bit signature of a pipeline's `(stage, shader_hash)` list so
+/// [`listed`] can promote shader-set siblings in a single catalog pass.
+fn shader_set_sig(shaders: &[(&'static str, String)]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    for (stage, hash) in shaders {
+        h.update(stage.as_bytes());
+        h.update(&[0]);
+        h.update(hash.as_bytes());
+        h.update(&[0]);
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1287,8 +1321,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
+    let fp = fast_play();
     HOLD.store(waits() && warm::mode() != warm::WarmMode::Off, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+    super::blobs::prewarm_disk_index();
+    let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         if warm::mode() == warm::WarmMode::Off {
             tracing::info!("pipelines: none of the listed ones made at the start (LARP_WARM=0)");
@@ -1300,16 +1336,9 @@ fn listed() {
         let with_variant = super::created::quads();
         let used_exact = used_at_start();
         let cap = keep_used_cap();
-        let mut used_shader_sets: HashSet<Vec<(&'static str, String)>> = HashSet::new();
-        if keep_used_siblings() && !used_exact.is_empty() {
-            super::created::visit_list(|listed| {
-                if (listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute"))
-                    && used_exact.contains(&listed.key())
-                {
-                    used_shader_sets.insert(listed.shaders);
-                }
-            });
-        }
+        let promote_siblings = !fp.enabled && keep_used_siblings() && !used_exact.is_empty();
+        let mut used_shader_sets: crate::host::FastSet<[u8; 16]> = crate::host::FastSet::default();
+        let mut sibling_candidates: Vec<([u8; 16], Arc<Pending>)> = Vec::new();
         let mut kept_resident_total = used_exact.len();
         let mut siblings_promoted = 0usize;
         let [mut total_listed, mut queued, mut variants, mut without_shader] = [0u64; 4];
@@ -1324,40 +1353,52 @@ fn listed() {
                 without_shader += 1;
                 return;
             };
+            let is_graphics = listed.shaders.len() > 1 || listed.shaders.first().is_some_and(|s| s.0 != "compute");
+            let sig = promote_siblings.then(|| shader_set_sig(&listed.shaders));
             let p = shared(Pending::new(shaders, listed.graphics()));
-            if p.graphics.is_some()
-                && !p.keep_resident.load(Ordering::Relaxed)
-                && kept_resident_total < cap
-                && used_shader_sets.contains(&listed.shaders)
+            if let Some(sig) = sig
+                && is_graphics
             {
-                p.keep_resident.store(true, Ordering::Relaxed);
-                kept_resident_total += 1;
-                siblings_promoted += 1;
-                if p.warmed.swap(false, Ordering::Relaxed) && p.made.get().is_none() {
-                    start(&p, QUEUED);
+                if used_exact.contains(p.key()) {
+                    used_shader_sets.insert(sig);
+                } else if p.graphics.is_some() && !p.keep_resident.load(Ordering::Relaxed) {
+                    sibling_candidates.push((sig, Arc::clone(&p)));
                 }
             }
-            if queue(&p) {
+            if queue(&p, false) {
                 queued += 1;
             }
             if p.graphics.is_some() && with_variant.contains(p.key()) {
                 let q = shared(Pending::quad_of(&p));
-                if !q.keep_resident.load(Ordering::Relaxed)
-                    && kept_resident_total < cap
-                    && used_shader_sets.contains(&listed.shaders)
+                if let Some(sig) = sig
+                    && is_graphics
                 {
-                    q.keep_resident.store(true, Ordering::Relaxed);
-                    kept_resident_total += 1;
-                    siblings_promoted += 1;
-                    if q.warmed.swap(false, Ordering::Relaxed) && q.made.get().is_none() {
-                        start(&q, QUEUED);
+                    if used_exact.contains(q.key()) {
+                        used_shader_sets.insert(sig);
+                    } else if !q.keep_resident.load(Ordering::Relaxed) {
+                        sibling_candidates.push((sig, Arc::clone(&q)));
                     }
                 }
-                if queue(&q) {
+                if queue(&q, false) {
                     variants += 1;
                 }
             }
         });
+        if promote_siblings && !used_shader_sets.is_empty() {
+            for (sig, p) in sibling_candidates {
+                if kept_resident_total >= cap {
+                    break;
+                }
+                if !p.keep_resident.load(Ordering::Relaxed) && used_shader_sets.contains(&sig) {
+                    p.keep_resident.store(true, Ordering::Relaxed);
+                    kept_resident_total += 1;
+                    siblings_promoted += 1;
+                    if p.warmed.swap(false, Ordering::Relaxed) && p.made.get().is_none() {
+                        start(&p, QUEUED);
+                    }
+                }
+            }
+        }
         tracing::info!(
             listed = total_listed,
             queued,
@@ -1365,6 +1406,7 @@ fn listed() {
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
             without_a_stored_shader = without_shader,
+            fast_play = fp.enabled,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -1500,7 +1542,125 @@ pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+/// Fast-Play Debug/Iteration mode (`LARP_FAST_PLAY=1`, default OFF so public
+/// releases keep full startup precompilation):
+/// - Holds menu input only until a minimal base set (`LARP_FAST_PLAY_BASE`,
+///   default `512`) of essential shaders is ready, letting you press Play fast.
+/// - Does not block `wait_until_all_made()` at `frame_render_phases_create`;
+///   the ~22,867 world render-phase pipelines flow into the background queue.
+/// - During gameplay (`!HOLD`), dedicates only `bg_cores` (`LARP_FAST_PLAY_BG_CORES`,
+///   default `(logical / 6).clamp(2, 3)`) at `THREAD_PRIORITY_LOWEST` to drain
+///   background pipelines while reserving all remaining worker threads at
+///   `THREAD_PRIORITY_NORMAL` exclusively to priority-compile on-demand
+///   `REQUESTED` shaders the game actively needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FastPlayConfig {
+    enabled: bool,
+    bg_cores: usize,
+    base_limit: u64,
+}
+
+fn parse_fast_play(
+    raw_enabled: Option<&str>,
+    raw_bg: Option<&str>,
+    raw_base: Option<&str>,
+    logical: usize,
+) -> FastPlayConfig {
+    let enabled = matches!(
+        raw_enabled.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let max_bg = (logical / 2).max(1);
+    let default_bg = (logical / 6).clamp(2, 3).min(max_bg);
+    let bg_cores = raw_bg
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(default_bg, |v| v.min(max_bg));
+    let base_limit = raw_base
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(512, |v| v.min(16_384));
+    FastPlayConfig { enabled, bg_cores, base_limit }
+}
+
+fn fast_play() -> FastPlayConfig {
+    static CFG: OnceLock<FastPlayConfig> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let logical = crate::cpus::usable();
+        let cfg = parse_fast_play(
+            std::env::var("LARP_FAST_PLAY").ok().as_deref(),
+            std::env::var("LARP_FAST_PLAY_BG_CORES").ok().as_deref(),
+            std::env::var("LARP_FAST_PLAY_BASE").ok().as_deref(),
+            logical,
+        );
+        if cfg.enabled {
+            let startup = logical.saturating_sub(2).max(2).min(30);
+            let priority_cores = startup.saturating_sub(cfg.bg_cores);
+            tracing::info!(
+                base_limit = cfg.base_limit,
+                bg_cores = cfg.bg_cores,
+                priority_cores,
+                logical,
+                "pipelines: fast-play debug mode enabled (LARP_FAST_PLAY=1); holding only for base set, background compiling on dedicated cores while priority cores serve live draws"
+            );
+        }
+        cfg
+    })
+}
+
+static BASE_CLAIMED: AtomicU64 = AtomicU64::new(0);
+static BASE_WAITING: AtomicU64 = AtomicU64::new(0);
+static BASE_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+fn fast_play_should_base(p: &Pending, from_title: bool) -> bool {
+    let cfg = fast_play();
+    if !cfg.enabled || cfg.base_limit == 0 || !HOLD.load(Ordering::Relaxed) {
+        return false;
+    }
+    if p.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())) {
+        return true;
+    }
+    let essential = p.computes()
+        || p.keep_resident.load(Ordering::Relaxed)
+        || (from_title && !p.is_async_geometry());
+    if !essential {
+        return false;
+    }
+    BASE_CLAIMED
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cfg.base_limit).then_some(n + 1))
+        .is_ok()
+}
+
+/// Distinct pipeline compilation phases shown in the top progress banner so
+/// users can immediately tell startup prewarm, Fast-Play base hold, post-Play
+/// world render-phase pipelines (~22,867), and in-game background compilation apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressStage {
+    Startup,
+    FastBase,
+    RenderPhases,
+    Background,
+}
+
+fn progress_title_key(stage: ProgressStage, loading_cache: bool) -> &'static str {
+    match (stage, loading_cache) {
+        (ProgressStage::Startup, false) => "overlay.compiling_startup_pipelines",
+        (ProgressStage::Startup, true) => "overlay.loading_startup_pipelines",
+        (ProgressStage::FastBase, false) => "overlay.compiling_base_pipelines",
+        (ProgressStage::FastBase, true) => "overlay.loading_base_pipelines",
+        (ProgressStage::RenderPhases, false) => "overlay.compiling_world_pipelines",
+        (ProgressStage::RenderPhases, true) => "overlay.loading_world_pipelines",
+        (ProgressStage::Background, false) => "overlay.compiling_background_pipelines",
+        (ProgressStage::Background, true) => "overlay.loading_background_pipelines",
+    }
+}
+
+fn wake_workers_after_hold() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+    REQUESTED_AVAIL.notify_all();
+}
+
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+const HOLD_EMPTY_FAST: Duration = Duration::from_millis(1200);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1520,6 +1680,14 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     if !waits() {
+        return;
+    }
+    if fast_play().enabled {
+        let waiting = WAITING.load(Ordering::Relaxed);
+        tracing::info!(
+            queued_in_background = waiting,
+            "pipelines: fast-play mode active, skipping render-phase stall and continuing compilation in background"
+        );
         return;
     }
     let began = Instant::now();
@@ -1552,8 +1720,12 @@ pub fn wait_until_all_made() {
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    if p.is_base.swap(false, Ordering::Relaxed) {
+        BASE_FINISHED.fetch_add(1, Ordering::Relaxed);
+        BASE_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -1567,13 +1739,15 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
-    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
+    let fp = fast_play();
+    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut base_empty_since: Option<Instant> = None;
+        let mut shown: Option<(ProgressStage, u64, u64, bool)> = None;
         let mut last = (0u64, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -1585,7 +1759,8 @@ fn progress() {
                 && (1..=STUCK_LEFT).contains(&waiting)
                 && last.1.elapsed() >= STUCK_AFTER
             {
-                HOLD.store(false, Ordering::Relaxed);
+                HOLD.store(false, Ordering::Release);
+                wake_workers_after_hold();
                 tracing::warn!(
                     left = waiting,
                     "pipelines: stuck during prewarm, releasing title input without them"
@@ -1597,67 +1772,118 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
-            let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Relaxed)
-                && empty_since.is_some_and(|s| s.elapsed() >= HOLD_EMPTY);
-            if hold && warm::start_extra(ready, waiting) {
-                empty_since = None;
-            } else if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
-                    warm::warm_over();
-                    tracing::info!(
-                        made,
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
-                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
-                        preload_done(made);
+            if hold && fp.enabled {
+                let base_waiting = BASE_WAITING.load(Ordering::Relaxed);
+                let base_finished = BASE_FINISHED.load(Ordering::Relaxed);
+                if base_waiting == 0 {
+                    let since = *base_empty_since.get_or_insert_with(Instant::now);
+                    let quiet_enough = if fp.base_limit == 0 {
+                        true
+                    } else if base_finished > 0 {
+                        since.elapsed() >= HOLD_EMPTY_FAST
+                    } else {
+                        since.elapsed() >= HOLD_EMPTY
+                    };
+                    if LISTED_QUEUED.load(Ordering::Relaxed) && quiet_enough {
+                        HOLD.store(false, Ordering::Release);
+                        wake_workers_after_hold();
+                        warm::warm_over();
+                        tracing::info!(
+                            base_made = base_finished,
+                            background_remaining = waiting,
+                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            "pipelines: fast-play base set ready, title input unlocked while background pipelines compile"
+                        );
                     }
-                }
-                if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
+                } else {
+                    base_empty_since = None;
                 }
             } else {
-                empty_since = None;
+                let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Relaxed)
+                    && empty_since.is_some_and(|s| s.elapsed() >= HOLD_EMPTY);
+                if hold && warm::start_extra(ready, waiting) {
+                    empty_since = None;
+                } else if waiting == 0 {
+                    let since = *empty_since.get_or_insert_with(Instant::now);
+                    if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                        HOLD.store(false, Ordering::Release);
+                        wake_workers_after_hold();
+                        warm::warm_over();
+                        tracing::info!(
+                            made,
+                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            "pipelines: every queued one is made, the title gets its input"
+                        );
+                        if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                            preload_done(made);
+                        }
+                    }
+                } else {
+                    empty_since = None;
+                }
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            let hold_now = HOLD.load(Ordering::Relaxed);
+            if !hold_now && waiting == 0 {
+                batch_from = FINISHED.load(Ordering::Relaxed);
+                batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
+                batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
+            }
+            let stage = if hold_now && fp.enabled {
+                ProgressStage::FastBase
+            } else if hold_now {
+                ProgressStage::Startup
+            } else if AT_PHASES.load(Ordering::Relaxed) {
+                ProgressStage::RenderPhases
+            } else {
+                ProgressStage::Background
+            };
+            let (disp_made, disp_of) = if stage == ProgressStage::FastBase {
+                let bm = BASE_FINISHED.load(Ordering::Relaxed);
+                let bo = bm + BASE_WAITING.load(Ordering::Relaxed);
+                (bm, bo)
+            } else {
+                (made, of)
+            };
+            let should_show = hold_now || stage == ProgressStage::RenderPhases || disp_of >= SHOWN_FROM;
+            if should_show && shown != Some((stage, disp_made, disp_of, loading_cache)) {
+                shown = Some((stage, disp_made, disp_of, loading_cache));
+                crate::overlay::show_at_top(progress_panel(stage, disp_made, disp_of, loading_cache));
             }
         }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        HOLD.store(false, Ordering::Release);
+        wake_workers_after_hold();
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// The progress panel: a distinct phase label, the count, and a bar under it.
+fn progress_panel(stage: ProgressStage, made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
+    let key = progress_title_key(stage, loading_cache);
     let title = larp_core::i18n::text(key);
     let count = format!("{made} / {of}");
+    let title_w = larp_core::i18n::display_width(&title) as u16;
     let count_w = larp_core::i18n::display_width(&count) as u16;
+    let columns = (title_w.saturating_add(2).saturating_add(count_w)).clamp(46, 64);
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
-        columns: COLUMNS,
+        columns,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
+                    Span { column: columns.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
@@ -1742,12 +1968,15 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Part of the Fast-Play base set compiled ahead of bulk background warmup.
+const BASE: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
+    base: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -1755,11 +1984,12 @@ impl Queue {
     const fn new() -> Self {
         Self {
             queued: VecDeque::new(),
+            base: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
 
-    /// Queues a pipeline, or puts a queued one among those asked for.
+    /// Queues a pipeline, or promotes a queued one to a higher priority lane.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
@@ -1767,21 +1997,30 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
+        match priority {
+            REQUESTED => self.requested.push_back(p.clone()),
+            BASE => self.base.push_back(p.clone()),
+            _ => self.queued.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+    fn pop(&mut self, allow_background: bool) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         {
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, true));
+        }
+        if !allow_background {
+            return None;
+        }
+        if let Some(p) = std::iter::from_fn(|| self.base.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == BASE)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
         }
         // A queued entry can have been asked for since, and claimed.
         let p = std::iter::from_fn(|| self.queued.pop_front())
@@ -1793,6 +2032,7 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static REQUESTED_AVAIL: Condvar = Condvar::new();
 static URGENT_BLOB: Condvar = Condvar::new();
 
 /// Whether `p`, asked for by a draw, already has a warmed blob on disk that can
@@ -1821,20 +2061,32 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        if priority == REQUESTED && has_blob(p) {
-            URGENT_BLOB.notify_one();
+        if priority == BASE && !p.is_base.swap(true, Ordering::Relaxed) {
+            BASE_WAITING.fetch_add(1, Ordering::Relaxed);
+        }
+        if priority == REQUESTED {
+            if has_blob(p) {
+                URGENT_BLOB.notify_one();
+            }
+            REQUESTED_AVAIL.notify_one();
         }
         AVAILABLE.notify_one();
     }
 }
 
-fn next() -> (Arc<Pending>, bool) {
+fn next(priority_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(item) = queue.pop() {
+        let holding = holding_input() || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+        let allow_bg = !priority_only || holding;
+        if let Some(item) = queue.pop(allow_bg) {
             return item;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if allow_bg {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        } else {
+            queue = REQUESTED_AVAIL.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1921,8 +2173,15 @@ fn workers() -> bool {
 }
 
 fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
+    let fp = fast_play();
+    let priority_only = fp.enabled && pool_idx >= fp.bg_cores;
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
+    let name = if priority_only {
+        format!("larp-pipelines-prio-{slot}")
+    } else {
+        format!("larp-pipelines-{slot}")
+    };
+    let mut builder = std::thread::Builder::new().name(name);
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
     }
@@ -1937,7 +2196,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
         let mut boot_prio = true;
         loop {
             let holding = holding_input() || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-            if pool_idx >= in_play && !holding {
+            if !fp.enabled && pool_idx >= in_play && !holding {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
@@ -1948,15 +2207,19 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                     use windows::Win32::System::Threading::*;
                     let prio = if boot_prio {
                         THREAD_PRIORITY_BELOW_NORMAL
+                    } else if priority_only {
+                        THREAD_PRIORITY_NORMAL
                     } else {
                         THREAD_PRIORITY_LOWEST
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), prio);
                 }
             }
-            compile_memory_wait();
+            if !priority_only {
+                compile_memory_wait();
+            }
             let asked = Instant::now();
-            let (p, requested) = next();
+            let (p, requested) = next(priority_only);
             crate::host::bulk_thread("pipelines");
             if requested && !boot_prio {
                 // SAFETY: a plain call on our own thread.
@@ -1977,6 +2240,8 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                 use windows::Win32::System::Threading::*;
                 let base = if boot_prio {
                     THREAD_PRIORITY_BELOW_NORMAL
+                } else if priority_only {
+                    THREAD_PRIORITY_NORMAL
                 } else {
                     THREAD_PRIORITY_LOWEST
                 };
@@ -2397,15 +2662,10 @@ fn lost(slot: usize) {
         }
     }
     let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
+    notify_done();
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished();
+    finished(&p);
     // The exception handler cannot unwind the driver's stack. Do not
     // accumulate replacement workers and abandoned stacks indefinitely.
     if parked >= 4 {
@@ -2437,6 +2697,50 @@ fn preload_done(made: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_fast_play_defaults_and_overrides() {
+        let off = parse_fast_play(None, None, None, 16);
+        assert!(!off.enabled);
+        assert_eq!(off.bg_cores, 2);
+        assert_eq!(off.base_limit, 512);
+
+        let on = parse_fast_play(Some("1"), None, None, 16);
+        assert!(on.enabled);
+        assert_eq!(on.bg_cores, 2);
+        assert_eq!(on.base_limit, 512);
+
+        let on24 = parse_fast_play(Some("true"), None, None, 24);
+        assert!(on24.enabled);
+        assert_eq!(on24.bg_cores, 3);
+
+        let custom = parse_fast_play(Some("on"), Some("0"), Some("1024"), 16);
+        assert!(custom.enabled);
+        assert_eq!(custom.bg_cores, 0);
+        assert_eq!(custom.base_limit, 1024);
+
+        let clamped = parse_fast_play(Some("yes"), Some("99"), Some("999999"), 16);
+        assert_eq!(clamped.bg_cores, 8);
+        assert_eq!(clamped.base_limit, 16_384);
+    }
+
+    #[test]
+    fn progress_stage_keys_are_distinct_across_phases() {
+        let keys = [
+            progress_title_key(ProgressStage::Startup, false),
+            progress_title_key(ProgressStage::Startup, true),
+            progress_title_key(ProgressStage::FastBase, false),
+            progress_title_key(ProgressStage::FastBase, true),
+            progress_title_key(ProgressStage::RenderPhases, false),
+            progress_title_key(ProgressStage::RenderPhases, true),
+            progress_title_key(ProgressStage::Background, false),
+            progress_title_key(ProgressStage::Background, true),
+        ];
+        let unique: HashSet<&str> = keys.into_iter().collect();
+        assert_eq!(unique.len(), 8);
+        let panel = progress_panel(ProgressStage::RenderPhases, 12345, 22867, false);
+        assert!(panel.columns >= 46);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

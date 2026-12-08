@@ -196,6 +196,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Cached binding plan, computed once on demand when a host pipeline is actually kept.
+    plan: OnceLock<Arc<host::Plan>>,
 }
 
 impl Translated {
@@ -207,6 +209,10 @@ impl Translated {
     #[inline]
     pub(crate) fn dxil_len(&self) -> usize {
         self.dxil.len()
+    }
+
+    pub(crate) fn plan(&self) -> Arc<host::Plan> {
+        self.plan.get_or_init(|| Arc::new(host::Plan::of(self))).clone()
     }
 
     fn seal_dxil(&mut self) {
@@ -474,6 +480,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -549,6 +556,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         stores_images,
         threads,
         replaced: false,
+        plan: OnceLock::new(),
     }
 }
 
