@@ -635,6 +635,8 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed: whether any stage traces or reads host ray-tracing acceleration structures.
+    pub(crate) traces_structures: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -993,6 +995,8 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let name: Arc<str> = Arc::from(format!("{shaders:?}"));
             let name_id = crate::host::intern_pipe_name(&name);
+            let stages = build_stages(stage_bindings);
+            let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -1000,7 +1004,8 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
-                stages: build_stages(stage_bindings),
+                stages,
+                traces_structures,
                 name,
                 name_id,
                 slots: 0,
@@ -1100,6 +1105,8 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let name: Arc<str> = Arc::from(format!("{shaders:?}"));
             let name_id = crate::host::intern_pipe_name(&name);
+            let stages = build_stages(stage_bindings);
+            let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -1107,7 +1114,8 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
-                stages: build_stages(stage_bindings),
+                stages,
+                traces_structures,
                 name,
                 name_id,
                 slots: 0,
@@ -1251,6 +1259,8 @@ impl HostPipeline {
         );
         let name: Arc<str> = Arc::from(format!("{shaders:?}"));
         let name_id = crate::host::intern_pipe_name(&name);
+        let stages = build_stages(stage_bindings);
+        let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -1258,7 +1268,8 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
-            stages: build_stages(stage_bindings),
+            stages,
+            traces_structures,
             name,
             name_id,
             slots: g.slots(),
