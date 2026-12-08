@@ -1288,16 +1288,26 @@ struct Carried {
     position: u32,
 }
 
+/// Computes the 32-bit integrity check word for a record's carried payload.
+#[inline(always)]
+fn carried_check(i: u32, generation: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+    let mut h = KeyHasher::default();
+    h.write_u64(u64::from(generation) << 32 | u64::from(i));
+    h.write_u64(u64::from(w0) | u64::from(w1) << 32);
+    h.write_u64(u64::from(w2) | u64::from(w3) << 32);
+    (h.finish() >> 32) as u32 | 1
+}
+
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
+#[inline]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
-    let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
-    let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
-    h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
-    h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
-    [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
+    let w0 = c.slot;
+    let w1 = c.serial as u32;
+    let w2 = (c.serial >> 32) as u32;
+    let w3 = c.position;
+    [w0, w1, w2, w3, carried_check(r.i, r.generation, w0, w1, w2, w3)]
 }
 
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
@@ -1307,18 +1317,20 @@ const ENTRY: u32 = 0xFFFF_FE00;
 
 /// The words a record carries for entry `i` of [`PLACED_TABLE`] at
 /// `generation`, in the form of [`carried_words`].
+#[inline]
 fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
-    carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
+    [i, generation, 0, ENTRY, carried_check(r.i, r.generation, i, generation, 0, ENTRY)]
 }
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
+#[inline]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     let [i, generation, hi, position, check] = r.carried;
     if check == 0 || position != ENTRY || hi != 0 {
         return None;
     }
-    (entry_words(r, i, generation)[4] == check).then_some((i, generation))
+    (carried_check(r.i, r.generation, i, generation, 0, ENTRY) == check).then_some((i, generation))
 }
 
 /// The place a record carries for bytes of the fed heap in place of a
@@ -1327,22 +1339,26 @@ const BYTES: u32 = 0xFFFF_FD00;
 
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
+#[inline]
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
-    carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
+    let lo = at as u32;
+    let hi = (at >> 32) as u32;
+    [len, lo, hi, BYTES, carried_check(r.i, r.generation, len, lo, hi, BYTES)]
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[inline]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
         return None;
     }
-    let at = u64::from(lo) | u64::from(hi) << 32;
-    if bytes_words(r, at, len)[4] != check {
+    if carried_check(r.i, r.generation, len, lo, hi, BYTES) != check {
         return None;
     }
+    let at = u64::from(lo) | u64::from(hi) << 32;
     if r.generation >> KIND_SHIFT == 0 && super::bound::placed_active() {
         super::bound::touch(r.i);
     }
@@ -1350,22 +1366,24 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
+#[inline]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
     if check == 0 || position == ENTRY || position == BYTES {
         return None;
     }
-    let heap = heap()?;
-    let c = Carried {
-        index: heap.base.checked_add(slot)?,
-        slot,
-        serial: u64::from(lo) | u64::from(hi) << 32,
-        position,
-    };
-    if carried_words(r, &c)[4] != check || c.serial == 0 {
+    let serial = u64::from(lo) | u64::from(hi) << 32;
+    if serial == 0 || carried_check(r.i, r.generation, slot, lo, hi, position) != check {
         return None;
     }
-    (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
+    let heap = heap()?;
+    let index = heap.base.checked_add(slot)?;
+    (heap.owner.get(slot as usize)?.load(Acquire) == serial).then_some(Carried {
+        index,
+        slot,
+        serial,
+        position,
+    })
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1758,6 +1776,16 @@ fn take_entry(r: &Record, make: bool) -> Got {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
+    if !make {
+        // Lock-free fast path for `stage::find`: if the entry moved on to a
+        // newer generation, fall through to `take_placed`; otherwise it has no
+        // staged view yet.
+        if e.generation.load(Acquire) != generation {
+            count(N::NamedGone);
+            return take_placed(r.i, r.generation, false);
+        }
+        return Got::Gone;
+    }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
@@ -1771,9 +1799,6 @@ fn take_entry(r: &Record, make: bool) -> Got {
         drop(held);
         count(N::NamedGone);
         return take_placed(r.i, r.generation, make);
-    }
-    if !make {
-        return Got::Gone;
     }
     let Some(view) = view_at(r.i, r.generation) else {
         count(N::Gone);
@@ -1831,41 +1856,44 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
-        m.begin();
-        let address = super::placed_address(i, generation)?;
-        if !within(&m.heap, address, address + 1) {
-            return None;
-        }
-        let heap = heap()?;
-        if let Some(f) = m.fallback.get(&key)
-            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
-        {
-            count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
-        }
-        if !make {
-            return Some(Got::Gone);
-        }
-        // Made again in another slot if a change met it (the old one stays
-        // its set's until the set goes).
-        let view = view_at(i, generation)?;
-        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-            return None;
-        }
-        Some(match m.frame(heap, view, range) {
-            Ok((framed, _)) => {
-                count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
-                m.fallback.insert(key, framed);
-                Got::Staged(taken)
+    // MIP records have no placed address: skip locking `MINE` and checking
+    // `m.begin()` completely.
+    if let Some(address) = super::placed_address(i, generation) {
+        let framed = with_mine(|m| {
+            m.begin();
+            if !within(&m.heap, address, address + 1) {
+                return None;
             }
-            Err(got) => got,
-        })
-    });
-    if let Some(got) = framed {
-        return got;
+            let heap = heap()?;
+            if let Some(f) = m.fallback.get(&key)
+                && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+            {
+                count(N::FallbackFound);
+                return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            }
+            if !make {
+                return Some(Got::Gone);
+            }
+            // Made again in another slot if a change met it (the old one stays
+            // its set's until the set goes).
+            let view = view_at(i, generation)?;
+            let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+            if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+                return None;
+            }
+            Some(match m.frame(heap, view, range) {
+                Ok((framed, _)) => {
+                    count(N::FallbackMade);
+                    let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                    m.fallback.insert(key, framed);
+                    Got::Staged(taken)
+                }
+                Err(got) => got,
+            })
+        });
+        if let Some(got) = framed {
+            return got;
+        }
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
