@@ -68,18 +68,12 @@ pub(crate) fn opt_skip_empty_lists() -> bool {
     )
 }
 
-/// Opt-in (`LARP_HEAP_COPY_COMPACT=1`, default OFF): sweep-line last-writer
-/// compaction for overlapping fed graphics-heap copy batches.
+/// Default ON (`LARP_HEAP_COPY_COMPACT=0`/`off` disables): sweep-line last-writer
+/// compaction & contiguous coalescing for overlapping fed graphics-heap copy batches.
 #[inline]
 pub(crate) fn heap_copy_compact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_HEAP_COPY_COMPACT").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("perf: graphics heap copy compaction enabled (LARP_HEAP_COPY_COMPACT=1)");
-        }
-        on
-    })
+    env_bool(&ON, "LARP_HEAP_COPY_COMPACT", "graphics heap copy compaction")
 }
 
 /// Opt-in (`LARP_MEMORY_EXPERIMENT=1`, default OFF): periodically release
