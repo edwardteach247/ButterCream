@@ -2365,19 +2365,31 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+/// Batched mip-handle sent marking for `Host::mips_send`: takes `MIPS` lock once for all
+/// `handles` and offloads any dropped `Unsent` upload buffers to `larp-reaper`.
+/// Loaded handles' levels are read on the card from here on ([`level_image`]),
+/// and their upload memory goes.
+pub(crate) fn sent_many(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let unsent: Vec<Unsent> = with_mips(|m| {
+        let mut out = Vec::new();
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.sent = true;
+                if let Some(u) = l.unsent.take() {
+                    out.push(u);
+                }
+            }
         }
+        out
     });
+    if !unsent.is_empty() {
+        crate::host::reap_now(0, unsent);
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
