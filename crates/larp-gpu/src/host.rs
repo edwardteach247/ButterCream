@@ -12994,7 +12994,7 @@ impl HostList {
         let host = host()?;
         let buffer = crate::heaps::buffer(
             &host.device,
-            crate::heaps::Kind::Card,
+            crate::heaps::Kind::CardPinned,
             Pool::Bind,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,
@@ -15900,7 +15900,7 @@ impl Host {
         if Self::placed_shadows_enabled()
             && let Some(buffer) = crate::heaps::buffer(
                 &self.device,
-                crate::heaps::Kind::Card,
+                crate::heaps::Kind::CardPinned,
                 pool,
                 size,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -16182,7 +16182,7 @@ impl Host {
             && Self::placed_shadows_enabled()
             && let Some(buffer) = crate::heaps::buffer_enhanced(
                 &self.device,
-                crate::heaps::Kind::Card,
+                crate::heaps::Kind::CardPinned,
                 Pool::Copies,
                 size,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
