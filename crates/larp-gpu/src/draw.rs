@@ -419,10 +419,6 @@ pub(crate) struct State {
     /// Cached `(title_pipeline, traces_structures)` so `with_state` avoids repeated
     /// `host_pipeline()` lookups when checking RT compute queue trace cuts.
     pipeline_traces: (usize, bool),
-    /// Per-HostList set of PSO raw pointers already logged via `list.used_pipeline`
-    /// and kept via `list.keep(&pso)`/`list.keep(&root)` on `bound_pipelines_list`.
-    bound_pipelines_list: u64,
-    bound_pipelines: crate::host::FastSet<usize>,
     host_depth_bias: Option<[f32; 3]>,
     /// Graphics, compute.
     host_roots: [usize; 2],
@@ -2736,8 +2732,6 @@ impl State {
             views,
             host_pipeline,
             pipeline_traces,
-            bound_pipelines_list,
-            bound_pipelines,
             host_depth_bias,
             host_roots,
             sent: _,
@@ -2805,8 +2799,6 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *pipeline_traces = (0, false);
-        *bound_pipelines_list = 0;
-        bound_pipelines.reuse();
         *host_depth_bias = None;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -2871,8 +2863,7 @@ impl State {
             + retained_vec_bytes(&self.scratch.starts)
             + retained_vec_bytes(&self.scratch.selected)
             + retained_vec_bytes(&self.memo.slots)
-            + retained_vec_bytes(&self.input_copies)
-            + self.bound_pipelines.capacity() * std::mem::size_of::<usize>();
+            + retained_vec_bytes(&self.input_copies);
         for bits in [
             &self.seen.named,
             &self.seen.read,
@@ -3831,17 +3822,10 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
-            let lid = list.id();
-            if self.bound_pipelines_list != lid {
-                self.bound_pipelines.clear();
-                self.bound_pipelines_list = lid;
-            }
-            if self.bound_pipelines.insert(pso_raw) {
-                list.used_pipeline(crate::host::PipeNameRef::Shared(&p.name));
-                // The title may release the pipeline before it submits the list.
-                list.keep(&p.pso);
-                list.keep(&p.root);
-            }
+            list.used_pipeline(p.name_id);
+            // The title may release the pipeline before it submits the list.
+            list.keep(&p.pso);
+            list.keep(&p.root);
         }
         if let Some(bias) = p.depth_bias
             && (changed_pipeline || self.host_depth_bias != Some(bias))

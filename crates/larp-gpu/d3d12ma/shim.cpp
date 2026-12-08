@@ -52,8 +52,11 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        // Non-RT/DS pools ([0] and [2]) never hold MSAA textures; denying MSAA on
+        // them drops D3D12 heap alignment from 4 MiB to 64 KiB, saving WDDM padding.
+        pool.Flags = (i == 1) ? D3D12MA::POOL_FLAG_NONE : D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED;
         pool.BlockSize = block;
-        // Keep one 64 MiB heap warm for all three placed texture pools
+        // Keep one block warm for all three placed texture pools
         // (regular non-RT/DS, RT/DS targets, and 4 KiB small) so transitions
         // never stall on 0<->1 block churn.
         pool.MinBlockCount = 1;
@@ -107,7 +110,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    if (info->SizeInBytes > heaps->block) {
+    if (info->SizeInBytes > heaps->block || desc->SampleDesc.Count > 1) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -117,10 +120,11 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
+            | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
@@ -190,18 +194,19 @@ extern "C" HRESULT larp_d3d12ma_alloc(
     if (allow_4k && on_4k(device, &desc, &info)) {
         on_small = true;
     }
-    if (info.SizeInBytes > heaps->block) {
+    if (info.SizeInBytes > heaps->block || desc.SampleDesc.Count > 1) {
         return E_OUTOFMEMORY;
     }
     const int target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[on_small ? 2 : target];
-    in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
+        | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
     UINT32 how = 0;
     if (FAILED(hr) && !grow) {
-        in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
         hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
         how = 1;
     }
