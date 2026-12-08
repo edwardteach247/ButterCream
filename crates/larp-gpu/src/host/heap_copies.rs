@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BinaryHeap;
 
 /// A disjoint part of a queued upload, with `skip` bytes taken off its front.
@@ -7,11 +8,13 @@ pub(super) struct Chunk {
     pub(super) len: u64,
 }
 
-/// For one destination buffer, keep the last queued writer of each byte.
-/// Sweep by destination offset, with the most recent live writer on top.
-pub(super) fn plan(count: usize, range: impl Fn(usize) -> (u64, u64)) -> Option<Vec<Chunk>> {
+/// For one destination buffer, keep the last queued writer of each byte into `chunks`.
+/// Sweep by destination offset, with the most recent live writer on top, reusing
+/// thread-local scratch storage to avoid per-send heap allocations.
+pub(super) fn plan_into(count: usize, range: impl Fn(usize) -> (u64, u64), chunks: &mut Vec<Chunk>) -> Option<()> {
+    chunks.clear();
     if count == 0 {
-        return Some(Vec::new());
+        return Some(());
     }
     let first = range(0);
     let last = count - 1;
@@ -21,51 +24,73 @@ pub(super) fn plan(count: usize, range: impl Fn(usize) -> (u64, u64)) -> Option<
             return None;
         }
         start.checked_add(len)?;
-        return Some(vec![Chunk { copy: last, skip: 0, len }]);
+        chunks.push(Chunk { copy: last, skip: 0, len });
+        return Some(());
     }
 
-    let mut uploads = Vec::with_capacity(count);
-    for copy in 0..count {
-        let (start, len) = range(copy);
-        if len == 0 {
-            return None;
-        }
-        uploads.push((start, copy, start.checked_add(len)?));
+    thread_local! {
+        static SCRATCH: RefCell<(Vec<(u64, usize, u64)>, BinaryHeap<(usize, u64, u64)>)> =
+            RefCell::new((Vec::new(), BinaryHeap::new()));
     }
-    uploads.sort_unstable_by_key(|&(start, _, _)| start);
-    let mut uploads = uploads.into_iter().peekable();
-    let mut active = BinaryHeap::new();
-    let mut chunks: Vec<Chunk> = Vec::with_capacity(count);
-    let mut at = 0;
 
-    loop {
-        while uploads.peek().is_some_and(|&(start, _, _)| start <= at) {
-            let (start, copy, end) = uploads.next().unwrap();
-            active.push((copy, start, end));
+    SCRATCH.with(|cell| {
+        let (uploads, active) = &mut *cell.borrow_mut();
+        uploads.clear();
+        active.clear();
+        uploads.reserve(count.saturating_sub(uploads.capacity()));
+        for copy in 0..count {
+            let (start, len) = range(copy);
+            if len == 0 {
+                return None;
+            }
+            uploads.push((start, copy, start.checked_add(len)?));
         }
-        while active.peek().is_some_and(|&(_, _, end)| end <= at) {
-            active.pop();
-        }
-        let Some(&(copy, start, end)) = active.peek() else {
-            let Some(&(next, _, _)) = uploads.peek() else {
-                break;
+        uploads.sort_unstable_by_key(|&(start, _, _)| start);
+        chunks.reserve(count.saturating_sub(chunks.capacity()));
+        let mut idx = 0usize;
+        let mut at = 0u64;
+
+        loop {
+            while let Some(&(start, copy, end)) = uploads.get(idx) {
+                if start > at {
+                    break;
+                }
+                active.push((copy, start, end));
+                idx += 1;
+            }
+            while active.peek().is_some_and(|&(_, _, end)| end <= at) {
+                active.pop();
+            }
+            let Some(&(copy, start, end)) = active.peek() else {
+                let Some(&(next, _, _)) = uploads.get(idx) else {
+                    break;
+                };
+                at = next;
+                continue;
             };
-            at = next;
-            continue;
-        };
-        let until = uploads.peek().map_or(end, |&(next, _, _)| end.min(next));
-        let skip = at - start;
-        let len = until - at;
-        if let Some(last) = chunks.last_mut()
-            && last.copy == copy
-            && last.skip + last.len == skip
-        {
-            last.len += len;
-        } else {
-            chunks.push(Chunk { copy, skip, len });
+            let until = uploads.get(idx).map_or(end, |&(next, _, _)| end.min(next));
+            let skip = at - start;
+            let len = until - at;
+            if let Some(last) = chunks.last_mut()
+                && last.copy == copy
+                && last.skip + last.len == skip
+            {
+                last.len += len;
+            } else {
+                chunks.push(Chunk { copy, skip, len });
+            }
+            at = until;
         }
-        at = until;
-    }
+        Some(())
+    })
+}
+
+/// For one destination buffer, keep the last queued writer of each byte.
+/// Sweep by destination offset, with the most recent live writer on top.
+#[cfg(test)]
+pub(super) fn plan(count: usize, range: impl Fn(usize) -> (u64, u64)) -> Option<Vec<Chunk>> {
+    let mut chunks = Vec::with_capacity(count);
+    plan_into(count, range, &mut chunks)?;
     Some(chunks)
 }
 

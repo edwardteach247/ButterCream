@@ -301,8 +301,10 @@ fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
     })
 }
 
-/// Opt-in `LARP_HEAP_COPY_COMPACT`: merges/shadows overlapping fed-heap uploads
-/// targeting a single destination buffer into disjoint last-writer chunks.
+/// `LARP_HEAP_COPY_COMPACT` (default ON; `0`/`off` disables): merges/shadows
+/// overlapping fed-heap uploads targeting a single destination buffer into
+/// disjoint last-writer chunks, coalescing contiguous chunks from the same
+/// source staging buffer into a single copy-queue region.
 fn compact_heap_copies<'a>(copies: &[CopyRef<'a>], heap_start: usize) -> Option<Vec<CopyRef<'a>>> {
     let (other, heap) = copies.split_at(heap_start);
     let target = heap.first()?.to.as_raw();
@@ -313,19 +315,37 @@ fn compact_heap_copies<'a>(copies: &[CopyRef<'a>], heap_start: usize) -> Option<
     {
         return None;
     }
-    let chunks = heap_copies::plan(heap.len(), |i| (heap[i].at, heap[i].len))?;
-    let mut compacted = Vec::with_capacity(other.len() + chunks.len());
-    compacted.extend_from_slice(other);
-    compacted.extend(chunks.into_iter().map(|chunk| {
-        let copy = heap[chunk.copy];
-        CopyRef {
-            at: copy.at + chunk.skip,
-            offset: copy.offset + chunk.skip,
-            len: chunk.len,
-            ..copy
+    thread_local! {
+        static CHUNKS: std::cell::RefCell<Vec<heap_copies::Chunk>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CHUNKS.with(|cell| {
+        let mut chunks = cell.borrow_mut();
+        heap_copies::plan_into(heap.len(), |i| (heap[i].at, heap[i].len), &mut chunks)?;
+        let mut compacted = Vec::with_capacity(other.len() + chunks.len());
+        compacted.extend_from_slice(other);
+        let heap_out_start = compacted.len();
+        for chunk in chunks.iter() {
+            let copy = heap[chunk.copy];
+            let at = copy.at + chunk.skip;
+            let offset = copy.offset + chunk.skip;
+            if compacted.len() > heap_out_start
+                && let Some(last) = compacted.last_mut()
+                && last.from.as_raw() == copy.from.as_raw()
+                && last.at + last.len == at
+                && last.offset + last.len == offset
+            {
+                last.len += chunk.len;
+            } else {
+                compacted.push(CopyRef {
+                    at,
+                    offset,
+                    len: chunk.len,
+                    ..copy
+                });
+            }
         }
-    }));
-    Some(compacted)
+        Some(compacted)
+    })
 }
 
 #[derive(Default)]
