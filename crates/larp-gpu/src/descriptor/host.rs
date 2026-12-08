@@ -1164,21 +1164,30 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
+    #[inline]
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        // (The end is stored last with Release: Acquire synchronizes `start`.)
+        let end = self.heap_view.0[1].load(Acquire);
+        if end != 0 {
+            let start = self.heap_view.0[0].load(Relaxed);
+            return (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
+                .then(|| ((address - start) / 16) as u32);
+        }
+        self.heap_view_init(address, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn heap_view_init(&self, address: u64, size: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
                 .then(|| ((address - start) / 16) as u32)
         };
-        // (The end is stored last: with it, the start is there.)
-        let end = range[1].load(Acquire);
-        let start = range[0].load(Acquire);
-        if end != 0 {
-            return within(start, end);
-        }
         // (Tried and not made.)
-        if start == u64::MAX {
+        if range[0].load(Relaxed) == u64::MAX {
             return None;
         }
         if self.sampler || self.dynamic == 0 {
@@ -1198,8 +1207,8 @@ impl HostHeap {
         }
         let mut tried = tried.lock().unwrap_or_else(|e| e.into_inner());
         if *tried {
-            let (end, start) = (range[1].load(Acquire), range[0].load(Acquire));
-            return if end != 0 { within(start, end) } else { None };
+            let end = range[1].load(Acquire);
+            return if end != 0 { within(range[0].load(Relaxed), end) } else { None };
         }
         // The heap fed in the card's memory (`crate::heapfeed`): a raw view
         // of its card buffer, from the heap's title buffer's start. Its
@@ -1443,7 +1452,12 @@ impl HostHeap {
             let write_wc = if opt
                 && let Some(held) = self.strides_held.get(index as usize)
             {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                if held.load(std::sync::atomic::Ordering::Relaxed) != stride_val {
+                    held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
             } else {
                 true
             };
@@ -1812,11 +1826,13 @@ impl HostHeap {
 
     /// Fast `By::Write` mirror for a buffer view (`view.is_buffer() == true`)
     /// whose record `(VIEW_TAG, i, generation)` was just written to `handle` by
-    /// the calling thread. When the slot is already unmade (`prev_made == 0`),
-    /// never held a registry texture (`!was_reg_tex`), and `handle` still holds
-    /// our exact record, we reuse `&View` directly — skipping `read_record`
-    /// seqlock fences, `view_at`/`placed_of`/`shape_at` reconstruction, and
-    /// `texevents` mutex checks. Any other state falls back to `make_from_with`.
+    /// the calling thread. When the slot never held a registry texture
+    /// (`!was_reg_tex`) and `handle` still holds our exact record, we reuse
+    /// `&View` directly — skipping `read_record` seqlock fences,
+    /// `view_at`/`placed_of`/`shape_at` reconstruction, and `texevents` mutex
+    /// checks. `in_fed_heap` skips `bufahead` lookup for fed-heap placed views.
+    /// Any other state falls back to `make_from_with`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mirror_written_buffer(
         &self,
         index: u32,
@@ -1825,6 +1841,7 @@ impl HostHeap {
         generation: u32,
         view: &View,
         again: bool,
+        in_fed_heap: bool,
     ) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         #[cfg(feature = "diagnostics")]
@@ -1848,21 +1865,30 @@ impl HostHeap {
             .is_registry_tex
             .get(reg_word)
             .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
-        if prev_made == 0 && !was_reg_tex {
+        if !was_reg_tex {
             // Confirm no concurrent writer overwrote `handle` between
             // `write_words` and acquiring `made_locks` (single aligned 16B load
             // from L1, zero stripe seqlock atomics or fences).
             let [tag, ri, rgen] = super::read_words::<3>(handle);
             if tag == VIEW_TAG && ri == i && rgen == generation {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if !again && prev_made == key {
+                    return;
+                }
                 self.note_buffer(index, Some(view), true);
-                if crate::bufahead::on()
+                if !in_fed_heap
+                    && crate::bufahead::on()
                     && let Some((address, len)) = ahead_range(view)
                     && !self.in_heap_view(address, len)
                 {
                     crate::bufahead::written(address, len);
                 }
+                if prev_made != 0 {
+                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                }
                 let wanted = null_kind_for(view);
                 if crate::perf_flags::opt_view_mirror()
+                    && prev_made == 0
                     && wanted != NULL_KIND_OTHER
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
                 {
@@ -3052,18 +3078,20 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     }
     let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-    let element = element_size(&desc_host);
+    let element = if b.StructureByteStride > 0 { u64::from(b.StructureByteStride) } else { 4 };
     let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
     let bytes = u64::from(b.NumElements) * element;
-    match u32::try_from(bytes) {
-        Ok(len)
-            if len > 0
-                && crate::heapfeed::copy_holding(base, width.max(1)).is_some()
-                && crate::heapfeed::holds(read, bytes) =>
-        {
-            Ok((read, len))
-        }
-        _ => Err(NotFed::Outside),
+    if let Ok(len) = u32::try_from(bytes)
+        && len > 0
+        && let Some((start, end)) = crate::heapfeed::range()
+        && base >= start
+        && base.saturating_add(width.max(1)) <= end
+        && read >= start
+        && read.saturating_add(bytes) <= end
+    {
+        Ok((read, len))
+    } else {
+        Err(NotFed::Outside)
     }
 }
 

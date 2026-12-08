@@ -914,10 +914,17 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for chunk in shape.1.chunks_exact(2) {
+        let w = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+    }
+    for chunk in shape.2.chunks_exact(2) {
+        let w = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
+        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
@@ -1523,7 +1530,8 @@ impl Views {
 /// the 99.99%+ inline-record path).
 fn words_for_placed(view: &View, unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> [u32; 2] {
     let (shape, address) = shape_of_normalized(unordered, resource, desc);
-    if crate::mips::is_handle(address)
+    if resource[0] != 1
+        && crate::mips::is_handle(address)
         && let Some(shape) = shape_number(shape)
     {
         return mip_words(shape, address);
@@ -1809,7 +1817,7 @@ fn record(handle: u64, view: View) {
         && let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.mirror_written_buffer(index, handle, i, generation, &view, false);
+        host.mirror_written_buffer(index, handle, i, generation, &view, false, false);
         return;
     }
     mirror(handle, host::By::Write);
@@ -2161,7 +2169,14 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
-    (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
+    if generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let p = payload(i, generation);
+    if setnames::on() && (p >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE {
+        return None;
+    }
+    Some(p & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
 /// A view's record as [`write_words`] wrote it into its 32-byte slot: the
@@ -2297,6 +2312,10 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
+        if resource[0] == 1 {
+            placed_record(handle, View::Placed(false, resource, desc));
+            return;
+        }
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -2418,7 +2437,15 @@ fn placed_record(handle: u64, view: View) {
         && let Some(Some(host)) = heap.host.get()
     {
         if view.is_buffer() {
-            host.mirror_written_buffer(index, handle, i, generation, &view, false);
+            host.mirror_written_buffer(
+                index,
+                handle,
+                i,
+                generation,
+                &view,
+                false,
+                stage::is_carried_bytes(&carried),
+            );
         } else {
             host.remake(index, handle, host::By::Write);
         }

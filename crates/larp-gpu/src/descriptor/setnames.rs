@@ -78,15 +78,6 @@ fn page(n: usize) -> &'static [Slot] {
     })
 }
 
-fn encode(view: &View) -> Option<[u32; WORDS]> {
-    let View::Placed(unordered, resource, desc) = view else { return None };
-    let mut w = [0u32; WORDS];
-    w[0] = u32::from(*unordered);
-    w[1..15].copy_from_slice(resource);
-    w[15..].copy_from_slice(desc);
-    Some(w)
-}
-
 fn decode(w: &[u32; WORDS]) -> View {
     let mut resource = [0u32; 14];
     let mut desc = [0u32; 16];
@@ -99,21 +90,45 @@ fn now() -> u64 {
     crate::frame::current() + 1
 }
 
+thread_local! {
+    static CURSOR_BATCH: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static GIVEN_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn next_cursor() -> u64 {
+    CURSOR_BATCH.with(|b| {
+        let (cur, end) = b.get();
+        if cur < end {
+            b.set((cur + 1, end));
+            cur
+        } else {
+            const CHUNK: u64 = 64;
+            let base = CURSOR.fetch_add(CHUNK, Relaxed);
+            b.set((base + 1, base + CHUNK));
+            base
+        }
+    })
+}
+
 /// Allocates a 40-bit ring name (`epoch << RING_BITS | idx`) for `view`, or
 /// `None` if no slot near the cursor is idle long enough (caller falls back to
 /// permanent shape numbering).
 pub(super) fn name(view: &View) -> Option<u64> {
-    let words = encode(view)?;
+    let View::Placed(unordered, resource, desc) = view else { return None };
     let now = now();
+    let mut limit = LIMIT.load(Relaxed);
     for tries in 0..192 {
         if tries > 0 && tries % 64 == 0 {
-            let limit = LIMIT.load(Relaxed);
+            limit = LIMIT.load(Relaxed);
             if limit >= RING {
                 break;
             }
             let _ = LIMIT.compare_exchange(limit, limit * 2, Relaxed, Relaxed);
+            limit = LIMIT.load(Relaxed);
         }
-        let idx = CURSOR.fetch_add(1, Relaxed) as usize % LIMIT.load(Relaxed);
+        // `limit` is always a power of two (starts at `1 << 18`, doubles up to `RING`).
+        let idx = next_cursor() as usize & (limit - 1);
         let s = &page(idx / PAGE)[idx % PAGE];
         let seq = s.seq.load(Acquire);
         if seq & 1 != 0 {
@@ -130,12 +145,24 @@ pub(super) fn name(view: &View) -> Option<u64> {
         if s.seq.compare_exchange(seq, epoch << 1 | 1, AcqRel, Relaxed).is_err() {
             continue;
         }
-        for (a, w) in s.words.iter().zip(words) {
+        s.words[0].store(u32::from(*unordered), Relaxed);
+        for (a, &w) in s.words[1..15].iter().zip(resource.iter()) {
+            a.store(w, Relaxed);
+        }
+        for (a, &w) in s.words[15..].iter().zip(desc.iter()) {
             a.store(w, Relaxed);
         }
         s.used.store(now, Relaxed);
         s.seq.store(epoch << 1, Release);
-        GIVEN.fetch_add(1, Relaxed);
+        GIVEN_LOCAL.with(|g| {
+            let n = g.get() + 1;
+            if n >= 64 {
+                g.set(0);
+                GIVEN.fetch_add(n, Relaxed);
+            } else {
+                g.set(n);
+            }
+        });
         return Some(epoch << RING_BITS | idx as u64);
     }
     None
@@ -204,17 +231,19 @@ pub(super) fn recurring(h: u64) -> bool {
     let place = &SEEN[(h >> 8) as usize & ((1 << SEEN_BITS) - 1)];
     let frame = crate::frame::current() & 0xFF_FFFF;
     let mine = h >> 32 << 32;
+    let target = frames_to_number();
     let mut was = place.load(Relaxed);
     loop {
+        if was >> 32 << 32 == mine && was & 0xFF_FFFF == frame {
+            return ((was >> 24) & 0xFF) >= target;
+        }
         let count = if was >> 32 << 32 != mine {
             1
-        } else if was & 0xFF_FFFF == frame {
-            (was >> 24) & 0xFF
         } else {
             (((was >> 24) & 0xFF) + 1).min(255)
         };
         match place.compare_exchange_weak(was, mine | count << 24 | frame, Relaxed, Relaxed) {
-            Ok(_) => return count >= frames_to_number(),
+            Ok(_) => return count >= target,
             Err(now) => was = now,
         }
     }

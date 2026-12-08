@@ -8483,6 +8483,7 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     bytes_word_from(list, host, &mut dummy, &r)
 }
 
+#[inline]
 fn bytes_word_from(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
@@ -8491,6 +8492,10 @@ fn bytes_word_from(
 ) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
+    #[cfg(not(feature = "diagnostics"))]
+    if *fed_held_list == list.id() {
+        return Some(larp_shader::emit::BYTES_IN_HEAP | units);
+    }
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_list(list, fed_held_list, copy, at, u64::from(len), Who::TableSrv);
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
