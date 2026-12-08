@@ -1988,8 +1988,13 @@ struct HeapMirrorJob {
 unsafe impl Send for HeapMirrorJob {}
 unsafe impl Sync for HeapMirrorJob {}
 
+struct HeapMirrorDispatch {
+    epoch: u64,
+    tickets: usize,
+}
+
 struct HeapMirrorShared {
-    dispatch_gen: std::sync::Mutex<u64>,
+    dispatch: std::sync::Mutex<HeapMirrorDispatch>,
     work_cv: std::sync::Condvar,
     done_lock: std::sync::Mutex<()>,
     done_cv: std::sync::Condvar,
@@ -1997,8 +2002,8 @@ struct HeapMirrorShared {
     job: std::cell::UnsafeCell<HeapMirrorJob>,
 }
 
-// SAFETY: `job` is written only under `dispatch_gen` while `active_helpers == 0`
-// and read only after helpers observe a new `dispatch_gen` under the same mutex.
+// SAFETY: `job` is written only under `dispatch` while `active_helpers == 0`
+// and read only after helpers observe a new `dispatch.epoch` under the same mutex.
 unsafe impl Send for HeapMirrorShared {}
 unsafe impl Sync for HeapMirrorShared {}
 
@@ -2053,10 +2058,12 @@ impl HeapMirrorPool {
         static POOL: std::sync::OnceLock<HeapMirrorPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let total = (logical / 2).clamp(2, 8);
-            let helpers = total - 1;
+            // Cap helpers to at most 3 (4 total threads with caller) and boost priority
+            // to match frame threads so a busy scene transition never leaves the 7th
+            // unboosted helper stalled 30-58 ms in Windows' run queue while `KEPT` is held.
+            let helpers = (logical / 4).clamp(1, 3);
             let shared: &'static HeapMirrorShared = Box::leak(Box::new(HeapMirrorShared {
-                dispatch_gen: std::sync::Mutex::new(0),
+                dispatch: std::sync::Mutex::new(HeapMirrorDispatch { epoch: 0, tickets: 0 }),
                 work_cv: std::sync::Condvar::new(),
                 done_lock: std::sync::Mutex::new(()),
                 done_cv: std::sync::Condvar::new(),
@@ -2075,16 +2082,18 @@ impl HeapMirrorPool {
                 if std::thread::Builder::new()
                     .name(format!("larp-heap-mirror-{i}"))
                     .spawn(move || {
+                        crate::host::frame_thread();
                         let mut seen = 0u64;
                         loop {
                             {
-                                let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
-                                while *g == seen {
+                                let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                                while g.epoch == seen || g.tickets == 0 {
                                     g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                                 }
-                                seen = *g;
+                                seen = g.epoch;
+                                g.tickets -= 1;
                             }
-                            // SAFETY: `dispatch_gen` acquire established visibility of `job`;
+                            // SAFETY: `dispatch` acquire established visibility of `job`;
                             // caller will not return until `active_helpers` drops to 0.
                             let job = unsafe { &*shared.job.get() };
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2126,10 +2135,9 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
-        // Scale helper wakeups to actual chunk count so tiny bursts do not wake
-        // idle workers that immediately go back to sleep.
-        let chunks = slots.len().div_ceil(64);
-        let wake_helpers = chunks.saturating_sub(1).min(self.helpers);
+        // Wake ONLY the exact number of helpers needed (~256 slots per worker) via
+        // ticket-gated `notify_one`, never waking idle helpers that stall `done_cv`.
+        let wake_helpers = (slots.len() / 256).saturating_sub(1).min(self.helpers);
         if wake_helpers == 0 {
             for (k, &index) in slots.iter().enumerate() {
                 out[k] = mirror_heap_slot(heap, host, index);
@@ -2137,8 +2145,8 @@ impl HeapMirrorPool {
             return;
         }
         {
-            let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `active_helpers == 0` and we hold `run_lock` + `dispatch_gen`.
+            let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `active_helpers == 0` and we hold `run_lock` + `dispatch`.
             unsafe {
                 *shared.job.get() = HeapMirrorJob {
                     heap: std::ptr::from_ref(heap),
@@ -2149,9 +2157,12 @@ impl HeapMirrorPool {
                     next: std::sync::atomic::AtomicUsize::new(0),
                 };
             }
-            shared.active_helpers.store(self.helpers, Ordering::Release);
-            *g = g.wrapping_add(1);
-            shared.work_cv.notify_all();
+            shared.active_helpers.store(wake_helpers, Ordering::Release);
+            g.epoch = g.epoch.wrapping_add(1);
+            g.tickets = wake_helpers;
+            for _ in 0..wake_helpers {
+                shared.work_cv.notify_one();
+            }
         }
         struct WaitHelpers(&'static HeapMirrorShared);
         impl Drop for WaitHelpers {
@@ -2162,8 +2173,9 @@ impl HeapMirrorPool {
                         done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                // SAFETY: all helpers have finished; scrub dangling pointers.
-                let _g = self.0.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: all woken helpers have finished; scrub dangling pointers.
+                let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                g.tickets = 0;
                 unsafe {
                     let job = &mut *self.0.job.get();
                     job.heap = std::ptr::null();
@@ -4491,7 +4503,10 @@ impl State {
         let par_len = if crate::perf_flags::diag_checks() { named } else { slots.len() };
         #[cfg(not(feature = "diagnostics"))]
         let par_len = slots.len();
-        let serial_start = if par_len >= 128 && heap_pass_parallel_enabled() {
+        // Only fan out across helper threads on genuinely large sweeps (>= 1024 slots);
+        // normal 200-450 slot updates finish serially in ~0.2-0.4 ms with zero thread-wakeup
+        // tail stalls while holding `KEPT`.
+        let serial_start = if par_len >= 1024 && heap_pass_parallel_enabled() {
             let mut results = std::mem::take(&mut picks.results_scratch);
             results.clear();
             results.resize_with(par_len, || None);
