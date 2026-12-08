@@ -8309,12 +8309,26 @@ impl Host {
     fn mips_send(&self, number: u64, pre: Option<&mut Vec<Option<ID3D12CommandList>>>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let hitch_on = crate::hitch::enabled();
+        let t_all = hitch_on.then(std::time::Instant::now);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        let t_sub = hitch_on.then(std::time::Instant::now);
         let ops = crate::mips::take();
         if ops.is_empty() {
+            if let (Some(t0), Some(t1)) = (t_all, t_sub)
+                && t1.duration_since(t0).as_millis() >= 15
+            {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    frame = crate::frame::current(),
+                    sub_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
+                    "mips_send_detail (empty ops, slow submission trim)"
+                );
+            }
             return;
         }
+        let t_take = hitch_on.then(std::time::Instant::now);
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -8326,12 +8340,17 @@ impl Host {
             seen: &mut Vec<Seen>,
             seen_idx: &mut FastMap<usize, usize>,
             hosted: &std::sync::Arc<Hosted>,
+            created: &mut u32,
         ) -> Option<usize> {
             let key = std::sync::Arc::as_ptr(hosted) as usize;
             if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
+            let was_made = hosted.made().is_some();
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            if !was_made {
+                *created += 1;
+            }
             let state = if hosted.ready() { hosted.rest() } else { hosted.first_state() };
             let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -8367,6 +8386,8 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut seen_buffers = FastSet::default();
+        let mut created: u32 = 0;
+        let ops_len = ops.len();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8387,7 +8408,7 @@ impl Host {
                                     if seen_buffers.insert(buffer.as_raw() as usize) {
                                         buffers.push(buffer.clone());
                                     }
-                                    let target = find(&mut seen, &mut seen_idx, into);
+                                    let target = find(&mut seen, &mut seen_idx, into, &mut created);
                                     if let Some(i) = target {
                                         move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                                     }
@@ -8395,7 +8416,7 @@ impl Host {
                                     idx += 1;
                                 }
                                 Op::Shows { handle, hosted } => {
-                                    let _ = find(&mut seen, &mut seen_idx, hosted);
+                                    let _ = find(&mut seen, &mut seen_idx, hosted, &mut created);
                                     shows.push((*handle, hosted.clone()));
                                     targets.push(None);
                                     idx += 1;
@@ -8429,8 +8450,8 @@ impl Host {
                     }
                     if let Op::Copy { from, into, subresources } = &ops[idx] {
                         let (Some(f), Some(i)) = (
-                            find(&mut seen, &mut seen_idx, from),
-                            find(&mut seen, &mut seen_idx, into),
+                            find(&mut seen, &mut seen_idx, from, &mut created),
+                            find(&mut seen, &mut seen_idx, into, &mut created),
                         ) else {
                             idx += 1;
                             continue;
@@ -8483,19 +8504,30 @@ impl Host {
             Ok(b) => b,
             Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
         };
+        let t_record = hitch_on.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
         }
+        let shows_len = shows.len();
+        let mut show_handles: Vec<u64> = Vec::with_capacity(shows_len);
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            show_handles.push(*handle);
         }
+        // Batched registry update + slot collection (1 `REGISTRY` lock instead of 2*N)
+        // and batched `MIPS` lock update (1 lock instead of N), with all evicted COM
+        // handles offloaded to `larp-reaper`.
+        let (mut all_slots, remade_count) = if !shows.is_empty() {
+            let res = crate::texevents::handle_sent_and_slots(&shows);
+            crate::mips::sent_many(&show_handles);
+            res
+        } else {
+            (Vec::new(), 0)
+        };
+        if remade_count > 0 {
+            crate::mips::remade(remade_count);
+        }
+        let t_sent = hitch_on.then(std::time::Instant::now);
         keep_small(number, (lease, list), Vec::new());
         if !batched {
             self.card_sent(crate::queues::GRAPHICS);
@@ -8504,19 +8536,13 @@ impl Host {
         if !buffers.is_empty() {
             retire_release(0, buffers);
         }
-        // Keep `Arc<Hosted>` alive until `reap_now` drops them off-thread so
-        // dropping `seen`'s `ID3D12Resource` clones never triggers final COM Release
-        // on the critical submit thread.
+        // Keep all `Arc<Hosted>` handles alive until `reap_now` drops them off-thread so
+        // dropping `seen`'s `ID3D12Resource` clones or `shows` never triggers final COM
+        // Release on the critical submit thread.
         let seen_hosted: Vec<_> = seen.iter().map(|s| s.hosted.clone()).collect();
         drop(seen);
-        if !seen_hosted.is_empty() || !ops.is_empty() {
-            reap_now(0, (seen_hosted, ops));
-        }
-        let mut all_slots = Vec::new();
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            all_slots.extend(slots);
+        if !seen_hosted.is_empty() || !shows.is_empty() || !ops.is_empty() {
+            reap_now(0, (seen_hosted, shows, ops));
         }
         if all_slots.len() >= 32 {
             all_slots.sort_unstable();
@@ -8527,6 +8553,27 @@ impl Host {
         } else {
             for slot in all_slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
+        }
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t_all, t_sub, t_take, t_record, t_sent) {
+            let total = t0.elapsed();
+            if total.as_millis() >= 15 {
+                let t5 = std::time::Instant::now();
+                let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    frame = crate::frame::current(),
+                    total_ms = format_args!("{:.1}", total.as_secs_f64() * 1000.0),
+                    sub_ms = format_args!("{:.1}", ms(t0, t1)),
+                    take_ms = format_args!("{:.1}", ms(t1, t2)),
+                    record_ms = format_args!("{:.1}", ms(t2, t3)),
+                    sent_ms = format_args!("{:.1}", ms(t3, t4)),
+                    remake_ms = format_args!("{:.1}", ms(t4, t5)),
+                    ops = ops_len,
+                    shows = shows_len,
+                    created,
+                    "mips_send_detail"
+                );
             }
         }
     }

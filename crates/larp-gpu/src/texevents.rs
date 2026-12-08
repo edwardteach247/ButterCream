@@ -780,6 +780,9 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// Evicted entries drained outside `REGISTRY` lock into `larp-reaper` so
+    /// `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::mips_send`.
+    evicted: Vec<Entry>,
 }
 
 impl Registry {
@@ -819,12 +822,14 @@ impl Registry {
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
+            self.evicted.push(e);
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
         {
             for e in waiting {
                 e.hosted.leave();
+                self.evicted.push(e);
             }
         }
     }
@@ -839,8 +844,17 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Registry::default))
+    let (res, evicted) = {
+        let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let r = g.get_or_insert_with(Registry::default);
+        let res = f(r);
+        let evicted = std::mem::take(&mut r.evicted);
+        (res, evicted)
+    };
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+    res
 }
 
 /// An upload waiting for a drain.
@@ -1566,8 +1580,10 @@ pub(crate) fn slot_written(handle: u64) {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
+#[inline]
+pub(crate) fn left(_view: &View) {
+    #[cfg(feature = "diagnostics")]
+    if let View::Placed(false, resource, desc) = _view
         && resource[0] != BUFFER
     {
         match crate::resource::object_at(address(desc)) {
@@ -2684,44 +2700,61 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
-        told(handle);
+/// Marks `hosted`'s copies sent ahead of a submission's lists: if it waits
+/// behind the handle's entry ([`handle_shows`]), it becomes the entry from now
+/// on, and those that waited before it (exchanged earlier and never shown) are
+/// passed over. Evicted entries are collected in `r.evicted` for off-thread
+/// COM reaping outside `REGISTRY`.
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
     }
+    let Some(entry) = ahead.pop() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+        r.evicted.push(e);
+    }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        r.evicted.push(entry);
+        return false;
+    };
+    let old = std::mem::replace(shown, entry);
+    old.hosted.leave();
+    r.evicted.push(old);
+    add(HANDLE_SENT, 1);
+    true
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Batched handle-sent update + showing-slot collection across all `shows` of a
+/// single `Host::mips_send`, taking `REGISTRY` lock once instead of `2 * N` times
+/// and offloading all evicted `Entry` COM drops to `larp-reaper`.
+pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, u64) {
+    let (made_handles, all_slots, remade_count) = with_registry(|r| {
+        let mut made_handles = Vec::new();
+        let mut all_slots = Vec::new();
+        let mut remade_count = 0u64;
+        for (handle, hosted) in shows {
+            if handle_sent_in(r, *handle, hosted) {
+                made_handles.push(*handle);
+            }
+            if let Some(slots) = r.by_address.get(handle) {
+                remade_count += slots.len() as u64;
+                all_slots.extend(slots.iter().map(|(h, _)| *h));
+            }
+        }
+        (made_handles, all_slots, remade_count)
+    });
+    for handle in made_handles {
+        told(handle);
+    }
+    (all_slots, remade_count)
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
