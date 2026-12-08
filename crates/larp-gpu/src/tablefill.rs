@@ -96,6 +96,7 @@ pub fn filled(table: u64, layout: u64) {
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
+#[inline]
 pub(crate) fn noted(table: u64) -> Option<u64> {
     let (at, layout) = NOTE.get();
     (at == table && layout != 0).then(|| {
@@ -106,6 +107,7 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
 
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
+#[inline]
 pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
@@ -186,17 +188,19 @@ pub(crate) fn matches_transient(layout: u64, expected_count: u32, existing: &[u3
         return false;
     }
     let mut at = (layout + 24) as *const u32;
-    let mut idx = 0usize;
+    let mut iter = existing.iter();
     for (class_bits, n) in runs {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
             let word = unsafe { at.read_unaligned() };
             at = unsafe { at.add(1) };
             let k = (word >> 16) & 0x3FF;
-            if k >= count || ((existing[idx] ^ (k | class_bits)) & SHAPE) != 0 {
+            let Some(&e) = iter.next() else {
+                return false;
+            };
+            if k >= count || ((e ^ (k | class_bits)) & SHAPE) != 0 {
                 return false;
             }
-            idx += 1;
         }
     }
     true
@@ -268,7 +272,11 @@ struct Persistent {
 
 impl Persistent {
     /// The index of the table that begins at `table`.
+    #[inline]
     fn at(&self, table: u64) -> Option<u32> {
+        if table < self.low || table >= self.high {
+            return None;
+        }
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
     }
@@ -278,10 +286,17 @@ static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
 
 /// The persistent tables, read from the title's array once the title has
 /// made its objects; none before (or without the front end's place of it).
+#[inline]
 fn persistent() -> Option<&'static Persistent> {
     if let Some(p) = PERSISTENT.get() {
         return Some(p);
     }
+    persistent_init()
+}
+
+#[cold]
+#[inline(never)]
+fn persistent_init() -> Option<&'static Persistent> {
     let [array, count, made, layout_at, table_at] = OBJECTS.each_ref().map(|a| a.load(Relaxed));
     // SAFETY: a byte of the title's image, which the front end placed.
     if array == 0 || count == 0 || made == 0 || unsafe { (made as *const u8).read_volatile() } == 0 {
@@ -322,6 +337,7 @@ fn persistent() -> Option<&'static Persistent> {
 }
 
 /// The count of writes into persistent table `i` so far.
+#[inline]
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
