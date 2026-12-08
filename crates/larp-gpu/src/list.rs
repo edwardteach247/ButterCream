@@ -2198,8 +2198,13 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
-    crate::pipeline::bound(pipeline);
-    with_state_only(this, |state| state.set_pipeline(pipeline));
+    let mut changed = true;
+    with_state_only(this, |state| {
+        changed = state.set_pipeline(pipeline);
+    });
+    if changed {
+        crate::pipeline::bound(pipeline);
+    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache

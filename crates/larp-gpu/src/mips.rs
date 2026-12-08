@@ -520,8 +520,17 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (res, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let res = f(m);
+        let evicted = std::mem::take(&mut m.store.evicted);
+        (res, evicted)
+    };
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+    res
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1526,6 +1535,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 #[cfg(feature = "diagnostics")]
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
+                    if hosted.made().is_none() {
+                        crate::texevents::prewarm_texture(hosted.clone());
+                    }
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
             }
@@ -1634,6 +1646,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Evicted entries drained outside `MIPS` lock into the off-thread COM reaper
+    /// so `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::submit`.
+    evicted: Vec<Stored>,
 }
 
 impl Store {
@@ -1706,7 +1721,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(old) = self.by_name.remove(&name) {
+                self.evicted.push(old);
+            }
             return;
         };
         self.tick += 1;
@@ -1803,13 +1820,15 @@ impl Store {
         let name = self.kept.remove(&since)?;
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
+        self.evicted.push(s);
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some(bytes)
     }
 
     /// The least recently kept texture leaves the store (counted): its

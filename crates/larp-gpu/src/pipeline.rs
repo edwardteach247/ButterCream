@@ -760,14 +760,22 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+#[inline]
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
-    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
-        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    bound_first(this, p);
+}
+
+#[cold]
+#[inline(never)]
+fn bound_first(this: This, p: &Pipeline) {
+    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -779,6 +787,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
