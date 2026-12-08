@@ -1,33 +1,34 @@
-<#
+﻿<#
 .SYNOPSIS
-    Automated profile-first diagnostic harness for ButterCreme.
+    Automated profile-first diagnostic harness for ButterCreme (Dev + Tester Portable).
+    Works in BOTH a development repo (`target\<profile>\`) and a packaged tester zip (`bin\`).
     Auto-discovers installed CPU/GPU profilers (Nsight Systems, Windows ETW/WPR/xperf,
-    Tracy, Built-in CardTimes/Diag, Microsoft PIX, AMD RDTS/RGP/RMV/RRA/uProf, RenderDoc),
-    drives hands-free gameplay, captures traces, and produces an agent-ready
-    `profile_summary.md` under `C:\projects\GTAVI CL\runs\buttercreme-profiles`.
+    Tracy, Built-in CardTimes, Microsoft PIX, AMD RDTS/RGP/RMV/RRA/uProf, RenderDoc),
+    captures traces, sanitizes usernames, zips tester bundles, and generates an
+    agent-ready `profile_summary.md` when Python is available.
 
 .EXAMPLE
-    # Show all installed vs missing profilers on this PC
+    # Tester one-click trace (zero installs; run as Admin to also capture Windows ETW .etl)
+    .\scripts\profile\buttercreme-profile.ps1 -Tool tester -Mode 1440p
+
+    # Dev: show all installed vs missing profilers on this PC
     .\scripts\profile\buttercreme-profile.ps1 -Tool inventory
 
-    # Auto-pick best profiler for Release MaxFPS (CPU/D3D12 bottleneck)
+    # Dev: auto-pick best profiler for Release MaxFPS (CPU bottleneck)
     .\scripts\profile\buttercreme-profile.ps1 -Tool auto -Mode maxfps -Label cpu-check
 
-    # NVIDIA Nsight Systems trace (DX12 + GPU workloads; run elevated for CPU stacks + WDDM VRAM)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Mode maxfps -DelaySeconds 55 -DurationSeconds 20 -Label maxfps-nsys
-
-    # Built-in GPU pass ranking + lock attribution (works non-elevated on NVIDIA & AMD)
+    # Dev: built-in GPU pass ranking + lock attribution (non-elevated, all GPUs)
     .\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Mode 1440p -DurationSeconds 30 -Label gpu-1440p
 
-    # Windows ETW CPU+GPU sampling (requires Administrator shell)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool etw -Mode maxfps -DurationSeconds 20 -Label cpu-etw
+    # Dev (Admin): injection-free NVIDIA Nsight Systems (CPU stacks + WDDM VRAM + GPU metrics)
+    .\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Mode maxfps -DelaySeconds 55 -DurationSeconds 20 -Label maxfps-nsys
 
-    # Tracy client launch (+ auto tracy-capture/csvexport if installed)
-    .\scripts\profile\buttercreme-profile.ps1 -Tool tracy -Mode maxfps -DurationSeconds 20 -Label tracy-run
+    # Dev (Admin): Windows ETW CPU+GPU sampling (all GPUs)
+    .\scripts\profile\buttercreme-profile.ps1 -Tool etw -Mode maxfps -DurationSeconds 20 -Label cpu-etw
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("auto", "inventory", "nsys", "etw", "cardtimes", "tracy", "pix", "rgp")]
+    [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "rgp")]
     [string]$Tool = "inventory",
     [ValidateSet("maxfps", "1440p", "default")]
     [string]$Mode = "maxfps",
@@ -38,8 +39,9 @@ param(
     [int]$DurationSeconds = 20,
     [int]$HitchMs = 40,
     [switch]$TracyFine,
-    [string]$GameDir = "C:\projects\GTAVI CL\GTAVI XboxCL\GTA6.Xbox.v1.0.2.1-CYBERLEEK",
-    [string]$OutRoot = "C:\projects\GTAVI CL\runs\buttercreme-profiles",
+    [switch]$SkipZip,
+    [string]$GameDir = "",
+    [string]$OutRoot = "",
     [hashtable]$ExtraEnv = @{}
 )
 
@@ -47,7 +49,8 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $analyzerPy = Join-Path $PSScriptRoot "analyze_profile.py"
-$gameExe = Join-Path $GameDir "game_scarlett_master.exe"
+$pythonExe = Get-Command "python" -ErrorAction SilentlyContinue
+if (-not $pythonExe) { $pythonExe = Get-Command "py" -ErrorAction SilentlyContinue }
 
 function Test-IsAdmin {
     try {
@@ -82,6 +85,134 @@ function Find-Exe {
     return $null
 }
 
+function Resolve-GameExe {
+    param([string]$RequestedDir, [string]$RootDir)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($RequestedDir)) {
+        $candidates.Add($RequestedDir.Trim().Trim('"').TrimEnd('\', '/'))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LARP_GAME_DIR)) {
+        $candidates.Add($env:LARP_GAME_DIR.Trim().Trim('"').TrimEnd('\', '/'))
+    }
+    $gameDirTxt = Join-Path $RootDir "bin\game-dir.txt"
+    if (Test-Path -LiteralPath $gameDirTxt) {
+        $saved = (Get-Content -LiteralPath $gameDirTxt -TotalCount 1 -ErrorAction SilentlyContinue)
+        if (-not [string]::IsNullOrWhiteSpace($saved)) {
+            $candidates.Add($saved.Trim().Trim('"').TrimEnd('\', '/'))
+        }
+    }
+    $candidates.Add($RootDir)
+    $candidates.Add((Join-Path $RootDir "game"))
+    $candidates.Add("C:\projects\GTAVI CL\GTAVI XboxCL\GTA6.Xbox.v1.0.2.1-CYBERLEEK")
+
+    foreach ($dir in $candidates) {
+        if (-not $dir) { continue }
+        $exe = Join-Path $dir "game_scarlett_master.exe"
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            return $exe
+        }
+    }
+
+    # Interactive prompt for tester PCs where game-dir.txt isn't configured yet
+    while ($true) {
+        $entered = Read-Host "Enter path to folder containing game_scarlett_master.exe"
+        if ([string]::IsNullOrWhiteSpace($entered)) {
+            throw "No game folder provided."
+        }
+        $clean = $entered.Trim().Trim('"').TrimEnd('\', '/')
+        $exe = Join-Path $clean "game_scarlett_master.exe"
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            if (Test-Path -LiteralPath (Join-Path $RootDir "bin") -PathType Container) {
+                try {
+                    [System.IO.File]::WriteAllText($gameDirTxt, $clean, (New-Object System.Text.UTF8Encoding($false)))
+                } catch {}
+            }
+            return $exe
+        }
+        Write-Host "Could not find game_scarlett_master.exe in: $clean" -ForegroundColor Yellow
+    }
+}
+
+function Resolve-BinaryDir {
+    param([string]$RootDir, [string]$RequestedProfile)
+    $devBin = Join-Path $RootDir "target\$RequestedProfile"
+    if (Test-Path -LiteralPath (Join-Path $devBin "larp.exe") -PathType Leaf) {
+        return $devBin
+    }
+    $pkgBin = Join-Path $RootDir "bin"
+    if (Test-Path -LiteralPath (Join-Path $pkgBin "larp.exe") -PathType Leaf) {
+        return $pkgBin
+    }
+    $fallbackRelease = Join-Path $RootDir "target\release"
+    if ($RequestedProfile -eq "release" -and (Test-Path -LiteralPath (Join-Path $fallbackRelease "larp.exe") -PathType Leaf)) {
+        return $fallbackRelease
+    }
+    return $null
+}
+
+function Resolve-OutRoot {
+    param([string]$RequestedOut, [string]$RootDir)
+    if (-not [string]::IsNullOrWhiteSpace($RequestedOut)) {
+        return $RequestedOut
+    }
+    # Dev workspace convention vs portable tester folder
+    $parentRuns = Join-Path (Split-Path $RootDir -Parent) "runs"
+    if ((Test-Path -LiteralPath (Join-Path $RootDir ".git")) -and (Test-Path -LiteralPath $parentRuns -PathType Container)) {
+        return (Join-Path $parentRuns "buttercreme-profiles")
+    }
+    return (Join-Path $RootDir "runs\profiles")
+}
+
+function Sanitize-TextFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $user = $env:USERNAME
+    if ([string]::IsNullOrWhiteSpace($user)) { return }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+        $escaped = [regex]::Escape($user)
+        $clean = [regex]::Replace($text, "(?i)(\\Users\\)$escaped(\\|$)", '$1<USER>$2')
+        $clean = [regex]::Replace($clean, "(?i)(/Users/)$escaped(/|$)", '$1<USER>$2')
+        if ($clean -ne $text) {
+            [System.IO.File]::WriteAllText($Path, $clean, (New-Object System.Text.UTF8Encoding($false)))
+        }
+    } catch {}
+}
+
+function Write-SystemInfo {
+    param([string]$DestPath, $Inv, [string]$RootDir, [string]$ModeName, [string]$ToolName, [string]$BinPath)
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    $ramGb = if ($os) { [Math]::Round($os.TotalVisibleMemorySize / 1MB, 1) } else { 0 }
+    $buildInfo = "unknown"
+    $buildTxt = Join-Path $RootDir "BUILD.txt"
+    if (Test-Path -LiteralPath $buildTxt) {
+        $buildInfo = (Get-Content -LiteralPath $buildTxt -Raw).Trim()
+    } elseif (Test-Path -LiteralPath (Join-Path $RootDir ".git")) {
+        try {
+            $rev = & git -C $RootDir rev-parse --short HEAD 2>$null
+            if ($rev) { $buildInfo = "git:$($rev.Trim())" }
+        } catch {}
+    }
+
+    $lines = @(
+        "=== ButterCreme Performance Trace System Info ===",
+        ("Timestamp        : {0}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss zzz")),
+        ("Build            : {0}" -f ($buildInfo -replace "`r?`n", " | ")),
+        ("Tool / Mode      : {0} / {1}" -f $ToolName, $ModeName),
+        ("Binary           : {0}" -f (Split-Path $BinPath -Leaf)),
+        ("Elevated (Admin) : {0}" -f $Inv.IsAdmin),
+        ("OS               : {0} (Build {1})" -f $os.Caption, $os.BuildNumber),
+        ("CPU              : {0} ({1} cores / {2} threads)" -f $cpu.Name, $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors),
+        ("System RAM       : {0} GB" -f $ramGb),
+        ("GPU Vendor       : {0}" -f $Inv.GpuVendor)
+    )
+    foreach ($g in $Inv.Gpus) {
+        $lines += ("GPU              : {0} (Driver {1})" -f $g.Name, $g.Driver)
+    }
+    [System.IO.File]::WriteAllText($DestPath, ($lines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Get-ToolInventory {
     $gpus = @()
     try {
@@ -104,6 +235,7 @@ function Get-ToolInventory {
     $tracyRoots = @()
     if ($env:LARP_TRACY_DIR) { $tracyRoots += $env:LARP_TRACY_DIR }
     $tracyRoots += @(
+        (Join-Path $repoRoot "bin"),
         "C:\Tools\Tracy*",
         "C:\Program Files\Tracy*",
         "C:\projects\GTAVI CL\tools\tracy*",
@@ -192,6 +324,7 @@ if ($Tool -eq "inventory") {
     foreach ($g in $inv.Gpus) {
         Write-Host ("  GPU              : {0} (Driver {1})" -f $g.Name, $g.Driver)
     }
+    Write-Host ("  Python           : {0}" -f $(if ($pythonExe) { $pythonExe.Source } else { "not installed (optional on tester PCs)" }))
     Write-Host ""
     Write-Host "  Tool         Status     Path / Note"
     Write-Host "  -----------  ---------  ------------------------------------------------------"
@@ -205,15 +338,18 @@ if ($Tool -eq "inventory") {
     }
     Write-Host ""
     Write-Host "  Binaries:"
-    foreach ($prof in @("release", "diag", "tracy")) {
-        $p = Join-Path $repoRoot "target\$prof\larp.exe"
-        $st = if (Test-Path -LiteralPath $p) { "READY" } else { "not built" }
-        Write-Host ("    target\{0}\larp.exe : {1}" -f $prof, $st)
+    foreach ($rel in @("target\release\larp.exe", "target\diag\larp.exe", "target\tracy\larp.exe", "bin\larp.exe")) {
+        $p = Join-Path $repoRoot $rel
+        if (Test-Path -LiteralPath $p) {
+            Write-Host ("    {0,-24} : READY" -f $rel)
+        } elseif ($rel -ne "bin\larp.exe") {
+            Write-Host ("    {0,-24} : not built" -f $rel)
+        }
     }
     if (-not $inv.IsAdmin) {
         Write-Host ""
-        Write-Host "  NOTE: Non-elevated shell. Tracy and CardTimes work without Admin."
-        Write-Host "        Run from an Administrator shell to unlock ETW (wpr/xperf) and injection-free nsys (CPU call-stacks + WDDM VRAM + GPU metrics)."
+        Write-Host "  NOTE: Non-elevated shell. Tester mode (CardTimes/hitch), Tracy, and CardTimes work without Admin."
+        Write-Host "        Run from an Administrator shell to unlock Windows ETW (wpr/xperf) and injection-free nsys (CPU call-stacks + WDDM VRAM + GPU metrics)."
     }
     exit 0
 }
@@ -230,7 +366,6 @@ if ($selectedTool -eq "auto") {
             $selectedTool = "cardtimes"
         }
     } else {
-        # CPU-bound MaxFPS
         if ($inv.IsAdmin -and $inv.GpuVendor -eq "NVIDIA" -and $inv.Tools.nsys) {
             $selectedTool = "nsys"
         } elseif ($inv.IsAdmin -and $inv.Tools.wpr) {
@@ -245,36 +380,47 @@ if ($selectedTool -eq "auto") {
     Write-Host "[buttercreme-profile] Auto-selected tool: $selectedTool (vendor=$($inv.GpuVendor), admin=$($inv.IsAdmin), mode=$Mode)"
 }
 
-# Pick build profile matching tool
+# Pick build profile matching tool (gracefully falls back to bin\larp.exe in packaged tester zips)
 $effectiveProfile = $Profile
 if ($selectedTool -eq "cardtimes") { $effectiveProfile = "diag" }
 elseif ($selectedTool -eq "tracy") { $effectiveProfile = "tracy" }
+elseif ($selectedTool -eq "tester") { $effectiveProfile = "release" }
 
-$binDir = Join-Path $repoRoot "target\$effectiveProfile"
-$exePath = Join-Path $binDir "larp.exe"
-if (-not (Test-Path -LiteralPath $exePath)) {
+$binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile $effectiveProfile
+if (-not $binDir -and $selectedTool -eq "cardtimes") {
+    # Packaged zips ship release bin\larp.exe which STILL supports LARP_CARD_TIMES=1!
+    $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile "release"
+}
+if (-not $binDir) {
     $hint = switch ($effectiveProfile) {
         "diag"  { "cargo build --profile diag -p larp --features diagnostics" }
         "tracy" { "cargo build --profile tracy -p larp --features tracy" }
         default { "cargo build --release -p larp" }
     }
-    throw "Missing $exePath. Build first: $hint"
+    throw "Missing larp.exe in target\$effectiveProfile\ or bin\. Build first: $hint"
 }
-if (-not (Test-Path -LiteralPath $gameExe)) {
-    throw "Missing game executable: $gameExe"
-}
+$exePath = Join-Path $binDir "larp.exe"
+$gameExe = Resolve-GameExe -RequestedDir $GameDir -RootDir $repoRoot
+$resolvedOutRoot = Resolve-OutRoot -RequestedOut $OutRoot -RootDir $repoRoot
 
 $ts = Get-Date -Format "yyyyMMdd-HHmmss"
 $safeLabel = ($Label -replace '[^a-zA-Z0-9._-]', '_')
-$runDir = Join-Path $OutRoot ("{0}-{1}-{2}-{3}" -f $ts, $selectedTool, $Mode, $safeLabel)
+$runDir = Join-Path $resolvedOutRoot ("{0}-{1}-{2}-{3}" -f $ts, $selectedTool, $Mode, $safeLabel)
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 
 $stdoutLog = Join-Path $runDir "stdout.log"
 $stderrLog = Join-Path $runDir "stderr.log"
 $padFile = Join-Path $runDir "pad_commands.txt"
 $frameCsv = Join-Path $runDir "frame_times.csv"
+$gpuCsv = Join-Path $runDir "gpu_samples.csv"
+$sysInfoTxt = Join-Path $runDir "system_info.txt"
 $summaryMd = Join-Path $runDir "profile_summary.md"
-"" | Set-Content -LiteralPath $padFile -Encoding ASCII
+
+Write-SystemInfo -DestPath $sysInfoTxt -Inv $inv -RootDir $repoRoot -ModeName $Mode -ToolName $selectedTool -BinPath $exePath
+
+if ($selectedTool -ne "tester") {
+    "" | Set-Content -LiteralPath $padFile -Encoding ASCII
+}
 
 function Append-Pad([string]$Line) {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -293,15 +439,28 @@ function Append-Pad([string]$Line) {
     }
 }
 
+$dlssPath = if (Test-Path -LiteralPath (Join-Path $binDir "dlss") -PathType Container) {
+    Join-Path $binDir "dlss"
+} else {
+    $binDir
+}
+
 # Build child env
 $envMap = @{
     "LARP_SHADER_REPLACE"   = (Join-Path $binDir "shader-replace")
     "LARP_FSR_PATH"         = (Join-Path $binDir "fsr")
-    "LARP_DLSS_PATH"        = $binDir
-    "LARP_PAD_FILE"         = $padFile
+    "LARP_DLSS_PATH"        = $dlssPath
     "LARP_FRAME_TIMES_FILE" = $frameCsv
     "LARP_HITCH_MS"         = "$HitchMs"
     "LARP_PERF_OVERLAY"     = "1"
+}
+if ($selectedTool -ne "tester") {
+    $envMap["LARP_PAD_FILE"] = $padFile
+}
+# Portable CNF package data/cache folders when present
+if (Test-Path -LiteralPath (Join-Path $repoRoot "data") -PathType Container) {
+    if (-not $env:LARP_DATA_DIR) { $envMap["LARP_DATA_DIR"] = (Join-Path $repoRoot "data") }
+    if (-not $env:LARP_CACHE_DIR) { $envMap["LARP_CACHE_DIR"] = (Join-Path $repoRoot "cache") }
 }
 if ($Mode -eq "maxfps") {
     $envMap["LARP_RESOLUTION"] = "1280x720"
@@ -318,6 +477,11 @@ if ($Mode -eq "maxfps") {
 }
 if ($effectiveProfile -eq "diag") {
     $envMap["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
+    $envMap["LARP_CARD_TIMES"] = "1"
+    $envMap["LARP_MEM_MAP"] = "0"
+} elseif ($selectedTool -eq "tester") {
+    # Plain Release build with CardTimes GPU pass sums + hitch diagnostics (no diag build required)
+    $envMap["LARP_LOG"] = "info"
     $envMap["LARP_CARD_TIMES"] = "1"
     $envMap["LARP_MEM_MAP"] = "0"
 } else {
@@ -343,6 +507,17 @@ elseif ($Mode -eq "1440p") { $consoleArgs = @("--console", "series-x") }
 
 $larpArgList = @("run", ('"{0}"' -f $gameExe), "--execute") + $consoleArgs
 
+function Invoke-Analyzer {
+    param([string[]]$ArgList)
+    if ($pythonExe -and (Test-Path -LiteralPath $analyzerPy -PathType Leaf)) {
+        try {
+            & $pythonExe.Source $analyzerPy @ArgList
+        } catch {
+            Write-Warning "analyze_profile.py skipped: $_"
+        }
+    }
+}
+
 function Start-PadFeederJob {
     param([string]$PadPath, [int]$TotalSeconds)
     return Start-Job -ScriptBlock {
@@ -360,12 +535,10 @@ function Start-PadFeederJob {
             }
         }
         Start-Sleep -Seconds 15
-        # Press A periodically (LARP_PAD_FILE syntax: "<control> <seconds>") to enter world
         for ($i = 0; $i -lt 16; $i++) {
             Add-Line $p "A 0.25"
             Start-Sleep -Seconds 3.5
         }
-        # Gentle right-stick orbit in-world so streaming/culling/RT stay active
         $elapsed = 71
         while ($elapsed -lt ($tot + 30)) {
             Add-Line $p "rx=0.65 2.0"
@@ -441,11 +614,101 @@ function Wait-ForWorld {
 $padJob = $null
 $proc = $null
 $tracyProc = $null
+$gpuProc = $null
+$wprActive = $false
 
 try {
     Write-Host "[buttercreme-profile] Tool=$selectedTool Profile=$effectiveProfile Mode=$Mode Out=$runDir"
 
-    if ($selectedTool -eq "nsys") {
+    if ($selectedTool -eq "tester") {
+        if ($inv.Tools.nvidia_smi) {
+            try {
+                $gpuProc = Start-Process -FilePath $inv.Tools.nvidia_smi `
+                    -ArgumentList "--query-gpu=timestamp,utilization.gpu,clocks.gr,memory.used,temperature.gpu --format=csv,noheader,nounits -l 1" `
+                    -RedirectStandardOutput $gpuCsv -NoNewWindow -PassThru
+            } catch {}
+        }
+
+        Write-Host ""
+        Write-Host "  Launching ButterCreme with performance & hitch telemetry enabled..." -ForegroundColor Cyan
+        Write-Host "    - Per-frame microsecond timings : frame_times.csv"
+        Write-Host "    - GPU pass & hitch breakdown    : stderr.log (LARP_CARD_TIMES=1, LARP_HITCH_MS=$HitchMs)"
+        if ($inv.IsAdmin -and $inv.Tools.wpr) {
+            Write-Host "    - Windows ETW CPU+GPU capture   : READY (Admin detected!)" -ForegroundColor Green
+        } else {
+            Write-Host "    - Windows ETW CPU+GPU capture   : skipped (not Admin; right-click -> Run as Administrator to include)" -ForegroundColor Yellow
+        }
+        Write-Host ""
+        Write-Host "  INSTRUCTIONS:" -ForegroundColor White
+        Write-Host "    1. Wait for the game to load into the world and go to the scene/stutter you want to test."
+        if ($inv.IsAdmin -and $inv.Tools.wpr) {
+            Write-Host "    2. Return to THIS console window and press ENTER to record a ${DurationSeconds}s Windows ETW CPU+GPU trace."
+            Write-Host "       Keep playing during those ${DurationSeconds}s! When it finishes, close the game normally."
+        } else {
+            Write-Host "    2. Play for 30-60 seconds in the scene you want to test, then close the game normally."
+        }
+        Write-Host ""
+
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+
+        if ($inv.IsAdmin -and $inv.Tools.wpr) {
+            $etlFile = Join-Path $runDir "trace.etl"
+            Write-Host "  >>> Press ENTER here once you are IN-WORLD to start the ${DurationSeconds}s ETW trace (or close the game to skip ETW)... <<<" -ForegroundColor Green
+            while (-not $proc.HasExited) {
+                if ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    if ($key.Key -eq [ConsoleKey]::Enter) {
+                        Write-Host "[buttercreme-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s — keep playing!" -ForegroundColor Cyan
+                        & $inv.Tools.wpr -start CPU -start GPU -filemode
+                        if ($LASTEXITCODE -eq 0) {
+                            $wprActive = $true
+                            for ($sec = $DurationSeconds; $sec -gt 0 -and -not $proc.HasExited; $sec--) {
+                                Write-Host -NoNewline "`r  Recording ETW trace... ${sec}s remaining   "
+                                Start-Sleep -Seconds 1
+                            }
+                            Write-Host ""
+                            Write-Host "[buttercreme-profile] Stopping ETW trace and saving trace.etl (may take 10-20s)..." -ForegroundColor Cyan
+                            & $inv.Tools.wpr -stop $etlFile
+                            $wprActive = $false
+                            Write-Host "[buttercreme-profile] ETW trace saved! You can close the game whenever ready." -ForegroundColor Green
+                        } else {
+                            Write-Warning "wpr -start failed (exit $LASTEXITCODE); continuing with log + frame_times capture."
+                        }
+                        break
+                    }
+                }
+                Start-Sleep -Milliseconds 150
+            }
+        }
+
+        if (-not $proc.HasExited) {
+            Write-Host "  Waiting for ButterCreme to exit..."
+            $proc.WaitForExit()
+        }
+
+        # Sanitize Windows username before zipping
+        Sanitize-TextFile $stderrLog
+        Sanitize-TextFile $stdoutLog
+        Sanitize-TextFile $sysInfoTxt
+
+        Invoke-Analyzer @("--title", "Tester Performance Trace ($Mode)", "--cardtimes-log", $stderrLog, "--out", $summaryMd)
+
+        if (-not $SkipZip) {
+            $zipName = "ButterCreme-PerfTrace-{0}-{1}.zip" -f $ts, $Mode
+            $zipPath = Join-Path $resolvedOutRoot $zipName
+            Write-Host ""
+            Write-Host "[buttercreme-profile] Packaging trace bundle -> $zipPath" -ForegroundColor Cyan
+            Compress-Archive -Path (Join-Path $runDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+            $sizeMb = [Math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
+            Write-Host ""
+            Write-Host "===========================================================================" -ForegroundColor Green
+            Write-Host "  DONE! Please send this single zip file to the developer:" -ForegroundColor Green
+            Write-Host ("    {0} ({1} MB)" -f $zipPath, $sizeMb) -ForegroundColor White
+            Write-Host "  (Your Windows username has been redacted from the logs automatically.)"
+            Write-Host "===========================================================================" -ForegroundColor Green
+        }
+    }
+    elseif ($selectedTool -eq "nsys") {
         if (-not $inv.Tools.nsys) { throw "nsys.exe not found. Install NVIDIA Nsight Systems." }
         if (-not $inv.IsAdmin) {
             throw "nsys requires an Administrator shell for ButterCreme: user-mode DLL injection (--trace=dx12) crashes larp.exe at startup (0xC0000005), so nsys must run injection-free via kernel ETW (--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all). Run from an elevated shell, or use -Tool cardtimes / -Tool tracy when non-elevated."
@@ -490,7 +753,7 @@ try {
             $statsTxt = Join-Path $runDir "nsys_stats.txt"
             & $inv.Tools.nsys stats --report wddm_queue_sum $repFile *> $statsTxt
             $ErrorActionPreference = $oldEap
-            python $analyzerPy --title "Nsight Systems Profile ($Mode / $Label)" --nsys-sqlite $sqliteFile --out $summaryMd
+            Invoke-Analyzer @("--title", "Nsight Systems Profile ($Mode / $Label)", "--nsys-sqlite", $sqliteFile, "--out", $summaryMd)
         } else {
             Write-Warning "Expected $repFile was not produced; check $stderrLog"
         }
@@ -509,10 +772,12 @@ try {
         Start-Sleep -Seconds 5
         & $inv.Tools.wpr -start CPU -start GPU -filemode
         if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
+        $wprActive = $true
         Write-Host "[buttercreme-profile] Recording ETW in-world for ${DurationSeconds}s..."
         Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
         Start-Sleep -Seconds $DurationSeconds
         & $inv.Tools.wpr -stop $etlFile
+        $wprActive = $false
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
 
         if ((Test-Path -LiteralPath $etlFile) -and $inv.Tools.xperf) {
@@ -520,12 +785,12 @@ try {
             $env:_NT_SYMBOL_PATH = "$binDir;srv*C:\Symbols*https://msdl.microsoft.com/download/symbols"
             Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf..."
             & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
-            python $analyzerPy --title "ETW CPU+GPU Profile ($Mode / $Label)" --xperf-txt $xperfTxt --out $summaryMd
+            Invoke-Analyzer @("--title", "ETW CPU+GPU Profile ($Mode / $Label)", "--xperf-txt", $xperfTxt, "--out", $summaryMd)
         }
     }
     elseif ($selectedTool -eq "cardtimes") {
         $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-        Write-Host "[buttercreme-profile] Waiting for world entry (diag CardTimes)..."
+        Write-Host "[buttercreme-profile] Waiting for world entry (CardTimes)..."
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             Write-Warning "Timed out waiting for world entry; analyzing partial log anyway."
         } else {
@@ -538,7 +803,7 @@ try {
         }
         try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        python $analyzerPy --title "Diag GPU Pass & Lock Profile ($Mode / $Label)" --cardtimes-log $stderrLog --out $summaryMd
+        Invoke-Analyzer @("--title", "GPU Pass & Lock Profile ($Mode / $Label)", "--cardtimes-log", $stderrLog, "--out", $summaryMd)
     }
     elseif ($selectedTool -eq "tracy") {
         $tracyOut = Join-Path $runDir "trace.tracy"
@@ -552,12 +817,12 @@ try {
             try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
             if ((Test-Path -LiteralPath $tracyOut) -and $inv.Tools.tracy_csv) {
                 & $inv.Tools.tracy_csv $tracyOut | Out-File -FilePath $tracyCsv -Encoding UTF8
-                python $analyzerPy --title "Tracy Profile ($Mode / $Label)" --tracy-csv $tracyCsv --out $summaryMd
+                Invoke-Analyzer @("--title", "Tracy Profile ($Mode / $Label)", "--tracy-csv", $tracyCsv, "--out", $summaryMd)
             }
         } else {
             Write-Host "[buttercreme-profile] tracy-capture.exe not found on PATH (or LARP_TRACY_DIR)."
             Write-Host "  Download Tracy 0.14.1 (matching tracy-client 0.19.0) from https://github.com/wolfpld/tracy/releases"
-            Write-Host "  Launching target\tracy\larp.exe now with LARP_TRACY_WAIT=15; connect tracy-profiler to 127.0.0.1:8086."
+            Write-Host "  Launching $exePath now with LARP_TRACY_WAIT=15; connect tracy-profiler to 127.0.0.1:8086."
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -PassThru
             $proc.WaitForExit()
         }
@@ -582,7 +847,7 @@ try {
         Write-Host "  RDS CLI : $($inv.Tools.rds_cli)"
         Write-Host "  RMV     : $($inv.Tools.rmv)"
         Write-Host "  RRA     : $($inv.Tools.rra)"
-        Write-Host "  Start RadeonDeveloperPanel / RadeonDeveloperServiceCLI, enable RGP/RMV/RRA profiling, then launch target\release\larp.exe and press Ctrl+Shift+C in-world."
+        Write-Host "  Start RadeonDeveloperPanel / RadeonDeveloperServiceCLI, enable RGP/RMV/RRA profiling, then launch $exePath and press Ctrl+Shift+C in-world."
     }
 
     if (Test-Path -LiteralPath $summaryMd) {
@@ -592,8 +857,14 @@ try {
     }
 }
 finally {
+    if ($wprActive -and $inv.Tools.wpr) {
+        try { & $inv.Tools.wpr -cancel *> $null } catch {}
+    }
     if ($padJob) {
         try { Stop-Job $padJob -ErrorAction SilentlyContinue; Remove-Job $padJob -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    if ($gpuProc) {
+        try { if (-not $gpuProc.HasExited) { $gpuProc.Kill() } } catch {}
     }
     if ($tracyProc) {
         try { if (-not $tracyProc.HasExited) { $tracyProc.Kill() } } catch {}
