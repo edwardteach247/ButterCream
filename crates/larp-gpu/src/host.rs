@@ -8058,7 +8058,7 @@ impl Host {
         let due_n = due.len();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            if due.len() >= 32 {
+            if due.len() >= 512 {
                 due.sort_unstable();
                 due.dedup();
                 run_parallel_handles(&due, |handle| {
@@ -8241,7 +8241,7 @@ impl Host {
             retire_release(0, retired);
         }
         let mut mirrors = drained.mirrors;
-        if mirrors.len() >= 32 {
+        if mirrors.len() >= 512 {
             mirrors.sort_unstable();
             mirrors.dedup();
             run_parallel_handles(&mirrors, crate::descriptor::mirror_now);
@@ -13937,15 +13937,20 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
 
+    struct Dispatch {
+        epoch: u64,
+        tickets: usize,
+    }
+
     struct Shared {
-        dispatch_gen: Mutex<u64>,
+        dispatch: Mutex<Dispatch>,
         work_cv: std::sync::Condvar,
         done_lock: Mutex<()>,
         done_cv: std::sync::Condvar,
         active_helpers: AtomicUsize,
         job: std::cell::UnsafeCell<Job>,
     }
-    // SAFETY: `job` is written only under `dispatch_gen` while `active_helpers == 0`.
+    // SAFETY: `job` is written only under `dispatch` while `active_helpers == 0`.
     unsafe impl Send for Shared {}
     unsafe impl Sync for Shared {}
 
@@ -13978,9 +13983,11 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     static POOL: OnceLock<Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let helpers = (logical / 2).clamp(2, 8) - 1;
+        // Cap helpers to at most 3 and boost priority to `frame_thread()` so
+        // submit-thread mirror bursts never stall waiting on OS-preempted helpers.
+        let helpers = (logical / 4).clamp(1, 3);
         let shared: &'static Shared = Box::leak(Box::new(Shared {
-            dispatch_gen: Mutex::new(0),
+            dispatch: Mutex::new(Dispatch { epoch: 0, tickets: 0 }),
             work_cv: std::sync::Condvar::new(),
             done_lock: Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
@@ -13997,16 +14004,18 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
             if std::thread::Builder::new()
                 .name(format!("larp-drain-mirror-{i}"))
                 .spawn(move || {
+                    frame_thread();
                     let mut seen = 0u64;
                     loop {
                         {
-                            let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
-                            while *g == seen {
+                            let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.epoch == seen || g.tickets == 0 {
                                 g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
-                            seen = *g;
+                            seen = g.epoch;
+                            g.tickets -= 1;
                         }
-                        // SAFETY: synchronized via `dispatch_gen`; caller waits for `active_helpers == 0`.
+                        // SAFETY: synchronized via `dispatch`; caller waits for `active_helpers == 0`.
                         let job = unsafe { &*shared.job.get() };
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_chunks(job)));
                         if shared.active_helpers.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -14023,7 +14032,8 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
         Pool { run_lock: Mutex::new(()), helpers: spawned, shared }
     });
 
-    if pool.helpers == 0 {
+    let wake_helpers = (handles.len() / 256).saturating_sub(1).min(pool.helpers);
+    if wake_helpers == 0 {
         for &h in handles {
             func(h);
         }
@@ -14032,8 +14042,8 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     let _run = pool.run_lock.lock().unwrap_or_else(|e| e.into_inner());
     let shared = pool.shared;
     {
-        let mut g = shared.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `active_helpers == 0` under `run_lock` + `dispatch_gen`.
+        let mut g = shared.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `active_helpers == 0` under `run_lock` + `dispatch`.
         unsafe {
             *shared.job.get() = Job {
                 ptr: handles.as_ptr(),
@@ -14042,9 +14052,12 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
                 next: AtomicUsize::new(0),
             };
         }
-        shared.active_helpers.store(pool.helpers, Ordering::Release);
-        *g = g.wrapping_add(1);
-        shared.work_cv.notify_all();
+        shared.active_helpers.store(wake_helpers, Ordering::Release);
+        g.epoch = g.epoch.wrapping_add(1);
+        g.tickets = wake_helpers;
+        for _ in 0..wake_helpers {
+            shared.work_cv.notify_one();
+        }
     }
     struct WaitDone(&'static Shared);
     impl Drop for WaitDone {
@@ -14055,8 +14068,9 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
                     done = self.0.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
                 }
             }
-            let _g = self.0.dispatch_gen.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: all helpers done; clear raw pointer.
+            let mut g = self.0.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            g.tickets = 0;
+            // SAFETY: all woken helpers done; clear raw pointer.
             unsafe {
                 let job = &mut *self.0.job.get();
                 job.ptr = std::ptr::null();
