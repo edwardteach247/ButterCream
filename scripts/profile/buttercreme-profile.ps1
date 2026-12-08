@@ -597,12 +597,12 @@ function Wait-ForWorld {
             return $true
         }
         if ($firstHost -and $sw.Elapsed.TotalSeconds -ge $nextPress) {
-            if ($latestMaking -gt 0) {
+            if ($latestMaking -gt 0 -and $sw.Elapsed.TotalSeconds -lt 25.0) {
                 Write-Host ("[buttercreme-profile]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $latestMaking, $sw.Elapsed.TotalSeconds)
             } else {
                 $presses++
                 Append-Pad "A 0.25"
-                Write-Host ("[buttercreme-profile]   Menu press #{0} (A 0.25s) at {1:F1}s (draws={2}, fps={3:F1})" -f $presses, $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps)
+                Write-Host ("[buttercreme-profile]   Menu press #{0} (A 0.25s) at {1:F1}s (draws={2}, fps={3:F1}, making={4})" -f $presses, $sw.Elapsed.TotalSeconds, $latestDraws, $latestFps, $latestMaking)
             }
             $nextPress = $sw.Elapsed.TotalSeconds + 3.5
         }
@@ -726,10 +726,10 @@ try {
             "--sample=process-tree",
             "--cpuctxsw=process-tree",
             "--resolve-symbols=true",
-            "--debug-symbols=$binDir",
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
         )
+        $env:_NT_SYMBOL_PATH = "$binDir"
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
         Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
         Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
