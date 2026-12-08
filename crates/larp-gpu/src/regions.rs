@@ -161,6 +161,109 @@ static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Taken buffers now, and their bytes.
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Lock-free seqlock summary of [`OWNED`]: inline alias-pool ranges (normally
+/// 0 or 1) plus the bounding envelope `[taken_min, taken_max)` of all taken WC
+/// buffers. Mutated only under `OWNED.write()`. Allows hot queries (`owned`,
+/// `touches_owned`, `touches_taken`, `in_taken`, `pool_range_of`) to answer
+/// pool hits and non-overlapping misses in ~2 ns with zero locks and zero
+/// `BTreeMap` traversal.
+const OWNED_POOL_INLINE: usize = 8;
+static OWNED_SEQ: AtomicUsize = AtomicUsize::new(0);
+static OWNED_POOL_COUNT: AtomicUsize = AtomicUsize::new(0); // `usize::MAX` => overflow
+static OWNED_POOL_SPANS: [(AtomicUsize, AtomicUsize); OWNED_POOL_INLINE] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; OWNED_POOL_INLINE];
+static OWNED_TAKEN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static OWNED_TAKEN_MAX: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+struct OwnedSnapshot {
+    pool_count: usize,
+    pool_overflow: bool,
+    pools: [(usize, usize); OWNED_POOL_INLINE],
+    taken_min: usize,
+    taken_max: usize,
+}
+
+#[inline]
+fn owned_snapshot() -> OwnedSnapshot {
+    loop {
+        let s1 = OWNED_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let raw_count = OWNED_POOL_COUNT.load(Relaxed);
+        let pool_overflow = raw_count > OWNED_POOL_INLINE;
+        let pool_count = if pool_overflow { 0 } else { raw_count };
+        let mut pools = [(0usize, 0usize); OWNED_POOL_INLINE];
+        for (i, slot) in pools.iter_mut().enumerate().take(pool_count) {
+            *slot = (OWNED_POOL_SPANS[i].0.load(Relaxed), OWNED_POOL_SPANS[i].1.load(Relaxed));
+        }
+        let taken_min = OWNED_TAKEN_MIN.load(Relaxed);
+        let taken_max = OWNED_TAKEN_MAX.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if OWNED_SEQ.load(Relaxed) == s1 {
+            return OwnedSnapshot { pool_count, pool_overflow, pools, taken_min, taken_max };
+        }
+    }
+}
+
+/// Publishes updated pool ranges from `owned` (must hold `OWNED.write()`).
+fn owned_publish_pools(owned: &BTreeMap<usize, (usize, Owner)>) {
+    let mut pools = [(0usize, 0usize); OWNED_POOL_INLINE];
+    let mut count = 0usize;
+    let mut overflow = false;
+    for (&s, &(e, o)) in owned {
+        if o == Owner::Pool {
+            if count < OWNED_POOL_INLINE {
+                pools[count] = (s, e);
+                count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    let seq = OWNED_SEQ.load(Relaxed);
+    OWNED_SEQ.store(seq.wrapping_add(1), Release);
+    std::sync::atomic::fence(Release);
+    if overflow {
+        OWNED_POOL_COUNT.store(usize::MAX, Relaxed);
+    } else {
+        for (i, &(s, e)) in pools.iter().enumerate().take(count) {
+            OWNED_POOL_SPANS[i].0.store(s, Relaxed);
+            OWNED_POOL_SPANS[i].1.store(e, Relaxed);
+        }
+        OWNED_POOL_COUNT.store(count, Relaxed);
+    }
+    OWNED_SEQ.store(seq.wrapping_add(2), Release);
+}
+
+/// Publishes updated taken bounding envelope `[min, max)` (must hold `OWNED.write()`).
+fn owned_publish_taken_bounds(min: usize, max: usize) {
+    let seq = OWNED_SEQ.load(Relaxed);
+    OWNED_SEQ.store(seq.wrapping_add(1), Release);
+    std::sync::atomic::fence(Release);
+    OWNED_TAKEN_MIN.store(min, Relaxed);
+    OWNED_TAKEN_MAX.store(max, Relaxed);
+    OWNED_SEQ.store(seq.wrapping_add(2), Release);
+}
+
+fn recompute_taken_bounds(owned: &BTreeMap<usize, (usize, Owner)>) -> (usize, usize) {
+    let mut min = usize::MAX;
+    let mut max = 0usize;
+    for (&s, &(e, o)) in owned {
+        if o == Owner::Taken {
+            if s < min {
+                min = s;
+            }
+            if e > max {
+                max = e;
+            }
+        }
+    }
+    (min, max)
+}
 /// The frame each taken buffer was taken in, by start: said with what met
 /// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
 static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
@@ -445,20 +548,52 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
 
 /// Whether all of `[at, at + len)` is memory the GPU owns;
 /// a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn owned(at: usize, len: usize) -> bool {
-    if !ANY_OWNED.load(Relaxed) {
+    if !ANY_OWNED.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    for &(s, e) in &snap.pools[..snap.pool_count] {
+        if s <= at && end <= e {
+            return true;
+        }
+    }
+    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max) {
+        return false;
+    }
+    owned_slow(at, end)
+}
+
+#[cold]
+#[inline(never)]
+fn owned_slow(at: usize, end: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
 }
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
+#[inline]
 pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
-    if !ANY_OWNED.load(Relaxed) {
+    if !ANY_OWNED.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    for &(s, e) in &snap.pools[..snap.pool_count] {
+        if s < end && at < e {
+            return true;
+        }
+    }
+    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max) {
+        return false;
+    }
+    touches_owned_slow(at, end)
+}
+
+#[cold]
+#[inline(never)]
+fn touches_owned_slow(at: usize, end: usize) -> bool {
     meeting(&owned_map(), at, end).next().is_some()
 }
 
@@ -471,15 +606,36 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    if end <= snap.taken_min || at >= snap.taken_max {
+        return false;
+    }
+    touches_taken_slow(at, end)
+}
+
+#[cold]
+#[inline(never)]
+fn touches_taken_slow(at: usize, end: usize) -> bool {
     meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
 }
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
+#[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     if !ANY_TAKEN.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    if end <= snap.taken_min || at >= snap.taken_max {
+        return false;
+    }
+    in_taken_slow(at, end)
+}
+
+#[cold]
+#[inline(never)]
+fn in_taken_slow(at: usize, end: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
@@ -489,6 +645,10 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
         return Vec::new();
     }
     let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    if end <= snap.taken_min || at >= snap.taken_max {
+        return Vec::new();
+    }
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
 }
 
@@ -502,6 +662,13 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
         return false;
     }
     owned.insert(start, (end, Owner::Taken));
+    let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
+    let prev_max = OWNED_TAKEN_MAX.load(Relaxed);
+    let new_min = prev_min.min(start);
+    let new_max = prev_max.max(end);
+    if new_min != prev_min || new_max != prev_max {
+        owned_publish_taken_bounds(new_min, new_max);
+    }
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
@@ -516,6 +683,12 @@ pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
     owned.remove(&start);
+    let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
+    let prev_max = OWNED_TAKEN_MAX.load(Relaxed);
+    if start == prev_min || end == prev_max {
+        let (new_min, new_max) = recompute_taken_bounds(&owned);
+        owned_publish_taken_bounds(new_min, new_max);
+    }
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
@@ -548,7 +721,20 @@ pub(crate) fn pool_placements() -> u64 {
 }
 
 /// The alias pool's reservation that holds `address`.
+#[inline]
 pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+    if !ANY_OWNED.load(Acquire) {
+        return None;
+    }
+    let snap = owned_snapshot();
+    for &(s, e) in &snap.pools[..snap.pool_count] {
+        if s <= address && address < e {
+            return Some((s, e));
+        }
+    }
+    if !snap.pool_overflow {
+        return None;
+    }
     owned_map().range(..=address).next_back().filter(|(_, v)| v.1 == Owner::Pool && address < v.0).map(|(&s, v)| (s, v.0))
 }
 
@@ -821,7 +1007,8 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             }
         }
     }
-    ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    owned_publish_pools(&owned);
+    ANY_OWNED.store(!owned.is_empty(), Release);
 }
 
 /// The title reserved `[base, base + len)` with these arguments of
@@ -1758,5 +1945,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn owned_fast_cache_matches_btree_across_pool_and_taken_updates() {
+        // Use distinct high virtual addresses so parallel tests cannot collide.
+        let pool_base = 0x7000_1000_0000usize;
+        let pool_len = 0x0010_0000usize;
+        let taken_a = 0x7100_2000_0000usize;
+        let taken_b = 0x7100_2008_0000usize;
+        own(pool_base, pool_len, POOL.0, POOL.1, POOL.2, false);
+        assert!(owned(pool_base + 0x100, 0x200));
+        assert!(touches_owned(pool_base - 0x100, 0x200));
+        assert!(!touches_taken(pool_base + 0x100, 0x200));
+        assert_eq!(pool_range_of(pool_base + 0x400), Some((pool_base, pool_base + pool_len)));
+
+        assert!(take(taken_a, 0x4000));
+        assert!(take(taken_b, 0x8000));
+        assert!(owned(taken_a + 0x100, 0x200));
+        assert!(in_taken(taken_b, 0x8000));
+        assert!(touches_taken(taken_a - 0x100, 0x200));
+        assert!(!touches_taken(taken_a + 0x5000, 0x1000));
+        assert!(!touches_owned(0x7200_0000_0000, 0x1000));
+
+        assert!(untake(taken_a));
+        assert!(!touches_taken(taken_a, 0x4000));
+        assert!(in_taken(taken_b + 0x100, 0x100));
+        assert!(untake(taken_b));
+        assert!(!touches_taken(taken_b, 0x8000));
+
+        // Cut the pool away to restore global state.
+        own(pool_base, pool_len, 0, 0, 0, false);
+        assert_eq!(pool_range_of(pool_base + 0x400), None);
+        assert!(!owned(pool_base + 0x100, 0x200));
     }
 }

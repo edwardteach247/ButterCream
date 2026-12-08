@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -109,6 +109,58 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
+/// Background reset queue for freed command allocators so `ID3D12CommandAllocator::Reset`
+/// never stalls `larp-lander` (`Land`), submit-thread `small_list`, or frame-boundary
+/// recording threads (`Taken::let_go` / `HostList::open_side`). If `FREE[kind]` is empty
+/// when `take(kind)` needs an allocator, it steals directly from `pending[kind]` and resets
+/// that one synchronously before ever creating a new allocator.
+struct Resetter {
+    pending: Mutex<[Vec<Arc<Pooled>>; 3]>,
+    wake: Condvar,
+}
+
+static RESETTER: OnceLock<Option<Arc<Resetter>>> = OnceLock::new();
+
+fn resetter() -> Option<&'static Arc<Resetter>> {
+    RESETTER
+        .get_or_init(|| {
+            let state = Arc::new(Resetter {
+                pending: Mutex::new([Vec::new(), Vec::new(), Vec::new()]),
+                wake: Condvar::new(),
+            });
+            let bg = Arc::clone(&state);
+            match std::thread::Builder::new().name("larp-alloc-reset".into()).spawn(move || {
+                loop {
+                    let next = {
+                        let mut q = bg.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(p) = q[DIRECT].pop().or_else(|| q[COMPUTE].pop()).or_else(|| q[COPY].pop()) {
+                                break p;
+                            }
+                            q = bg.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    reset_now(&next);
+                    let kind = next.kind;
+                    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(next);
+                }
+            }) {
+                Ok(_) => Some(state),
+                Err(_) => None,
+            }
+        })
+        .as_ref()
+}
+
+fn reset_now(pooled: &Pooled) {
+    // SAFETY: every list recorded from it since its reset gave its lease
+    // back: none is recording, and none the card may still run.
+    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+    }
+    COUNTS[RESET].fetch_add(1, Relaxed);
+}
+
 /// Opt-in `LARP_MEM`: trims free reset command allocators down to `keep` per kind.
 pub(crate) fn ram_trim_free(keep: usize) -> u64 {
     let dropped: Vec<Arc<Pooled>> = {
@@ -131,12 +183,13 @@ pub(crate) fn ram_trim_free(keep: usize) -> u64 {
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+    if let Some(r) = resetter() {
+        let kind = pooled.kind;
+        r.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+        r.wake.notify_one();
+        return;
     }
-    COUNTS[RESET].fetch_add(1, Relaxed);
+    reset_now(&pooled);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -228,7 +281,14 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().or_else(|| {
+        let stolen = RESETTER
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|r| r.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].pop())?;
+        reset_now(&stolen);
+        Some(stolen)
+    });
     let pooled = match kept {
         Some(p) => p,
         None => {

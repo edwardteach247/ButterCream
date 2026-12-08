@@ -1165,12 +1165,27 @@ impl Reads<'_> {
 /// The view table a root parameter has, as the title last bound it there:
 /// its address, what describes it, and its list if it is a transient table
 /// (a persistent table's is the state's, [`State::persistent`]).
-#[derive(Default)]
 struct SlotTable {
     dirty: bool,
     table: u64,
     described: Described,
     built: Box<Built>,
+    /// Cached `size_of::<Built>() + built.retained_bytes()` computed during
+    /// `SlotTable::forget()` while `built` is hot in L1; `usize::MAX` means
+    /// uncached/dirty (compute live in `State::retained_bytes()`).
+    cached_bytes: usize,
+}
+
+impl Default for SlotTable {
+    fn default() -> Self {
+        Self {
+            dirty: false,
+            table: 0,
+            described: Described::None,
+            built: Box::default(),
+            cached_bytes: usize::MAX,
+        }
+    }
 }
 
 /// Direct-indexed storage for persistent table [`Built`] lists, avoiding
@@ -1415,6 +1430,7 @@ impl SlotTable {
             self.table = 0;
             self.described = Described::None;
             self.built.reuse();
+            self.cached_bytes = std::mem::size_of::<Built>() + self.built.retained_bytes();
         }
     }
 }
@@ -1613,12 +1629,21 @@ impl Seen {
     }
 
     /// Before a bind of `list`'s tables, the state live with serial `live`.
+    #[inline]
     fn begin(&mut self, list: &HostList, live: u64) {
-        if self.live != live {
-            self.clear();
-            self.live = live;
-        }
         let id = list.id();
+        if self.live != live {
+            // Freshly cleared `Seen` (`self.live == 0`) already has empty bitmaps:
+            // skip 14 redundant `Bits::clear` calls on every new list's first draw.
+            if self.live != 0 {
+                self.clear();
+            }
+            self.live = live;
+            self.list = id;
+            self.refresh = list.refresh_key().1;
+            self.textures = list.texture_writes();
+            return;
+        }
         if self.list != id {
             self.list = id;
             self.empty_list_bits();
@@ -1767,17 +1792,40 @@ impl Bits {
         *word = prev | (1u64 << (n & 63));
     }
 
+    #[inline]
     fn clear(&mut self) {
+        const KEEP_WORDS: usize = crate::host::KEEP_BYTES / std::mem::size_of::<u64>();
+        const KEEP_SET: usize = crate::host::KEEP_BYTES / std::mem::size_of::<u32>();
+        if self.set.is_empty() {
+            if self.words.capacity() > KEEP_WORDS {
+                self.words = Vec::new();
+                self.set = Vec::new();
+            } else if self.set.capacity() > KEEP_SET {
+                self.set = Vec::new();
+            }
+            return;
+        }
         // Release oversized outlier bitmaps; otherwise zero only the dirty words
-        // and preserve `words.len()` so the next list avoids `resize(..., 0)` memsets.
-        if self.words.capacity().saturating_mul(std::mem::size_of::<u64>()) > crate::host::KEEP_BYTES {
+        // (or SIMD `fill(0)` when dense) and preserve `words.len()` so the next
+        // list avoids `resize(..., 0)` memsets.
+        if self.words.capacity() > KEEP_WORDS {
             self.words = Vec::new();
             self.set = Vec::new();
         } else {
-            for at in self.set.drain(..) {
-                self.words[at as usize] = 0;
+            if self.set.len().saturating_mul(4) >= self.words.len() {
+                self.words.fill(0);
+            } else {
+                for &at in &self.set {
+                    if let Some(w) = self.words.get_mut(at as usize) {
+                        *w = 0;
+                    }
+                }
             }
-            crate::host::Reuse::reuse(&mut self.set);
+            if self.set.capacity() > KEEP_SET {
+                self.set = Vec::new();
+            } else {
+                self.set.clear();
+            }
         }
     }
 }
@@ -3150,6 +3198,10 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
+        if !held.is_empty() {
+            let dropped_held: Vec<HeldResource> = held.drain(..).collect();
+            crate::host::reap_now(0, dropped_held);
+        }
         held.reuse();
         live.end();
         seen.clear();
@@ -3169,6 +3221,13 @@ impl State {
         list_views.reuse();
         *last_list_view = (0, 0, 0);
         *tables_gone = false;
+        if upload_blocks.iter().any(|b| b.copy.is_some()) {
+            let dropped_blocks: Vec<ID3D12Resource> = upload_blocks
+                .iter_mut()
+                .filter_map(|b| b.copy.take().map(|(res, ..)| res))
+                .collect();
+            crate::host::reap_now(0, dropped_blocks);
+        }
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
@@ -3224,7 +3283,11 @@ impl State {
             bytes += retained_vec_bytes(&bits.words) + retained_vec_bytes(&bits.set);
         }
         for slot in self.table_slots.iter().flatten() {
-            bytes += std::mem::size_of::<Built>() + slot.built.retained_bytes();
+            bytes += if slot.cached_bytes != usize::MAX {
+                slot.cached_bytes
+            } else {
+                std::mem::size_of::<Built>() + slot.built.retained_bytes()
+            };
         }
         bytes += self.built_pool_bytes;
         if let Some(built) = &self.lent {
@@ -3472,6 +3535,7 @@ impl State {
         }
         let at = &mut slots[s];
         at.dirty = true;
+        at.cached_bytes = usize::MAX;
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -7192,6 +7256,7 @@ impl State {
             At::Slot(slot) => {
                 let s = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
                 s.dirty = true;
+                s.cached_bytes = usize::MAX;
                 &mut s.built
             }
             At::Persistent(i) => self.persistent.get_or_insert(i, &mut self.built_pool, &mut self.built_pool_bytes),
@@ -7432,7 +7497,13 @@ impl State {
                                     && why == 0
                                 {
                                     self.seen.made_ready(list, n, steady);
-                                    self.seen.ready(list, n, kind, texture)
+                                    let satisfied = match steady {
+                                        Steady::Any => !texture || kind == ResourceType::Srv,
+                                        Steady::Texture => texture && kind == ResourceType::Srv,
+                                        Steady::Held { writes } => !texture && (kind != ResourceType::Uav || writes),
+                                        Steady::Object | Steady::Read => !texture && kind != ResourceType::Uav,
+                                    };
+                                    satisfied.then(|| steady.lasts())
                                 } else {
                                     None
                                 }

@@ -459,39 +459,42 @@ fn spare_state() -> crate::draw::State {
         .unwrap_or_default()
 }
 
-/// Keep only reasonably sized states under a single mutex acquisition. Drop
-/// rejected allocations after the pool mutex is released so allocator work
-/// never extends its critical section.
+/// Keep only reasonably sized states under a single mutex acquisition. Offload
+/// rejected states to `larp-reaper` so deallocations never stall `larp-lander`.
 fn keep_spare_states(states: Vec<crate::draw::State>) {
-    let sized: Vec<(crate::draw::State, usize)> = states
-        .into_iter()
-        .map(|state| {
-            let bytes = state.retained_bytes();
-            (state, bytes)
-        })
-        .collect();
     let mut rejected = Vec::new();
     {
         let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        for (state, bytes) in sized {
+        for state in states {
+            if spare.states.len() >= IDLE_MOST.0 {
+                rejected.push(state);
+                continue;
+            }
+            let bytes = state.retained_bytes();
             if let Err(state) = spare.keep(state, bytes) {
                 rejected.push(state);
             }
         }
     }
-    drop(rejected);
+    if !rejected.is_empty() {
+        crate::host::reap_now(0, rejected);
+    }
 }
 
-/// Keep only a reasonably sized state. Drop rejected allocations after the
-/// pool mutex is released, so allocator work does not extend its critical section.
+/// Keep only a reasonably sized state. Offload rejected state drops to `larp-reaper`.
 fn keep_spare_state(state: crate::draw::State) {
-    let bytes = state.retained_bytes();
-    let rejected = SPARE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keep(state, bytes)
-        .err();
-    drop(rejected);
+    let rejected = {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.states.len() >= IDLE_MOST.0 {
+            Some(state)
+        } else {
+            let bytes = state.retained_bytes();
+            spare.keep(state, bytes).err()
+        }
+    };
+    if let Some(state) = rejected {
+        crate::host::reap_now(0, state);
+    }
 }
 
 /// A host list of `kind` that has run and was given back ([`IDLE`]), if one is kept.
@@ -557,6 +560,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut states = Vec::with_capacity(n_lists);
         let mut to_idle = Vec::with_capacity(n_lists);
         let mut dropped_hosts: Vec<Idle> = Vec::new();
+        let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
         let mut projected: [usize; 3] = {
             let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
@@ -566,7 +570,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 state.clear();
                 states.push(state);
             }
-            drop(_uploads);
+            if !_uploads.is_empty() {
+                dropped_uploads.extend(_uploads);
+            }
             if !was_ran(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -603,8 +609,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 }
             }
         }
-        if !dropped_hosts.is_empty() {
-            crate::host::reap_now(0, dropped_hosts);
+        if !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
+            crate::host::reap_now(0, (dropped_hosts, dropped_uploads));
         }
         return;
     }
