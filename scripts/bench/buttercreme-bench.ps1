@@ -261,12 +261,12 @@ try {
         Poll-Logs
         if ($script:logState.WorldEntered) { break }
         if ($sw.Elapsed.TotalSeconds -ge $nextPress) {
-            if ($script:logState.LatestMaking -gt 0) {
+            if ($script:logState.LatestMaking -gt 0 -and $sw.Elapsed.TotalSeconds -lt 30.0) {
                 Write-Host ("[buttercreme-bench]   Prewarming pipelines ({0} left) at {1:F1}s..." -f $script:logState.LatestMaking, $sw.Elapsed.TotalSeconds)
             } else {
                 $presses++
                 Append-Pad ("{0} {1}" -f $menuCtrl, $menuHoldS.ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture))
-                Write-Host ("[buttercreme-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, fps={5:F1})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $script:logState.LatestDraws, $script:logState.LatestFps)
+                Write-Host ("[buttercreme-bench] Press #{0} ({1} {2}s) at {3:F1}s (draws={4}, fps={5:F1}, making={6})" -f $presses, $menuCtrl, $menuHoldS, $sw.Elapsed.TotalSeconds, $script:logState.LatestDraws, $script:logState.LatestFps, $script:logState.LatestMaking)
             }
             $nextPress = $sw.Elapsed.TotalSeconds + $menuRetryS
         }

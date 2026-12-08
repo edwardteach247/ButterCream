@@ -471,32 +471,54 @@ def analyze_tracy_csv(path: Path) -> list[str]:
 
     rows: list[dict[str, str]] = []
     with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
-        reader = csv.DictReader(f)
-        for r in reader:
-            rows.append(r)
+        header_line = f.readline().strip()
+        if not header_line:
+            lines.append("_Empty Tracy CSV._\n")
+            return lines
+        headers = [h.strip() for h in header_line.split(",")]
+        n_cols = len(headers)
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
+                continue
+            parts = raw.split(",")
+            if len(parts) < n_cols:
+                continue
+            # Zone names in Tracy CSV can contain unquoted commas; numeric tail
+            # columns (src_file, src_line, total_ns, ...) are always at the end.
+            if len(parts) > n_cols:
+                extra = len(parts) - n_cols
+                parts = [",".join(parts[: extra + 1])] + parts[extra + 1 :]
+            rows.append(dict(zip(headers, parts)))
 
     if not rows:
         lines.append("_Empty Tracy CSV._\n")
         return lines
 
     # tracy-csvexport columns vary slightly by version; handle common names
-    total_col = next((c for c in rows[0].keys() if "total" in c.lower() and "ns" in c.lower()), None)
-    name_col = next((c for c in rows[0].keys() if c.lower() in ("name", "zone")), list(rows[0].keys())[0])
-    cnt_col = next((c for c in rows[0].keys() if "count" in c.lower()), None)
-    mean_col = next((c for c in rows[0].keys() if "mean" in c.lower()), None)
-    max_col = next((c for c in rows[0].keys() if "max" in c.lower()), None)
+    total_col = next((c for c in headers if "total" in c.lower() and "ns" in c.lower()), None)
+    name_col = next((c for c in headers if c.lower() in ("name", "zone")), headers[0])
+    cnt_col = next((c for c in headers if "count" in c.lower()), None)
+    mean_col = next((c for c in headers if "mean" in c.lower()), None)
+    max_col = next((c for c in headers if "max" in c.lower()), None)
+
+    def _num(val: str | None) -> float:
+        try:
+            return float(val) if val else 0.0
+        except ValueError:
+            return 0.0
 
     if total_col:
-        rows.sort(key=lambda r: float(r.get(total_col, "0") or 0), reverse=True)
+        rows.sort(key=lambda r: _num(r.get(total_col)), reverse=True)
 
     lines.append("| Zone | Calls | Total ms | Mean us | Max ms |")
     lines.append("| --- | ---: | ---: | ---: | ---: |")
-    for r in rows[:25]:
+    for r in rows[:30]:
         name = r.get(name_col, "")
         cnt = r.get(cnt_col, "-") if cnt_col else "-"
-        tot_ms = float(r.get(total_col, "0") or 0) / 1e6 if total_col else 0.0
-        mean_us = float(r.get(mean_col, "0") or 0) / 1e3 if mean_col else 0.0
-        max_ms = float(r.get(max_col, "0") or 0) / 1e6 if max_col else 0.0
+        tot_ms = _num(r.get(total_col)) / 1e6 if total_col else 0.0
+        mean_us = _num(r.get(mean_col)) / 1e3 if mean_col else 0.0
+        max_ms = _num(r.get(max_col)) / 1e6 if max_col else 0.0
         lines.append(f"| `{name}` | {cnt} | **{tot_ms:.2f}** | {mean_us:.1f} | {max_ms:.2f} |")
     lines.append("")
     return lines
