@@ -2609,7 +2609,11 @@ extern "system" fn execute_indirect(
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let counter = if count.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+    };
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
