@@ -315,14 +315,12 @@ fn max_settings_enabled() -> bool {
     })
 }
 
-fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
-    if !max_settings_enabled() {
-        return None;
-    }
-    let choice_text = match s.key {
+fn max_setting_choice(key: &str) -> Option<&'static str> {
+    Some(match key {
         "ray_tracing" | "texture_detail" => "full",
-        "upscaler_scale" => "native",
-        "desired_fps" => "144",
+        "upscaler_mode" => "native",
+        "frame_rate" | "desired_fps" => "144",
+        "scaling_mode" => "1/1",
         "directional_shadow_quality"
         | "global_illumination_quality"
         | "lighting_quality"
@@ -400,7 +398,14 @@ fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
         "water_reflection_res_x" => "2048",
         "water_reflection_res_y" => "1024",
         _ => return None,
-    };
+    })
+}
+
+fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
+    if !max_settings_enabled() {
+        return None;
+    }
+    let choice_text = max_setting_choice(s.key)?;
     s.choices
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(choice_text))
@@ -1321,5 +1326,30 @@ mod floor_tests {
         assert_eq!(parse_frame_rate_value("0"), Some(1000.0));
         assert_eq!(parse_frame_rate_value("1001"), None);
         assert_eq!(parse_frame_rate_value("abc"), None);
+    }
+
+    #[test]
+    fn max_setting_keys_and_choices_exist_in_settings() {
+        // Every setting matched by `max_setting_choice` must resolve to a valid choice.
+        let mut matched = 0usize;
+        for s in SETTINGS {
+            if let Some(want) = max_setting_choice(s.key) {
+                matched += 1;
+                assert!(
+                    s.choices.iter().any(|c| c.text.eq_ignore_ascii_case(want)),
+                    "max_setting_choice({:?}) = {:?} is not in SETTINGS choices",
+                    s.key,
+                    want
+                );
+            }
+        }
+        assert!(matched > 50, "expected max_setting_choice to cover settings table");
+        // Verify the 3 fixed keys from WP-BC3.
+        assert_eq!(max_setting_choice("upscaler_mode"), Some("native"));
+        assert_eq!(max_setting_choice("frame_rate"), Some("144"));
+        assert_eq!(max_setting_choice("scaling_mode"), Some("1/1"));
+        assert_eq!(max_setting_choice("upscaler_scale"), None);
+        // Verify default upscaler_mode remains performance (0.5) out of the box.
+        assert_eq!(Target::UpscalerScale.layer_default(), Some("performance"));
     }
 }

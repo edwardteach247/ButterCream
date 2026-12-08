@@ -716,6 +716,45 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// Opt-in policy for forwarding the title's FidelityFX reactive mask (`0xD8`) to
+/// NGX `DLSS.Input.Bias.Current.Color.Mask` (`LARP_DLSS_REACTIVE_MASK=off|on|cnn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactiveMaskMode {
+    Off,
+    On,
+    Cnn,
+}
+
+fn parse_reactive_mask_mode(raw: Option<&str>) -> ReactiveMaskMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true" | "yes") => ReactiveMaskMode::On,
+        Some("cnn") => ReactiveMaskMode::Cnn,
+        _ => ReactiveMaskMode::Off,
+    }
+}
+
+fn reactive_mask_mode() -> ReactiveMaskMode {
+    static MODE: OnceLock<ReactiveMaskMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_reactive_mask_mode(std::env::var("LARP_DLSS_REACTIVE_MASK").ok().as_deref()))
+}
+
+/// Presets J/K/L/M (10..=13) are Transformer models where `BiasCurrentColor` is
+/// formally deprecated by NVIDIA's DLSS 310.4.0+ Programming Guide.
+fn is_transformer_preset(preset: u32) -> bool {
+    matches!(preset, 10..=15)
+}
+
+fn reactive_mask_enabled(ngx: &Ngx, rr: bool) -> bool {
+    if rr {
+        return false;
+    }
+    match reactive_mask_mode() {
+        ReactiveMaskMode::Off => false,
+        ReactiveMaskMode::On => true,
+        ReactiveMaskMode::Cnn => !is_transformer_preset(ngx.preset),
+    }
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -1495,8 +1534,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
-    let (color, depth, vectors, exposure, out) =
-        (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let (color, depth, vectors, exposure, reactive, out) = (
+        resource(0x18),
+        resource(0x48),
+        resource(0x78),
+        resource(0xA8),
+        resource(0xD8),
+        resource(0x138),
+    );
+    let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1650,6 +1696,34 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             },
             None => None,
         };
+        // Opt-in reactive mask (`0xD8` -> `DLSS.Input.Bias.Current.Color.Mask`).
+        // Never bind `0x108` (`transparencyAndComposition`) to legacy `TransparencyLayer`.
+        let want_reactive = reactive_mask_enabled(ngx, rr) && !reactive.is_null();
+        let reactive_bound: Option<(ID3D12Resource, Option<u32>)> = if want_reactive {
+            input_resource(list, reactive).and_then(|res| {
+                // SAFETY: live D3D12 resource.
+                let d = unsafe { res.GetDesc() };
+                let ok_fmt = matches!(
+                    d.Format,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT
+                );
+                let ok_size = d.Width >= u64::from(render[0]) && d.Height >= render[1];
+                if ok_fmt && ok_size {
+                    let before = crate::fsr::legacy_state(reactive_state);
+                    let need_barrier = (reactive_state & crate::ffx::STATE_COMPUTE_READ == 0) && before != 0x40;
+                    Some((res.clone(), need_barrier.then_some(before)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some((_, Some(before))) = &reactive_bound {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, *before, 0x40);
+        }
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset) = {
             let _held = lock();
@@ -1673,6 +1747,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
             }
+            if let Some((reactive_res, _)) = &reactive_bound {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_res.as_raw());
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.X", 0);
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.SubrectBase.Y", 0);
+            } else {
+                // Critical null reset: `eval_params` is reused across frames.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+            }
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1694,6 +1776,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some((_, Some(before))) = &reactive_bound {
+            crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

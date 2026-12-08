@@ -71,7 +71,7 @@
 //! picture stays as DLSS made it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -158,12 +158,43 @@ const VIEWS: u32 = 64;
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
 
+/// Transfer/color-space mode for sharpening shaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ColorMode {
+    /// Gamma / display-referred SDR `[0, 1]` (`NIS_HDR_MODE_NONE = 0`).
+    Sdr = 0,
+    /// Linear scene-referred / scRGB HDR (`NIS_HDR_MODE_LINEAR = 1`).
+    LinearHdr = 1,
+    /// HDR10 PQ / BT.2020 `[0, 1]` (`NIS_HDR_MODE_PQ = 2`).
+    PqHdr = 2,
+}
+
+impl ColorMode {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ColorMode::Sdr => "SDR",
+            ColorMode::LinearHdr => "linear HDR",
+            ColorMode::PqHdr => "HDR10 PQ",
+        }
+    }
+}
+
+/// The state a present-time sharpened output rests in while consumed by `CopyResource` / `planes`.
+pub(crate) const PRESENT_OUT_AFTER: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-/// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
-/// whether it was HDR.
+/// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and its color mode.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
-static HDR: AtomicBool = AtomicBool::new(false);
+/// The frame of the last present-time native-TAAU sharpening pass (`record_present`).
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
+static LAST_COLOR_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Passes recorded since the last report; copies of the output made since
 /// the start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
@@ -206,15 +237,16 @@ const CONSTANTS: u32 = (size_of::<Config>() / 4) as u32;
 const _: () = assert!(CONSTANTS == 28);
 
 /// `NVSharpenUpdateConfig` (`NIS_Config.h`) for the whole of a `width` x
-/// `height` texture, sharpness `sharpness`, linear HDR (`hdr`) or SDR.
-fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
+/// `height` texture, sharpness `sharpness`, linear HDR or SDR/PQ `[0, 1]`.
+fn config(sharpness: f32, width: u32, height: u32, color: ColorMode) -> Config {
+    let linear_hdr = color == ColorMode::LinearHdr;
     let slider = sharpness.clamp(0.0, 1.0) - 0.5;
     // Different scales below and above the middle: 0 sharpens nothing, 1
     // not too much.
     let (max_scale, min_scale, limit_scale) = if slider >= 0.0 { (1.25, 1.25, 1.25) } else { (1.75, 1.0, 1.0) };
     let (detect_thres, min_contrast, max_contrast, start_y, end_y) =
-        if hdr { (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5) } else { (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9) };
-    let (strength_min, strength_max, limit_min, limit_max) = if hdr {
+        if linear_hdr { (32.0 / 1024.0, 1.5, 5.0, 0.3, 0.5) } else { (64.0 / 1024.0, 2.0, 10.0, 0.45, 0.9) };
+    let (strength_min, strength_max, limit_min, limit_max) = if linear_hdr {
         (
             (0.4 + slider * min_scale * 1.1f32).max(0.0),
             2.2 + slider * max_scale * 1.8,
@@ -254,12 +286,12 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
 
 /// The shader's source: NIS's options ahead of its main file, its header
 /// in the place the main file includes it.
-fn source(hdr: bool) -> String {
+fn source(color: ColorMode) -> String {
+    let clamp = u8::from(color != ColorMode::LinearHdr);
     let options = format!(
-        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
+        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {clamp}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
          #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
-        u8::from(hdr),
-        u8::from(!hdr)
+        color as u8
     );
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
@@ -333,8 +365,10 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 4],
+    /// Indexed as `usize::from(mode == Mode::Cas) * 3 + color.index()`.
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
     copy: Mutex<Option<ID3D12Resource>>,
+    present_out: Mutex<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -415,25 +449,32 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                pipelines: [const { OnceLock::new() }; 4],
+                pipelines: [const { OnceLock::new() }; 6],
                 copy: Mutex::new(None),
+                present_out: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of `mode`'s linear HDR mode (`hdr`) or its SDR one.
-    fn pipeline(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(mode == Mode::Cas) * 2 + usize::from(hdr)]
+    /// The pipeline for `mode` and `color` (`Sdr`, `LinearHdr`, or `PqHdr`).
+    fn pipeline(&self, device: &ID3D12Device, mode: Mode, color: ColorMode) -> Option<&ID3D12PipelineState> {
+        self.pipelines[usize::from(mode == Mode::Cas) * 3 + color.index()]
             .get_or_init(|| {
-                let made = self.make(device, mode, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
+                let made = self.make(device, mode, color);
+                made.map_err(|e| give_up(format!("its pipeline, {:?} ({e})", color))).ok()
             })
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, mode: Mode, color: ColorMode) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let source = if mode == Mode::Cas { cas_source(hdr) } else { source(hdr) };
+        let source = if mode == Mode::Cas {
+            // PQ values are already perceptually bounded in [0, 1]; CAS only needs
+            // the unbounded tone-mapped proxy for linear scene-referred HDR.
+            cas_source(color == ColorMode::LinearHdr)
+        } else {
+            source(color)
+        };
         let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
@@ -446,9 +487,76 @@ impl Pass {
         }
     }
 
+    /// Our UAV output texture for present-time sharpening (native TAAU, zero extra input copy).
+    fn present_out(
+        &self,
+        device: &ID3D12Device,
+        width: u64,
+        height: u32,
+        format: DXGI_FORMAT,
+        color: ColorMode,
+    ) -> Option<ID3D12Resource> {
+        let mut slot = self.present_out.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = slot.as_ref() {
+            // SAFETY: a live resource.
+            let d = unsafe { c.GetDesc() };
+            if (d.Width, d.Height, d.Format) == (width, height, format) {
+                return Some(c.clone());
+            }
+        }
+        if !usable(device, format) {
+            give_up(format!("the present picture's format {} cannot be sampled and stored by shaders on this host", format.0));
+            return None;
+        }
+        let made_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation in COMMON state.
+        let result = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &made_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+        };
+        let made = match (result, made) {
+            (Ok(()), Some(t)) => t,
+            (result, _) => {
+                give_up(format!("a sharpen output texture ({width}x{height}, format {}: {result:?})", format.0));
+                return None;
+            }
+        };
+        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        MADE.fetch_add(1, Relaxed);
+        tracing::info!(
+            size = format_args!("{width}x{height}"),
+            format = format.0,
+            mode = color.label(),
+            strength = strength(),
+            "sharpening: {} on the title's picture (native TAAU); output texture made",
+            self::mode().name()
+        );
+        *slot = Some(made.clone());
+        Some(made)
+    }
+
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, color: ColorMode) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
@@ -498,7 +606,7 @@ impl Pass {
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
             format = desc.Format.0,
-            mode = if hdr { "linear HDR" } else { "SDR" },
+            mode = color.label(),
             strength = strength(),
             "sharpening: {} on DLSS's picture; a copy of the output made for its size and format",
             self::mode().name()
@@ -528,8 +636,9 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+    let color = if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr };
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
-    HDR.store(hdr, Relaxed);
+    LAST_COLOR_MODE.store(color as u8, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
         return;
@@ -540,12 +649,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let mode = mode();
-    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
+    let Some(pipeline) = pass.pipeline(&host.device, mode, color) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let Some(copy) = pass.copy(&host.device, &desc, color) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let (nis, cas) = (config(strength, width, height, hdr), cas_config(strength, width, height));
+    let (nis, cas) = (config(strength, width, height, color), cas_config(strength, width, height));
     let (constants, block): (*const c_void, u32) =
         if mode == Mode::Cas { (cas.as_ptr().cast(), CAS_BLOCK) } else { ((&raw const nis).cast(), BLOCK) };
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -601,6 +710,80 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     PASSES.fetch_add(1, Relaxed);
 }
 
+/// Present-time sharpening for the title's own TAAU (`upscaler = off`): reads
+/// `source` directly as SRV (`NON_PIXEL_SHADER_RESOURCE`, zero extra input copy),
+/// dispatches NIS/CAS (`Sdr`, `LinearHdr`, or `PqHdr`) into a sharpen-owned UAV
+/// texture, and transitions the output to [`PRESENT_OUT_AFTER`] so `CopyResource`
+/// or `planes` can consume it before HUD compositing. Caller must hold the returned
+/// texture on the command list and transition it back to `COMMON` before closing.
+pub(crate) fn record_present(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    color: ColorMode,
+) -> Option<ID3D12Resource> {
+    let strength = strength();
+    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        return None;
+    }
+    // SAFETY: live resource.
+    let desc = unsafe { source.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let pass = pass(&host.device)?;
+    let mode = mode();
+    let pipeline = pass.pipeline(&host.device, mode, color)?;
+    let out = pass.present_out(&host.device, desc.Width, desc.Height, format, color)?;
+    let (width, height) = (desc.Width as u32, desc.Height);
+    let (nis, cas) = (config(strength, width, height, color), cas_config(strength, width, height));
+    let (constants, block): (*const c_void, u32) =
+        if mode == Mode::Cas { (cas.as_ptr().cast(), CAS_BLOCK) } else { ((&raw const nis).cast(), BLOCK) };
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    // SAFETY: open present list; source already in SHADER_RESOURCE; `out` rests in COMMON.
+    unsafe {
+        host.device.CreateShaderResourceView(source, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(source), "as the sharpener's view of the present picture");
+        host.device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(&out), "as the sharpener's present output");
+        list.ResourceBarrier(&[crate::host::transition(
+            &out,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(pipeline);
+        list.SetComputeRoot32BitConstants(0, CONSTANTS, constants, 0);
+        list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        list.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
+        list.ResourceBarrier(&[crate::host::transition(
+            &out,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            PRESENT_OUT_AFTER,
+        )]);
+    }
+    LAST_PRESENT.store(crate::frame::current().max(1), Relaxed);
+    LAST_COLOR_MODE.store(color as u8, Relaxed);
+    PASSES.fetch_add(1, Relaxed);
+    Some(out)
+}
+
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
     if strength() <= 0.0 {
@@ -613,19 +796,20 @@ pub fn status() -> String {
             Mode::Nis => larp_core::i18n::format("status.sharpen_nis_failed", &[why]),
         };
     }
+    let color = match LAST_COLOR_MODE.load(Relaxed) {
+        1 => ColorMode::LinearHdr,
+        2 => ColorMode::PqHdr,
+        _ => ColorMode::Sdr,
+    };
     match crate::dlss::upscaler() {
         crate::dlss::DLSS | crate::dlss::DLSS_RR if LAST_DLSS.load(Relaxed) != 0 => match mode_kind {
-            Mode::Cas => {
-                let hdr = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-                format!("{} on DLSS's picture ({hdr}).", mode_kind.name())
-            }
+            Mode::Cas => format!("{} on DLSS's picture ({}).", mode_kind.name(), color.label()),
             Mode::Nis => {
-                let hdr = if HDR.load(Relaxed) {
-                    larp_core::i18n::text("status.sharpen_mode_hdr")
-                } else {
-                    "SDR"
+                let label = match color {
+                    ColorMode::LinearHdr => larp_core::i18n::text("status.sharpen_mode_hdr").to_owned(),
+                    _ => color.label().to_owned(),
                 };
-                larp_core::i18n::format("status.sharpen_nis_mode", &[&hdr])
+                larp_core::i18n::format("status.sharpen_nis_mode", &[&label])
             }
         },
         crate::dlss::DLSS | crate::dlss::DLSS_RR => match mode_kind {
@@ -633,7 +817,13 @@ pub fn status() -> String {
             Mode::Nis => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         },
         crate::dlss::FSR | crate::dlss::DITTO => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
-        _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
+        _ => {
+            if LAST_PRESENT.load(Relaxed) != 0 {
+                format!("{} on the title's picture ({}).", mode_kind.name(), color.label())
+            } else {
+                format!("{} on the title's picture (before HUD).", mode_kind.name())
+            }
+        }
     }
 }
 
@@ -680,13 +870,15 @@ mod tests {
         assert_eq!(f(cas_config(7.0, 8, 8)[4]), -0.2, "sharpness clamped to 1");
     }
 
-    /// Both sharpeners' shaders compile in both modes (as at the first pass).
+    /// Both sharpeners' shaders compile in all modes (SDR, linear HDR, HDR10 PQ).
     #[test]
     fn shaders_compile() {
         use windows::core::s;
+        for color in [ColorMode::Sdr, ColorMode::LinearHdr, ColorMode::PqHdr] {
+            crate::host::compile(&source(color), s!("main"), s!("cs_5_1")).expect("NIS compiles");
+        }
         for hdr in [false, true] {
             crate::host::compile(&cas_source(hdr), s!("main"), s!("cs_5_1")).expect("CAS compiles");
-            crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")).expect("NIS compiles");
         }
     }
 }
