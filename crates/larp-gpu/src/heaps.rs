@@ -57,36 +57,54 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Heap sizes by kind, and the largest buffer cut from one (larger ones are
-/// committed, as before). `ReadBack` and `Shared` use modest live totals
-/// (~43 MiB and <4 MiB), so 32 MiB heaps save ~250–320 MiB of idle PC RAM slack
-/// while still accommodating every buffer up to `MOST` (32 MiB).
-const HEAP_LARGE: u64 = 128 << 20;
+/// committed, as before). All device-local (`Card*`), `ReadBack`, and `Shared`
+/// pools use 32 MiB heaps (matching `MOST` and `texheap`) so freeing bursts
+/// returns full heaps promptly instead of leaving 128 MiB heaps pinned by a
+/// single 64 KiB buffer; `Upload` uses 64 MiB heaps (two max-size 32 MiB upload
+/// buffers) to trim idle PC RAM slack while keeping zero upload-ring churn.
+const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_SMALL: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+const KINDS: usize = 7;
+
 #[inline]
 const fn heap_size(kind: Kind) -> u64 {
-    match kind {
-        Kind::Card | Kind::Upload => HEAP_LARGE,
-        Kind::ReadBack | Kind::Shared => HEAP_SMALL,
-    }
+    heap_size_idx(kind as usize)
 }
 
 #[inline]
 const fn heap_size_idx(kind: usize) -> u64 {
     match kind {
-        0 | 1 => HEAP_LARGE,
+        1 => HEAP_UPLOAD,
         _ => HEAP_SMALL,
     }
 }
 
-/// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[inline]
+const fn is_card_idx(kind: usize) -> bool {
+    matches!(kind, 0 | 4 | 5 | 6)
+}
+
+#[inline]
+const fn place_idx(kind: usize) -> crate::hostmem::Place {
+    if is_card_idx(kind) {
+        crate::hostmem::Place::Card
+    } else {
+        crate::hostmem::Place::Pc
+    }
+}
+
+/// Where a buffer's memory is and how it is reached. Device-local pools are
+/// segregated by lifetime and chunk granularity so long-lived 64 KiB buffers
+/// never pin heaps filled with transient per-frame scratch or 4 MiB sparse
+/// geometry chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
-    /// The card's memory; shaders may write it.
+    /// Device-local dynamic sparse RT tiles (`Positions` 1 MiB, `Structures` 64 KiB).
     Card = 0,
     /// Upload memory, mapped for writing.
     Upload = 1,
@@ -95,12 +113,27 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Device-local sparse geometry chunks (exact 4 MiB multiples -> zero external
+    /// fragmentation in 32 MiB heaps).
+    CardGeometry = 4,
+    /// Device-local transient per-frame buffers (RT build scratch, decoded inputs,
+    /// instance arrays): surge and drain back to 0–1 spare heaps cleanly.
+    CardTransient = 5,
+    /// Device-local long-lived / pinned small buffers (placed shadows,
+    /// `HostList::indirect_scratch`, permanent empty TLAS): packed densely without
+    /// pinning dynamic sparse or transient heaps.
+    CardPinned = 6,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        place_idx(self as usize)
+    }
+
+    #[inline]
+    fn is_card(self) -> bool {
+        is_card_idx(self as usize)
     }
 }
 
@@ -132,7 +165,10 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: [Mutex<Pool>; 4] = [
+static POOLS: [Mutex<Pool>; KINDS] = [
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
@@ -140,9 +176,12 @@ static POOLS: [Mutex<Pool>; 4] = [
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
-/// recording threads hitting an empty pool never creates 16 concurrent 128 MiB
-/// heaps at once.
-static CREATING: [Mutex<()>; 4] = [
+/// recording threads hitting an empty pool never creates 16 concurrent heaps
+/// at once.
+static CREATING: [Mutex<()>; KINDS] = [
+    Mutex::new(()),
+    Mutex::new(()),
+    Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
@@ -174,7 +213,9 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
     D3D12_HEAP_DESC {
         SizeInBytes: heap_size(kind),
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -196,9 +237,21 @@ fn prewarm_enabled() -> bool {
     })
 }
 
+/// Bit 7 of `WARM_MASK` signals off-thread `DestroyHeap` retirement work.
+const RETIRE_BIT: u8 = 1u8 << 7;
 static WARM_MASK: AtomicU8 = AtomicU8::new(0);
 static WARM_LOCK: Mutex<()> = Mutex::new(());
 static WARM_WAKE: Condvar = Condvar::new();
+
+struct RetiredHeap {
+    heap: ID3D12Heap,
+    place: crate::hostmem::Place,
+    bytes: u64,
+}
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for RetiredHeap {}
+
+static RETIRE: Mutex<Vec<RetiredHeap>> = Mutex::new(Vec::new());
 
 fn kind_from_index(i: usize) -> Option<Kind> {
     match i {
@@ -206,7 +259,31 @@ fn kind_from_index(i: usize) -> Option<Kind> {
         1 => Some(Kind::Upload),
         2 => Some(Kind::ReadBack),
         3 => Some(Kind::Shared),
+        4 => Some(Kind::CardGeometry),
+        5 => Some(Kind::CardTransient),
+        6 => Some(Kind::CardPinned),
         _ => None,
+    }
+}
+
+#[inline]
+const fn warm_threshold(kind: Kind) -> u64 {
+    let hs = heap_size(kind);
+    match kind {
+        Kind::CardGeometry | Kind::CardPinned => hs / 4,
+        _ => hs / 2,
+    }
+}
+
+#[inline]
+const fn spare_cap_for(kind: usize, card_pressure: bool) -> usize {
+    match kind {
+        // Slowly-allocated uniform/pinned VRAM pools keep 0 idle empty heaps.
+        4 | 6 => 0,
+        // Bursty VRAM pools keep 1 spare under budget, 0 under VRAM pressure.
+        0 | 5 => if card_pressure { 0 } else { 1 },
+        // PC pools keep 1 empty spare (released on pressure via ram_release_spare_pc).
+        _ => 1,
     }
 }
 
@@ -217,7 +294,7 @@ fn start_warmer() {
     }
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-heap-warm".into()).spawn(|| {
-            // SAFETY: lower our own background prewarmer thread below render/submit threads.
+            // SAFETY: lower our own background prewarmer/retire thread below render/submit threads.
             unsafe {
                 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -233,23 +310,41 @@ fn start_warmer() {
                         g = WARM_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                // Drain retired heaps FIRST so freed VRAM returns to DXGI before any
+                // speculative prewarm CreateHeap runs, and DestroyHeap never stalls
+                // the submit/retire thread.
+                if mask & RETIRE_BIT != 0 {
+                    let drained = {
+                        let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *q)
+                    };
+                    for RetiredHeap { heap, place, bytes } in drained {
+                        drop(heap);
+                        crate::hostmem::heap_of_pieces_gone(place, bytes);
+                        COUNT[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if mask & !RETIRE_BIT == 0 {
+                    continue;
+                }
                 let Some(host) = crate::host::host() else { continue };
-                for idx in 0..4usize {
+                for idx in 0..KINDS {
                     if mask & (1u8 << idx) == 0 {
                         continue;
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
                     let hs = heap_size(kind);
                     // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps.
-                    if kind == Kind::Card && !crate::cardmem::may_grow(hs) {
+                    if kind.is_card() && !crate::cardmem::may_grow(hs) {
                         continue;
                     }
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
                     // Re-check under the per-kind pool lock before allocating: skip if space freed or already have an empty spare.
+                    let thresh = warm_threshold(kind);
                     let need = {
                         let pool = pool(idx);
-                        !pool.refused && pool.empty_count == 0 && pool.total_free < hs / 2
+                        !pool.refused && pool.empty_count == 0 && pool.total_free < thresh
                     };
                     if !need {
                         continue;
@@ -280,11 +375,26 @@ fn start_warmer() {
     });
 }
 
+fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
+    if !prewarm_enabled() {
+        crate::hostmem::heap_of_pieces_gone(place, bytes);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(heap);
+        return;
+    }
+    start_warmer();
+    RETIRE.lock().unwrap_or_else(|e| e.into_inner()).push(RetiredHeap { heap, place, bytes });
+    if WARM_MASK.fetch_or(RETIRE_BIT, Ordering::AcqRel) & RETIRE_BIT == 0 {
+        let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        WARM_WAKE.notify_one();
+    }
+}
+
 fn request_warm(kind: Kind) {
     if !prewarm_enabled() {
         return;
     }
-    if kind == Kind::Card && !crate::cardmem::may_grow(heap_size(kind)) {
+    if kind.is_card() && !crate::cardmem::may_grow(heap_size(kind)) {
         return;
     }
     start_warmer();
@@ -328,7 +438,7 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         if was_empty && len > 0 {
             pool.empty_count = pool.empty_count.saturating_sub(1);
         }
-        let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < hs / 2;
+        let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < warm_threshold(kind);
         return Ok(Some((heap, i, at, should_warm)));
     }
     if pool.refused { Err(()) } else { Ok(None) }
@@ -404,7 +514,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if is_empty {
         pool.empty_count += 1;
     }
-    let should_warm = !pool.refused && pool.empty_count == 0;
+    let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < warm_threshold(kind);
     drop(pool);
     drop(_creating);
     if should_warm {
@@ -447,13 +557,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         if !was_empty && now_empty {
             pool.empty_count += 1;
         }
-        // Keep 1 empty spare per kind (async `larp-heap-warm` replenishes whenever
-        // `total_free < hs/2`), except `Card` on low-VRAM GPUs which keeps 0 spares.
-        let spare_cap = if kind == Kind::Card as usize && crate::cardmem::low_vram() {
-            0
-        } else {
-            1
-        };
+        // Keep 0 spares for slowly-allocated uniform/pinned VRAM pools, 0 spares
+        // for bursty VRAM pools under budget pressure, and 1 spare otherwise.
+        let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+        let spare_cap = spare_cap_for(kind, card_pressure);
         if now_empty && pool.empty_count > spare_cap {
             pool.total_free -= hs;
             pool.empty_count -= 1;
@@ -462,12 +569,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Dropped off the critical path on `larp-heap-warm`: DestroyHeap never stalls
+    // Host::retire or HostList::reset.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, hs);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        retire_heap(h.heap, place_idx(kind), hs);
     }
 }
 
@@ -757,7 +862,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps: u64 = (0..4).map(|k| pool(k).heaps.iter().flatten().count() as u64).sum();
+    let heaps: u64 = (0..KINDS).map(|k| pool(k).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
@@ -765,4 +870,36 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_pools_are_segregated_and_fit_most() {
+        for idx in 0..KINDS {
+            let k = kind_from_index(idx).expect("every kind index valid");
+            assert_eq!(k as usize, idx);
+            assert!(heap_size(k) >= MOST, "heap_size({k:?}) must accommodate MOST");
+            assert_eq!(heap_size(k), heap_size_idx(idx));
+            assert_eq!(k.is_card(), is_card_idx(idx));
+        }
+        assert!(kind_from_index(KINDS).is_none());
+        // All card pools are 32 MiB (exact multiples of 4 MiB geometry chunks).
+        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+            assert!(k.is_card());
+            assert_eq!(heap_size(k), 32 << 20);
+            assert_eq!(heap_size(k) % (4 << 20), 0);
+        }
+        assert_eq!(heap_size(Kind::Upload), 64 << 20);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false), 0);
+        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false), 0);
+        assert_eq!(spare_cap_for(Kind::Card as usize, false), 1);
+        assert_eq!(spare_cap_for(Kind::Card as usize, true), 0);
+        assert_eq!(spare_cap_for(Kind::CardTransient as usize, false), 1);
+        assert_eq!(spare_cap_for(Kind::CardTransient as usize, true), 0);
+        // RETIRE_BIT must not collide with any kind bit.
+        assert_eq!(RETIRE_BIT & ((1u8 << KINDS) - 1), 0);
+    }
 }
