@@ -1799,7 +1799,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from_with(index, handle, by, true, true, None, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1819,7 +1819,7 @@ impl HostHeap {
         handle: u64,
     ) -> Option<(View, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint))?;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), true)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((view, watched))
     }
@@ -1853,7 +1853,7 @@ impl HostHeap {
             }
         }
         if self.sampler || index >= self.count {
-            let _ = self.make_from_with(index, handle, By::Write, again, true, None);
+            let _ = self.make_from_with(index, handle, By::Write, again, true, None, false);
             return;
         }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
@@ -1905,7 +1905,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, again, true, None);
+        let _ = self.make_from_with(index, handle, By::Write, again, true, None, false);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -1913,7 +1913,14 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from_with(index, handle, by, false, true, None, true)
+    }
+
+    /// Like [`HostHeap::mirror_by`], for write/copy callers that discard the
+    /// returned `Option<View>`: skips `view_at` reconstruction completely when
+    /// `!again && prev_made == key` on a permanent inline key.
+    pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
+        let _ = self.make_from_with(index, handle, by, false, true, None, false);
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1979,10 +1986,7 @@ impl HostHeap {
         fetched
     }
 
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
-        self.make_from_with(index, handle, by, again, true, None)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn make_from_with(
         &self,
         index: u32,
@@ -1991,6 +1995,7 @@ impl HostHeap {
         again: bool,
         mark_changed: bool,
         mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+        need_view: bool,
     ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2048,6 +2053,28 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let was_reg_tex = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        // Fast path for write/copy callers that discard the returned `Option<View>`:
+        // when the slot already holds this exact permanent inline key (`CONSTANT`,
+        // `MIP`, or non-ring `PLACED`), skip `view_at` / `placed_of` / `shape_at`.
+        if !need_view
+            && !again
+            && !for_draw
+            && tag == VIEW_TAG
+            && prev_made == key
+            && prev_made != 0
+            && super::key_never_expires(i, generation)
+        {
+            if was_reg_tex {
+                crate::texevents::record_as_made(handle);
+            }
+            return None;
+        }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
@@ -2056,12 +2083,6 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        let reg_word = (index as usize) >> 6;
-        let reg_bit = 1u64 << (index & 63);
-        let was_reg_tex = self
-            .is_registry_tex
-            .get(reg_word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
         if (again || prev_made != current)
             && was_reg_tex
             && crate::texevents::freed_held(handle, view.as_ref(), for_draw)
