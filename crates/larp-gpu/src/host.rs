@@ -14249,8 +14249,7 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    logged_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -14270,8 +14269,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            logged_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
@@ -14333,10 +14331,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.logged_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
@@ -14497,19 +14492,20 @@ impl Meter {
         }
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let frames_5s = std::mem::take(&mut self.logged_frames).max(1) as f64;
             self.intervals_line();
             if debug_on {
                 // Passes over the heap's buffer views for shaders that pick them by index.
-                let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+                let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
                 let picked_ms =
-                    crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+                    crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames_5s;
                 let [picked_views, picked_copies] =
-                    [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                 // Copies between depth textures and their colour twins, each way.
                 let [twin_to_depth, twin_to_colour] =
-                    [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                 // Depth planes drawn from their twins.
-                let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+                let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames_5s;
                 // Copies in the card's memory (`crate::shadow::cards`).
                 let card = crate::shadow::card_stats();
                 #[cfg(feature = "diagnostics")]
@@ -14520,15 +14516,15 @@ impl Meter {
                 #[cfg(feature = "diagnostics")]
                 tracing::debug!(
                     "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                    slow[0] as f64 / frames,
-                    slow[1] as f64 / 1e3 / frames,
+                    slow[0] as f64 / frames_5s,
+                    slow[1] as f64 / 1e3 / frames_5s,
                     slow[2] as f64 / 1e3
                 );
                 {
                     use crate::shadow::SMALL;
-                    let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                     let merge: [f64; 4] =
-                        std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                        std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                     tracing::debug!(
                         "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                          PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -14545,7 +14541,7 @@ impl Meter {
                     );
                 }
                 {
-                    let per_frame = |i: usize| card[i] as f64 / frames;
+                    let per_frame = |i: usize| card[i] as f64 / frames_5s;
                     tracing::debug!(
                         "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                          {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
@@ -14562,11 +14558,11 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
-                crate::made::log(frames);
-                crate::allocators::log(frames);
+                crate::made::log(frames_5s);
+                crate::allocators::log(frames_5s);
                 {
-                    let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                    let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
+                    let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames_5s);
                     // The sweep is a diagnostics build's (`crate::draw`'s pass).
                     #[cfg(feature = "diagnostics")]
                     let sweep = {
@@ -14629,7 +14625,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             if debug_on {
                 let drops = crate::pipeline::take_drops();
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(frames_5s);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -14638,7 +14634,7 @@ impl Meter {
                 for (why, n) in drops.iter().take(40) {
                     tracing::debug!(
                         "draws dropped without a host pipeline: {:.1} a frame, {why}",
-                        *n as f64 / frames
+                        *n as f64 / frames_5s
                     );
                 }
             }
