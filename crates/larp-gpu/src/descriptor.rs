@@ -110,16 +110,18 @@ impl Heap {
     }
 
     /// The handle of descriptor `index` of this heap.
+    #[inline]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
-        let step = u64::from(increment(self.desc.kind)?);
-        (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+        let shift = increment_shift(self.desc.kind)?;
+        (index < self.desc.count).then(|| self.start + (u64::from(index) << shift))
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -129,8 +131,9 @@ impl Heap {
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
     /// the heap is so tested with no division.
+    #[inline]
     pub(crate) fn end(&self) -> u64 {
-        increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+        increment_shift(self.desc.kind).map_or(self.start, |shift| self.start + (u64::from(self.desc.count) << shift))
     }
 }
 
@@ -330,10 +333,17 @@ impl Drop for Heap {
     }
 }
 
+/// Log2 bytes per descriptor, by heap type (`32, 16, 128, 128` -> `5, 4, 7, 7`).
+#[inline(always)]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
+}
+
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline(always)]
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    increment_shift(kind).map(|s| 1u32 << s)
 }
 
 /// Device method.
