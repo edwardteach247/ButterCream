@@ -386,6 +386,24 @@ impl Shader {
             },
         )
     }
+    /// Fast path for host pipelines already built from a translated shader:
+    /// reads the initialized `OnceLock` directly without closure or timing overhead.
+    #[inline]
+    pub(crate) fn translated_ready(&self) -> &Translated {
+        self.translated
+            .get()
+            .and_then(Option::as_ref)
+            .expect("host pipelines are made from translated shaders")
+    }
+
+    /// Fast path for host pipelines already built from a translated quad-mask variant.
+    #[inline]
+    pub(crate) fn quad_translated_ready(&self) -> &Translated {
+        self.quad
+            .get()
+            .and_then(Option::as_ref)
+            .expect("host pipelines are made from translated shaders")
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
