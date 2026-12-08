@@ -193,9 +193,10 @@ pub fn dir() -> Option<PathBuf> {
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !backend_streamline() {
+        if !backend_streamline() || crate::dlssfg::skodar_asked() {
             return;
         }
+        crate::mfg_unlocker::ensure_started();
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
@@ -434,7 +435,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
@@ -534,12 +535,14 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         return None;
     }
     let sl = SL.get()?;
+    crate::mfg_unlock::before_streamline_start();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
         return None;
     }
+    crate::mfg_unlock::after_streamline_start();
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
@@ -906,7 +909,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.most = if code == 0 { s.num_frames_to_generate_max.max(1) } else { 1 };
         tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
     }
-    let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+    let max_gen = if crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded() {
+        state.most.max(5)
+    } else {
+        state.most.max(1)
+    };
+    let generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
     if on == state.on && generated == state.generated {
         return;
     }
