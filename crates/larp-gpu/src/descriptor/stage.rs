@@ -1586,6 +1586,231 @@ pub(super) fn per_frame(view: &View) -> bool {
     })
 }
 
+/// Result of a fused [`read_staged`] lookup for `draw::State::read_entry`.
+pub(crate) enum ReadStaged<R> {
+    /// Entry matched `word` and `is_ready` confirmed nothing is owed; carries `(result, texture)`.
+    Ready(R, bool),
+    /// Entry matched `word` and needs `readable()` on the resolved `Taken` view.
+    Found(Taken),
+    /// Entry did not match `word` or had no staged view; caller falls back to `view_from_record`.
+    Miss,
+}
+
+/// Fused `quick` + `find` for `draw::State::read_entry`: computes `carried_check`
+/// and indexes `TABLE`/`PLACED_TABLE` ONCE, calling `is_ready(texture)` before
+/// resolving `Taken` so neither ready hits nor owed reads duplicate work.
+#[inline]
+pub(crate) fn read_staged<R>(
+    r: &Record,
+    word: u32,
+    live: &Live,
+    is_ready: impl FnOnce(bool) -> Option<R>,
+) -> ReadStaged<R> {
+    debug_assert!(live.serial() != 0, "a staged view read for a list not live");
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if super::bound::placed_active() {
+                if let Some(q) = quick(r)
+                    && q.index == word
+                {
+                    if let Some(ready) = is_ready(q.texture) {
+                        return ReadStaged::Ready(ready, q.texture);
+                    }
+                    if let Some(taken) = find(r, live)
+                        && taken.index() == word
+                    {
+                        return ReadStaged::Found(taken);
+                    }
+                }
+                return ReadStaged::Miss;
+            }
+            let Some(e) = entry_made(r.i) else {
+                return ReadStaged::Miss;
+            };
+            let key = e.key.load(Acquire);
+            if !answers(key, r.generation) || key as u32 != word {
+                return ReadStaged::Miss;
+            }
+            let texture = ((key >> 32) as u32) & TEXTURE != 0;
+            if let Some(ready) = is_ready(texture) {
+                return ReadStaged::Ready(ready, texture);
+            }
+            let Some(kept) = kept_answering(e, key, r.generation, None) else {
+                return ReadStaged::Miss;
+            };
+            ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+        }
+        PLACED => {
+            if let Some(c) = carried(r) {
+                if c.index != word {
+                    return ReadStaged::Miss;
+                }
+                if let Some(ready) = is_ready(false) {
+                    return ReadStaged::Ready(ready, false);
+                }
+                return match take_carried(&c) {
+                    Some(taken) if taken.index() == word => ReadStaged::Found(taken),
+                    _ => ReadStaged::Miss,
+                };
+            }
+            read_staged_placed_entry(r, word, is_ready)
+        }
+        MIP => read_staged_placed_entry(r, word, is_ready),
+        _ => ReadStaged::Miss,
+    }
+}
+
+#[inline]
+fn read_staged_placed_entry<R>(
+    r: &Record,
+    word: u32,
+    is_ready: impl FnOnce(bool) -> Option<R>,
+) -> ReadStaged<R> {
+    let Some((i, generation)) = carried_entry(r) else {
+        return ReadStaged::Miss;
+    };
+    let Some(e) = PLACED_TABLE.made(i) else {
+        return ReadStaged::Miss;
+    };
+    let key = e.key.load(Acquire);
+    if !answers(key, generation) || key as u32 != word {
+        return ReadStaged::Miss;
+    }
+    let texture = ((key >> 32) as u32) & TEXTURE != 0;
+    if let Some(ready) = is_ready(texture) {
+        return ReadStaged::Ready(ready, texture);
+    }
+    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+        touch(&e.used, now());
+        return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+    }
+    if e.generation.load(Acquire) != generation {
+        count(N::NamedGone);
+        if let Got::Staged(taken) = take_placed(r.i, r.generation, false)
+            && taken.index() == word
+        {
+            return ReadStaged::Found(taken);
+        }
+    }
+    ReadStaged::Miss
+}
+
+/// Result of a fused [`quick_or_take`] lookup for `draw::State::list_entry`.
+pub(crate) enum QuickOrTake<R> {
+    /// Already named and ready (or unread) in this list; carries `(Quick, result)`.
+    Quick(Quick, R),
+    /// First sight or owed read: resolved `Got` without repeating `carried_check` or table indexing.
+    Taken(Got),
+}
+
+/// Fused `quick` + `take` for `draw::State::list_entry`: resolves `r` ONCE,
+/// calling `on_quick(q)` when a quick slot exists; if `on_quick` declines (first
+/// sight or owed read), immediately finishes `take` using the already-resolved
+/// entry/carried slot without re-hashing or re-indexing.
+#[inline]
+pub(crate) fn quick_or_take<R>(
+    r: &Record,
+    live: &Live,
+    on_quick: impl FnOnce(Quick) -> Option<R>,
+) -> QuickOrTake<R> {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if super::bound::placed_active() {
+                if let Some(q) = quick(r)
+                    && let Some(res) = on_quick(q)
+                {
+                    return QuickOrTake::Quick(q, res);
+                }
+                return QuickOrTake::Taken(take(r, live));
+            }
+            if let Some(e) = entry_made(r.i) {
+                let key = e.key.load(Acquire);
+                if answers(key, r.generation) {
+                    let q = Quick {
+                        index: key as u32,
+                        texture: ((key >> 32) as u32) & TEXTURE != 0,
+                        carried: false,
+                    };
+                    if let Some(res) = on_quick(q) {
+                        return QuickOrTake::Quick(q, res);
+                    }
+                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
+                        touch(&e.used, now());
+                        return QuickOrTake::Taken(Got::Staged(Taken {
+                            shows: Shows::Kept(kept),
+                            found: Found::Table,
+                            made: false,
+                        }));
+                    }
+                }
+            }
+            QuickOrTake::Taken(take_kept(r.i, r.generation))
+        }
+        PLACED => {
+            let got = if let Some(c) = carried(r) {
+                let q = Quick { index: c.index, texture: false, carried: true };
+                if let Some(res) = on_quick(q) {
+                    return QuickOrTake::Quick(q, res);
+                }
+                if let Some(taken) = take_carried(&c) {
+                    return QuickOrTake::Taken(Got::Staged(taken));
+                }
+                // `carried(r)` guarantees `position != ENTRY`, so skip `carried_entry`.
+                QuickOrTake::Taken(take_placed(r.i, r.generation, true))
+            } else {
+                take_entry_with_quick(r, on_quick)
+            };
+            match got {
+                QuickOrTake::Quick(q, res) => QuickOrTake::Quick(q, res),
+                QuickOrTake::Taken(got) => {
+                    if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
+                        super::setnames::note_expired();
+                    }
+                    QuickOrTake::Taken(got)
+                }
+            }
+        }
+        MIP => take_entry_with_quick(r, on_quick),
+        _ => QuickOrTake::Taken(Got::Gone),
+    }
+}
+
+#[inline]
+fn take_entry_with_quick<R>(
+    r: &Record,
+    on_quick: impl FnOnce(Quick) -> Option<R>,
+) -> QuickOrTake<R> {
+    let Some((i, generation)) = carried_entry(r) else {
+        return QuickOrTake::Taken(take_placed(r.i, r.generation, true));
+    };
+    let Some(e) = PLACED_TABLE.made(i) else {
+        return QuickOrTake::Taken(take_placed(r.i, r.generation, true));
+    };
+    let key = e.key.load(Acquire);
+    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+    if answers(key, generation) {
+        let q = Quick {
+            index: key as u32,
+            texture: ((key >> 32) as u32) & TEXTURE != 0,
+            carried: false,
+        };
+        if let Some(res) = on_quick(q) {
+            return QuickOrTake::Quick(q, res);
+        }
+        if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+            touch(&e.used, now());
+            return QuickOrTake::Taken(Got::Staged(Taken {
+                shows: Shows::Kept(kept),
+                found: Found::Table,
+                made: false,
+            }));
+        }
+    }
+    QuickOrTake::Taken(take_entry_slow(r, i, generation, e, words))
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
@@ -1771,9 +1996,8 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
+        touch(&e.used, now());
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     if !make {
@@ -1786,6 +2010,12 @@ fn take_entry(r: &Record, make: bool) -> Got {
         }
         return Got::Gone;
     }
+    take_entry_slow(r, i, generation, e, words)
+}
+
+#[cold]
+fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -> Got {
+    let now = now();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
@@ -1798,7 +2028,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if e.generation.load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, true);
     }
     let Some(view) = view_at(r.i, r.generation) else {
         count(N::Gone);
