@@ -112,6 +112,9 @@ struct SpareBucket {
 
 struct SpareState {
     buckets: Vec<SpareBucket>,
+    /// Empty heaps returned by D3D12MA that exceed spare/VRAM caps, dropped
+    /// off-thread outside D3D12MA's pool mutex so `DestroyHeap` never stalls.
+    garbage: Vec<ID3D12Heap>,
     warming: bool,
 }
 
@@ -125,14 +128,40 @@ struct SparePool {
 
 static SPARE_POOL: OnceLock<Arc<SparePool>> = OnceLock::new();
 static SPARE_HITS: AtomicU64 = AtomicU64::new(0);
+static SPARE_RECYCLED: AtomicU64 = AtomicU64::new(0);
 static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
 static SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
-static TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Excess VRAM bytes to trim off idle spare heaps (0 = no trim requested).
+static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
+/// True while at least one known bucket is below its spare target (fast-path
+/// gate for `notify_headroom` so steady-state frames take zero locks).
+static SPARE_NEEDED: AtomicBool = AtomicBool::new(false);
 
 /// Extra headroom below `cardmem::Figures::target()` required before the
-/// background prewarmer mints another idle 64 MiB spare heap, preventing
-/// mint/trim oscillation near the VRAM budget ceiling on 10-12 GiB GPUs.
-const PREWARM_HEADROOM: u64 = 2 * BLOCK;
+/// background prewarmer mints *additional* spare heaps (`have >= 1`). The
+/// first spare per bucket (`have == 0`) uses `0` extra headroom so it matches
+/// D3D12MA's exact `may_grow(block_size())` gate and never leaves the render
+/// thread exposed to a 50-78 ms synchronous `CreateHeap` lock-convoy stall.
+#[inline]
+fn prewarm_headroom(have: usize, block: u64) -> u64 {
+    if have == 0 { 0 } else { block }
+}
+
+/// Computes how many spare heaps to drop when VRAM exceeds `target()` by
+/// `excess` bytes: trims only enough heaps to cover `excess`, retaining one
+/// emergency anti-hitch spare under minor overshoots (`excess < 2 * block`)
+/// while dropping everything under heavy pressure (`excess >= 2 * block`).
+#[inline]
+fn heaps_to_trim(total_heaps: usize, excess: u64, block: u64) -> usize {
+    if total_heaps == 0 || excess == 0 || block == 0 {
+        return 0;
+    }
+    if excess >= 2 * block {
+        return total_heaps;
+    }
+    let want = excess.div_ceil(block) as usize;
+    want.min(total_heaps.saturating_sub(1))
+}
 
 #[inline]
 fn is_rtds(spec: SpareSpec) -> bool {
@@ -150,24 +179,42 @@ fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usiz
     }
 }
 
-/// Signals the background prewarmer thread to drop idle spare 64 MiB heaps when
-/// VRAM exceeds `cardmem::Figures::target()`. Never blocks the caller and drops
-/// `ID3D12Heap` COM handles off-thread so the render/submit thread never stalls.
-pub(crate) fn request_trim() {
-    if SPARE_BYTES.load(Ordering::Relaxed) == 0 {
+/// Signals the background prewarmer thread to gradually trim idle spare heaps
+/// when VRAM exceeds `cardmem::Figures::target()` by `excess` bytes. Never
+/// blocks the caller and drops `ID3D12Heap` COM handles off-thread so the
+/// render/submit thread never stalls.
+pub(crate) fn request_trim(excess: u64) {
+    if excess == 0 || SPARE_BYTES.load(Ordering::Relaxed) == 0 {
         return;
     }
-    TRIM_REQUESTED.store(true, Ordering::Release);
+    TRIM_EXCESS.fetch_max(excess, Ordering::Release);
     if let Some(pool) = SPARE_POOL.get() {
         let _guard = pool.state.try_lock();
         pool.wake.notify_one();
     }
 }
 
+/// Called from `cardmem::look()` when VRAM headroom opens back up below
+/// `target() - block_size()` so trimmed spares refill proactively *before*
+/// the next streaming burst rather than waiting for a synchronous miss.
+pub(crate) fn notify_headroom() {
+    if !SPARE_NEEDED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(pool) = SPARE_POOL.get() {
+        if let Ok(st) = pool.state.try_lock()
+            && !st.warming
+        {
+            drop(st);
+            pool.wake.notify_one();
+        }
+    }
+}
+
 fn spare_pool() -> &'static Arc<SparePool> {
     SPARE_POOL.get_or_init(|| {
         let pool = Arc::new(SparePool {
-            state: Mutex::new(SpareState { buckets: Vec::new(), warming: false }),
+            state: Mutex::new(SpareState { buckets: Vec::new(), garbage: Vec::new(), warming: false }),
             wake: Condvar::new(),
         });
         let worker_pool = Arc::clone(&pool);
@@ -178,12 +225,36 @@ fn spare_pool() -> &'static Arc<SparePool> {
                 let (spec, target) = {
                     let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if TRIM_REQUESTED.swap(false, Ordering::AcqRel) {
-                            let mut to_drop = Vec::new();
-                            for b in &mut st.buckets {
-                                to_drop.append(&mut b.heaps);
+                        // First drop any heaps returned by D3D12MA outside all locks.
+                        if !st.garbage.is_empty() {
+                            let garbage = std::mem::take(&mut st.garbage);
+                            st.warming = false;
+                            drop(st);
+                            drop(garbage);
+                            st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let excess = TRIM_EXCESS.swap(0, Ordering::AcqRel);
+                        if excess > 0 {
+                            let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+                            let drop_n = heaps_to_trim(total_heaps, excess, block_size());
+                            let mut to_drop = Vec::with_capacity(drop_n);
+                            let mut dropped_bytes = 0u64;
+                            for _ in 0..drop_n {
+                                if let Some(b) = st.buckets.iter_mut().max_by_key(|b| b.heaps.len())
+                                    && let Some(h) = b.heaps.pop()
+                                {
+                                    dropped_bytes += b.spec.size;
+                                    to_drop.push(h);
+                                } else {
+                                    break;
+                                }
                             }
-                            SPARE_BYTES.store(0, Ordering::Relaxed);
+                            if dropped_bytes > 0 {
+                                let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                    Some(cur.saturating_sub(dropped_bytes))
+                                });
+                            }
                             if !to_drop.is_empty() {
                                 st.warming = false;
                                 drop(st);
@@ -207,12 +278,12 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     (b.heaps.len() < t).then_some((b.heaps.len(), b.spec, t))
                                 })
                                 .min_by_key(|&(have, _, _)| have)
-                                .map(|(_, spec, t)| (spec, t))
                         } else {
                             None
                         };
-                        if let Some((spec, target)) = needed
-                            && crate::cardmem::may_grow(spec.size + PREWARM_HEADROOM)
+                        SPARE_NEEDED.store(needed.is_some(), Ordering::Relaxed);
+                        if let Some((have, spec, target)) = needed
+                            && crate::cardmem::may_grow(spec.size + prewarm_headroom(have, spec.size))
                         {
                             st.warming = true;
                             break (spec, target);
@@ -244,7 +315,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             let effective = effective_spare_target(base_target);
                             let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
-                            if !TRIM_REQUESTED.load(Ordering::Acquire)
+                            if TRIM_EXCESS.load(Ordering::Acquire) == 0
                                 && total_heaps < effective
                                 && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
                                 && b.heaps.len() < target
@@ -268,6 +339,56 @@ fn spare_pool() -> &'static Arc<SparePool> {
     })
 }
 
+/// Called from `D3D12MA::MemoryBlock::~MemoryBlock` (`d3d12ma/D3D12MemAlloc.cpp`)
+/// instead of synchronously calling `m_Heap->Release()` inside D3D12MA's pool
+/// mutex. Recycles the already-resident texture heap straight back into the
+/// matching spare bucket when under target, or hands it to `larp-texheap-warm`
+/// to `Release()` off-thread with zero WDDM kernel lock-convoy stall.
+/// Returns `1` if Rust took ownership of `heap`, `0` if caller must `Release()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignment: u64, flags: u32) -> i32 {
+    if heap.is_null() {
+        return 0;
+    }
+    let target = spare_target();
+    let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
+        | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
+    if target == 0 || size != block_size() || (flags & tex_flags) == 0 || crate::host::host().is_none() {
+        return 0;
+    }
+    let Some(pool) = SPARE_POOL.get() else {
+        return 0;
+    };
+    // SAFETY: D3D12MA transfers its single COM ownership reference to us when we return 1.
+    let heap = unsafe { ID3D12Heap::from_raw(heap) };
+    let spec = SpareSpec { size, alignment, flags };
+    let effective = effective_spare_target(target);
+    let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0 && crate::cardmem::may_grow(0);
+    let wake_for_garbage = {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+        let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+        let cap = bucket_target(spec, effective, has_rtds);
+        if under_target
+            && total_heaps < effective
+            && let Some(b) = st.buckets.iter_mut().find(|b| b.spec == spec)
+            && b.heaps.len() < cap
+        {
+            b.heaps.push(heap);
+            SPARE_BYTES.fetch_add(spec.size, Ordering::Relaxed);
+            SPARE_RECYCLED.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            st.garbage.push(heap);
+            true
+        }
+    };
+    if wake_for_garbage {
+        pool.wake.notify_one();
+    }
+    1
+}
+
 /// Called from `D3D12MA::MemoryBlock::Init` (`d3d12ma/D3D12MemAlloc.cpp`) right
 /// before `CreateHeap` for standard `D3D12_HEAP_TYPE_DEFAULT` blocks. Pops a
 /// pre-warmed 64 MiB non-RT/DS or RT/DS texture heap in microseconds and wakes
@@ -277,7 +398,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
     let target = spare_target();
     let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
         | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
-    if target == 0 || size != BLOCK || (flags & tex_flags) == 0 {
+    if target == 0 || size != block_size() || (flags & tex_flags) == 0 {
         return std::ptr::null_mut();
     }
     let spec = SpareSpec { size, alignment, flags };
@@ -305,7 +426,11 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
-        let need_wake = total_heaps < effective && st.buckets[idx].heaps.len() < cap && !st.warming;
+        let need_more = total_heaps < effective && st.buckets[idx].heaps.len() < cap;
+        if need_more {
+            SPARE_NEEDED.store(true, Ordering::Relaxed);
+        }
+        let need_wake = need_more && !st.warming;
         drop(st);
         if need_wake {
             pool.wake.notify_one();
@@ -330,6 +455,10 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 tracing::warn!(
                     target: "larp_gpu::hitch",
                     misses,
+                    hits = SPARE_HITS.load(Ordering::Relaxed),
+                    recycled = SPARE_RECYCLED.load(Ordering::Relaxed),
+                    alignment,
+                    flags = format_args!("{flags:#x}"),
                     may_grow = crate::cardmem::may_grow(block_size()),
                     "texheap_spare_miss: synchronous CreateHeap fallback"
                 );
@@ -630,4 +759,29 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, heaps_to_trim, prewarm_headroom};
+
+    #[test]
+    fn first_spare_matches_d3d12ma_grow_gate_and_trim_is_gradual() {
+        // First spare per bucket requires zero extra headroom so it matches D3D12MA's
+        // exact `may_grow(block_size())` gate; extra spares require 1 block of headroom.
+        assert_eq!(prewarm_headroom(0, BLOCK), 0);
+        assert_eq!(prewarm_headroom(1, BLOCK), BLOCK);
+        assert_eq!(prewarm_headroom(4, BLOCK), BLOCK);
+
+        // Minor VRAM overshoot (< 2 blocks) trims only the excess while keeping 1 emergency spare.
+        assert_eq!(heaps_to_trim(5, 1, BLOCK), 1);
+        assert_eq!(heaps_to_trim(5, BLOCK, BLOCK), 1);
+        assert_eq!(heaps_to_trim(5, BLOCK + 1, BLOCK), 2);
+        assert_eq!(heaps_to_trim(2, BLOCK + 1, BLOCK), 1);
+        assert_eq!(heaps_to_trim(1, BLOCK, BLOCK), 0);
+        // Heavy overshoot (>= 2 blocks) drops all idle spares.
+        assert_eq!(heaps_to_trim(5, 2 * BLOCK, BLOCK), 5);
+        assert_eq!(heaps_to_trim(1, 2 * BLOCK, BLOCK), 1);
+        assert_eq!(heaps_to_trim(0, 2 * BLOCK, BLOCK), 0);
+    }
 }

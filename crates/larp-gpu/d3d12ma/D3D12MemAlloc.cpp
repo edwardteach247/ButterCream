@@ -8410,17 +8410,29 @@ MemoryBlock::MemoryBlock(
     m_Size(size),
     m_Id(id) {}
 
+extern "C" ID3D12Heap* larp_texheap_take_spare(UINT64 size, UINT64 alignment, UINT32 flags);
+extern "C" int larp_texheap_return_heap(ID3D12Heap* heap, UINT64 size, UINT64 alignment, UINT32 flags);
+
 MemoryBlock::~MemoryBlock()
 {
     if (m_Heap)
     {
-        m_Heap->Release();
+        bool handed_off = false;
+        if (m_HeapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
+            m_HeapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
+            m_HeapProps.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN &&
+            m_HeapProps.CreationNodeMask <= 1 &&
+            m_HeapProps.VisibleNodeMask <= 1)
+        {
+            const D3D12_HEAP_DESC desc = m_Heap->GetDesc();
+            handed_off = larp_texheap_return_heap(m_Heap, m_Size, desc.Alignment, (UINT32)m_HeapFlags) != 0;
+        }
+        if (!handed_off)
+            m_Heap->Release();
         m_Allocator->m_Budget.RemoveBlock(
             m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
     }
 }
-
-extern "C" ID3D12Heap* larp_texheap_take_spare(UINT64 size, UINT64 alignment, UINT32 flags);
 
 HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures)
 {

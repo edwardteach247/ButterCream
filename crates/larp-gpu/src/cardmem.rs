@@ -182,8 +182,12 @@ fn look() -> (Option<Figures>, u64) {
     }
     let out = (l.figures, l.heaps);
     drop(l);
-    if over {
-        crate::texheap::request_trim();
+    if let Some(f) = out.0 {
+        if f.used > f.target() {
+            crate::texheap::request_trim(f.used - f.target());
+        } else if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
+            crate::texheap::notify_headroom();
+        }
     }
     out
 }
