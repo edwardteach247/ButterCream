@@ -2335,6 +2335,13 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        if !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+            && LISTED_QUEUED.load(Ordering::Relaxed)
+            && WAITING.load(Ordering::Relaxed) == 0
+        {
+            super::evict_disk_backed();
+            crate::drivercache::trigger_early_trim();
+        }
     }
 }
 

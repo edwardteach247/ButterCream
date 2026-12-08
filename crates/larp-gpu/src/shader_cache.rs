@@ -100,9 +100,20 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// Byte offset of raw DXIL bytes inside an encoded `VSH1` cache file:
+/// `MAGIC` (4 B) + `stage` (`u32`, 4 B) + `dxil.len()` (`u32`, 4 B) = 12 B.
+pub(crate) const DXIL_OFFSET: u64 = 12;
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
+#[allow(dead_code)]
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_cached(container).map(|(s, _)| s)
+}
+
+/// Like [`host_shader`], also returning the immutable on-disk cache path when
+/// the translation is backed by `shader_cache` (for zero-I/O post-warmup RAM eviction).
+pub(crate) fn host_shader_cached(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
@@ -110,7 +121,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
+#[allow(dead_code)]
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_quad_masked_cached(container).map(|(s, _)| s)
+}
+
+/// Like [`host_shader_quad_masked`], also returning the immutable on-disk cache path.
+pub(crate) fn host_shader_quad_masked_cached(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
 }
@@ -119,7 +136,7 @@ fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<PathBuf>), String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -131,7 +148,7 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|s| (s, None)),
     }
 }
 
@@ -150,7 +167,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<PathBuf>), String> {
     let flags = [u8::from(wave32), u8::from(diagnostics)];
     let path = {
         let _zone = larp_tracy::zone!("shader cache: look up");
@@ -165,7 +182,7 @@ fn cached(
         if let Some(shader) = read {
             HITS.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: from the cache");
-            return Ok(shader);
+            return Ok((shader, Some(path)));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
@@ -175,12 +192,16 @@ fn cached(
         let _zone = larp_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
-    if let Err(e) = cache.store_at(&path, &encoded) {
-        tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
-    }
+    let stored = match cache.store_at(&path, &encoded) {
+        Ok(()) => Some(path.clone()),
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
+            None
+        }
+    };
     MISSES.fetch_add(1, Ordering::Relaxed);
     tracing::trace!(path = %path.display(), "shader cache: translated and cached");
-    Ok(shader)
+    Ok((shader, stored))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -398,6 +419,35 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
+#[test]
+fn encoded_dxil_starts_at_fixed_dxil_offset() {
+    let payload: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+    let hs = HostShader {
+        stage: HwStage::Ps,
+        dxil: payload.clone(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let enc = encode(&hs);
+    let off = DXIL_OFFSET as usize;
+    assert_eq!(&enc[0..4], MAGIC);
+    assert_eq!(u32::from_le_bytes(enc[8..12].try_into().unwrap()) as usize, payload.len());
+    assert_eq!(&enc[off..off + payload.len()], payload.as_slice());
+    let dec = decode(&enc).expect("decode round-trip");
+    assert_eq!(dec.dxil, payload);
+}
+
+#[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
 
@@ -427,6 +477,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             translate,
         )
         .expect("load shader translation")
+        .0
     };
 
     let before = counts();

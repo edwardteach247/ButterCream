@@ -479,15 +479,23 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
+#[cfg(test)]
 fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
+    visit_shaders_with_offsets(bytes, |hash, _, container| visit(hash, container))
+}
+
+/// Visit only complete records, hashing each container once from its actual bytes
+/// and also passing its exact byte offset inside `created-shaders.bin`.
+fn visit_shaders_with_offsets<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, u64, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
         return 0;
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+        let offset = (whole + 4) as u64;
         whole += 4 + container.len();
-        visit(blake3::hash(container), container);
+        visit(blake3::hash(container), offset, container);
     }
     whole as u64
 }
@@ -496,22 +504,36 @@ pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
 
+pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
+    super::blobs::dir().map(|dir| std::sync::Arc::from(dir.join(SHADERS_FILE).into_boxed_path()))
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders<'a> {
+    backing_path: Option<std::sync::Arc<Path>>,
+    entries: HashMap<String, (blake3::Hash, u64, &'a [u8], Option<Arc<Shader>>)>,
+}
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        visit_shaders_with_offsets(bytes, |full, offset, container| {
+            entries.insert(full.to_hex()[..16].to_owned(), (full, offset, container, None));
         });
-        Self(entries)
+        Self {
+            backing_path: shaders_file_path(),
+            entries,
+        }
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
-        let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let (full, offset, bytes, held) = self.entries.get_mut(short)?;
+        let backing = self.backing_path.as_ref().map(|p| (std::sync::Arc::clone(p), *offset));
+        Some(
+            held.get_or_insert_with(|| super::shader_hashed_backed(stage, bytes, *full, backing))
+                .clone(),
+        )
     }
 }
 
@@ -761,7 +783,7 @@ mod tests {
             for r in &recipes {
                 for (stage, short) in &r.shaders {
                     let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.0.get(short).unwrap().1) };
+                        else { super::super::shader(stage, stored.entries.get(short).unwrap().2) };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;
@@ -769,7 +791,7 @@ mod tests {
             }
             let digest = fingerprint.finalize();
             assert_eq!(expected.get_or_insert(digest), &digest);
-            println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
+            println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.entries.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }

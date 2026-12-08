@@ -6,7 +6,7 @@
 //! with zero locks, zero cloning, and zero disk I/O.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
@@ -50,7 +50,19 @@ impl AsRef<[u8]> for Code<'_> {
 
 pub(crate) enum Spillable {
     Fixed(Vec<u8>),
+    /// Backed by an immutable on-disk file slice (`path[offset..offset+len]`).
+    /// Holds RAM bytes during boot/warmup until `evict_disk_backed()` drops the
+    /// RAM copy with zero disk writes; any rare later read reloads transiently
+    /// via `seek_read` without re-pinning RAM.
+    DiskBacked(Box<DiskBacking>),
     Slot(Box<Slot>),
+}
+
+pub(crate) struct DiskBacking {
+    path: Arc<Path>,
+    offset: u64,
+    len: usize,
+    bytes: Mutex<Option<Arc<[u8]>>>,
 }
 
 pub(crate) struct Slot {
@@ -81,6 +93,30 @@ impl Spillable {
         Self::keyed(bytes, key)
     }
 
+    /// Creates a disk-backed payload when `LARP_MEM` is off and `backing` is
+    /// provided; falls back to `keyed`/`new` when `LARP_MEM` is active or no
+    /// immutable on-disk backing exists.
+    pub(crate) fn disk_backed(bytes: Vec<u8>, key: Option<[u8; 32]>, backing: Option<(Arc<Path>, u64)>) -> Self {
+        if bytes.is_empty() {
+            return Spillable::Fixed(bytes);
+        }
+        if super::tracks() {
+            return match key {
+                Some(k) => Self::keyed(bytes, k),
+                None => Self::new(bytes),
+            };
+        }
+        match backing {
+            Some((path, offset)) => Spillable::DiskBacked(Box::new(DiskBacking {
+                path,
+                offset,
+                len: bytes.len(),
+                bytes: Mutex::new(Some(Arc::from(bytes))),
+            })),
+            None => Spillable::Fixed(bytes),
+        }
+    }
+
     pub(crate) const fn empty() -> Self {
         Spillable::Fixed(Vec::new())
     }
@@ -88,13 +124,51 @@ impl Spillable {
     pub(crate) fn len(&self) -> usize {
         match self {
             Spillable::Fixed(v) => v.len(),
+            Spillable::DiskBacked(d) => d.len,
             Spillable::Slot(s) => s.len,
+        }
+    }
+
+    /// Currently resident RAM bytes (returns `0` once evicted to disk).
+    pub(crate) fn resident_len(&self) -> usize {
+        match self {
+            Spillable::Fixed(v) => v.len(),
+            Spillable::DiskBacked(d) => {
+                let g = d.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_some() { d.len } else { 0 }
+            }
+            Spillable::Slot(s) => {
+                if s.resident() { s.len } else { 0 }
+            }
+        }
+    }
+
+    /// Drops the resident RAM buffer of a `DiskBacked` payload if no reader
+    /// currently borrows it, returning the freed byte count (0 if already
+    /// evicted, busy, or not disk-backed).
+    pub(crate) fn evict_disk_backed(&self) -> u64 {
+        let Spillable::DiskBacked(d) = self else {
+            return 0;
+        };
+        let mut g = match d.bytes.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return 0,
+        };
+        match g.as_ref() {
+            Some(a) if Arc::strong_count(a) == 1 => {
+                let dropped = g.take();
+                drop(g);
+                drop(dropped);
+                d.len as u64
+            }
+            _ => 0,
         }
     }
 
     pub(crate) fn slot(&self) -> Option<&Slot> {
         match self {
-            Spillable::Fixed(_) => None,
+            Spillable::Fixed(_) | Spillable::DiskBacked(_) => None,
             Spillable::Slot(s) => Some(s),
         }
     }
@@ -102,6 +176,29 @@ impl Spillable {
     pub(crate) fn get(&self, kind: Kind) -> Code<'_> {
         let s = match self {
             Spillable::Fixed(v) => return Code::Borrowed(v),
+            Spillable::DiskBacked(d) => {
+                {
+                    let g = d.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(a) = g.as_ref() {
+                        return Code::Shared(a.clone());
+                    }
+                }
+                // Evicted: reload transiently from the immutable on-disk slice
+                // without re-pinning RAM permanently.
+                match std::fs::File::open(&d.path).ok().and_then(|f| read_at(&f, d.offset, d.len)) {
+                    Some(v) => return Code::Shared(Arc::from(v)),
+                    None => {
+                        tracing::warn!(
+                            ?kind,
+                            path = %d.path.display(),
+                            offset = d.offset,
+                            len = d.len,
+                            "disk-backed shader payload unreadable on reload"
+                        );
+                        return Code::Shared(Arc::from(Vec::new()));
+                    }
+                }
+            }
             Spillable::Slot(s) => s,
         };
         s.last.store(super::now_s(), Relaxed);
@@ -316,5 +413,40 @@ mod tests {
         let s = Spillable::Fixed(vec![1, 2, 3, 4]);
         assert_eq!(&*s.get(Kind::Container), &[1, 2, 3, 4]);
         assert!(s.slot().is_none());
+    }
+
+    #[test]
+    fn disk_backed_evicts_ram_and_reloads_exact_slice() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-diskbacked-test-{}-{unique}.bin", std::process::id()));
+        let mut file_bytes = b"VSH1xxxx____".to_vec();
+        let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        file_bytes.extend_from_slice(&payload);
+        file_bytes.extend_from_slice(b"TRAILER");
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let arc_path: Arc<Path> = Arc::from(path.as_path());
+        let s = Spillable::disk_backed(payload.clone(), None, Some((arc_path, 12)));
+        assert_eq!(s.len(), payload.len());
+        assert_eq!(s.resident_len(), payload.len());
+
+        // While borrowed, eviction must skip cleanly.
+        {
+            let borrowed = s.get(Kind::Dxil);
+            assert_eq!(&*borrowed, payload.as_slice());
+            assert_eq!(s.evict_disk_backed(), 0);
+        }
+
+        // Once unborrowed, eviction releases RAM and subsequent get reloads from disk transiently.
+        assert_eq!(s.evict_disk_backed(), payload.len() as u64);
+        assert_eq!(s.resident_len(), 0);
+        assert_eq!(s.evict_disk_backed(), 0);
+        assert_eq!(&*s.get(Kind::Dxil), payload.as_slice());
+        assert_eq!(s.resident_len(), 0, "transient reload must not re-pin RAM");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

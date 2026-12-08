@@ -27,6 +27,7 @@
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
 
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const DEFAULT_EVERY: u64 = 60;
@@ -83,12 +84,37 @@ pub(crate) fn second() {
     });
 }
 
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Wakes the driver shader-cache trim thread once right after pipeline warmup
+/// drains so NVIDIA `DXCache\*.nvph` boot working-set bloat is released before
+/// world entry rather than waiting for the first 60-second timer tick.
+pub(crate) fn trigger_early_trim() {
+    static TRIGGERED: std::sync::Once = std::sync::Once::new();
+    TRIGGERED.call_once(|| {
+        second();
+        let (lock, cv) = &WAKE;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        cv.notify_one();
+    });
+}
+
 fn run(every: u64) {
     let mut done = Vec::new();
     let low_mb = low_mb();
     let mut looks = 0u32;
+    let period = Duration::from_secs(every);
     loop {
-        std::thread::sleep(Duration::from_secs(every));
+        {
+            let (lock, cv) = &WAKE;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*pending {
+                let (g, _) = cv.wait_timeout(pending, period).unwrap_or_else(|e| e.into_inner());
+                pending = g;
+            }
+            *pending = false;
+        }
         looks = looks.saturating_add(1);
         let found = find();
         let views = fresh(found.clone(), &done);
