@@ -270,7 +270,12 @@ fn kind_from_index(i: usize) -> Option<Kind> {
 const fn warm_threshold(kind: Kind) -> u64 {
     let hs = heap_size(kind);
     match kind {
-        Kind::CardGeometry | Kind::CardPinned => hs / 4,
+        // Upload heaps are 64 MiB while `pieces.rs` cuts 32 MiB upload rings:
+        // prewarm as soon as no single heap has strictly > 32 MiB left so a
+        // full 32 MiB slot still sits ready while the next 64 MiB heap builds.
+        Kind::Upload => MOST + STEP,
+        // For all 32 MiB pools, prewarm once no single heap has >= 16 MiB free
+        // (4 full 4 MiB geometry chunks of runway).
         _ => hs / 2,
     }
 }
@@ -278,10 +283,11 @@ const fn warm_threshold(kind: Kind) -> u64 {
 #[inline]
 const fn spare_cap_for(kind: usize, card_pressure: bool) -> usize {
     match kind {
-        // Slowly-allocated uniform/pinned VRAM pools keep 0 idle empty heaps.
-        4 | 6 => 0,
-        // Bursty VRAM pools keep 1 spare under budget, 0 under VRAM pressure.
-        0 | 5 => if card_pressure { 0 } else { 1 },
+        // Under VRAM budget pressure, drop all empty card spares immediately;
+        // otherwise keep at most 1 empty 32 MiB spare per card pool (<= 128 MiB
+        // total worst-case across all 4 segregated card pools) so scene bursts
+        // never fall into synchronous foreground CreateHeap stalls.
+        0 | 4 | 5 | 6 => if card_pressure { 0 } else { 1 },
         // PC pools keep 1 empty spare (released on pressure via ram_release_spare_pc).
         _ => 1,
     }
@@ -294,11 +300,9 @@ fn start_warmer() {
     }
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-heap-warm".into()).spawn(|| {
-            // SAFETY: lower our own background prewarmer/retire thread below render/submit threads.
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            // Keep default NORMAL priority: this thread sleeps on a condvar 99.99%
+            // of the time and only wakes to asynchronously CreateHeap/DestroyHeap
+            // before a foreground render/submit thread runs out of runway.
             loop {
                 let mask = {
                     let mut g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -340,11 +344,19 @@ fn start_warmer() {
                     }
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
-                    // Re-check under the per-kind pool lock before allocating: skip if space freed or already have an empty spare.
+                    // Re-check under the per-kind pool lock before allocating: skip if
+                    // we already have an empty spare or a single heap with >= thresh free.
                     let thresh = warm_threshold(kind);
                     let need = {
                         let pool = pool(idx);
-                        !pool.refused && pool.empty_count == 0 && pool.total_free < thresh
+                        let max_free = pool
+                            .heaps
+                            .iter()
+                            .flatten()
+                            .map(|h| h.free_bytes)
+                            .max()
+                            .unwrap_or(0);
+                        !pool.refused && pool.empty_count == 0 && max_free < thresh
                     };
                     if !need {
                         continue;
@@ -410,19 +422,18 @@ fn request_warm(kind: Kind) {
 /// on hit, or `Ok(None)` when a new heap must be created.
 fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u64, bool)>, ()> {
     let mut pool = pool(kind as usize);
-    let fullest = pool
-        .heaps
-        .iter()
-        .enumerate()
-        .filter_map(|(i, h)| {
-            let h = h.as_ref()?;
-            if h.free_bytes < len {
-                return None;
+    let mut fullest: Option<(u64, usize, u64, u64)> = None;
+    for (i, h) in pool.heaps.iter().enumerate() {
+        let Some(h) = h.as_ref() else { continue };
+        if h.free_bytes < len {
+            continue;
+        }
+        if let Some((&at, &n)) = h.free.iter().find(|&(_, &n)| n >= len) {
+            if fullest.is_none_or(|(best_free, ..)| h.free_bytes < best_free) {
+                fullest = Some((h.free_bytes, i, at, n));
             }
-            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-            Some((h.free_bytes, i, at, n))
-        })
-        .min_by_key(|&(free, ..)| free);
+        }
+    }
     let hs = heap_size(kind);
     if let Some((_, i, at, n)) = fullest
         && let Some(h) = pool.heaps[i].as_mut()
@@ -438,7 +449,12 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         if was_empty && len > 0 {
             pool.empty_count = pool.empty_count.saturating_sub(1);
         }
-        let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < warm_threshold(kind);
+        let max_free = if pool.empty_count > 0 {
+            hs
+        } else {
+            pool.heaps.iter().flatten().map(|h| h.free_bytes).max().unwrap_or(0)
+        };
+        let should_warm = !pool.refused && pool.empty_count == 0 && max_free < warm_threshold(kind);
         return Ok(Some((heap, i, at, should_warm)));
     }
     if pool.refused { Err(()) } else { Ok(None) }
@@ -514,7 +530,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if is_empty {
         pool.empty_count += 1;
     }
-    let should_warm = !pool.refused && pool.empty_count == 0 && pool.total_free < warm_threshold(kind);
+    let max_free = if pool.empty_count > 0 {
+        hs
+    } else {
+        pool.heaps.iter().flatten().map(|h| h.free_bytes).max().unwrap_or(0)
+    };
+    let should_warm = !pool.refused && pool.empty_count == 0 && max_free < warm_threshold(kind);
     drop(pool);
     drop(_creating);
     if should_warm {
@@ -893,12 +914,11 @@ mod tests {
             assert_eq!(heap_size(k) % (4 << 20), 0);
         }
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
-        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false), 0);
-        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false), 0);
-        assert_eq!(spare_cap_for(Kind::Card as usize, false), 1);
-        assert_eq!(spare_cap_for(Kind::Card as usize, true), 0);
-        assert_eq!(spare_cap_for(Kind::CardTransient as usize, false), 1);
-        assert_eq!(spare_cap_for(Kind::CardTransient as usize, true), 0);
+        assert!(warm_threshold(Kind::Upload) > MOST);
+        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+            assert_eq!(spare_cap_for(k as usize, false), 1);
+            assert_eq!(spare_cap_for(k as usize, true), 0);
+        }
         // RETIRE_BIT must not collide with any kind bit.
         assert_eq!(RETIRE_BIT & ((1u8 << KINDS) - 1), 0);
     }
