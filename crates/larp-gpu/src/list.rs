@@ -115,6 +115,7 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    has_uploads: std::sync::atomic::AtomicBool,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -887,7 +888,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
@@ -981,7 +986,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
@@ -1085,6 +1094,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        has_uploads: std::sync::atomic::AtomicBool::new(false),
         host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::title_allocator_kind(kind)) {
             Ok(list) => Some(list),
             Err(e) => {
@@ -1094,7 +1104,7 @@ fn new_list(
         }),
         state: {
             let mut state = crate::draw::State::default();
-            state.set_pipeline(pipeline);
+            state.reset(pipeline);
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
@@ -1143,17 +1153,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
+    // SAFETY: the title passes one of our lists, and neither records
+    // into it nor submits it during its reset.
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
+        if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // The parts of a recording that was cut and never submitted go with it
+        // (a submission takes the parts it runs).
+        if !list.earlier.is_empty() {
+            list.earlier.clear();
+        }
+        if !list.gate.is_empty() {
+            list.gate.clear();
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2276,9 +2290,10 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    let list = unsafe { &*this.cast::<List>() };
     // Moving the vector keeps its heap block where it is.
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    list.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
     with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }

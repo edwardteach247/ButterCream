@@ -992,7 +992,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1000,7 +1000,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
     old
 }
@@ -1063,6 +1063,11 @@ where
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    /// Pre-uploaded immutable GPU upload buffer packing `table` at offset 0 and
+    /// `offsets` at `offsets_off`: `(resource, table_gpu, offsets_gpu)`. Reused
+    /// across all TLAS builds while `BOTTOMS` is unchanged, eliminating per-TLAS
+    /// `l.scratch()` allocations and 100–200 KB `memcpy`s.
+    gpu_upload: Option<(ID3D12Resource, u64, u64)>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -1070,6 +1075,46 @@ struct Live {
 unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
+
+/// Packs `table` and `offsets` into a single upload buffer (`heaps::Kind::Upload`)
+/// so every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
+fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<(ID3D12Resource, u64, u64)> {
+    let host = host()?;
+    let table_bytes = (table.len() as u64 * 8).max(16);
+    let offsets_off = table_bytes.next_multiple_of(256);
+    let offsets_bytes = (offsets.len() as u64 * 4).max(16);
+    let total = offsets_off.checked_add(offsets_bytes)?;
+    let buf = crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Upload,
+        crate::hostmem::Pool::RayTracing,
+        total,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_FLAG_NONE,
+    )?;
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: upload-heap buffer of `total` bytes; write before GPU reads and unmap.
+    unsafe {
+        if buf.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+            return None;
+        }
+        let dst = mapped.cast::<u8>();
+        if table.is_empty() {
+            std::ptr::write_bytes(dst, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), dst, table.len() * 8);
+        }
+        let off_dst = dst.add(offsets_off as usize);
+        if offsets.is_empty() {
+            std::ptr::write_bytes(off_dst, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), off_dst, offsets.len() * 4);
+        }
+        buf.Unmap(0, None);
+        let base_gpu = buf.GetGPUVirtualAddress();
+        Some((buf, base_gpu, base_gpu + offsets_off))
+    }
+}
 
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1081,9 +1126,15 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let fast_at = BOTTOMS.load(Ordering::Acquire);
+    if let Some((made_at, live)) = kept.as_ref()
+        && *made_at == fast_at
+    {
+        return live.clone();
+    }
     let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map_read();
-        let at = BOTTOMS.load(Ordering::Relaxed);
+        let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
@@ -1115,14 +1166,20 @@ fn live() -> Arc<Live> {
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
+    let gpu_upload = upload_live_tables(&table, &offsets);
     let live = Arc::new(Live {
         table,
         offsets,
+        gpu_upload,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    let old = kept.replace((at, live.clone()));
+    drop(kept);
+    if let Some((_, old_live)) = old {
+        crate::host::reap_now(0, old_live);
+    }
     live
 }
 
@@ -2115,7 +2172,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let sorted_scratches: Vec<u64> = if count > 1 {
+        let mut s: Vec<u64> = scratches.iter().copied().filter(|&a| a != 0).collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    } else {
+        Vec::new()
+    };
+    let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut jobs = Vec::with_capacity(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -2137,7 +2203,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &sorted_scratches, &mut last_scratch) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2150,15 +2216,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
-/// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
-/// buffer in the card's memory with unordered access that nothing copies in or out
-/// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
-/// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
-/// counted (the record at `dest` ends), when the description names no scratch, the address
-/// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+/// of the buffer's copy, and the bytes to the next build's range in the same call
+/// (`sorted_all`, the sorted deduplicated non-zero scratch addresses) or to the buffer's end.
+fn title_scratch(
+    dest: u64,
+    at: u64,
+    sorted_all: &[u64],
+    last_scratch: &mut Option<Arc<crate::shadow::Shadow>>,
+) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2167,18 +2232,29 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if at == 0 {
         return refuse(C_SCRATCH_NONE);
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                "host ray tracing: a build's scratch is not in memory the card owns; refused"
-            );
-        });
-        return refuse(C_SCRATCH_NOT_OWNED);
+    let copy = if let Some(cached) = last_scratch.as_ref().filter(|c| c.offset_in(at).is_some()) {
+        cached.clone()
+    } else {
+        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "host ray tracing: a build's scratch is not in memory the card owns; refused"
+                );
+            });
+            return refuse(C_SCRATCH_NOT_OWNED);
+        };
+        *last_scratch = Some(found.clone());
+        found
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = if sorted_all.is_empty() {
+        left
+    } else {
+        let next_idx = sorted_all.partition_point(|&s| s <= at);
+        sorted_all.get(next_idx).map_or(left, |&next| (next - at).min(left))
+    };
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2566,6 +2642,13 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
+    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+        let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        return;
+    }
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
@@ -2576,7 +2659,6 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3235,14 +3317,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let (table_gpu, offsets_gpu) = if let Some((buf, tg, og)) = &live.gpu_upload {
+            l.keep(buf);
+            (*tg, *og)
+        } else {
+            let bytes = (table.len() as u64 * 8).max(16);
+            let Some((tg, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the table fits.
+            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+            let bytes = (offsets.len() as u64 * 4).max(16);
+            let Some((og, data)) = l.scratch(bytes) else { continue };
+            // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+            (tg, og)
+        };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]

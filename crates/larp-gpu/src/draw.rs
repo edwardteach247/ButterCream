@@ -427,6 +427,9 @@ pub(crate) struct State {
     /// `host_pipeline()` lookups when checking RT compute queue trace cuts.
     pipeline_traces: (usize, bool),
     host_depth_bias: Option<[f32; 3]>,
+    /// `false` on a freshly constructed or just-cleared (`State::clear`) state
+    /// so `State::reset` skips redundant clearing on every pooled `spare_state()`.
+    dirty: bool,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -3114,8 +3117,11 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if self.dirty {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+        self.dirty = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -3166,6 +3172,7 @@ impl State {
             host_pipeline,
             pipeline_traces,
             host_depth_bias,
+            dirty,
             host_roots,
             sent: _,
             host_heaps,
@@ -3241,6 +3248,7 @@ impl State {
         *host_pipeline = 0;
         *pipeline_traces = (0, false);
         *host_depth_bias = None;
+        *dirty = false;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *host_heaps_staged = false;

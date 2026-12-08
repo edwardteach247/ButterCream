@@ -1589,7 +1589,7 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
 pub(super) fn per_frame(view: &View) -> bool {
     let Some((start, end)) = range(view) else { return false };
     with_mine(|m| {
-        m.begin();
+        m.refresh_heap();
         within(&m.heap, start, end)
     })
 }
@@ -2098,10 +2098,11 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // `m.begin()` completely.
     if let Some(address) = super::placed_address(i, generation) {
         let framed = with_mine(|m| {
-            m.begin();
+            m.refresh_heap();
             if !within(&m.heap, address, address + 1) {
                 return None;
             }
+            m.begin_frame();
             let heap = heap()?;
             if let Some(f) = m.fallback.get(&key)
                 && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
@@ -2450,16 +2451,26 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 impl Mine {
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
-    fn begin(&mut self) {
-        let frame = crate::frame::current();
-        if frame != self.framed_in || self.made >= FRAMED_MOST {
-            self.next_set(frame);
-        }
+    #[inline]
+    fn refresh_heap(&mut self) {
         let told = crate::regions::told();
         if told != self.heap_told {
             self.heap_told = told;
             self.heap = crate::regions::graphics_heap();
         }
+    }
+
+    #[inline]
+    fn begin_frame(&mut self) {
+        let frame = crate::frame::current();
+        if frame != self.framed_in || self.made >= FRAMED_MOST {
+            self.next_set(frame);
+        }
+    }
+
+    fn begin(&mut self) {
+        self.begin_frame();
+        self.refresh_heap();
     }
 
     /// Ends the thread's set of views of per-frame memory and begins
