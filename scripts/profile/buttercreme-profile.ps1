@@ -882,8 +882,8 @@ public static class LarpWinShowBg {
 
         if ((Test-Path -LiteralPath $etlFile) -and $inv.Tools.xperf) {
             $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
-            $env:_NT_SYMBOL_PATH = "$binDir;srv*C:\Symbols*https://msdl.microsoft.com/download/symbols"
-            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf..."
+            $env:_NT_SYMBOL_PATH = "$binDir"
+            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
             & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
             Invoke-Analyzer @("--title", "ETW CPU+GPU Profile ($Mode / $Label)", "--xperf-txt", $xperfTxt, "--out", $summaryMd)
         }
