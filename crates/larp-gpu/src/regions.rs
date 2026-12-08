@@ -842,6 +842,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        rebuild_exec_read_cache(&regions);
         return;
     }
     regions.push(Region {
@@ -852,6 +853,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         protect,
         counts: [const { AtomicU64::new(0) }; COUNTS],
     });
+    rebuild_exec_read_cache(&regions);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -893,11 +895,88 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
 /// memory.
 const GPU_EXECUTE_READ: u32 = 0x8000;
 
-/// Whether all of `[at, at + len)` lies in one reservation labelled GPU
-/// execute-read that is the smallest holding each of its bytes (no
-/// reservation with labels of its own inside it meets the range).
-pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
-    let end = at.saturating_add(len.max(1));
+/// Lock-free seqlock cache of maximal `[start, end)` spans where `in_execute_read`
+/// holds (rebuilt only under `REGIONS.write()`), avoiding `REGIONS.read()` contention
+/// and linear scans on every `FillTable` constant view in `fillclose::AtClose::hold`.
+const EXEC_READ_INLINE: usize = 32;
+static EXEC_READ_SEQ: AtomicU64 = AtomicU64::new(0);
+static EXEC_READ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static EXEC_READ_SPANS: [(AtomicUsize, AtomicUsize); EXEC_READ_INLINE] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; EXEC_READ_INLINE];
+
+fn compute_exec_read_spans(regions: &[Region]) -> Option<Vec<(usize, usize)>> {
+    // Reject equal-length overlapping execute-read regions into the exact slow fallback.
+    for (i, a) in regions.iter().enumerate() {
+        if a.protect & GPU_EXECUTE_READ == 0 {
+            continue;
+        }
+        let a_end = a.base.saturating_add(a.len);
+        for (j, b) in regions.iter().enumerate() {
+            if i != j && b.len == a.len && b.base < a_end && b.base.saturating_add(b.len) > a.base {
+                return None;
+            }
+        }
+    }
+    let mut pts = Vec::with_capacity(regions.len() * 2);
+    for r in regions {
+        pts.push(r.base);
+        pts.push(r.base.saturating_add(r.len));
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a >= b {
+            continue;
+        }
+        let holder = regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.base <= a && a - r.base < r.len)
+            .min_by_key(|(_, r)| r.len);
+        if let Some((idx, r)) = holder
+            && r.protect & GPU_EXECUTE_READ != 0
+        {
+            if let Some(last) = spans.last_mut()
+                && last.0 == idx
+                && last.2 == a
+            {
+                last.2 = b;
+            } else {
+                spans.push((idx, a, b));
+            }
+        }
+    }
+    if spans.len() > EXEC_READ_INLINE {
+        return None;
+    }
+    Some(spans.into_iter().map(|(_, a, b)| (a, b)).collect())
+}
+
+fn rebuild_exec_read_cache(regions: &[Region]) {
+    let computed = compute_exec_read_spans(regions);
+    let seq = EXEC_READ_SEQ.load(Relaxed);
+    EXEC_READ_SEQ.store(seq.wrapping_add(1), Release);
+    std::sync::atomic::fence(Release);
+    match computed {
+        Some(spans) => {
+            for (i, &(a, b)) in spans.iter().enumerate() {
+                EXEC_READ_SPANS[i].0.store(a, Relaxed);
+                EXEC_READ_SPANS[i].1.store(b, Relaxed);
+            }
+            EXEC_READ_COUNT.store(spans.len(), Relaxed);
+        }
+        None => {
+            EXEC_READ_COUNT.store(usize::MAX, Relaxed);
+        }
+    }
+    EXEC_READ_SEQ.store(seq.wrapping_add(2), Release);
+}
+
+#[cold]
+#[inline(never)]
+fn in_execute_read_slow(at: usize, end: usize) -> bool {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let Some(holder) = smallest(&regions, at) else {
         return false;
@@ -905,6 +984,38 @@ pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
     holder.protect & GPU_EXECUTE_READ != 0
         && end <= holder.base + holder.len
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
+}
+
+/// Whether all of `[at, at + len)` lies in one reservation labelled GPU
+/// execute-read that is the smallest holding each of its bytes (no
+/// reservation with labels of its own inside it meets the range).
+#[inline]
+pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    loop {
+        let s1 = EXEC_READ_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let count = EXEC_READ_COUNT.load(Relaxed);
+        if count > EXEC_READ_INLINE {
+            return in_execute_read_slow(at, end);
+        }
+        let mut hit = false;
+        for i in 0..count {
+            let base = EXEC_READ_SPANS[i].0.load(Relaxed);
+            let span_end = EXEC_READ_SPANS[i].1.load(Relaxed);
+            if base <= at && end <= span_end {
+                hit = true;
+                break;
+            }
+        }
+        std::sync::atomic::fence(Acquire);
+        if EXEC_READ_SEQ.load(Relaxed) == s1 {
+            return hit;
+        }
+    }
 }
 
 /// The base of the smallest reservation that holds `address`, 0 if none does.
@@ -1605,5 +1716,47 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn exec_read_spans_matches_reference_for_nested_and_adjacent_regions() {
+        let mk = |base, len, protect| Region {
+            base,
+            len,
+            kind: 0,
+            flags: 0,
+            protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        };
+        let regions = vec![
+            mk(0x1000, 0x4000, 0),                    // outer non-exec-read
+            mk(0x1400, 0x2000, GPU_EXECUTE_READ),     // nested exec-read [0x1400..0x3400)
+            mk(0x2000, 0x0400, 0),                    // inner non-exec-read hole [0x2000..0x2400)
+            mk(0x3400, 0x1000, GPU_EXECUTE_READ),     // adjacent separate exec-read [0x3400..0x4400)
+            mk(0x3800, 0x0200, GPU_EXECUTE_READ),     // inner nested exec-read [0x3800..0x3a00)
+        ];
+        let spans = compute_exec_read_spans(&regions).expect("expected inline spans");
+        let ref_check = |at: usize, len: usize| -> bool {
+            let end = at.saturating_add(len.max(1));
+            let Some(holder) = smallest(&regions, at) else {
+                return false;
+            };
+            holder.protect & GPU_EXECUTE_READ != 0
+                && end <= holder.base + holder.len
+                && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
+        };
+        let fast_check = |at: usize, len: usize| -> bool {
+            let end = at.saturating_add(len.max(1));
+            spans.iter().any(|&(a, b)| a <= at && end <= b)
+        };
+        for at in (0x0f00..=0x4500).step_by(0x100) {
+            for len in [0usize, 1, 0x100, 0x200, 0x400, 0x800, 0x1000] {
+                assert_eq!(
+                    fast_check(at, len),
+                    ref_check(at, len),
+                    "mismatch at={at:#x} len={len:#x} spans={spans:#x?}"
+                );
+            }
+        }
     }
 }

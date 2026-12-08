@@ -556,6 +556,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         };
         let mut states = Vec::with_capacity(n_lists);
         let mut to_idle = Vec::with_capacity(n_lists);
+        let mut dropped_hosts: Vec<Idle> = Vec::new();
         let mut projected: [usize; 3] = {
             let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
@@ -569,12 +570,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !was_ran(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                dropped_hosts.push(Idle(host, 0));
                 continue;
             }
             let kind = host.alloc_kind();
             if projected[kind] >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                dropped_hosts.push(Idle(host, 0));
                 continue;
             }
             host.release();
@@ -586,23 +589,22 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             keep_spare_states(states);
         }
         if !to_idle.is_empty() {
-            // Collect rejected HostLists and drop them outside the `IDLE` lock.
-            let mut dropped_hosts = Vec::new();
-            {
-                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-                for (kind, host, bytes) in to_idle {
-                    let slot = &mut idle[kind];
-                    if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
-                        slot.0.push(Idle(host, bytes));
-                        slot.1 += bytes;
-                    } else {
-                        #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                        dropped_hosts.push(host);
-                    }
+            // Collect rejected HostLists and offload COM Release outside the `IDLE` lock.
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (kind, host, bytes) in to_idle {
+                let slot = &mut idle[kind];
+                if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
+                    slot.0.push(Idle(host, bytes));
+                    slot.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    dropped_hosts.push(Idle(host, 0));
                 }
             }
-            drop(dropped_hosts);
+        }
+        if !dropped_hosts.is_empty() {
+            crate::host::reap_now(0, dropped_hosts);
         }
         return;
     }
