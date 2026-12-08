@@ -149,7 +149,10 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU, cutting the list first if an RT compute build is pending
+/// and the bound pipeline traces acceleration structures.
+/// Use this for GPU execution calls (draw, dispatch, execute_indirect);
+/// pure state setters use [`with_state_only`] / [`with_state_no_cut`].
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(mut list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
@@ -157,10 +160,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::rt::buildq::watching()
-        && guard.traces_structures()
-        && crate::rt::buildq::trace_needs_cut(list)
-    {
+    if crate::rt::buildq::trace_needs_cut(list) && guard.traces_structures() {
         drop(guard);
         if !rt_trace_cut(this) {
             crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
@@ -170,6 +170,44 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
         guard = state.lock().unwrap_or_else(|e| e.into_inner());
     }
     f(list, &mut guard);
+    drop(guard);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
+/// Fast path for fixed-function state setters that need `&HostList` and
+/// `&mut State` but never execute a draw/dispatch (no RT trace cut check).
+#[inline]
+pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let Some(list) = host_list(this) else { return };
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    f(list, &mut guard);
+    drop(guard);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
+/// Fast path for pure draw-state setters (`SetRootDescriptorTable`,
+/// `SetRoot32BitConstants`, `SetPipelineState`, `IASetIndexBuffer`, etc.)
+/// that only mutate `State` without touching `HostList` or checking RT cuts.
+#[inline]
+fn with_state_only(this: This, f: impl FnOnce(&mut crate::draw::State)) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if list.host.is_none() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let mut guard = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard);
     drop(guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -1112,7 +1150,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_state_no_cut(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -2161,7 +2199,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state_only(this, |state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2240,7 +2278,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_state, with_state_no_cut, with_state_only};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2255,7 +2293,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_no_cut(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2264,47 +2302,47 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_no_cut(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_no_cut(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state_no_cut(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_no_cut(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_no_cut(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn shading_rate(this: This, base: u32, combiners: *const [u32; 2]) {
         // SAFETY: title passes null or pointer to 2 `D3D12_SHADING_RATE_COMBINER` u32s.
         let comb = unsafe { combiners.as_ref().copied() };
-        with_state(this, |list, s| s.set_shading_rate(list, base, comb));
+        with_state_no_cut(this, |list, s| s.set_shading_rate(list, base, comb));
     }
     pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
-        with_state(this, |list, s| s.set_shading_rate_image(list, image));
+        with_state_no_cut(this, |list, s| s.set_shading_rate_image(list, image));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state_only(this, |s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state_only(this, |s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state_only(this, |s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state_only(this, |s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state_only(this, |s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2312,7 +2350,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state_only(this, |s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2322,7 +2360,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        with_state_only(this, |s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -2334,7 +2372,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        with_state_only(this, |s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
@@ -2343,13 +2381,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state_only(this, |s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state_only(this, |s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2372,27 +2410,27 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state_only(this, |s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state_only(this, |s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state_only(this, |s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state_only(this, |s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state_only(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2401,7 +2439,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        with_state_only(this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -2453,7 +2491,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_no_cut(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
