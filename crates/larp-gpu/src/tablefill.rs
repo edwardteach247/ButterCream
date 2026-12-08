@@ -110,56 +110,117 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+#[cold]
+fn warn_past_size(layout: u64, k: u32, count: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            layout = format_args!("{layout:#x}"),
+            k,
+            count,
+            "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+        )
+    });
+}
+
+fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
+    // SAFETY: a layout the title's fill or table object names, title data
+    // that lives as long as the program or the object using it (header is 24 bytes).
+    let header = unsafe { (layout as *const [u8; 16]).read_unaligned() };
+    let count = u32::from(u16::from_le_bytes([header[8], header[9]]));
+    let runs = if persistent {
+        [
+            (SRV, u32::from(header[10]) + u32::from(header[11])),
+            (UAV, u32::from(header[12]) + u32::from(header[13])),
+            (CBV, u32::from(header[15])),
+        ]
+    } else {
+        [
+            (SRV, u32::from(header[11])),
+            (UAV, u32::from(header[13])),
+            (CBV, u32::from(header[15])),
+        ]
+    };
+    let total = (runs[0].1 + runs[1].1 + runs[2].1) as usize;
+    out.reserve(total);
+    let mut at = (layout + 24) as *const u32;
+    for (class, n) in runs {
+        let class_bits = class << CLASS_SHIFT;
+        for _ in 0..n {
+            // SAFETY: as above, the layout's words.
+            let word = unsafe { at.read_unaligned() };
+            at = unsafe { at.add(1) };
+            let k = (word >> 16) & 0x3FF;
+            if k >= count {
+                warn_past_size(layout, k, count);
+                continue;
+            }
+            out.push(k | class_bits);
+        }
+    }
+    count
+}
+
+/// Fast in-place shape check for transient carry builds (`from_before`): returns
+/// `true` iff `layout` still has slot count `expected_count` and exact same
+/// `(index, class)` entries as `existing`, avoiding clearing/re-populating `entries`.
+#[inline]
+pub(crate) fn matches_transient(layout: u64, expected_count: u32, existing: &[u32]) -> bool {
+    const SHAPE: u32 = INDEX | (3 << CLASS_SHIFT);
+    if layout == 0 {
+        return false;
+    }
+    // SAFETY: a layout the title's fill just read, title data.
+    let header = unsafe { (layout as *const [u8; 16]).read_unaligned() };
+    let count = u32::from(u16::from_le_bytes([header[8], header[9]]));
+    if count != expected_count {
+        return false;
+    }
+    let runs = [
+        (SRV << CLASS_SHIFT, u32::from(header[11])),
+        (UAV << CLASS_SHIFT, u32::from(header[13])),
+        (CBV << CLASS_SHIFT, u32::from(header[15])),
+    ];
+    let total = (runs[0].1 + runs[1].1 + runs[2].1) as usize;
+    if total != existing.len() {
+        return false;
+    }
+    let mut at = (layout + 24) as *const u32;
+    let mut idx = 0usize;
+    for (class_bits, n) in runs {
+        for _ in 0..n {
+            // SAFETY: as above, the layout's words.
+            let word = unsafe { at.read_unaligned() };
+            at = unsafe { at.add(1) };
+            let k = (word >> 16) & 0x3FF;
+            if k >= count || ((existing[idx] ^ (k | class_bits)) & SHAPE) != 0 {
+                return false;
+            }
+            idx += 1;
+        }
+    }
+    true
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
-        Described::None => return None,
-        Described::Transient(layout) => (layout, false),
-        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
-    };
-    if layout == 0 {
-        return None;
-    }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
-    } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
-    };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let k = word >> 16 & 0x3FF;
-            if k >= count {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
-                continue;
+    match described {
+        Described::None => None,
+        Described::Transient(layout) => {
+            if layout == 0 {
+                return None;
             }
-            out.push(k | class << CLASS_SHIFT);
+            Some(read_layout(layout, false, out))
+        }
+        Described::Persistent(i) => {
+            let parsed = persistent()?.parsed.get(i as usize)?.as_ref()?;
+            out.extend_from_slice(&parsed.entries);
+            Some(parsed.count)
         }
     }
-    Some(count)
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -188,11 +249,17 @@ struct Table {
     index: u32,
 }
 
+/// Pre-parsed layout of a persistent table (immutable for the run).
+struct ParsedLayout {
+    count: u32,
+    entries: Box<[u32]>,
+}
+
 /// The persistent tables, by address, and by its index in the title's
-/// array each one's layout (0: no table there) and count of writes.
+/// array each one's pre-parsed layout and count of writes.
 struct Persistent {
     tables: Vec<Table>,
-    layouts: Box<[u64]>,
+    parsed: Box<[Option<ParsedLayout>]>,
     writes: Box<[AtomicU64]>,
     /// The first table's start and the last one's end.
     low: u64,
@@ -221,7 +288,7 @@ fn persistent() -> Option<&'static Persistent> {
         return None;
     }
     let mut tables = Vec::with_capacity(count);
-    let mut layouts = vec![0u64; count].into_boxed_slice();
+    let mut parsed: Vec<Option<ParsedLayout>> = (0..count).map(|_| None).collect();
     for i in 0..count {
         // SAFETY: the title's array of `count` pointers, in its image.
         let object = unsafe { ((array + 8 * i) as *const usize).read_volatile() };
@@ -236,15 +303,15 @@ fn persistent() -> Option<&'static Persistent> {
         if layout == 0 || start == 0 {
             continue;
         }
-        // SAFETY: the object's layout, title data.
-        let slots = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-        layouts[i] = layout;
-        tables.push(Table { start, end: start + 32 * slots, index: i as u32 });
+        let mut entries = Vec::new();
+        let slots = read_layout(layout, true, &mut entries);
+        parsed[i] = Some(ParsedLayout { count: slots, entries: entries.into_boxed_slice() });
+        tables.push(Table { start, end: start + 32 * u64::from(slots), index: i as u32 });
     }
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
     let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let p = PERSISTENT.get_or_init(|| Persistent { tables, parsed: parsed.into_boxed_slice(), writes, low, high });
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
