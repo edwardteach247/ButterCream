@@ -258,6 +258,9 @@ pub fn run(
     // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
     // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
+    // Task-graph join worker wake (`LARP_JOIN_WAKE`, default ON; 0/off disables).
+    // SAFETY: mapped title image; no title thread runs yet; hash & all sites byte-checked.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
     #[cfg(windows)]
     larp_loader::patches_start(image.base());
@@ -277,6 +280,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::joinwake::at_exit();
     println!("title exited with {code}");
     Ok(())
 }
