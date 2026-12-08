@@ -3561,6 +3561,74 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
+/// Monotonic generation bumped whenever the shadow buffer table opens for mutation.
+#[inline]
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
+/// Shadow lookup result paired with its non-overlapping validity span `[from, until)`
+/// and backing buffer `end`, allowing `draw::Memo` to hit across sequential offsets
+/// inside the same buffer (e.g., 256+ indirect draws per frame) without re-querying
+/// `shadow::find` or cloning `Arc<Shadow>`.
+pub(crate) struct Bounded {
+    pub(crate) from: u64,
+    pub(crate) until: u64,
+    pub(crate) end: u64,
+    pub(crate) opened: u64,
+    pub(crate) object: Option<Arc<crate::bufobj::Object>>,
+    pub(crate) copy: Arc<Shadow>,
+}
+
+fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        if cache.opened != opened {
+            cache.reset(opened);
+            return None;
+        }
+        if let Some(k) = &cache.fed
+            && k.from <= address
+            && address < k.until
+            && end <= k.end
+        {
+            return Some(Bounded {
+                from: k.from,
+                until: k.until,
+                end: k.end,
+                opened,
+                object: k.object.clone(),
+                copy: Arc::clone(&k.copy),
+            });
+        }
+        for i in 0..cache.other.len() {
+            let k = &cache.other[i];
+            if k.from <= address && address < k.until && end <= k.end {
+                if k.object.as_ref().is_none_or(|o| o.in_class()) {
+                    if k.object.is_none() {
+                        note_small(&k.copy);
+                    }
+                    if i > 0 {
+                        cache.other.swap(0, i);
+                    }
+                    let mru = &cache.other[0];
+                    return Some(Bounded {
+                        from: mru.from,
+                        until: mru.until,
+                        end: mru.end,
+                        opened,
+                        object: mru.object.clone(),
+                        copy: Arc::clone(&mru.copy),
+                    });
+                }
+                cache.other.swap_remove(i);
+                return None;
+            }
+        }
+        None
+    })
+}
+
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
 /// end)`, if one does.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
@@ -4121,6 +4189,46 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .take(64)
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// Like [`find`], returning the non-overlapping validity span `[from, until)`
+/// and buffer `end` when backed by a registered buffer entry so `draw::Memo`
+/// can hit across differing offsets inside the same buffer.
+#[track_caller]
+pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        let copy = crate::pieces::answer(address)?;
+        return Some(Bounded {
+            from: address,
+            until: address.saturating_add(1),
+            end,
+            opened: OPENED.load(Ordering::Acquire),
+            object: None,
+            copy,
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    if let Some(b) = kept_bounded(address, end) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(b);
+    }
+    let copy = lookup(address, len, end)?;
+    if let Some(b) = kept_bounded(address, end) {
+        return Some(b);
+    }
+    Some(Bounded {
+        from: address,
+        until: address.saturating_add(1),
+        end,
+        opened: OPENED.load(Ordering::Acquire),
+        object: None,
+        copy,
+    })
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

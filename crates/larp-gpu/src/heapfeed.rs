@@ -308,21 +308,82 @@ static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
 /// direct `GPU_UPLOAD` write fast path, updated alongside `feed().cards_own`.
+/// Fast seqlock inline cache holds up to `CARDS_OWN_INLINE_CAP` ranges with zero
+/// `RwLock` atomic RMW contention on reads; overflows cleanly to `CARDS_OWN`.
+const CARDS_OWN_INLINE_CAP: usize = 8;
+static CARDS_OWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static CARDS_OWN_LEN: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN_SLOTS: [[AtomicUsize; 2]; CARDS_OWN_INLINE_CAP] =
+    [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; CARDS_OWN_INLINE_CAP];
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Reads the inline `cards_own` snapshot without any atomic RMW. Returns `None`
+/// only when there are more than `CARDS_OWN_INLINE_CAP` ranges or a frame-flip
+/// writer is actively updating (caller falls back to `CARDS_OWN.read()`).
+#[inline]
+fn try_read_cards_own_inline() -> Option<(usize, [(usize, usize); CARDS_OWN_INLINE_CAP])> {
+    let s1 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return None;
+    }
+    let len = CARDS_OWN_LEN.load(Ordering::Relaxed);
+    if len > CARDS_OWN_INLINE_CAP {
+        return None;
+    }
+    let mut buf = [(0usize, 0usize); CARDS_OWN_INLINE_CAP];
+    for (dst, slot) in buf.iter_mut().take(len).zip(CARDS_OWN_SLOTS.iter()) {
+        *dst = (slot[0].load(Ordering::Relaxed), slot[1].load(Ordering::Relaxed));
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    if CARDS_OWN_SEQ.load(Ordering::Relaxed) != s1 {
+        return None;
+    }
+    Some((len, buf))
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+const COUNTS_LEN: usize = 2 * EVENTS + 6;
+static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
+struct LocalCounts {
+    vals: [std::cell::Cell<u64>; COUNTS_LEN],
+    ops: std::cell::Cell<u32>,
+}
+
+thread_local! {
+    static LOCAL_COUNTS: LocalCounts = const {
+        LocalCounts {
+            vals: [const { std::cell::Cell::new(0) }; COUNTS_LEN],
+            ops: std::cell::Cell::new(0),
+        }
+    };
+}
+
+#[inline]
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    LOCAL_COUNTS.with(|l| {
+        l.vals[at].set(l.vals[at].get() + n);
+        let ops = l.ops.get() + 1;
+        if ops >= 64 {
+            l.ops.set(0);
+            for (slot, dst) in l.vals.iter().zip(COUNTS.iter()) {
+                let v = slot.replace(0);
+                if v != 0 {
+                    dst.fetch_add(v, Ordering::Relaxed);
+                }
+            }
+        } else {
+            l.ops.set(ops);
+        }
+    });
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -573,35 +634,42 @@ pub fn written(address: usize, len: usize, event: Event) {
         let from = address.max(start);
         let to = end.min(stop);
         if from < to {
-            let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-            if !own.iter().any(|&(a, b)| a < to && b > from) {
-                let dst = (direct + (from - start)) as *mut u8;
-                take(from, dst, to - from);
-                #[cfg(target_arch = "x86_64")]
-                // SAFETY: flush WC store buffers before subsequent GPU reads.
-                unsafe { std::arch::x86_64::_mm_sfence() };
-                count(2 * event as usize, 1);
-                count(2 * event as usize + 1, (to - from) as u64);
-            } else {
-                let pieces = outside(from, to, &own);
-                let mut kept = 0usize;
-                for (a, b) in pieces {
-                    let dst = (direct + (a - start)) as *mut u8;
-                    take(a, dst, b - a);
-                    kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
-                }
-                #[cfg(target_arch = "x86_64")]
-                if kept > 0 {
+            let direct_write = |own: &[(usize, usize)]| {
+                if !own.iter().any(|&(a, b)| a < to && b > from) {
+                    let dst = (direct + (from - start)) as *mut u8;
+                    take(from, dst, to - from);
+                    #[cfg(target_arch = "x86_64")]
                     // SAFETY: flush WC store buffers before subsequent GPU reads.
                     unsafe { std::arch::x86_64::_mm_sfence() };
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (to - from) as u64);
+                } else {
+                    let pieces = outside(from, to, own);
+                    let mut kept = 0usize;
+                    for (a, b) in pieces {
+                        let dst = (direct + (a - start)) as *mut u8;
+                        take(a, dst, b - a);
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if kept > 0 {
+                        // SAFETY: flush WC store buffers before subsequent GPU reads.
+                        unsafe { std::arch::x86_64::_mm_sfence() };
+                    }
+                    let passed = to - from;
+                    if kept < passed {
+                        count(REFUSED, 1);
+                        count(REFUSED + 1, (passed - kept) as u64);
+                    }
                 }
-                let passed = to - from;
-                if kept < passed {
-                    count(REFUSED, 1);
-                    count(REFUSED + 1, (passed - kept) as u64);
-                }
+            };
+            if let Some((len, buf)) = try_read_cards_own_inline() {
+                direct_write(&buf[..len]);
+            } else {
+                let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                direct_write(&own);
             }
         }
         return;
@@ -614,6 +682,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -626,23 +695,40 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, kept as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -657,6 +743,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -698,7 +785,23 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
+    {
+        let mut guard = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+        let seq = CARDS_OWN_SEQ.load(Ordering::Relaxed);
+        CARDS_OWN_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        if joined.len() <= CARDS_OWN_INLINE_CAP {
+            for (slot, &(a, b)) in CARDS_OWN_SLOTS.iter().zip(joined.iter()) {
+                slot[0].store(a, Ordering::Relaxed);
+                slot[1].store(b, Ordering::Relaxed);
+            }
+            CARDS_OWN_LEN.store(joined.len(), Ordering::Relaxed);
+        } else {
+            CARDS_OWN_LEN.store(CARDS_OWN_INLINE_CAP + 1, Ordering::Relaxed);
+        }
+        CARDS_OWN_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+        *guard = joined.clone();
+    }
     feed().cards_own = joined;
 }
 

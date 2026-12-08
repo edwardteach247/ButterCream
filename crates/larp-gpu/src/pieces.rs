@@ -828,9 +828,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
-        add(UNREADABLE, 1);
+    // `system` lies inside the pager arena (verified in `made`), so try the
+    // leaf AVX2 VEH-protected copy directly before falling back to `read_title`.
+    if !crate::safecopy::copy_known(system as *const u8, data, len) {
+        let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+        if !crate::host::read_title(system as *const u8, into) {
+            add(UNREADABLE, 1);
+        }
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);

@@ -591,16 +591,26 @@ const MEMO_SLOTS: usize = 64;
 /// it).
 #[derive(Default)]
 struct Memo {
+    /// 4-entry inline MRU span cache: hits across differing offsets inside the
+    /// same non-fed buffer (e.g., 256+ indirect argument/count reads per frame)
+    /// without hitting `shadow::find` or cloning `Arc<Shadow>`.
+    recent: [Option<crate::shadow::Bounded>; 4],
+    recent_filled: u8,
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
     /// Slots that hold an answer.
     filled: usize,
-    /// The count of changes and the frame the answers were given at.
+    /// The count of changes, shadow table generation, and frame the answers were given at.
     seq: u64,
+    opened: u64,
     frame: u64,
 }
 
 impl Memo {
     fn clear(&mut self) {
+        if self.recent_filled > 0 {
+            self.recent = [None, None, None, None];
+            self.recent_filled = 0;
+        }
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
@@ -638,11 +648,61 @@ impl Memo {
             return Some(fed);
         }
         let seq = crate::descriptor::stage::seq();
+        let opened = crate::shadow::opened();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if seq != self.seq || opened != self.opened || frame != self.frame {
             self.clear();
             self.seq = seq;
+            self.opened = opened;
             self.frame = frame;
+        }
+        let end = address.checked_add(len.max(1))?;
+        if self.recent_filled > 0 {
+            for idx in 0..self.recent.len() {
+                let matched = match &self.recent[idx] {
+                    Some(b) if b.from <= address && address < b.until && end <= b.end => {
+                        if b.object.as_ref().is_none_or(|o| o.in_class()) {
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    }
+                    _ => None,
+                };
+                match matched {
+                    Some(true) => {
+                        if idx > 0 {
+                            self.recent.swap(0, idx);
+                        }
+                        let shadow = &self.recent[0].as_ref().unwrap().copy;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                            if crate::perf_flags::diag_checks() {
+                                let fresh = crate::shadow::find(address, len);
+                                resolved_check::compare(
+                                    asker.words(),
+                                    "the draw state's memo",
+                                    address,
+                                    len,
+                                    self.seq,
+                                    None,
+                                    Some((shadow, address, len)),
+                                    fresh.as_ref().map(|f| (f, address, len)),
+                                );
+                            }
+                        }
+                        shadow.used_again();
+                        return Some(shadow);
+                    }
+                    Some(false) => {
+                        self.recent[idx] = None;
+                        self.recent_filled = self.recent_filled.saturating_sub(1);
+                        break;
+                    }
+                    None => {}
+                }
+            }
         }
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
@@ -680,11 +740,29 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len)?;
+        let bounded = crate::shadow::find_bounded(address, len)?;
+        // Refresh `self.opened` if `find_bounded` created a new shadow copy so the
+        // very next call doesn't immediately invalidate our fresh cache entry.
+        if bounded.opened != self.opened {
+            self.clear();
+            self.seq = crate::descriptor::stage::seq();
+            self.opened = bounded.opened;
+            self.frame = frame;
+        }
+        if bounded.until > bounded.from.saturating_add(1) {
+            // Insert into MRU slot 0, shifting older entries down (keeps up to 4 active spans).
+            let had_tail = self.recent[3].is_some();
+            self.recent.rotate_right(1);
+            self.recent[0] = Some(bounded);
+            if !had_tail {
+                self.recent_filled = (self.recent_filled + 1).min(4);
+            }
+            return self.recent[0].as_ref().map(|b| &b.copy);
+        }
         if self.slots[i].is_none() {
             self.filled += 1;
         }
-        self.slots[i] = Some((address, len, found));
+        self.slots[i] = Some((address, len, bounded.copy));
         self.slots[i].as_ref().map(|s| &s.2)
     }
 
