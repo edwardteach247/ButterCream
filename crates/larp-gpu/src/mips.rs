@@ -1820,15 +1820,23 @@ impl Store {
     }
 }
 
-/// An explicit launch limit (`LARP_KEPT_MIPS_MB`) takes precedence. When unset,
-/// low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
-/// (128..512 MiB), while 12 GB+ cards keep mips up to the natural VRAM budget target
-/// so kept textures are not unnecessarily evicted and re-created during bursts.
+/// An explicit launch limit (`LARP_KEPT_MIPS_MB`) takes precedence. When unset:
+/// - Low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
+///   (`128..512 MiB`).
+/// - Mid-VRAM cards (`9 GiB <= target < 13 GiB`, e.g. 10-12 GB GPUs) cap kept mips to
+///   `target / 10` (`512..1024 MiB`), preventing ~2 GB of idle kept textures from
+///   pushing VRAM into the budget wall, causing late panic-eviction heap fragmentation
+///   (`1.2 GB` Swiss-cheese free space) and 170-190 ms WDDM paging `CardWait` spikes.
+/// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) keep mips up to the natural
+///   VRAM budget target.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    const HIGH_VRAM_TARGET: u64 = 9 << 30;
+    const MID_VRAM_TARGET: u64 = 9 << 30;
+    const HIGH_VRAM_TARGET: u64 = 13 << 30;
     cap.unwrap_or_else(|| {
         if target >= HIGH_VRAM_TARGET {
             u64::MAX
+        } else if target >= MID_VRAM_TARGET {
+            (target / 10).clamp(512 << 20, 1024 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -1860,7 +1868,8 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(9 << 30, None), u64::MAX);
+        assert_eq!(kept_limit(10 << 30, None), 1024 << 20);
+        assert_eq!(kept_limit(13 << 30, None), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }
