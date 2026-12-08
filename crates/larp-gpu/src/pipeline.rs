@@ -746,8 +746,24 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+#[inline]
+fn has_skip_pipelines() -> bool {
+    // 0 = uninitialized, 1 = none (common fast path), 2 = configured.
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let any = !parse_skip_hashes(&std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default()).is_empty();
+            STATE.store(if any { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            any
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    has_skip_pipelines() && !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

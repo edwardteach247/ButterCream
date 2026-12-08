@@ -3466,11 +3466,36 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
 struct Kept {
-    opened: u64,
     from: u64,
     until: u64,
     end: u64,
+    object: Option<Arc<crate::bufobj::Object>>,
     copy: std::rc::Rc<Arc<Shadow>>,
+}
+
+/// Per-thread answer cache for [`found`] and [`take_width`].
+/// A single `opened` generation guards the whole cache so stale entries clear
+/// immediately on any `OPENED` change. The fed graphics heap gets a dedicated
+/// slot checked first so non-fed buffer traffic can never evict it; non-fed
+/// hits move to index 0 so the hottest buffer stays at the front.
+struct KeptCache {
+    opened: u64,
+    fed: Option<Kept>,
+    other: Vec<Kept>,
+    next: usize,
+}
+
+impl KeptCache {
+    const fn new() -> Self {
+        Self { opened: 0, fed: None, other: Vec::new(), next: 0 }
+    }
+
+    fn reset(&mut self, opened: u64) {
+        self.fed = None;
+        self.other.clear();
+        self.next = 0;
+        self.opened = opened;
+    }
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3506,11 +3531,11 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 16;
 
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    /// The thread's kept answers (dedicated fed-heap slot + MRU non-fed slots).
+    static KEPT_ANSWERS: std::cell::RefCell<KeptCache> = const { std::cell::RefCell::new(KeptCache::new()) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -3542,25 +3567,60 @@ pub(crate) fn kept_report(frames: f64) {
 /// end)`, if one does.
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        if cache.opened != opened {
+            cache.reset(opened);
+            return None;
+        }
+        if let Some(k) = &cache.fed
+            && k.from <= address
+            && address < k.until
+            && end <= k.end
+        {
+            return Some(f(&k.copy));
+        }
+        for i in 0..cache.other.len() {
+            let k = &cache.other[i];
+            if k.from <= address && address < k.until && end <= k.end {
+                if k.object.as_ref().is_none_or(|o| o.in_class()) {
+                    if k.object.is_none() {
+                        note_small(&k.copy);
+                    }
+                    if i > 0 {
+                        cache.other.swap(0, i);
+                    }
+                    return Some(f(&cache.other[0].copy));
+                }
+                cache.other.swap_remove(i);
+                return None;
+            }
+        }
+        None
     })
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
-fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
+/// change has ended, with their copies; the fed heap has its own slot so
+/// non-fed buffers never evict it, and non-fed misses preserve slot 0 (MRU).
+fn keep(opened: u64, fed: bool, answer: Kept) {
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        if cache.opened != opened {
+            cache.reset(opened);
+        }
+        if fed {
+            cache.fed = Some(answer);
+            return;
+        }
+        if let Some(existing) = cache.other.iter_mut().find(|k| k.from == answer.from && k.until == answer.until && k.end == answer.end) {
+            *existing = answer;
+            return;
+        }
+        if cache.other.len() < KEPT {
+            cache.other.push(answer);
         } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
+            let slot = 1 + (cache.next % (KEPT - 1));
+            cache.other[slot] = answer;
+            cache.next = cache.next.wrapping_add(1);
         }
     });
 }
@@ -4088,21 +4148,13 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
+    // Answered from this thread's cache while the table is unchanged: no lock taken.
+    // (`kept` already clears stale entries on an `OPENED` bump or class change.)
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4625,27 +4677,47 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
+                // Any entry whose copy stands until the table is opened (or a
+                // buffer object leaves its class) is kept on this thread under
+                // the read lock so subsequent offsets in `[from, until)` skip
+                // the `BUFFERS` read lock and B-tree walk (e.g. indirect draw
+                // argument buffers, root SRVs, constant buffers, fed heap).
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        keep(
+                            OPENED.load(Ordering::Acquire),
+                            false,
+                            Kept {
+                                from,
+                                until,
+                                end: entry.end,
+                                object: Some(object.clone()),
+                                copy: std::rc::Rc::new(shadow.clone()),
+                            },
+                        );
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
+                        let is_fed = entry.object.is_none() && shadow.fed;
+                        #[cfg(feature = "diagnostics")]
+                        if is_fed {
+                            KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                        keep(
+                            OPENED.load(Ordering::Acquire),
+                            is_fed,
+                            Kept {
+                                from,
+                                until,
+                                end: entry.end,
+                                object: None,
+                                copy: std::rc::Rc::new(shadow.clone()),
+                            },
+                        );
                         note_small(shadow);
                         return Some(shadow.clone());
                     }
