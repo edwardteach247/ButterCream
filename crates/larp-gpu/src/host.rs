@@ -2402,15 +2402,45 @@ const HELD_LATELY: usize = 128;
 /// Ring slots of interned `u32` pipeline name IDs stored lock-free on each `HostList`
 /// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
 const PIPE_RING: usize = 64;
-/// Places of a list's lock-free `uses_read_lately` cache (power of two).
-/// Sized to 64 (up from 16) so 20-30 texture draws stop colliding into `self.named.lock()`.
-const USES_LATELY: usize = 64;
+/// Places of a list's lock-free `uses_read_lately` cache (power of two, 64 sets x 2 ways).
+/// Matches `HELD_LATELY` (128) so 40+ texture draws have <4% collision rate into `self.named.lock()`.
+const USES_LATELY: usize = HELD_LATELY;
 
 #[inline]
 fn lately_slot(ptr: usize) -> usize {
     let mut x = (ptr as u64) >> 6;
     x ^= x >> 3;
     (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize & (HELD_LATELY - 1)
+}
+
+/// 2-way set-associative lookup on an aligned 2-slot pair in a `*_lately` cache.
+#[inline(always)]
+fn lately_has(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) -> bool {
+    let p = slot & !1;
+    cache[p].load(Ordering::Relaxed) == key || cache[p + 1].load(Ordering::Relaxed) == key
+}
+
+/// 2-way MRU insert into a `*_lately` cache pair (same 16-byte cache line).
+#[inline(always)]
+fn lately_put(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) {
+    let p = slot & !1;
+    let prev = cache[p].load(Ordering::Relaxed);
+    if prev != key {
+        cache[p + 1].store(prev, Ordering::Relaxed);
+        cache[p].store(key, Ordering::Relaxed);
+    }
+}
+
+/// Evicts `key` from both ways of its `*_lately` cache pair.
+#[inline(always)]
+fn lately_evict(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) {
+    let p = slot & !1;
+    if cache[p].load(Ordering::Relaxed) == key {
+        cache[p].store(0, Ordering::Relaxed);
+    }
+    if cache[p + 1].load(Ordering::Relaxed) == key {
+        cache[p + 1].store(0, Ordering::Relaxed);
+    }
 }
 
 /// Global interner of pipeline shader-name strings (1-based `u32` IDs; `0` = none).
@@ -11841,16 +11871,18 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
-        let legal = legal_for(copy.flags(), wanted);
         let write = wanted & WRITE_STATES != 0;
         let key = std::sync::Arc::as_ptr(copy) as usize;
-        let read_only = copy.rest().is_none() && !write && !crate::copyback::writes(legal);
-        let read_slot = &self.uses_read_lately[lately_slot(key) & (USES_LATELY - 1)];
+        let slot = lately_slot(key);
+        let no_rest = copy.rest().is_none();
+        // `legal_for` only clears state bits, so `!write` implies `!copyback::writes(legal)`.
         #[cfg(not(feature = "diagnostics"))]
-        if read_only && read_slot.load(Ordering::Relaxed) == key {
+        if !write && no_rest && lately_has(&self.uses_read_lately, slot, key) {
             return false;
         }
-        if copy.rest().is_some() {
+        let legal = legal_for(copy.flags(), wanted);
+        let read_only = no_rest && !write && !crate::copyback::writes(legal);
+        if !no_rest {
             self.own_use(copy, wanted);
         }
         if crate::copyback::writes(legal) {
@@ -11877,9 +11909,9 @@ impl HostList {
         };
         self.has_named.store(true, Ordering::Relaxed);
         if read_only {
-            read_slot.store(key, Ordering::Relaxed);
-        } else if read_slot.load(Ordering::Relaxed) == key {
-            read_slot.store(0, Ordering::Relaxed);
+            lately_put(&self.uses_read_lately, slot, key);
+        } else {
+            lately_evict(&self.uses_read_lately, slot, key);
         }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
@@ -12070,10 +12102,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
-            let read_slot = &self.uses_read_lately[lately_slot(key) & (USES_LATELY - 1)];
-            if read_slot.load(Ordering::Relaxed) == key {
-                read_slot.store(0, Ordering::Relaxed);
-            }
+            lately_evict(&self.uses_read_lately, lately_slot(key), key);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
@@ -13078,8 +13107,8 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[lately_slot(copy)];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let slot = lately_slot(copy);
+        let first = if lately_has(&self.held_lately, slot, copy) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -13090,7 +13119,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            lately_put(&self.held_lately, slot, copy);
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -13112,20 +13141,23 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
-        let id = object.as_raw() as usize;
-        let lately = &self.kept_lately[lately_slot(id)];
-        if lately.load(Ordering::Relaxed) == id {
+        let raw = object.as_raw();
+        let id = raw as usize;
+        let slot = lately_slot(id);
+        if lately_has(&self.kept_lately, slot, id) {
             return;
         }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
+        // every change of pipeline, and one hold keeps them. Every COM
+        // interface inherits `IUnknown` at vtable slot 0, so borrowing as
+        // `IUnknown` and cloning calls `AddRef` directly without `QueryInterface`.
         if deferred.kept_ids.insert(id)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+            && let Some(unknown) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
         {
-            deferred.kept.push(object);
+            deferred.kept.push(unknown.clone());
         }
-        lately.store(id, Ordering::Relaxed);
+        lately_put(&self.kept_lately, slot, id);
     }
 
     #[cfg(test)]

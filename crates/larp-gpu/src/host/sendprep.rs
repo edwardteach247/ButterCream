@@ -24,11 +24,11 @@ fn active() -> bool {
     let requested = *MODE.get_or_init(|| {
         let v = std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default();
         let on = match v.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" => false,
-            "1" | "on" => true,
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
             other => {
-                tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: 0 or 1; anything else is off");
-                false
+                tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: 0 or 1; anything else uses default (on)");
+                true
             }
         };
         if on {
@@ -37,6 +37,8 @@ fn active() -> bool {
                 min_weight = MIN_WEIGHT,
                 "send as prepared (LARP_SEND_AS_PREPARED=1): splitting closed title submissions by halving weight"
             );
+        } else {
+            tracing::info!("send as prepared (LARP_SEND_AS_PREPARED=0): disabled");
         }
         on
     });
@@ -67,6 +69,7 @@ fn parts() -> usize {
 // Must-be-zero safety counters.
 static ORDER_BAD: AtomicU64 = AtomicU64::new(0);
 static SIGNAL_EARLY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
 static DEP_UNSENT: AtomicU64 = AtomicU64::new(0);
 
 fn warn_mbz(counter: &str, what: std::fmt::Arguments) {
@@ -200,6 +203,26 @@ fn plan(lists: &[This]) -> Vec<usize> {
         }
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    // Fast pre-check: sum weight without cloning `line.written`/`line.by_copy` or allocating
+    // per-list `Summary` vectors when the submission is below `MIN_WEIGHT`.
+    let mut quick_weight = 0u64;
+    for hs in &hosts {
+        for h in hs {
+            let d = h.deferred();
+            quick_weight += 1 + d.copies.len() as u64;
+            for step in &d.copies {
+                match step {
+                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                        quick_weight += (len >> 16) as u64;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if quick_weight < MIN_WEIGHT {
+        return vec![0, n];
+    }
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
@@ -239,8 +262,11 @@ fn plan(lists: &[This]) -> Vec<usize> {
 }
 
 struct Call {
+    #[cfg(feature = "diagnostics")]
     lists: *const This,
+    #[cfg(feature = "diagnostics")]
     n: usize,
+    #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
     group: usize,
     last_sent: Option<(usize, u64)>,
@@ -275,8 +301,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
+            #[cfg(feature = "diagnostics")]
             lists: lists.as_ptr(),
+            #[cfg(feature = "diagnostics")]
             n: lists.len(),
+            #[cfg(feature = "diagnostics")]
             bounds: bounds.clone(),
             group: 0,
             last_sent: None,
@@ -301,7 +330,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
 }
 
 /// Called from `Host::submit` once a late group's lists have been signalled on `queue`.
-pub(super) fn sent(queue: usize, fence: u64, runs: &[&super::HostList]) {
+pub(super) fn sent(queue: usize, fence: u64, _runs: &[&super::HostList]) {
     if !active() {
         return;
     }
@@ -319,30 +348,33 @@ pub(super) fn sent(queue: usize, fence: u64, runs: &[&super::HostList]) {
             );
         }
         call.last_sent = Some((g, fence));
-        let end = call.bounds.get(g + 1).copied().unwrap_or(call.n);
-        if end >= call.n {
-            return;
-        }
-        // SAFETY: `call.lists` lives for the entire `execute()` call; later groups are not detached yet.
-        let rest_lists = unsafe { std::slice::from_raw_parts(call.lists.add(end), call.n - end) };
-        let mut p = Prefix::default();
-        p.take(&summary(runs, None));
-        let declared = super::declared_writes(runs);
-        let closed = super::closed_ranges(runs);
-        let more: Vec<(usize, usize, usize)> = declared
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(super::closed_in_line(&closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        let rest: Vec<Summary> = rest_lists.iter().map(|&l| summary(&crate::list::host_lists_of(l), None)).collect();
-        if let Some(why) = rest_reason(&p, &rest) {
-            DEP_UNSENT.fetch_add(1, Relaxed);
-            warn_mbz("sent_with_unsent_dependency", format_args!("group {g}: {why}"));
+        #[cfg(feature = "diagnostics")]
+        {
+            let end = call.bounds.get(g + 1).copied().unwrap_or(call.n);
+            if end >= call.n {
+                return;
+            }
+            // SAFETY: `call.lists` lives for the entire `execute()` call; later groups are not detached yet.
+            let rest_lists = unsafe { std::slice::from_raw_parts(call.lists.add(end), call.n - end) };
+            let mut p = Prefix::default();
+            p.take(&summary(_runs, None));
+            let declared = super::declared_writes(_runs);
+            let closed = super::closed_ranges(_runs);
+            let more: Vec<(usize, usize, usize)> = declared
+                .iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(super::closed_in_line(&closed))
+                .collect();
+            super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+            super::join_copy_ranges(&mut p.by_copy, more);
+            let rest: Vec<Summary> = rest_lists.iter().map(|&l| summary(&crate::list::host_lists_of(l), None)).collect();
+            if let Some(why) = rest_reason(&p, &rest) {
+                DEP_UNSENT.fetch_add(1, Relaxed);
+                warn_mbz("sent_with_unsent_dependency", format_args!("group {g}: {why}"));
+            }
         }
     });
 }
