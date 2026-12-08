@@ -978,6 +978,11 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+/// Frame + 1 of entry `i`'s last staged use (for `LARP_CAP_GUARD` eviction checks).
+pub(super) fn entry_used(i: u32) -> u64 {
+    entry_made(i).map_or(0, |e| e.used.load(Relaxed))
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -1236,6 +1241,17 @@ pub(crate) struct Quick {
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
+            if super::bound::placed_active() {
+                let guard = super::bound::guard();
+                if guard != super::bound::Guard::Off {
+                    super::bound::touch(r.i);
+                }
+                if guard == super::bound::Guard::On
+                    && let Some(c) = carried(r)
+                {
+                    return Some(Quick { index: c.index, texture: false, carried: true });
+                }
+            }
             let key = entry_made(r.i)?.key.load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, r.generation).then_some(Quick {
@@ -1324,7 +1340,13 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
         return None;
     }
     let at = u64::from(lo) | u64::from(hi) << 32;
-    (bytes_words(r, at, len)[4] == check).then_some((at, len))
+    if bytes_words(r, at, len)[4] != check {
+        return None;
+    }
+    if r.generation >> KIND_SHIFT == 0 && super::bound::placed_active() {
+        super::bound::touch(r.i);
+    }
+    Some((at, len))
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
@@ -1482,7 +1504,43 @@ pub(crate) enum Got {
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
-        0 => take_kept(r.i, r.generation),
+        0 => {
+            if super::bound::placed_active() {
+                use super::bound::{C, Guard, add, guard};
+                let g = guard();
+                if g != Guard::Off {
+                    super::bound::touch(r.i);
+                    if let Some(c) = carried(r)
+                        && let Some(taken) = take_carried(&c)
+                    {
+                        if g == Guard::On {
+                            add(C::GuardServed);
+                            return Got::Staged(taken);
+                        }
+                        add(C::GuardChecked);
+                        if view_at(r.i, r.generation).as_ref() != Some(taken.view()) {
+                            add(C::GuardDiffer);
+                        }
+                    }
+                    if g == Guard::Verify {
+                        let (marked, in_grave) = super::bound::marked(r.i);
+                        if marked == r.generation {
+                            if in_grave {
+                                add(C::BoundWouldRecover);
+                            } else {
+                                add(C::BoundUsed);
+                            }
+                        }
+                    }
+                }
+                let got = take_kept(r.i, r.generation);
+                if g == Guard::On && matches!(got, Got::Gone) && super::bound::marked(r.i).0 != 0 {
+                    add(C::BoundUsed);
+                }
+                return got;
+            }
+            take_kept(r.i, r.generation)
+        }
         PLACED => {
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
@@ -1516,6 +1574,17 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
+            if super::bound::placed_active() {
+                let g = super::bound::guard();
+                if g != super::bound::Guard::Off {
+                    super::bound::touch(r.i);
+                }
+                if g == super::bound::Guard::On
+                    && let Some(taken) = carried(r).and_then(|c| take_carried(&c))
+                {
+                    return Some(taken);
+                }
+            }
             let e = entry_made(r.i)?;
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
@@ -1995,12 +2064,17 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
             None => [0; 5],
         };
     }
-    if generation >> KIND_SHIFT != PLACED {
+    let kind = generation >> KIND_SHIFT;
+    let guard = super::bound::guard();
+    if kind != PLACED && (kind != 0 || guard == super::bound::Guard::Off) {
         return [0; 5];
     }
     let Some(range) = range(view) else { return [0; 5] };
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
+        if kind == 0 {
+            return [0; 5];
+        }
         count(N::NamedPieces);
         return entry(range.0);
     }
@@ -2010,9 +2084,16 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
-            Ok((at, len)) => {
+            Ok((at, len)) if kind == PLACED || guard == super::bound::Guard::On => {
                 ways::add(Way::Bytes);
+                if kind == 0 {
+                    super::bound::add(super::bound::C::GuardBytes);
+                }
                 return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+            }
+            Ok(_) => {
+                super::bound::add(super::bound::C::GuardBytesWould);
+                return [0; 5];
             }
             Err(super::host::NotFed::Typed) => Way::Typed,
             Err(super::host::NotFed::Outside) => Way::Outside,
@@ -2020,23 +2101,32 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     };
     ways::add(way);
     let Some(heap) = heap() else { return [0; 5] };
-    with_mine(|m| {
+    let words = with_mine(|m| {
         m.begin();
         if !within(&m.heap, range.0, range.1) {
-            return [0; 5];
+            return None;
         }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
-            return [0; 5];
+            return None;
         };
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
         count(N::CarriedClass + memory_class(&m.heap, range));
         let r = Record { i, generation, carried: [0; 5] };
-        carried_words(
+        Some(carried_words(
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
-        )
-    })
+        ))
+    });
+    match words {
+        Some(words) => {
+            if kind == 0 {
+                super::bound::add(super::bound::C::GuardFramed);
+            }
+            words
+        }
+        None => [0; 5],
+    }
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -2354,6 +2444,7 @@ pub(crate) fn sweep() {
             mine.next_set(frame);
         }
     }
+    super::bound::tick();
 }
 
 /// What [`carry`] made of a placed buffer view named whole in its record,

@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+mod bound;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -643,12 +644,24 @@ struct Views {
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
-    /// ([`Views::entry`]). A placed view that no longer fits in a record
-    /// becomes one of these, and nothing else ever frees it.
+    /// ([`Views::entry`]). Constant views (and placed views when `LARP_CAP_GUARD=0`)
+    /// use this FIFO cap.
     ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// (`LARP_CAP_GUARD`) Placed-view table entries tracked for recency-aware eviction,
+    /// long-lived promotion (`SPAN`), and `grave`/`pinned` late recovery.
+    placed_queue: std::collections::VecDeque<(u32, u32)>,
+    placed_live: usize,
+    used: Vec<u64>,
+    made: Vec<u64>,
+    placed_kept: usize,
+    placed_free: std::collections::VecDeque<u32>,
+    grave: std::collections::VecDeque<(u32, u32, u64, View)>,
+    grave_base: u64,
+    grave_index: Option<crate::host::FastMap<u64, u64>>,
+    pinned: Option<crate::host::FastMap<u64, View>>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -658,6 +671,16 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
+    placed_queue: std::collections::VecDeque::new(),
+    placed_live: 0,
+    used: Vec::new(),
+    made: Vec::new(),
+    placed_kept: 0,
+    placed_free: std::collections::VecDeque::new(),
+    grave: std::collections::VecDeque::new(),
+    grave_base: 0,
+    grave_index: None,
+    pinned: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1034,8 +1057,7 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        let limit = if setnames::on() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
-        if self.shapes >= limit {
+        if self.shapes >= bound::cap() {
             return None;
         }
         let at = self.shapes;
@@ -1043,6 +1065,7 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        bound::shapes_reached(self.shapes);
         Some(at as u32)
     }
 
@@ -1053,13 +1076,18 @@ impl Views {
     }
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
-    /// without a resource (0: all).
+    /// without a resource (0: all). Placed views are managed by `LARP_CAP_GUARD`
+    /// when enabled rather than blind FIFO eviction.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let guard = bound::guard();
+        let placed_guarded = guard != bound::Guard::Off && matches!(view, View::Placed(..));
+        let ownerless = !placed_guarded
+            && view.resources() == [0, 0]
+            && matches!(view, View::Constant(..) | View::Placed(..));
         let hash = view_hash(&view);
         let existing = self.index.get(hash, &view, &self.list);
         let fresh = existing.is_none();
-        let words = self.entry_made(view, hash, existing);
+        let words = self.entry_made(view, hash, existing, placed_guarded, guard);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -1096,12 +1124,29 @@ impl Views {
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View, hash: u64, existing: Option<u32>) -> [u32; 2] {
+    fn entry_made(
+        &mut self,
+        view: View,
+        hash: u64,
+        existing: Option<u32>,
+        placed_guarded: bool,
+        guard: bound::Guard,
+    ) -> [u32; 2] {
         let i = match existing {
-            Some(i) => i,
+            Some(i) => {
+                if placed_guarded {
+                    self.placed_used(i, guard);
+                }
+                i
+            }
             None => {
                 let resources = view.resources();
-                let i = match self.free.pop() {
+                let freed = if placed_guarded {
+                    self.placed_free.pop_front()
+                } else {
+                    self.free.pop()
+                };
+                let i = match freed {
                     Some(i) => {
                         self.list[i as usize].0 = view;
                         i
@@ -1115,10 +1160,137 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(hash, i, &self.list);
+                if placed_guarded {
+                    self.placed_made(i);
+                }
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        let words = [i, self.list[i as usize].1];
+        if placed_guarded {
+            self.bound_placed(guard);
+        }
+        words
+    }
+
+    fn placed_made(&mut self, i: u32) {
+        bound::note_placed_active();
+        let generation = self.list[i as usize].1;
+        if self.used.len() < self.list.len() {
+            self.used.resize(self.list.len(), 0);
+        }
+        if self.made.len() < self.list.len() {
+            self.made.resize(self.list.len(), 0);
+        }
+        let now = crate::frame::current() + 1;
+        self.used[i as usize] = now;
+        self.made[i as usize] = now;
+        self.placed_queue.push_back((i, generation));
+        self.placed_live += 1;
+    }
+
+    fn placed_used(&mut self, i: u32, guard: bound::Guard) {
+        if let Some(used) = self.used.get_mut(i as usize) {
+            *used = crate::frame::current() + 1;
+        }
+        if guard == bound::Guard::Verify && bound::marked(i).0 == self.list[i as usize].1 {
+            bound::mark(i, 0);
+            self.placed_queue.push_back((i, self.list[i as usize].1));
+            self.placed_live += 1;
+        }
+    }
+
+    fn grave_view(&mut self, i: u32, generation: u32) -> Option<View> {
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if let Some(view) = self.pinned.as_ref().and_then(|p| p.get(&key)) {
+            return Some(view.clone());
+        }
+        let seq = *self.grave_index.as_ref()?.get(&key)?;
+        let (gi, gg, _, view) = self.grave.get(seq.checked_sub(self.grave_base)? as usize)?;
+        if *gi != i || *gg != generation {
+            return None;
+        }
+        let view = view.clone();
+        self.pinned.get_or_insert_with(Default::default).insert(key, view.clone());
+        bound::add(bound::C::GravePinned);
+        Some(view)
+    }
+
+    fn bury(&mut self, i: u32, generation: u32, view: View, now: u64) {
+        let index = self.grave_index.get_or_insert_with(Default::default);
+        let seq = self.grave_base + self.grave.len() as u64;
+        self.grave.push_back((i, generation, now, view));
+        index.insert(u64::from(generation) << 32 | u64::from(i), seq);
+        while self.grave.len() > bound::GRAVE_MIN {
+            let Some(&(oi, og, at, _)) = self.grave.front() else {
+                break;
+            };
+            if at + bound::GRAVE_FRAMES > now && self.grave.len() <= bound::GRAVE {
+                break;
+            }
+            let key = u64::from(og) << 32 | u64::from(oi);
+            if index.get(&key) == Some(&self.grave_base) {
+                index.remove(&key);
+            }
+            self.grave.pop_front();
+            self.grave_base += 1;
+            bound::add(bound::C::GraveLeft);
+        }
+    }
+
+    fn bound_placed(&mut self, guard: bound::Guard) {
+        let now = crate::frame::current() + 1;
+        let mut looked = 0;
+        while self.placed_live > bound::BOUND && looked < 16 {
+            let Some((i, generation)) = self.placed_queue.pop_front() else {
+                break;
+            };
+            looked += 1;
+            let Some((view, current)) = self.list.get(i as usize) else {
+                continue;
+            };
+            if *current != generation || !matches!(view, View::Placed(..)) {
+                continue;
+            }
+            let last = self
+                .used
+                .get(i as usize)
+                .copied()
+                .unwrap_or(0)
+                .max(stage::entry_used(i))
+                .max(bound::last_bind(i));
+            let made = self.made.get(i as usize).copied().unwrap_or(0);
+            if made != 0 && last > made + bound::SPAN {
+                self.placed_live -= 1;
+                self.placed_kept += 1;
+                bound::add(bound::C::BoundLongLived);
+                continue;
+            }
+            if last + bound::AGE > now {
+                self.placed_queue.push_back((i, generation));
+                bound::add(bound::C::BoundKept);
+                continue;
+            }
+            self.placed_live -= 1;
+            bound::mark(i, generation);
+            bound::add(bound::C::BoundEnded);
+            if guard != bound::Guard::On {
+                continue;
+            }
+            let view = view.clone();
+            let hash = view_hash(&view);
+            self.index.remove(hash, i);
+            self.bury(i, generation, view, now);
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            self.placed_free.push_back(i);
+            let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+            if ended.len() == ENDED_LOG {
+                ended.pop_front();
+            }
+            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+            drop(ended);
+            stage::forgot(i, generation);
+        }
     }
 }
 
@@ -1174,7 +1346,10 @@ fn words_for(view: View) -> [u32; 2] {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    debug_assert_eq!(views.index.len(), views.list.len() - views.free.len());
+    debug_assert_eq!(
+        views.index.len(),
+        views.list.len() - views.free.len() - views.placed_free.len()
+    );
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<std::sync::OnceLock<Shape>>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1187,7 +1362,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     }
     [
         views.list.len() as u64,
-        views.free.len() as u64,
+        (views.free.len() + views.placed_free.len()) as u64,
         views.list.capacity() as u64 * each
             + views.index.memory_bytes()
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
@@ -1663,9 +1838,30 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if *current != generation {
+                if bound::placed_active()
+                    && bound::guard() == bound::Guard::On
+                    && bound::marked(i).0 != 0
+                {
+                    if let Some(view) = views.grave_view(i, generation) {
+                        bound::add(bound::C::BoundRecovered);
+                        return Some(view);
+                    }
+                    bound::add(bound::C::BoundRead);
+                }
+                return None;
+            }
+            if bound::placed_active() && matches!(view, View::Placed(..)) {
+                let guard = bound::guard();
+                if guard != bound::Guard::Off {
+                    let view = view.clone();
+                    views.placed_used(i, guard);
+                    return Some(view);
+                }
+            }
+            Some(view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1902,6 +2098,16 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With padding normalized (`normalize_placed_desc`), a new texture placed
+    // where a released texture of the same shape stood gets identical record words.
+    // Force `host.remake` so the slot never keeps the old texture's descriptor
+    // (which the old texture's release nulls out, causing black squares at load-in).
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 
