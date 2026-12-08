@@ -8381,59 +8381,50 @@ impl Host {
         } else {
             crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         }
+        let t_open = hitch_on.then(std::time::Instant::now);
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        let mut role: Vec<u8> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut seen_buffers = FastSet::default();
         let mut created: u32 = 0;
+        let mut waves: u32 = 0;
+        let mut barrier_calls: u32 = 0;
         let ops_len = ops.len();
+        let mut t_encode: Option<std::time::Instant> = None;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<bool> {
                 let mut barriers = Vec::new();
-                let mut idx = 0usize;
-                while idx < ops.len() {
-                    if matches!(ops[idx], Op::Upload { .. } | Op::Shows { .. }) {
-                        // Batch all COPY_DEST transitions for a contiguous run of uploads
-                        // (including interleaved `Op::Shows`, which only take effect after
-                        // this command list executes) into one ResourceBarrier call.
-                        let run_start = idx;
-                        let mut targets: Vec<Option<usize>> = Vec::new();
-                        while idx < ops.len() {
-                            match &ops[idx] {
-                                Op::Upload { into, buffer, .. } => {
-                                    if seen_buffers.insert(buffer.as_raw() as usize) {
-                                        buffers.push(buffer.clone());
-                                    }
-                                    let target = find(&mut seen, &mut seen_idx, into, &mut created);
-                                    if let Some(i) = target {
-                                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                                    }
-                                    targets.push(target);
-                                    idx += 1;
-                                }
-                                Op::Shows { handle, hosted } => {
-                                    let _ = find(&mut seen, &mut seen_idx, hosted, &mut created);
-                                    shows.push((*handle, hosted.clone()));
-                                    targets.push(None);
-                                    idx += 1;
-                                }
-                                Op::Copy { .. } => break,
-                            }
-                        }
-                        if !barriers.is_empty() {
-                            list.ResourceBarrier(&barriers);
-                            barriers.clear();
-                        }
-                        for (op, target) in ops[run_start..idx].iter().zip(targets) {
-                            let Some(i) = target else { continue };
-                            if let Op::Upload { buffer, copies, .. } = op {
+                // Wave entries: `(op_idx, src_seen_opt, dst_seen)`.
+                // Within one wave every `src` is in `COPY_SOURCE` (`role == 1`) and every
+                // `dst` is in `COPY_DEST` (`role == 2`), so `[Op::Upload, Op::Copy, Op::Shows]`
+                // sequences across hundreds of mip handles batch into one `ResourceBarrier` call,
+                // flushing only when a later op needs a conflicting state for a texture already
+                // in the current wave.
+                let mut wave: Vec<(usize, Option<usize>, usize)> = Vec::new();
+                let flush_wave = |list: &ID3D12GraphicsCommandList,
+                                  seen: &[Seen],
+                                  ops: &[Op],
+                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+                                  wave: &mut Vec<(usize, Option<usize>, usize)>,
+                                  role: &mut [u8],
+                                  waves: &mut u32,
+                                  barrier_calls: &mut u32| {
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(barriers);
+                        *barrier_calls += 1;
+                        barriers.clear();
+                    }
+                    for &(op_idx, src_opt, dst) in wave.iter() {
+                        match &ops[op_idx] {
+                            Op::Upload { buffer, copies, .. } => {
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[i].texture),
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                                     };
@@ -8445,38 +8436,83 @@ impl Host {
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                 }
                             }
-                        }
-                        continue;
-                    }
-                    if let Op::Copy { from, into, subresources } = &ops[idx] {
-                        let (Some(f), Some(i)) = (
-                            find(&mut seen, &mut seen_idx, from, &mut created),
-                            find(&mut seen, &mut seen_idx, into, &mut created),
-                        ) else {
-                            idx += 1;
-                            continue;
-                        };
-                        move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                        if !barriers.is_empty() {
-                            list.ResourceBarrier(&barriers);
-                            barriers.clear();
-                        }
-                        for &(source, destination) in subresources {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[f].texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            Op::Copy { subresources, .. } => {
+                                let src = src_opt.unwrap();
+                                for &(source, destination) in subresources {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[src].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::Shows { .. } => {}
                         }
                     }
-                    idx += 1;
+                    for &(_, src_opt, dst) in wave.iter() {
+                        if let Some(src) = src_opt {
+                            role[src] = 0;
+                        }
+                        role[dst] = 0;
+                    }
+                    wave.clear();
+                    *waves += 1;
+                };
+                for (idx, op) in ops.iter().enumerate() {
+                    match op {
+                        Op::Upload { into, buffer, .. } => {
+                            if seen_buffers.insert(buffer.as_raw() as usize) {
+                                buffers.push(buffer.clone());
+                            }
+                            let Some(dst) = find(&mut seen, &mut seen_idx, into, &mut created) else {
+                                continue;
+                            };
+                            if role.len() < seen.len() {
+                                role.resize(seen.len(), 0);
+                            }
+                            if role[dst] == 1 {
+                                flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                            }
+                            move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            role[dst] = 2;
+                            wave.push((idx, None, dst));
+                        }
+                        Op::Copy { from, into, .. } => {
+                            let (Some(src), Some(dst)) = (
+                                find(&mut seen, &mut seen_idx, from, &mut created),
+                                find(&mut seen, &mut seen_idx, into, &mut created),
+                            ) else {
+                                continue;
+                            };
+                            if role.len() < seen.len() {
+                                role.resize(seen.len(), 0);
+                            }
+                            if src == dst || role[src] == 2 || role[dst] == 1 {
+                                flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                            }
+                            move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+                            move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            role[src] = 1;
+                            role[dst] = 2;
+                            wave.push((idx, Some(src), dst));
+                        }
+                        Op::Shows { handle, hosted } => {
+                            let _ = find(&mut seen, &mut seen_idx, hosted, &mut created);
+                            if role.len() < seen.len() {
+                                role.resize(seen.len(), 0);
+                            }
+                            shows.push((*handle, hosted.clone()));
+                        }
+                    }
+                }
+                if !wave.is_empty() {
+                    flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -8484,8 +8520,10 @@ impl Host {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                    barrier_calls += 1;
                 }
                 crate::cardzones::layer_close(&list);
+                t_encode = hitch_on.then(std::time::Instant::now);
                 let batched = pre.is_some();
                 if let Some(out) = pre {
                     list.Close()?;
@@ -8555,7 +8593,9 @@ impl Host {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
-        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t_all, t_sub, t_take, t_record, t_sent) {
+        if let (Some(t0), Some(t1), Some(t2), Some(t_op), Some(t_enc), Some(t3), Some(t4)) =
+            (t_all, t_sub, t_take, t_open, t_encode, t_record, t_sent)
+        {
             let total = t0.elapsed();
             if total.as_millis() >= 15 {
                 let t5 = std::time::Instant::now();
@@ -8566,11 +8606,15 @@ impl Host {
                     total_ms = format_args!("{:.1}", total.as_secs_f64() * 1000.0),
                     sub_ms = format_args!("{:.1}", ms(t0, t1)),
                     take_ms = format_args!("{:.1}", ms(t1, t2)),
-                    record_ms = format_args!("{:.1}", ms(t2, t3)),
+                    open_ms = format_args!("{:.1}", ms(t2, t_op)),
+                    encode_ms = format_args!("{:.1}", ms(t_op, t_enc)),
+                    close_ms = format_args!("{:.1}", ms(t_enc, t3)),
                     sent_ms = format_args!("{:.1}", ms(t3, t4)),
                     remake_ms = format_args!("{:.1}", ms(t4, t5)),
                     ops = ops_len,
                     shows = shows_len,
+                    waves,
+                    barriers = barrier_calls,
                     created,
                     "mips_send_detail"
                 );
@@ -11777,7 +11821,11 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        let old = std::mem::replace(
+            &mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()),
+            [None, None, None],
+        );
+        drop(old);
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -12064,20 +12112,46 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
-    /// A barrier of the title's just read for this list leaves the
-    /// subresources `sub` of host texture `copy` in host layout `layout`
-    /// (`crate::barriers` `title_groups`); `written`: the title writes
-    /// the texture in the layout the entry goes to. Kept for the list's
-    /// submission ([`HostList::layouts_submitted`]); the list names the
-    /// texture for the order between the host queues ([`Touch`]), as
-    /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+    /// Batched recording of all texture barriers from one `Barrier()` call
+    /// (`crate::barriers::title_groups`): takes `self.named` (at most once,
+    /// skipped entirely when every entry is read-only and already in
+    /// `uses_read_lately`) and `self.entries` once instead of 2*N locks.
+    pub(crate) fn stated_batch(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &[crate::barriers::Texture],
+        says: &[(usize, bool)],
+    ) {
+        if textures.is_empty() {
+            return;
         }
-        self.has_named.store(true, Ordering::Relaxed);
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        let needs_named = says.iter().any(|&(at, written)| {
+            if written {
+                return true;
+            }
+            let key = std::sync::Arc::as_ptr(&copies[at]) as usize;
+            let slot = lately_slot_for::<USES_LATELY>(key);
+            !lately_has(&self.uses_read_lately, slot, key)
+        });
+        if needs_named {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for &(at, written) in says {
+                let copy = &copies[at];
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
+                    continue;
+                }
+                named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
+            }
+            self.has_named.store(true, Ordering::Relaxed);
+        }
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.reserve(textures.len());
+            for (texture, &(at, _)) in textures.iter().zip(says) {
+                entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
+            }
+        }
         self.has_entries.store(true, Ordering::Relaxed);
     }
 
