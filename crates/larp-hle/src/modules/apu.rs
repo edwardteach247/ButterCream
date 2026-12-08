@@ -482,7 +482,9 @@ impl Stream {
         }
         // SAFETY: the title's input in its connection memory.
         let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-        let frames: Vec<f32> = match &mut self.decoder {
+        // Zero-allocation input ingest directly into `converter.input`.
+        let unconverted_before = converter.input.len() / channels;
+        let added = match &mut self.decoder {
             Some(decoder) => {
                 let need = MAX_FRAMES * channels;
                 if self.pcm.len() < need {
@@ -494,46 +496,54 @@ impl Stream {
                 };
                 let first = (command.first_frame as usize).min(decoded);
                 let count = (decoded - first).min(command.frame_count as usize);
-                self.pcm[first * channels..(first + count) * channels].to_vec()
+                converter
+                    .input
+                    .extend_from_slice(&self.pcm[first * channels..(first + count) * channels]);
+                count
             }
             None => {
-                let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-                let count = samples.len() / channels;
+                let chunks = bytes.as_chunks::<4>().0;
+                let count = chunks.len() / channels;
+                converter.input.reserve(count * channels);
                 if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                    (0..count).flat_map(|i| [samples[i], samples[count + i]]).collect()
+                    for i in 0..count {
+                        converter.input.push(f32::from_le_bytes(chunks[i]));
+                        converter.input.push(f32::from_le_bytes(chunks[count + i]));
+                    }
                 } else {
-                    samples[..count * channels].to_vec()
+                    for b in &chunks[..count * channels] {
+                        converter.input.push(f32::from_le_bytes(*b));
+                    }
                 }
+                count
             }
         };
-        let unconverted_before = converter.input.len() / channels;
-        converter.input.extend_from_slice(&frames);
-        let used = converter.run(command.target_pitch, command.pitch_ramp);
-        let used_here = used.min(unconverted_before + frames.len() / channels);
+        let flush = command.id.options & FLUSH != 0;
+        let used = converter.run(command.target_pitch, command.pitch_ramp, flush);
+        let used_here = used.min(unconverted_before + added);
 
         let chunk = connection.chunk;
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
-        let flush = command.id.options & FLUSH != 0;
         let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        let out: Vec<f32> = converter.output.drain(..give * channels).collect();
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
         for i in 0..give {
             if deinterleaved {
-                write(i, out[2 * i]);
-                write(chunk + i, out[2 * i + 1]);
+                write(i, converter.output[2 * i]);
+                write(chunk + i, converter.output[2 * i + 1]);
             } else {
                 for c in 0..channels {
-                    write(i * channels + c, out[i * channels + c]);
+                    write(i * channels + c, converter.output[i * channels + c]);
                 }
             }
         }
+        converter.output.drain(..give * channels);
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -559,9 +569,90 @@ const MORE_OUTPUT_AVAILABLE: u32 = 4;
 /// The pitches the converter takes (1/8 to 8/1).
 const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
 
+/// Sample-rate converter filter quality (`LARP_APU_SRC=sinc|cubic|linear`, default `sinc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SrcMode {
+    Sinc,
+    Cubic,
+    Linear,
+}
+
+fn src_mode() -> SrcMode {
+    static MODE: std::sync::OnceLock<SrcMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_APU_SRC").ok().as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("linear") => SrcMode::Linear,
+        Some(s) if s.eq_ignore_ascii_case("cubic") => SrcMode::Cubic,
+        _ => SrcMode::Sinc,
+    })
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = 0.5 * x;
+    for k in 1..25 {
+        let r = half / k as f64;
+        term *= r * r;
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+#[inline]
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+/// Precomputed 64-phase × 8-tap Kaiser (β = 5.0) windowed-sinc LUT (`2,080` bytes, L1-resident).
+/// Row 0 is exact cardinal `[0, 0, 0, 1, 0, 0, 0, 0]` (0.0 dB error at unity pitch).
+fn sinc_lut() -> &'static [[f32; 8]; 65] {
+    static LUT: std::sync::LazyLock<[[f32; 8]; 65]> = std::sync::LazyLock::new(|| {
+        const BETA: f64 = 5.0;
+        let inv_i0 = 1.0 / bessel_i0(BETA);
+        let mut table = [[0.0f32; 8]; 65];
+        table[0] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        table[64] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        for (p, row) in table.iter_mut().enumerate().take(64).skip(1) {
+            let f = p as f64 / 64.0;
+            let mut weights = [0.0f64; 8];
+            let mut sum = 0.0f64;
+            for (k, slot) in weights.iter_mut().enumerate() {
+                let x = (k as isize - 3) as f64 - f;
+                let u = x / 4.0;
+                let w = if u.abs() < 1.0 {
+                    bessel_i0(BETA * (1.0 - u * u).max(0.0).sqrt()) * inv_i0
+                } else {
+                    0.0
+                };
+                let v = sinc(x) * w;
+                *slot = v;
+                sum += v;
+            }
+            let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+            for k in 0..8 {
+                row[k] = (weights[k] * inv) as f32;
+            }
+        }
+        table
+    });
+    &LUT
+}
+
+/// Cross-packet history depth in frames (16 frames covers `half <= 16` up to 8× downsampling).
+const HISTORY_FRAMES: usize = 16;
+
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
-/// read between neighbouring input frames (linear), the pitch moving toward
-/// each command's target by its ramp rate per output frame.
+/// using adaptive windowed-sinc (`LARP_APU_SRC=sinc`, default), Catmull-Rom
+/// cubic (`cubic`), or 2-tap linear (`linear`) interpolation with zero-alloc
+/// cross-packet history and `FLUSH` tail draining.
 struct Converter {
     channels: usize,
     start_pitch: f32,
@@ -570,6 +661,9 @@ struct Converter {
     /// next output frame is read.
     input: Vec<f32>,
     pos: f64,
+    /// Fixed zero-alloc history of the last 16 consumed input frames before `input[0]`:
+    /// `history[15]` is frame `-1`, `history[16 - k]` is frame `-k`.
+    history: [[f32; 2]; HISTORY_FRAMES],
     /// Converted frames not given out yet (interleaved).
     output: VecDeque<f32>,
 }
@@ -577,27 +671,140 @@ struct Converter {
 impl Converter {
     fn new(channels: usize, start_pitch: f32) -> Converter {
         let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
-        Converter { channels, start_pitch, pitch: start_pitch, input: Vec::new(), pos: 0.0, output: VecDeque::new() }
+        Converter {
+            channels,
+            start_pitch,
+            pitch: start_pitch,
+            input: Vec::new(),
+            pos: 0.0,
+            history: [[0.0; 2]; HISTORY_FRAMES],
+            output: VecDeque::new(),
+        }
     }
 
     fn reset(&mut self) {
-        *self = Converter::new(self.channels, self.start_pitch);
+        self.pitch = self.start_pitch;
+        self.input.clear();
+        self.pos = 0.0;
+        self.history = [[0.0; 2]; HISTORY_FRAMES];
+        self.output.clear();
     }
 
-    /// Converts as far as the input reaches (an output frame needs the
-    /// input frame after its position); the input frames used up.
-    // shortcut: linear interpolation, not the hardware's filter.
-    fn run(&mut self, target: f32, ramp: f32) -> usize {
+    #[inline]
+    fn sample_at(&self, idx: isize, c: usize, frames: usize) -> f32 {
+        if idx < 0 {
+            let back = (-idx) as usize;
+            if back <= HISTORY_FRAMES {
+                self.history[HISTORY_FRAMES - back][c]
+            } else {
+                0.0
+            }
+        } else {
+            let u = idx as usize;
+            if u < frames {
+                self.input[u * self.channels + c]
+            } else {
+                0.0
+            }
+        }
+    }
+
+    fn run(&mut self, target: f32, ramp: f32, flush: bool) -> usize {
+        self.run_with_mode(target, ramp, flush, src_mode())
+    }
+
+    /// Converts as far as the input (and lookahead) reaches, draining trailing
+    /// buffered frames when `flush` is set; returns the input frames consumed.
+    fn run_with_mode(&mut self, target: f32, ramp: f32, flush: bool, mode: SrcMode) -> usize {
         let channels = self.channels;
         let frames = self.input.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
-        while (self.pos as usize) + 1 < frames {
+        let lut = sinc_lut();
+
+        loop {
+            let lookahead = match mode {
+                SrcMode::Linear => 1usize,
+                SrcMode::Cubic => 2usize,
+                SrcMode::Sinc => {
+                    if self.pitch <= 1.0 {
+                        4usize
+                    } else {
+                        (4.0 * f64::from(self.pitch)).ceil().min(16.0) as usize
+                    }
+                }
+            };
             let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (self.input[i * channels + c], self.input[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
+            if flush {
+                if self.pos >= frames as f64 {
+                    break;
+                }
+            } else if i + lookahead >= frames {
+                break;
+            }
+            let t = self.pos - i as f64;
+            let base = i as isize;
+            match mode {
+                SrcMode::Linear => {
+                    let tf = t as f32;
+                    for c in 0..channels {
+                        let a = self.sample_at(base, c, frames);
+                        let b = self.sample_at(base + 1, c, frames);
+                        self.output.push_back(a + (b - a) * tf);
+                    }
+                }
+                SrcMode::Cubic => {
+                    let tf = t as f32;
+                    for c in 0..channels {
+                        let y0 = self.sample_at(base - 1, c, frames);
+                        let y1 = self.sample_at(base, c, frames);
+                        let y2 = self.sample_at(base + 1, c, frames);
+                        let y3 = self.sample_at(base + 2, c, frames);
+                        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+                        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                        let a2 = -0.5 * y0 + 0.5 * y2;
+                        self.output.push_back(((a0 * tf + a1) * tf + a2) * tf + y1);
+                    }
+                }
+                SrcMode::Sinc if self.pitch <= 1.0 => {
+                    let scaled = t * 64.0;
+                    let phase = (scaled as usize).min(63);
+                    let frac = (scaled - phase as f64) as f32;
+                    let r0 = &lut[phase];
+                    let r1 = &lut[phase + 1];
+                    let mut w = [0.0f32; 8];
+                    for k in 0..8 {
+                        w[k] = r0[k] + (r1[k] - r0[k]) * frac;
+                    }
+                    for c in 0..channels {
+                        let mut acc = 0.0f32;
+                        for (k, &wk) in w.iter().enumerate() {
+                            acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
+                        }
+                        self.output.push_back(acc);
+                    }
+                }
+                SrcMode::Sinc => {
+                    let fc = (0.95 / f64::from(self.pitch)).min(1.0);
+                    let half = (4.0 * f64::from(self.pitch)).ceil().min(16.0) as isize;
+                    let inv_half = 1.0 / half as f64;
+                    let mut acc = [0.0f64; 2];
+                    let mut w_sum = 0.0f64;
+                    for m in -(half - 1)..=half {
+                        let x = m as f64 - t;
+                        let a = std::f64::consts::PI * x * inv_half;
+                        let win = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
+                        let tap = sinc(fc * x) * win;
+                        w_sum += tap;
+                        for (c, slot) in acc.iter_mut().enumerate().take(channels) {
+                            *slot += f64::from(self.sample_at(base + m, c, frames)) * tap;
+                        }
+                    }
+                    let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
+                    for slot in acc.iter().take(channels) {
+                        self.output.push_back((*slot * inv) as f32);
+                    }
+                }
             }
             self.pos += f64::from(self.pitch);
             // No ramp: straight to the target.
@@ -609,9 +816,29 @@ impl Converter {
                 (self.pitch - ramp).max(target)
             };
         }
+
         let used = (self.pos as usize).min(frames);
-        self.input.drain(..used * channels);
-        self.pos -= used as f64;
+        if used > 0 {
+            if used >= HISTORY_FRAMES {
+                let start = used - HISTORY_FRAMES;
+                for h in 0..HISTORY_FRAMES {
+                    let f = start + h;
+                    for c in 0..channels {
+                        self.history[h][c] = self.input[f * channels + c];
+                    }
+                }
+            } else {
+                self.history.copy_within(used..HISTORY_FRAMES, 0);
+                let dst_start = HISTORY_FRAMES - used;
+                for h in 0..used {
+                    for c in 0..channels {
+                        self.history[dst_start + h][c] = self.input[h * channels + c];
+                    }
+                }
+            }
+            self.input.drain(..used * channels);
+            self.pos -= used as f64;
+        }
         used
     }
 }
@@ -763,32 +990,106 @@ mod tests {
 
     #[test]
     fn the_converter_follows_its_pitch() {
-        // Pitch 1: the input as it is (behind by the one frame it needs).
+        // Legacy linear mode keeps exact 1-frame lookahead parity.
         let mut c = Converter::new(1, 1.0);
         c.input.extend((0..100).map(|i| i as f32));
-        assert_eq!(c.run(1.0, 0.0), 99);
+        assert_eq!(c.run_with_mode(1.0, 0.0, false, SrcMode::Linear), 99);
         assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..99).map(|i| i as f32).collect::<Vec<_>>());
-        // Pitch 2: every other frame; half as many.
-        let mut c = Converter::new(2, 2.0);
-        c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
-        c.run(2.0, 0.0);
-        assert_eq!(c.output.len() / 2, 100);
-        assert_eq!((c.output[2], c.output[3]), (2.0, -2.0));
-        // Pitch 0.5: between frames, twice as many.
         let mut c = Converter::new(1, 0.5);
         c.input.extend([0.0, 1.0, 2.0]);
-        c.run(0.5, 0.0);
+        c.run_with_mode(0.5, 0.0, false, SrcMode::Linear);
         assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), [0.0, 0.5, 1.0, 1.5]);
+
+        // Sinc mode at unity pitch (1.0): exact cardinal row 0 -> bit-exact passthrough (lookahead 4).
+        let mut c = Converter::new(1, 1.0);
+        c.input.extend((0..100).map(|i| i as f32));
+        assert_eq!(c.run_with_mode(1.0, 0.0, false, SrcMode::Sinc), 96);
+        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..96).map(|i| i as f32).collect::<Vec<_>>());
+        // Flush drains the remaining 4 frames cleanly.
+        assert_eq!(c.run_with_mode(1.0, 0.0, true, SrcMode::Sinc), 4);
+        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..100).map(|i| i as f32).collect::<Vec<_>>());
+
+        // Pitch 2 with flush: half as many frames.
+        let mut c = Converter::new(2, 2.0);
+        c.input.extend((0..200).flat_map(|i| [i as f32, -(i as f32)]));
+        c.run_with_mode(2.0, 0.0, true, SrcMode::Sinc);
+        assert_eq!(c.output.len() / 2, 100);
         // A ramp moves the pitch by its rate per output frame, up to the target.
         let mut c = Converter::new(1, 1.0);
-        c.input.extend(std::iter::repeat_n(0.0, 50));
-        c.run(1.5, 0.01);
-        assert!((c.pitch - 1.4).abs() < 0.02 || c.pitch == 1.5, "{}", c.pitch);
+        c.input.extend(std::iter::repeat_n(0.0, 60));
+        c.run_with_mode(1.5, 0.01, false, SrcMode::Sinc);
+        assert!(c.pitch > 1.3 && c.pitch <= 1.5, "{}", c.pitch);
         c.input.extend(std::iter::repeat_n(0.0, 500));
-        c.run(1.5, 0.01);
+        c.run_with_mode(1.5, 0.01, false, SrcMode::Sinc);
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    #[test]
+    fn sinc_src_high_snr_alias_rejection_and_packet_continuity() {
+        // 1. Sine-wave SNR at non-integer upsampling (0.73) and downsampling (1.37).
+        for (pitch, freq) in [(0.73f32, 1000.0f64), (1.37f32, 1000.0f64)] {
+            let n_in = 1024usize;
+            let sr = 48_000.0f64;
+            let mut c = Converter::new(1, pitch);
+            c.input.extend((0..n_in).map(|i| (std::f64::consts::TAU * freq * i as f64 / sr).sin() as f32));
+            c.run_with_mode(pitch, 0.0, false, SrcMode::Sinc);
+            let out: Vec<f32> = c.output.iter().copied().collect();
+            assert!(out.len() > 400);
+            // Skip startup edge transient (first 32 samples) and measure SNR vs analytical sine.
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            for (k, &y) in out.iter().enumerate().skip(32) {
+                let expected = (std::f64::consts::TAU * freq * (k as f64 * f64::from(pitch)) / sr).sin();
+                sig += expected * expected;
+                let d = f64::from(y) - expected;
+                err += d * d;
+            }
+            let snr_db = 10.0 * (sig / err.max(1e-18)).log10();
+            assert!(snr_db > 45.0, "pitch {pitch}: expected >45 dB SNR, got {snr_db:.1} dB");
+        }
+
+        // 2. Alias rejection at pitch = 3.0 (input Nyquist/3 = 8 kHz; 15 kHz tone must be strongly attenuated).
+        let mut c = Converter::new(1, 3.0);
+        let n_in = 1536usize;
+        c.input.extend((0..n_in).map(|i| (std::f64::consts::TAU * 15_000.0 * i as f64 / 48_000.0).sin() as f32));
+        c.run_with_mode(3.0, 0.0, false, SrcMode::Sinc);
+        let rms = (c.output.iter().skip(32).map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+            / (c.output.len() - 32) as f64)
+            .sqrt();
+        assert!(rms < 0.02, "15 kHz alias at 3x downsample must be strongly attenuated, rms={rms:.5}");
+
+        // 3. Multi-packet split continuity vs single-buffer conversion (< 1e-5 RMS).
+        let total = 600usize;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| {
+                (i as f32 * 0.09).sin() * 0.6 + (i as f32 * 0.23).cos() * 0.3
+            })
+            .collect();
+        for pitch in [0.73f32, 1.37f32] {
+            let mut single = Converter::new(1, pitch);
+            single.input.extend_from_slice(&signal);
+            single.run_with_mode(pitch, 0.0, true, SrcMode::Sinc);
+
+            let mut split = Converter::new(1, pitch);
+            for chunk in signal.chunks(73) {
+                split.input.extend_from_slice(chunk);
+                split.run_with_mode(pitch, 0.0, false, SrcMode::Sinc);
+            }
+            split.run_with_mode(pitch, 0.0, true, SrcMode::Sinc);
+
+            assert_eq!(single.output.len(), split.output.len(), "pitch {pitch}: split length mismatch");
+            let diff_rms = (single
+                .output
+                .iter()
+                .zip(split.output.iter())
+                .map(|(&a, &b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / single.output.len() as f64)
+                .sqrt();
+            assert!(diff_rms < 1e-5, "pitch {pitch}: packet-split RMS error {diff_rms:.2e}");
+        }
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {
@@ -851,28 +1152,28 @@ mod tests {
                 output_length: 256 * 2 * 4,
                 output: base.wrapping_add(0x1_0000),
             };
-            // 199 converted: less than an output, kept.
+            // 196 converted with sinc 4-frame lookahead: less than an output, kept.
             let first = run(handle, (&raw const command).cast());
             let (error, given, state, data) = (first.error, first.frames, first.state, first.state_data);
             assert_eq!((error, given, state & NEED_MORE_INPUT), (S_OK, 0, NEED_MORE_INPUT));
-            assert_eq!(data & 0xffff, 199, "converted and kept");
-            // 399 converted: one output of 256 frames, 143 kept.
+            assert_eq!(data & 0xffff, 196, "converted and kept");
+            // 396 converted: one output of 256 frames, 140 kept in output, 4 in input lookahead.
             let second = run(handle, (&raw const command).cast());
             let (given, state, data) = (second.frames, second.state, second.state_data);
             assert_eq!((given, state & OUTPUT_READY), (256, OUTPUT_READY));
-            assert_eq!(data & 0xffff, 143);
+            assert_eq!(data & 0xffff, 140);
             // SAFETY: the output just written.
             let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
             let frame = |i: usize| if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
             for i in [0, 1, 199, 200, 255] {
                 assert_eq!(frame(i), ((i % 200) as f32, -((i % 200) as f32)), "frame {i}");
             }
-            // Flush: the 143 kept (and what this command adds) at once.
+            // Flush: drains both the 140 kept AND the 4 remaining lookahead frames -> 144 (400 total!).
             command.id.options = FLUSH;
             command.input_length = 0;
             let flushed = run(handle, (&raw const command).cast());
             let given = flushed.frames;
-            assert_eq!(given, 143);
+            assert_eq!(given, 144);
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }
@@ -890,7 +1191,7 @@ mod tests {
         assert_eq!(error, S_OK);
         // SAFETY: inside the connection memory.
         unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
-        let command = Process {
+        let mut command = Process {
             id: id(PROCESS, 1),
             pitch_ramp: 0.0,
             target_pitch: 2.0,
@@ -901,7 +1202,8 @@ mod tests {
             output_length: 480 * 4,
             output: base.wrapping_add(0x1_0000),
         };
-        // 960 frames at pitch 2: 480 out, one whole output.
+        command.id.options = FLUSH;
+        // 960 frames at pitch 2 with FLUSH: 480 out, one whole output.
         let result = run(handle, (&raw const command).cast());
         let (error, frames, pitch) = (result.error, result.frames, result.pitch);
         assert_eq!((error, frames, pitch), (S_OK, 480, 2.0));

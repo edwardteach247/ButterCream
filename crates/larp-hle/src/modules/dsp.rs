@@ -17,7 +17,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -29,231 +29,156 @@ const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
 const CONVOLUTION: u32 = 1;
-/// Option bits that need a stereo stream, and one convolution refuses.
-const STEREO_OPTIONS: u32 = 2 | 8;
+/// GDKX `XDSP_STREAM_OPTIONS` bits (`xdspaudio.h`):
+/// `2` = Deinterleaved, `4` = EnablePolarFormat (disallowed for convolution),
+/// `8` = StereoImpulseResponse (dual-mono 2-IR layout).
+const DEINTERLEAVED: u32 = 2;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+const STEREO_IR: u32 = 8;
+const STEREO_OPTIONS: u32 = DEINTERLEAVED | STEREO_IR;
 
 const BLOCK_512: usize = 512;
 const BLOCK_SIZE: usize = 1024;
 #[cfg(test)]
 const FFT_SIZE: usize = 2048;
+#[cfg(test)]
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 #[cfg(test)]
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
-#[derive(Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
-}
-
-impl Complex {
-    const ZERO: Self = Self { re: 0.0, im: 0.0 };
-
-    #[inline]
-    fn conj(self) -> Self {
-        Self { re: self.re, im: -self.im }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            re: self.re * rhs.re - self.im * rhs.im,
-            im: self.re * rhs.im + self.im * rhs.re,
-        }
-    }
-
-    #[inline]
-    fn mul_add_to(&self, rhs: Self, acc: &mut Self) {
-        acc.re += self.re * rhs.re - self.im * rhs.im;
-        acc.im += self.re * rhs.im + self.im * rhs.re;
-    }
-}
-
-struct FftPlan512 {
-    bit_rev: [u16; 1024],
-    fwd_twiddles: Vec<Complex>,
-    inv_twiddles: Vec<Complex>,
-}
-
-fn fft_plan_512() -> &'static FftPlan512 {
-    static PLAN: OnceLock<FftPlan512> = OnceLock::new();
-    PLAN.get_or_init(|| {
-        const N: usize = 1024;
-        const LOG2: u32 = 10;
-        let mut bit_rev = [0u16; N];
-        let shift = u16::BITS - LOG2;
-        for (i, slot) in bit_rev.iter_mut().enumerate() {
-            *slot = (i as u16).reverse_bits() >> shift;
-        }
-        let mut fwd_twiddles = Vec::with_capacity(N - 1);
-        let mut inv_twiddles = Vec::with_capacity(N - 1);
-        for stage in 0..LOG2 {
-            let half = 1usize << stage;
-            let len = (half << 1) as f64;
-            for k in 0..half {
-                let angle = 2.0 * std::f64::consts::PI * (k as f64) / len;
-                let (sin, cos) = angle.sin_cos();
-                fwd_twiddles.push(Complex { re: cos as f32, im: -sin as f32 });
-                inv_twiddles.push(Complex { re: cos as f32, im: sin as f32 });
-            }
-        }
-        FftPlan512 { bit_rev, fwd_twiddles, inv_twiddles }
-    })
-}
-
-fn fft_1024(plan: &FftPlan512, buf: &mut [Complex], inverse: bool) {
-    const N: usize = 1024;
-    for i in 0..N {
-        let j = plan.bit_rev[i] as usize;
-        if i < j {
-            buf.swap(i, j);
-        }
-    }
-    let twiddles_all = if inverse { &plan.inv_twiddles } else { &plan.fwd_twiddles };
-    for stage in 0..10u32 {
-        let half = 1usize << stage;
-        let step = half << 1;
-        let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
-        for block_start in (0..N).step_by(step) {
-            for k in 0..half {
-                let i0 = block_start + k;
-                let i1 = i0 + half;
-                let t = buf[i1].mul(twiddles[k]);
-                let u = buf[i0];
-                buf[i0] = Complex { re: u.re + t.re, im: u.im + t.im };
-                buf[i1] = Complex { re: u.re - t.re, im: u.im - t.im };
-            }
-        }
-    }
-}
-
-struct Convolver512 {
-    ir_partitions: Vec<Complex>,
-    num_partitions: usize,
-    ring: Vec<Complex>,
-    ring_head: usize,
-    fft_buf: Vec<Complex>,
-}
-
-impl Convolver512 {
-    fn from_ir(ir_slice: &[f32], num_partitions: usize) -> Self {
-        const FFT: usize = 2 * BLOCK_512;
-        let mut ir_partitions = Vec::with_capacity(num_partitions * BLOCK_512);
-        for p in 0..num_partitions {
-            let part = &ir_slice[p * FFT..(p + 1) * FFT];
-            for b in 0..BLOCK_512 {
-                ir_partitions.push(Complex { re: part[2 * b], im: part[2 * b + 1] });
-            }
-        }
-        Self {
-            ir_partitions,
-            num_partitions,
-            ring: vec![Complex::ZERO; num_partitions * BLOCK_512],
-            ring_head: 0,
-            fft_buf: vec![Complex::ZERO; FFT],
-        }
-    }
-
-    fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        const FFT: usize = 2 * BLOCK_512;
-        let plan = fft_plan_512();
-        for i in 0..BLOCK_512 {
-            self.fft_buf[i] = Complex { re: input[i], im: 0.0 };
-        }
-        self.fft_buf[BLOCK_512..FFT].fill(Complex::ZERO);
-        fft_1024(plan, &mut self.fft_buf, false);
-        let head_offset = self.ring_head * BLOCK_512;
-        self.ring[head_offset..head_offset + BLOCK_512].copy_from_slice(&self.fft_buf[..BLOCK_512]);
-        self.fft_buf[..BLOCK_512].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * BLOCK_512..(slot + 1) * BLOCK_512];
-            let ir_part = &self.ir_partitions[k * BLOCK_512..(k + 1) * BLOCK_512];
-            for b in 0..BLOCK_512 {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
-            }
-        }
-        self.ring_head = (self.ring_head + 1) % self.num_partitions;
-        self.fft_buf[BLOCK_512] = Complex::ZERO;
-        for b in 1..BLOCK_512 {
-            self.fft_buf[FFT - b] = self.fft_buf[b].conj();
-        }
-        fft_1024(plan, &mut self.fft_buf, true);
-        let ifft_scale = 2.0 / (FFT as f32);
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_512 as f32);
-        for i in 0..BLOCK_512 {
-            let gain = gain_start + gain_step * (i as f32);
-            output[i] = self.fft_buf[BLOCK_512 + i].re * ifft_scale * gain;
-        }
-    }
-}
-
-enum ConvolverKind {
-    Fast1024(convolve::Convolver),
-    Block512(Convolver512),
-}
-
 struct ConvolutionState {
     block: usize,
-    kind: ConvolverKind,
+    channels: usize,
+    deinterleaved: bool,
+    left: convolve::Convolver,
+    right: Option<convolve::Convolver>,
+    /// Zero-alloc per-stream scratch buffers preventing `in_ptr == out_ptr` aliasing UB.
+    in_l: Vec<f32>,
+    in_r: Vec<f32>,
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
     #[cfg(test)]
     num_partitions: usize,
 }
 
 impl ConvolutionState {
-    /// Parses a partitioned frequency-domain IR for mono 512- or 1024-sample
-    /// convolution (1024 backed by `larp-simd` AVX2/FMA kernels).
+    /// Parses a partitioned frequency-domain IR for mono or stereo (dual-mono or
+    /// shared mono-IR) 512- or 1024-sample AVX2 convolution (`convolve::Convolver`).
     fn from_desc(desc: &StreamDesc) -> Option<Self> {
-        let (kind, frames, channels, ir_floats, ir) =
-            (desc.kind, desc.frames, desc.channels, desc.ir_floats, desc.ir);
+        let (kind, options, frames, channels, ir_floats, ir) =
+            (desc.kind, desc.options, desc.frames, desc.channels, desc.ir_floats, desc.ir);
         let block = frames as usize;
-        if kind != CONVOLUTION || channels != 1 || !matches!(block, BLOCK_512 | BLOCK_SIZE) || ir.is_null() {
+        let channels = channels as usize;
+        if kind != CONVOLUTION
+            || !matches!(channels, 1 | 2)
+            || !matches!(block, BLOCK_512 | BLOCK_SIZE)
+            || options & NOT_FOR_CONVOLUTION != 0
+            || ir.is_null()
+        {
             return None;
         }
         let fft_size = 2 * block;
-        let num_blocks = (ir_floats as usize) / fft_size;
-        if num_blocks == 0 {
+        let per_chan_floats = (ir_floats as usize / fft_size) * fft_size;
+        if per_chan_floats == 0 {
             return None;
         }
-        // SAFETY: `ir` is non-null and the title provides at least `ir_floats` f32 values.
-        let ir_slice = unsafe { std::slice::from_raw_parts(ir, num_blocks * fft_size) };
-        let valid_blocks = if ir_slice[(num_blocks - 1) * fft_size].to_bits() == IR_SENTINEL {
-            num_blocks - 1
+        let stereo_ir = channels == 2 && (options & STEREO_IR != 0);
+        // SAFETY: `ir` is non-null; GDKX `StereoImpulseResponse` provides two
+        // back-to-back `ir_floats` channels (`raw[0..ir_floats]` = L, `raw[ir_floats..2*ir_floats]` = R).
+        let (left_spec, right_spec) = if stereo_ir {
+            let stride = ir_floats as usize;
+            let raw = unsafe { std::slice::from_raw_parts(ir, stride * 2) };
+            let l = convolve::IrSpectrum::parse(&raw[..per_chan_floats], block)?;
+            let r = convolve::IrSpectrum::parse(&raw[stride..stride + per_chan_floats], block)?;
+            (l, Some(r))
         } else {
-            num_blocks
+            let raw = unsafe { std::slice::from_raw_parts(ir, per_chan_floats) };
+            let l = convolve::IrSpectrum::parse(raw, block)?;
+            let r = (channels == 2).then(|| Arc::clone(&l));
+            (l, r)
         };
-        if valid_blocks == 0 {
-            return None;
-        }
-        let convolver_kind = if block == BLOCK_SIZE {
-            ConvolverKind::Fast1024(convolve::Convolver::new(ir_slice)?)
-        } else {
-            ConvolverKind::Block512(Convolver512::from_ir(ir_slice, valid_blocks))
-        };
+        #[cfg(test)]
+        let num_partitions = left_spec.valid_blocks;
+        let left = convolve::Convolver::from_spectrum(left_spec);
+        let right = right_spec.map(convolve::Convolver::from_spectrum);
         Some(Self {
             block,
-            kind: convolver_kind,
+            channels,
+            deinterleaved: channels == 2 && (options & DEINTERLEAVED != 0),
+            left,
+            right,
+            in_l: vec![0.0; block],
+            in_r: if channels == 2 { vec![0.0; block] } else { Vec::new() },
+            out_l: vec![0.0; block],
+            out_r: if channels == 2 { vec![0.0; block] } else { Vec::new() },
             #[cfg(test)]
-            num_partitions: valid_blocks,
+            num_partitions,
         })
     }
 
+    fn apply_gain_ramp(buf: &mut [f32], gains: [f32; 2], block: usize) {
+        if gains != [1.0, 1.0] {
+            let gain_start = gains[0];
+            let gain_step = (gains[1] - gains[0]) / (block as f32);
+            for (i, sample) in buf.iter_mut().enumerate().take(block) {
+                *sample *= gain_start + gain_step * (i as f32);
+            }
+        }
+    }
+
+    /// Processes `self.in_l` (and `self.in_r` for stereo) into `self.out_l`/`self.out_r`.
+    fn process_buffers(&mut self, gains: [f32; 2]) {
+        // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / FFT_SIZE).
+        self.left.process(&self.in_l, &mut self.out_l, 2.0);
+        Self::apply_gain_ramp(&mut self.out_l, gains, self.block);
+        if let Some(right) = self.right.as_mut() {
+            right.process(&self.in_r, &mut self.out_r, 2.0);
+            Self::apply_gain_ramp(&mut self.out_r, gains, self.block);
+        }
+    }
+
+    #[cfg(test)]
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        match &mut self.kind {
-            ConvolverKind::Fast1024(convolver) => {
-                // Hardware-equivalent gain = 2.0 (matches IFFT_SCALE = 2.0 / 2048.0).
-                convolver.process(input, output, 2.0);
-                if gains != [1.0, 1.0] {
-                    let gain_start = gains[0];
-                    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-                    for (i, sample) in output.iter_mut().enumerate().take(BLOCK_SIZE) {
-                        *sample *= gain_start + gain_step * (i as f32);
-                    }
+        self.in_l.copy_from_slice(&input[..self.block]);
+        self.process_buffers(gains);
+        output[..self.block].copy_from_slice(&self.out_l);
+    }
+
+    /// Safe raw-pointer command execution supporting in-place aliasing (`in_ptr == out_ptr`).
+    ///
+    /// # Safety
+    /// `in_ptr` and `out_ptr` must each be readable/writable for `block * channels` floats.
+    unsafe fn process_raw(&mut self, in_ptr: *const f32, out_ptr: *mut f32, gains: [f32; 2]) {
+        let block = self.block;
+        // 1. Copy input into our disjoint scratch buffers BEFORE touching `out_ptr`.
+        unsafe {
+            if self.channels == 1 {
+                std::ptr::copy_nonoverlapping(in_ptr, self.in_l.as_mut_ptr(), block);
+            } else if self.deinterleaved {
+                std::ptr::copy_nonoverlapping(in_ptr, self.in_l.as_mut_ptr(), block);
+                std::ptr::copy_nonoverlapping(in_ptr.add(block), self.in_r.as_mut_ptr(), block);
+            } else {
+                for i in 0..block {
+                    self.in_l[i] = in_ptr.add(2 * i).read();
+                    self.in_r[i] = in_ptr.add(2 * i + 1).read();
                 }
             }
-            ConvolverKind::Block512(convolver) => convolver.process(input, output, gains),
+        }
+        // 2. Run AVX2 convolution on disjoint scratch slices.
+        self.process_buffers(gains);
+        // 3. Write output back to `out_ptr`.
+        unsafe {
+            if self.channels == 1 {
+                std::ptr::copy_nonoverlapping(self.out_l.as_ptr(), out_ptr, block);
+            } else if self.deinterleaved {
+                std::ptr::copy_nonoverlapping(self.out_l.as_ptr(), out_ptr, block);
+                std::ptr::copy_nonoverlapping(self.out_r.as_ptr(), out_ptr.add(block), block);
+            } else {
+                for i in 0..block {
+                    out_ptr.add(2 * i).write(self.out_l[i]);
+                    out_ptr.add(2 * i + 1).write(self.out_r[i]);
+                }
+            }
         }
     }
 }
@@ -300,6 +225,15 @@ pub struct Command {
     input: *const f32,
     output: *mut f32,
     reserved: u64,
+}
+
+pub extern "system" fn XDspConnect(
+    base: *mut c_void,
+    base_length: u32,
+    ir_seconds: u32,
+    out: *mut *mut Dsp,
+) -> HRESULT {
+    XDspConnectWithMaximumStreamLimit(base, base_length, ir_seconds, 256, 2, out)
 }
 
 pub extern "system" fn XDspConnectWithMaximumStreamLimit(
@@ -463,19 +397,12 @@ pub extern "system" fn XDspSubmitCommand(
         if let Some(conv) = convolution.as_mut()
             && !command.input.is_null()
         {
-            let block = conv.block;
-            // SAFETY: mono convolution stream; title provides one `block`
-            // input block and one `block` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, block),
-                    std::slice::from_raw_parts_mut(command.output, block),
-                )
-            };
-            conv.process(input, output, command.gains);
+            // SAFETY: title provides `block * channels` floats for both input and output;
+            // `process_raw` copies into disjoint scratch buffers first so `input == output` is safe.
+            unsafe { conv.process_raw(command.input, command.output, command.gains) };
         } else {
             let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
+            // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
@@ -493,6 +420,7 @@ pub(crate) fn module() -> HleModule {
         name: "dsp",
         dlls: &["chad.dll"],
         exports: vec![
+            hle_export!(XDspConnect),
             hle_export!(XDspConnectWithMaximumStreamLimit),
             hle_export!(XDspDisconnect),
             hle_export!(XDspActivate),
@@ -697,6 +625,79 @@ mod tests {
         // SAFETY: the stream still owns this status and all submissions joined.
         assert_eq!(unsafe { &*status }.completed.load(Ordering::Acquire), 200);
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn stereo_mono_ir_dual_ir_and_in_place_aliasing_work() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnect(base.as_mut_ptr().cast(), base.len() as u32, 1, &mut dsp), S_OK);
+
+        // 1. Stereo interleaved with shared mono IR + in-place `in_ptr == out_ptr`!
+        let ir_l = convolve::layout_for(&[0.5, 0.25], BLOCK_512);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: BLOCK_512 as u32,
+            channels: 2,
+            ir_floats: ir_l.len() as u32,
+            ir: ir_l.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+
+        let mut buf = vec![0.0f32; BLOCK_512 * 2];
+        buf[0] = 1.0; // L impulse
+        buf[1] = -2.0; // R impulse
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: buf.as_ptr(),
+            output: buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        // Output is hardware-scaled by 2.0 (matches IFFT_SCALE = 2/N); tolerance accounts
+        // for the omitted Nyquist bin in the 512-sample hardware layout (<= 2/(2*512)).
+        assert!((buf[0] - 1.0).abs() < 2e-3, "L[0]={}", buf[0]);
+        assert!((buf[1] - (-2.0)).abs() < 2e-3, "R[0]={}", buf[1]);
+        assert!((buf[2] - 0.5).abs() < 2e-3, "L[1]={}", buf[2]);
+        assert!((buf[3] - (-1.0)).abs() < 2e-3, "R[1]={}", buf[3]);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // 2. Stereo deinterleaved with independent dual-mono StereoImpulseResponse (each with 0xFFFFACE1 trailer).
+        let ir_r = convolve::layout_for(&[-0.25, 0.5], BLOCK_512);
+        assert_eq!(ir_l.len(), ir_r.len());
+        let mut dual_ir = Vec::with_capacity(ir_l.len() * 2);
+        dual_ir.extend_from_slice(&ir_l);
+        dual_ir.extend_from_slice(&ir_r);
+        let dual_desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: DEINTERLEAVED | STEREO_IR,
+            frames: BLOCK_512 as u32,
+            channels: 2,
+            ir_floats: ir_l.len() as u32,
+            ir: dual_ir.as_ptr(),
+        };
+        let (mut status2, mut stream2) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &dual_desc, &mut status2, &mut stream2), S_OK);
+
+        let mut deint = vec![0.0f32; BLOCK_512 * 2];
+        deint[0] = 1.0; // L[0]
+        deint[BLOCK_512] = 1.0; // R[0]
+        let cmd2 = Command {
+            gains: [1.0, 1.0],
+            input: deint.as_ptr(),
+            output: deint.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream2, &cmd2, &mut ticket), S_OK);
+        assert!((deint[0] - 1.0).abs() < 2e-3, "deint L[0]={}", deint[0]);
+        assert!((deint[1] - 0.5).abs() < 2e-3, "deint L[1]={}", deint[1]);
+        assert!((deint[BLOCK_512] - (-0.5)).abs() < 2e-3, "deint R[0]={}", deint[BLOCK_512]);
+        assert!((deint[BLOCK_512 + 1] - 1.0).abs() < 2e-3, "deint R[1]={}", deint[BLOCK_512 + 1]);
+        assert_eq!(XDspDeactivate(stream2), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
