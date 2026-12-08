@@ -729,6 +729,14 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
+        // driver's refusal of each pipeline.
+        let caps = crate::hostcaps::of(&host.device);
+        for &(s, _, quad) in &stages {
+            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad)?.host.dxil)) {
+                return refuse(why, shaders);
+            }
+        }
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();

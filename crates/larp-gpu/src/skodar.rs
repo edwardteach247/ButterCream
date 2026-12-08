@@ -598,6 +598,7 @@ fn constants(f: &Frame) -> abi::Constants {
         let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
         s / f.vectors_size[i].max(1) as f32
     };
+    let [cam_ov, dil_ov, jit_ov] = crate::dlssfg::ForStreamline::slfg_flag_overrides();
     abi::Constants {
         base: abi::BaseStructure::new(abi::CONSTANTS, 2),
         camera_view_to_clip: to_clip,
@@ -618,12 +619,12 @@ fn constants(f: &Frame) -> abi::Constants {
         camera_aspect_ratio: aspect,
         motion_vectors_invalid_value: 0.0,
         depth_inverted: abi::boolean(f.depth_inverted),
-        camera_motion_included: abi::TRUE,
+        camera_motion_included: abi::boolean(cam_ov.unwrap_or(true)),
         motion_vectors_3d: abi::FALSE,
         reset: abi::boolean(f.reset),
         orthographic_projection: abi::FALSE,
-        motion_vectors_dilated: abi::FALSE,
-        motion_vectors_jittered: abi::boolean(f.vectors_jittered),
+        motion_vectors_dilated: abi::boolean(dil_ov.unwrap_or(false)),
+        motion_vectors_jittered: abi::boolean(jit_ov.unwrap_or(f.vectors_jittered)),
         min_relative_linear_depth_object_separation: 40.0,
     }
 }

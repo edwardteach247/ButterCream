@@ -2070,9 +2070,11 @@ fn create() -> windows::core::Result<Host> {
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        // The default card, or a discrete one where the default cannot run
+        // the host or is integrated (`LARP_D3D12_ADAPTER` names another).
+        let device = host_device()?;
+        // The card's maker, capabilities, and wave size, before any translation.
+        crate::vendor::at_device(&device);
         // Before Streamline, built-in passes, or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
@@ -2080,22 +2082,6 @@ fn create() -> windows::core::Result<Host> {
         crate::aftermath::initialize(&device);
         let dynamic_depth_bias = enhanced_barriers(&device)?;
         tracing::info!(dynamic_depth_bias, "host shadow pipelines");
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2159,6 +2145,181 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
         })
+    }
+}
+
+/// Whether the adapter named `name`, at index `index` of DXGI's list, is the
+/// one `asked` names (`LARP_D3D12_ADAPTER`): its index as a number, else a
+/// part of its name in any case.
+fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
+    match asked.parse::<u32>() {
+        Ok(wanted) => wanted == index,
+        Err(_) => !asked.is_empty() && name.to_lowercase().contains(&asked.to_lowercase()),
+    }
+}
+
+/// Of a card: whether it has shader model 6.6 (the translations' floor),
+/// and whether it shares the PC's memory (an integrated GPU). `None` if the
+/// device cannot be asked.
+fn device_traits(device: &ID3D12Device) -> Option<(bool, bool)> {
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: feature structures of the asked kinds and sizes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+            .ok()?;
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+            .ok()?;
+    }
+    Some((
+        model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0,
+        arch.UMA.as_bool(),
+    ))
+}
+
+/// The card the host runs on: `LARP_D3D12_ADAPTER` names one by index or
+/// substring; when unset, uses the system default unless it lacks SM 6.6 or
+/// is integrated (e.g. Intel iGPU on a hybrid laptop), in which case it
+/// selects the first discrete SM 6.6 card in DXGI high-performance order.
+fn host_device() -> windows::core::Result<ID3D12Device> {
+    let make = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation.
+        unsafe {
+            match adapter {
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+        }
+        device.ok_or_else(windows::core::Error::empty)
+    };
+    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let name_of = |d: &DXGI_ADAPTER_DESC1| {
+        String::from_utf16_lossy(&d.Description)
+            .trim_end_matches('\0')
+            .to_owned()
+    };
+    // SAFETY: plain factory creation.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
+    let asked = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
+    let asked = asked.trim();
+    if !asked.is_empty()
+        && let Some(factory) = &factory
+    {
+        for index in 0.. {
+            // SAFETY: plain adapter queries.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            // SAFETY: as above.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if !software(&desc) && adapter_named(asked, index, &name_of(&desc)) {
+                tracing::info!(
+                    index,
+                    adapter = %name_of(&desc),
+                    "host card: chosen by LARP_D3D12_ADAPTER"
+                );
+                return make(Some(&adapter));
+            }
+        }
+        tracing::warn!(
+            asked,
+            "host card: LARP_D3D12_ADAPTER names no card; the default one is used"
+        );
+    }
+    let default = make(None)?;
+    // SAFETY: a plain query of a live device.
+    let taken = unsafe { default.GetAdapterLuid() };
+    let named = |luid: windows::Win32::Foundation::LUID| -> String {
+        let Some(factory) = &factory else {
+            return String::new();
+        };
+        // SAFETY: plain adapter queries.
+        unsafe {
+            factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(luid)
+                .and_then(|a| a.GetDesc1())
+        }
+        .map(|d| name_of(&d))
+        .unwrap_or_default()
+    };
+    let Some((capable, integrated)) = device_traits(&default) else {
+        return Ok(default);
+    };
+    if capable && !integrated {
+        tracing::info!(adapter = %named(taken), "host card: the default one");
+        return Ok(default);
+    }
+    if let Some(factory) = &factory {
+        for index in 0.. {
+            // SAFETY: plain adapter queries.
+            let listed = unsafe {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            };
+            let Ok(adapter) = listed else { break };
+            // SAFETY: as above.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let same =
+                desc.AdapterLuid.LowPart == taken.LowPart && desc.AdapterLuid.HighPart == taken.HighPart;
+            if software(&desc) || same {
+                continue;
+            }
+            let Ok(device) = make(Some(&adapter)) else {
+                continue;
+            };
+            if device_traits(&device).is_some_and(|(capable, integrated)| capable && !integrated) {
+                tracing::info!(
+                    adapter = %name_of(&desc),
+                    default = %named(taken),
+                    default_capable = capable,
+                    default_integrated = integrated,
+                    "host card: a discrete card with shader model 6.6 in place of the default one (LARP_D3D12_ADAPTER names another)"
+                );
+                return Ok(device);
+            }
+        }
+    }
+    tracing::info!(
+        adapter = %named(taken),
+        capable,
+        integrated,
+        "host card: the default one; no discrete card with shader model 6.6 found"
+    );
+    Ok(default)
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    #[test]
+    fn an_asked_adapter_is_found_by_index_or_name() {
+        use super::adapter_named;
+        let discrete = "NVIDIA GeForce RTX 4060 Laptop GPU";
+        let igpu = "Intel(R) UHD Graphics";
+        assert!(adapter_named("1", 1, discrete));
+        assert!(!adapter_named("1", 0, igpu));
+        assert!(adapter_named("rtx", 1, discrete));
+        assert!(!adapter_named("rtx", 0, igpu));
+        assert!(adapter_named("intel", 0, igpu));
+        assert!(!adapter_named("", 0, igpu));
     }
 }
 
@@ -2886,14 +3047,68 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
-/// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// card came in it, and names what a faulting address lies in.
+///
+/// Unset, it is on for the one start after a run whose device was removed
+/// without it ([`DRED_MARK`] in the pipeline cache folder, taken at the
+/// start): the next removal is then reported with the card's breadcrumbs.
+/// `0` keeps it off.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
+        let marked = mark.as_ref().is_some_and(|m| m.exists());
+        let on = dred_wanted(std::env::var("LARP_D3D12_DRED").ok().as_deref(), marked);
+        if on && marked && std::env::var_os("LARP_D3D12_DRED").is_none() {
+            let _ = mark.as_ref().map(std::fs::remove_file);
+            tracing::warn!(
+                "device-removed data: on for this start, as the last run's device was removed without it \
+                 (LARP_D3D12_DRED=0 keeps it off)"
+            );
+        }
+        on
+    })
+}
+
+/// The file whose presence turns device-removed data on for the next start ([`dred_on`]).
+const DRED_MARK: &str = "dred-next-start";
+
+/// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
+fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
+    match env {
+        Some("0") => false,
+        Some(_) => true,
+        None => marked,
+    }
+}
+
+/// The device was removed with device-removed data off: on for the next start ([`dred_on`]),
+/// unless `LARP_D3D12_DRED=0` keeps it off. What the report says of it.
+fn dred_next_start() -> &'static str {
+    if std::env::var("LARP_D3D12_DRED").as_deref() == Ok("0") {
+        return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED=0)";
+    }
+    match crate::pipeline::cache_dir().map(|d| {
+        let _ = std::fs::create_dir_all(d);
+        std::fs::write(d.join(DRED_MARK), b"")
+    }) {
+        Some(Ok(())) => {
+            "; no breadcrumbs (device-removed data was off: the next start turns it on once; LARP_D3D12_DRED=1 always)"
+        }
+        _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
+    }
+}
+
+#[cfg(test)]
+mod dred_tests {
+    #[test]
+    fn device_removed_data_follows_the_switch_then_the_mark() {
+        use super::dred_wanted;
+        assert!(dred_wanted(Some("1"), false));
+        assert!(!dred_wanted(Some("0"), true));
+        assert!(dred_wanted(None, true));
+        assert!(!dred_wanted(None, false));
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -6565,38 +6780,9 @@ fn hand_back(back: &[Declared]) {
 
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
-    /// mesh shaders need both); logged once.
+    /// mesh shaders need both); cached in `crate::hostcaps`.
     pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(supported = mesh, "host device: mesh shaders");
-            mesh
-        })
+        crate::hostcaps::of(&self.device).mesh
     }
 
     /// The host device as `ID3D12Device10` if it reports relaxed format
@@ -10911,9 +11097,12 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        if !dred_on() {
+            return dred_next_start().to_owned();
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return "; no device-removed data from this D3D12".to_owned();
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -15467,6 +15656,9 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
+            if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {
+                return None;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -15715,6 +15907,9 @@ impl Host {
     fn gpu_upload_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
+            if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: plain feature query into a struct of its size.
             let ok = unsafe {
