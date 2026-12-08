@@ -556,6 +556,47 @@ function Start-PadFeederJob {
 $script:hostRegex = [regex]'larp_gpu::host:\s+([\d.]+)\s+fps,.*?(\d+)\s+draws/frame;.*?\((\d+)\s+being made\)'
 $script:ansiRegex = [regex]'\x1b\[[0-9;]*m'
 
+Add-Type -ErrorAction SilentlyContinue @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LarpWinShow {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    public static IntPtr EnsureVisible(int pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint p;
+            GetWindowThreadProcessId(hWnd, out p);
+            if ((int)p == pid) {
+                var sb = new StringBuilder(64);
+                GetWindowTextW(hWnd, sb, sb.Capacity);
+                if (sb.ToString() == "larp") {
+                    if (!IsWindowVisible(hWnd)) {
+                        ShowWindow(hWnd, 1); // SW_SHOWNORMAL
+                    }
+                    SetForegroundWindow(hWnd);
+                    found = hWnd;
+                    return false;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+"@
+
+function Ensure-LarpWindowVisible([int]$TargetPid) {
+    if ($TargetPid -le 0) { return [IntPtr]::Zero }
+    try { return [LarpWinShow]::EnsureVisible($TargetPid) } catch { return [IntPtr]::Zero }
+}
+
 function Wait-ForWorld {
     param(
         $Proc,
@@ -572,7 +613,11 @@ function Wait-ForWorld {
     $nextPress = 12.0
     $presses = 0
 
+    $shownOnce = $false
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds -and -not $Proc.HasExited) {
+        if (-not $shownOnce -and (Ensure-LarpWindowVisible $Proc.Id) -ne [IntPtr]::Zero) {
+            $shownOnce = $true
+        }
         if (Test-Path -LiteralPath $LogPath) {
             try {
                 $fs = [System.IO.File]::Open($LogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -654,7 +699,7 @@ try {
         }
         Write-Host ""
 
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 
         if ($inv.IsAdmin -and $inv.Tools.wpr) {
             $etlFile = Join-Path $runDir "trace.etl"
@@ -740,6 +785,48 @@ try {
         Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
         $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds)
+        $visJob = Start-Job -ScriptBlock {
+            Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LarpWinShowBg {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    public static bool EnsureLarp() {
+        var procs = System.Diagnostics.Process.GetProcessesByName("larp");
+        foreach (var pr in procs) {
+            bool ok = false;
+            EnumWindows((hWnd, lp) => {
+                uint p; GetWindowThreadProcessId(hWnd, out p);
+                if ((int)p == pr.Id) {
+                    var sb = new StringBuilder(64);
+                    GetWindowTextW(hWnd, sb, sb.Capacity);
+                    if (sb.ToString() == "larp") {
+                        if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, 1);
+                        SetForegroundWindow(hWnd);
+                        ok = true;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (ok) return true;
+        }
+        return false;
+    }
+}
+"@
+            for ($i = 0; $i -lt 120; $i++) {
+                if ([LarpWinShowBg]::EnsureLarp()) { break }
+                Start-Sleep -Milliseconds 500
+            }
+        }
         Push-Location $binDir
         try {
             $oldEap = $ErrorActionPreference
@@ -749,6 +836,7 @@ try {
             $ErrorActionPreference = $oldEap
         } finally {
             Pop-Location
+            if ($visJob) { Stop-Job $visJob -ErrorAction SilentlyContinue; Remove-Job $visJob -Force -ErrorAction SilentlyContinue }
         }
         Write-Host "[buttercreme-profile] nsys finished (exit $nsysRc)."
 
@@ -773,7 +861,7 @@ try {
         }
         if (-not $inv.Tools.wpr) { throw "wpr.exe not found." }
         $etlFile = Join-Path $runDir "trace.etl"
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
         Write-Host "[buttercreme-profile] Waiting for world entry before starting ETW CPU+GPU trace..."
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             throw "larp.exe did not enter world before ETW trace window."
@@ -798,7 +886,7 @@ try {
         }
     }
     elseif ($selectedTool -eq "cardtimes") {
-        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
         Write-Host "[buttercreme-profile] Waiting for world entry (CardTimes)..."
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             Write-Warning "Timed out waiting for world entry; analyzing partial log anyway."
@@ -822,7 +910,7 @@ try {
         $tracyOut = Join-Path $runDir "trace.tracy"
         $tracyCsv = Join-Path $runDir "tracy_zones.csv"
         if ($inv.Tools.tracy_cap) {
-            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
             Write-Host "[buttercreme-profile] Waiting for world entry before attaching tracy-capture (pure in-world capture)..."
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 throw "larp.exe did not enter world before Tracy capture window."
