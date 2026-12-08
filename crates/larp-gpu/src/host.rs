@@ -2058,6 +2058,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // Skodar (`LARP_FRAME_GENERATOR=skodar`): Streamline loaded before the
+        // device only when opted in; not chosen, nothing of it is loaded or run.
+        crate::skodar::init();
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
@@ -2096,9 +2099,9 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        // With Streamline's frame generation the direct queue is made through
-        // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+        // With Streamline's frame generation (Skodar or `slfg`) the direct queue
+        // is made through its device proxy (the native queue behind it is ours to submit on).
+        let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device).or_else(|| crate::slfg::device_made(&device)) {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -13913,9 +13916,17 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// frame generation (`crate::slfg::buffers` or Skodar `crate::dlssfg::swap_chain_buffers`) owns it.
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else {
+        crate::dlssfg::swap_chain_buffers(BUFFERS)
+    }
+}
+
+pub(crate) fn swap_chain_buffer_count() -> u32 {
+    buffers()
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -14832,6 +14843,8 @@ impl Host {
                 if sl_ok && result.is_ok() {
                     crate::slfg::after_present(&p.swap_chain);
                 }
+                // Skodar: what Streamline's swap chain made of the present.
+                crate::dlssfg::skodar_presented(&p.swap_chain, result.is_ok());
                 presentq::after_present(self);
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
@@ -14896,20 +14909,31 @@ impl Host {
                 ..Default::default()
             };
             // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy (or the Streamline-proxied present queue
-            // when `LARP_PRESENT_QUEUE=1` is active), so the swap chain is its proxy.
+            // and on its queue proxy (Skodar when opted in, else `slfg` with
+            // optional Streamline-proxied `present_queue` when `LARP_PRESENT_QUEUE=1`).
             let present_q = self.present_swap_chain_queue();
             let fallback_q = present_q.clone().unwrap_or_else(|| self.queues[crate::queues::GRAPHICS].clone());
-            let proxied = crate::slfg::swap_chain_factory(&factory, present_q).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
+            let skodar = crate::skodar::swap_chain_factory(&factory);
+            let by_skodar = skodar.is_some();
+            let proxied = skodar
+                .or_else(|| crate::slfg::swap_chain_factory(&factory, present_q))
+                .map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+            let made = |proxied: bool, error: Option<&windows::core::Error>| {
+                if by_skodar {
+                    crate::skodar::swap_chain_made(proxied, error);
+                } else {
+                    crate::slfg::swap_chain_made(proxied, error);
+                }
+            };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
+                    made(true, None);
                     swap_chain
                 }
                 Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
+                    made(false, Some(&e));
                     factory
                         .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
