@@ -725,28 +725,32 @@ try {
             "--wddm-memory-trace=true",
             "--sample=process-tree",
             "--cpuctxsw=process-tree",
-            "--gpu-metrics-devices=all"
+            "--resolve-symbols=true",
+            "--debug-symbols=$binDir",
+            "--gpu-metrics-devices=all",
+            "--gpu-metrics-frequency=1000"
         )
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
-        Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks + context switches + WDDM GPU queues/VRAM + hardware GPU metrics."
+        Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
+        Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
         $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds)
         Push-Location $binDir
         try {
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            & $inv.Tools.nsys @nsysArgs *> $stderrLog
+            & $inv.Tools.nsys @nsysArgs 2>&1 | Tee-Object -FilePath $stderrLog
             $nsysRc = $LASTEXITCODE
             $ErrorActionPreference = $oldEap
         } finally {
             Pop-Location
         }
-        Write-Host "[buttercreme-profile] nsys exited with code $nsysRc"
+        Write-Host "[buttercreme-profile] nsys finished (exit $nsysRc)."
 
         $repFile = "$nsysBase.nsys-rep"
         if (Test-Path -LiteralPath $repFile) {
             $sqliteFile = "$nsysBase.sqlite"
-            Write-Host "[buttercreme-profile] Exporting SQLite & stats from $repFile..."
+            Write-Host "[buttercreme-profile] Exporting SQLite from $repFile (please wait)..." -ForegroundColor Cyan
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             & $inv.Tools.nsys export --type sqlite --force-overwrite=true -o $sqliteFile $repFile *> (Join-Path $runDir "nsys_export.log")
@@ -794,12 +798,16 @@ try {
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             Write-Warning "Timed out waiting for world entry; analyzing partial log anyway."
         } else {
-            Write-Host "[buttercreme-profile] Capturing in-world CardTimes & lock stats for ${DurationSeconds}s..."
+            Write-Host "[buttercreme-profile] Capturing in-world CardTimes & lock stats for ${DurationSeconds}s (game will close automatically when capture finishes)..." -ForegroundColor Cyan
             Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds -and -not $proc.HasExited) {
+                $rem = [Math]::Max(0, [int][Math]::Ceiling($DurationSeconds - $sw.Elapsed.TotalSeconds))
+                Write-Host -NoNewline "`r  Recording CardTimes... ${rem}s remaining   "
                 Start-Sleep -Seconds 1
             }
+            Write-Host ""
+            Write-Host "[buttercreme-profile] Capture complete — closing ButterCreme cleanly and generating profile_summary.md..." -ForegroundColor Green
         }
         try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
