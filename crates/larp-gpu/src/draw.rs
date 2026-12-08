@@ -2993,6 +2993,10 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // DLSS Ray Reconstruction's G-buffer (`crate::gbuffer`): single AtomicBool::load(Relaxed)
+        // when DLSS-RR is off.
+        let watch_gbuffer = crate::gbuffer::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -3012,6 +3016,20 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watch_gbuffer
+                && let Some(slot) = gbuffer.0.get_mut(rtvs.len())
+            {
+                *slot = record
+                    .desc()
+                    .map(|d| d.Format)
+                    .filter(|f| f.0 != 0)
+                    .unwrap_or_else(|| {
+                        // SAFETY: a live texture.
+                        unsafe { texture.GetDesc() }.Format
+                    })
+                    .0 as u32;
+                gbuffer.1[rtvs.len()] = record.resource as usize;
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -3024,6 +3042,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -3115,6 +3137,22 @@ impl State {
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         self.set_again(list);
+    }
+
+    /// After a draw recorded into `list`: where it was one of the title's
+    /// final composites, larp's picture pass on its first target
+    /// (`crate::postfx`), before the title draws anything more there.
+    fn after_composite(&mut self, list: &HostList) {
+        if !crate::postfx::on() {
+            return;
+        }
+        let composite = crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| s.shader.composite));
+        let Some(record) = self.target_views.first().copied().filter(|_| composite) else { return };
+        let Some(target) = crate::resource::host_resource(record.resource) else { return };
+        if crate::postfx::record(list, target, record.desc()) {
+            self.after_foreign(list);
+        }
     }
 
     /// The host list has none of the state the title set: the pipeline, root
@@ -6747,6 +6785,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.after_composite(list);
         }
         self.queried(list, ran);
         if !ran {
@@ -7036,6 +7075,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.after_composite(list);
         }
         self.queried(list, ran);
         if !ran {

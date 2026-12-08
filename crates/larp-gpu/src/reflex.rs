@@ -173,7 +173,11 @@ fn wanted_limit(mode: u8) -> u32 {
     if cap == 0 || mode == Mode::Off as u8 {
         return 0;
     }
-    let generated = crate::slfg::generating();
+    let generated = if crate::skodar::reflex_ready() {
+        crate::skodar::generating()
+    } else {
+        crate::slfg::generating()
+    };
     (1_000_000.0 / (f64::from(cap) * f64::from(generated + 1))).round() as u32
 }
 
@@ -198,7 +202,8 @@ pub fn status() -> String {
 /// `NvAPI_D3D_Sleep()` is not yet called) and when `LARP_REFLEX_SLEEP=0`
 /// is set outside Streamline FG (for the same reason).
 fn wanted_now() -> u8 {
-    let fg_needs = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
+    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
+    let fg_needs = streamline && crate::dlssfg::asked_count() != 0;
     if !TICKED.load(Relaxed) && !fg_needs {
         return Mode::Off as u8;
     }
@@ -210,6 +215,30 @@ fn wanted_now() -> u8 {
         return Mode::Off as u8;
     }
     wanted
+}
+
+fn streamline_set(mode: u32, limit: u32) -> i32 {
+    if crate::skodar::reflex_ready() {
+        crate::skodar::reflex_mode(mode, limit)
+    } else {
+        crate::slfg::reflex_set(mode, limit)
+    }
+}
+
+fn streamline_marker(frame: u64, kind: u32) -> i32 {
+    if crate::skodar::reflex_ready() {
+        crate::skodar::reflex_marker(kind, frame)
+    } else {
+        crate::slfg::pcl_marker(frame, kind)
+    }
+}
+
+fn streamline_sleep(frame: u64) -> i32 {
+    if crate::skodar::reflex_ready() {
+        crate::skodar::reflex_sleep(frame)
+    } else {
+        crate::slfg::reflex_sleep(frame)
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -255,7 +284,7 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost), limit)
+                streamline_set(u32::from(on) + u32::from(boost), limit)
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -282,7 +311,7 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() {
+    if crate::skodar::reflex_ready() || crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -388,7 +417,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+        if streamline_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
         }
         return;
@@ -432,7 +461,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
+            streamline_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }

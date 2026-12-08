@@ -53,6 +53,10 @@ pub enum Target {
     TextureDetail,
     /// Ray tracing preset (`LARP_RAY_TRACING`): 0 off, 1 reduced (RT shadows off), 2 full.
     RayTracing,
+    /// Opt-in RTX 40 multi-frame-generation unlock (`larp_gpu::mfg_unlock`): 0 off, 1 on.
+    MfgUnlock,
+    /// Opt-in external `MFGUnlocker.dll` loader (`larp_gpu::mfg_unlocker`): 0 off, 1 on.
+    MfgUnlocker,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -87,6 +91,8 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::RayTracing => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::MfgUnlock => Some("off"),
+            Target::MfgUnlocker => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -109,6 +115,8 @@ impl Target {
             | Target::TextureDetail
             | Target::RayTracing
             | Target::NvapiCvv
+            | Target::MfgUnlock
+            | Target::MfgUnlocker
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -281,9 +289,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (dittosr\\ beside larp.exe, or LARP_DITTOSR_PATH), or NVIDIA DLSS Ray Reconstruction (dlss-rr, denoising too; needs nvngx_dlssd.dll in the model folder and falls back to DLSS on frames without its inputs), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -308,7 +316,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's (or AMD FidelityFX CAS with LARP_SHARPEN_MODE=cas) under DLSS / DLSS-RR, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -374,9 +382,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: 2x to 6x (FSR and DittoSR make 2x; 5x-6x need RTX 50 or opt-in MFG unlock). Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -384,11 +392,31 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG (any card, up to 4x), DittoSR's, or Skodar (NVIDIA Streamline FG, restart required). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_mfg_unlock",
+        page: Page::Picture,
+        label: "DLSS multi frame generation",
+        about: "Opt-in RTX 40 unlock: lets Streamline DLSS frame generation make 3x to 6x in memory (single-match verified; takes effect at the next start).",
+        target: Target::MfgUnlock,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSSG_UNLOCK"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "MFG Unlocker",
+        about: "Strictly opt-in loader for third-party MFGUnlocker.dll (placed in bin/mfg). Loaded at start only when enabled here or via LARP_MFG_UNLOCKER=1; its menu key defaults to F7.",
+        target: Target::MfgUnlocker,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MFG_UNLOCKER"),
     },
     Setting {
         key: "reflex",

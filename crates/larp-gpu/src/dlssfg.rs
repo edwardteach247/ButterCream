@@ -138,10 +138,16 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
+    /// Skodar: NVIDIA's, through Streamline ([`crate::skodar`]), whose swap chain
+    /// shows and paces the frames itself. Opt-in only; never the default.
+    Skodar,
 }
 
+const GENERATORS: usize = 5;
+
 impl Generator {
-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+    const ALL: [Generator; GENERATORS] =
+        [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar];
 
     fn index(self) -> usize {
         self as usize
@@ -153,6 +159,7 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
+            Generator::Skodar => "Skodar",
         }
     }
 
@@ -174,7 +181,7 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+static OFFERED: [OnceLock<Result<u32, String>>; GENERATORS] = [const { OnceLock::new() }; GENERATORS];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -182,7 +189,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static GAVE_UP: [OnceLock<String>; GENERATORS] = [const { OnceLock::new() }; GENERATORS];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -191,9 +198,26 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+fn found(generator: Generator) -> Option<Result<u32, String>> {
+    let found = OFFERED[generator.index()].get().cloned();
+    let found = match found {
+        Some(Ok(_)) if generator == Generator::Skodar => Some(available_skodar()),
+        found => found,
+    };
+    // Past what the card reports with the RTX 40 unlock (`crate::mfg_unlock`) or MFG Unlocker loaded, DLSS only.
+    if generator == Generator::Dlss && (crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded()) {
+        if let Some(Ok(most)) = found {
+            return Some(Ok(most.max(5)));
+        }
+    }
+    found
+}
+
 /// `generator` can generate in this run.
 fn can(generator: Generator) -> bool {
-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+    GAVE_UP[generator.index()].get().is_none()
+        && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+        && (generator != Generator::Skodar || available_skodar().is_ok())
 }
 
 /// The most frames `generator` can generate to one of the title's, or why
@@ -202,7 +226,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    found(generator).unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -213,6 +237,7 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
+        5 => Generator::Skodar,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -243,17 +268,35 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// time; taken at the title's next present. Skodar only generates where it was
+/// asked for when the host device was made.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=4)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    let requested = which.filter(|n| (1..=5).contains(n)).unwrap_or(0);
+    if SKODAR_AT_START.get().is_some_and(|&active| active != (requested == 5)) {
+        tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
+        return;
+    }
+    ASKED_GENERATOR.store(requested, Relaxed);
+}
+
+static SKODAR_AT_START: OnceLock<bool> = OnceLock::new();
+
+/// Freeze the Streamline integration before the device and swap chain are made.
+pub(crate) fn select_skodar_at_start() -> bool {
+    *SKODAR_AT_START.get_or_init(skodar_asked)
+}
+
+/// Skodar is the generator asked for. Its selection is frozen when the
+/// host starts, when the other Streamline backend stays off.
+pub(crate) fn skodar_asked() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 5
+}
+
+/// The swap chain's back buffers: three with Skodar where Streamline is in; else `plain`.
+pub(crate) fn swap_chain_buffers(plain: u32) -> u32 {
+    if skodar_asked() && crate::skodar::reflex_ready() { plain + 1 } else { plain }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -284,6 +327,14 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+            Generator::Skodar => {
+                let each = count.min(crate::skodar::generating().max(1));
+                format!(
+                    "Skodar (DLSS through Streamline) generates {each} to each frame ({}x); the driver showed {} for the last.",
+                    each + 1,
+                    crate::skodar::shown_each()
+                )
+            }
         }
     };
     if asked > most {
@@ -371,6 +422,7 @@ pub fn prepare() -> Vec<String> {
                 Generator::Fsr => available_fsr(),
                 Generator::Mvfg => available_mvfg(),
                 Generator::Ditto => available_ditto(),
+                Generator::Skodar => available_skodar(),
             })
             .clone();
         let name = generator.name();
@@ -379,7 +431,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Ditto | Generator::Skodar => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -469,6 +521,10 @@ fn available_ditto() -> Result<u32, String> {
     Ok(FSR_MOST)
 }
 
+fn available_skodar() -> Result<u32, String> {
+    crate::skodar::offered().map(|most| most.clamp(1, MOST_GENERATED))
+}
+
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
 pub(crate) struct Dispatched {
@@ -516,7 +572,32 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+const COPY_SETS: usize = 4;
+
+struct CopySets {
+    sets: Vec<Arc<InputCopies>>,
+    next: usize,
+}
+
+static COPIES: Mutex<CopySets> = Mutex::new(CopySets { sets: Vec::new(), next: 0 });
+
+struct TaggedInputs {
+    _copies: Arc<InputCopies>,
+    completion: Option<crate::skodar::InputCompletion>,
+    present: u64,
+}
+
+struct SkodarInputs {
+    pending: Option<Arc<InputCopies>>,
+    tagged: Vec<TaggedInputs>,
+    present: u64,
+}
+
+static SKODAR_INPUTS: Mutex<SkodarInputs> = Mutex::new(SkodarInputs {
+    pending: None,
+    tagged: Vec::new(),
+    present: 0,
+});
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -528,11 +609,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GENERATED: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FAILED: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -542,7 +623,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static FEATURES: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -580,12 +661,21 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    let key = [depth_key, vectors_key];
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    if slot.sets.first().is_some_and(|c| c.made_for != key) {
+        slot.sets.clear();
+        slot.next = 0;
     }
-    // As the title's, less what only its own use needs: a copy is written
-    // by copies and read by the feature.
+    let want = if skodar_asked() || crate::slfg::live() { COPY_SETS } else { 1 };
+    let count = slot.sets.len();
+    for step in 0..count {
+        let i = (slot.next + step) % count;
+        if Arc::strong_count(&slot.sets[i]) == 1 || want == 1 {
+            slot.next = (i + 1) % count;
+            return Some(slot.sets[i].clone());
+        }
+    }
     let like = |mut desc: D3D12_RESOURCE_DESC| {
         desc.Alignment = 0;
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -594,7 +684,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        made_for: key,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -602,7 +692,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if slot.sets.len() < want {
+        slot.sets.push(made.clone());
+    }
+    slot.next = slot.sets.len().max(1) % want.max(1);
     Some(made)
 }
 
@@ -610,8 +703,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg` or `crate::skodar`) tags the same copies.
+    let streamline = crate::slfg::live() || (skodar_asked() && crate::skodar::ready());
+    if generated_each() == 0 && !(streamline && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -745,11 +839,23 @@ struct View {
     aspect: f32,
 }
 
+/// The title's camera as DLSS Ray Reconstruction takes it (`crate::dlss`):
+/// world-to-view and view-to-clip (unjittered), row-major, row vectors.
+pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_parts(&camera, planes, fov, depth_inverted)?;
+    Some([single(&view.from_world), single(&view.to_clip)])
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::of_parts(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    fn of_parts(camera: &Camera, planes: [f32; 2], fov_given: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -772,9 +878,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(fov_given))) {
             return None;
         }
         let to_world = [
@@ -793,7 +899,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1336,6 +1442,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 None
             }
         },
+        Generator::Skodar => None,
     };
     memory("right after the frame generation feature is made");
     let of = of?;
@@ -1576,7 +1683,11 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    {
+        let mut copies = held(&COPIES);
+        copies.sets.clear();
+        copies.next = 0;
+    }
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1660,6 +1771,10 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
+    // Skodar: Streamline's swap chain makes, shows and paces the frames at the caller's present.
+    if target.0 == Generator::Skodar {
+        return present_skodar(window, plain, target.1);
+    }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
@@ -1733,7 +1848,7 @@ pub(crate) fn present(
         picture,
         render: inputs.render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg => 0,
+            Generator::Dlss | Generator::Mvfg | Generator::Skodar => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -1752,7 +1867,7 @@ pub(crate) fn present(
     // steps below the created ceiling reuse the existing context without
     // destroying and recreating it.
     let feature_fits = |f: &Feature| match wanted.generator {
-        Generator::Dlss => f.made_for == wanted,
+        Generator::Dlss | Generator::Skodar => f.made_for == wanted,
         Generator::Fsr | Generator::Ditto | Generator::Mvfg => {
             f.made_for.generator == wanted.generator
                 && f.made_for.picture == wanted.picture
@@ -1993,7 +2108,7 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+            static SAID: [AtomicBool; GENERATORS] = [const { AtomicBool::new(false) }; GENERATORS];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
@@ -2027,6 +2142,83 @@ pub(crate) fn present(
     drop(presenting);
     WAITING.notify_one();
     true
+}
+
+/// [`present`] with Skodar: depth and motion vectors are tagged and Streamline's
+/// swap chain makes and paces the generated frames at the host's own present.
+fn present_skodar(window: [u32; 2], plain: bool, wanted: u32) -> bool {
+    let _zone = larp_tracy::zone!("frame generation: Skodar present");
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    let inputs = held(&SUBMITTED).take();
+    let count = if plain { 0 } else { wanted };
+    if count > 0 && inputs.is_none() {
+        NO_INPUTS.fetch_add(1, Relaxed);
+    }
+    if plain && wanted > 0 {
+        STEPPED_ASIDE.fetch_add(1, Relaxed);
+    }
+    if inputs.as_ref().is_some_and(|i| i.reset) {
+        RESETS.fetch_add(1, Relaxed);
+    }
+    let frame = inputs.as_ref().map(|i| crate::skodar::Frame {
+        depth: &i.copies.depth,
+        vectors: &i.copies.vectors,
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+    });
+    let on = crate::skodar::present(
+        crate::reflex::presenting(),
+        frame.as_ref(),
+        window,
+        crate::host::swap_chain_buffer_count(),
+        count,
+    );
+    if on && let Some(inputs) = inputs.as_ref() {
+        held(&SKODAR_INPUTS).pending = Some(inputs.copies.clone());
+    }
+    let each = if on { count.min(crate::skodar::generating()) } else { 0 };
+    let index = Generator::Skodar.index();
+    if !on && count > 0 && inputs.is_some() {
+        FAILED[index].fetch_add(1, Relaxed);
+    }
+    let before = GENERATED_EACH.swap(each, Relaxed);
+    RUNNING.store(if each > 0 { index as u32 + 1 } else { 0 }, Relaxed);
+    if before != each {
+        tracing::info!(
+            generated_each = each,
+            streamline_on = on,
+            "Skodar frame generation: {each} generated to each frame of the title"
+        );
+    }
+    false
+}
+
+/// Record Streamline's input-completion token for the textures tagged for this present.
+pub(crate) fn skodar_presented(swap_chain: &IDXGISwapChain3, success: bool) {
+    if !skodar_asked() {
+        return;
+    }
+    let completion = success.then(|| crate::skodar::presented(swap_chain)).flatten().and_then(|(generated, completion)| {
+        GENERATED[Generator::Skodar.index()].fetch_add(u64::from(generated), Relaxed);
+        completion
+    });
+    let mut inputs = held(&SKODAR_INPUTS);
+    inputs.present += 1;
+    let present = inputs.present;
+    if let Some(copies) = inputs.pending.take() {
+        inputs.tagged.push(TaggedInputs { _copies: copies, completion, present });
+    }
+    inputs.tagged.retain(|i| match &i.completion {
+        Some(completion) => !completion.finished(),
+        None => present - i.present < COPY_SETS as u64 - 1,
+    });
 }
 
 /// Foreground-aware Streamline watchdog: restarts DLSS-G if Streamline stops
@@ -2072,6 +2264,7 @@ impl StreamlineRecovery {
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    crate::skodar::resizing();
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -2172,8 +2365,8 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
-    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
+    let [dlss, fsr, mvfg, ditto, skodar] = Generator::ALL.map(|g| g.index());
+    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto), ("Skodar", skodar)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
              since the start {} contexts made",
