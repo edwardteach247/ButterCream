@@ -364,7 +364,7 @@
     "setting.upscaler.label": "Escalador",
     "setting.upscaler_mode.about": "Tamaño de render con DLSS o FSR, cada lado como parte del de salida: calidad 0,667, equilibrado 0,58, rendimiento 0,5, rendimiento ultra 0,333, al múltiplo de 16 píxeles más cercano.",
     "setting.upscaler_mode.label": "Modo del escalador",
-    "setting.upscaler_sharpening.about": "Nitidez de la imagen escalada: la propia de FSR con FSR, NVIDIA Image Scaling con DLSS, ninguna con el escalador del juego. La nitidez del juego nunca se usa con un escalador.",
+    "setting.upscaler_sharpening.about": "Nitidez de la imagen: la propia de FSR con FSR, NVIDIA Image Scaling (o AMD FidelityFX CAS con LARP_SHARPEN_MODE=cas) con DLSS, DLSS-RR y el TAAU del juego (antes del HUD). DittoSR usa dittosr.ini.",
     "setting.upscaler_sharpening.label": "Nitidez del escalador",
     "setting.vehicle_hd_count.about": "Vehículos en alto detalle a la vez.",
     "setting.vehicle_hd_count.label": "Vehículos en alto detalle",

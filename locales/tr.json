@@ -363,7 +363,7 @@
     "setting.upscaler.label": "Ölçekleyici",
     "setting.upscaler_mode.about": "DLSS/FSR açıkken işleme ölçeği: kalite 0,667, dengeli 0,58, performans 0,5, ultra perf. 0,333.",
     "setting.upscaler_mode.label": "Ölçekleyici modu",
-    "setting.upscaler_sharpening.about": "Ölçeklenen görüntü keskinleştirme: FSR için RCAS, DLSS için NVIDIA Image Scaling, oyun ölçekleyicisinde kapalı.",
+    "setting.upscaler_sharpening.about": "Görüntü keskinleştirme: FSR altında FSR’nin kendi keskinleştirmesi, DLSS, DLSS-RR ve oyunun kendi TAAU’su altında (HUD öncesinde) NVIDIA Image Scaling (veya LARP_SHARPEN_MODE=cas ile AMD FidelityFX CAS). DittoSR dittosr.ini kullanır.",
     "setting.upscaler_sharpening.label": "Ölçekleyici keskin.",
     "setting.vehicle_hd_count.about": "Aynı anda yüksek ayrıntılı araç sayısı.",
     "setting.vehicle_hd_count.label": "HD araç sayısı",

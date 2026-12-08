@@ -346,7 +346,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's (or AMD FidelityFX CAS with LARP_SHARPEN_MODE=cas) under DLSS / DLSS-RR, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the picture: FSR's own under FSR, NVIDIA Image Scaling's (or AMD FidelityFX CAS with LARP_SHARPEN_MODE=cas) under DLSS, DLSS-RR and the title's own TAAU (upscaler = off, before HUD compositing). DittoSR sharpens by its own dittosr.ini (sharpness).",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
