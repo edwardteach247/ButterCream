@@ -17,15 +17,23 @@ use crate::host::HostList;
 pub(crate) const OFF: u8 = 0;
 pub(crate) const COMPUTE: u8 = 1;
 
+/// `LARP_RT_BUILD_QUEUE`: runs movable bottom-level ray-tracing acceleration
+/// structure builds/refits/rehydrates on a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// queue so they overlap with graphics work between the build call and the first
+/// trace/TLAS/copy reader. Default ON (`compute`) when late submissions are active;
+/// set `0`/`off` to force inline on the title queue.
 pub(crate) fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let text = std::env::var("LARP_RT_BUILD_QUEUE").unwrap_or_default();
-        let m = match text.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" => OFF,
-            "compute" | "1" | "on" if crate::host::late() => COMPUTE,
-            "compute" | "1" | "on" => {
-                tracing::warn!("LARP_RT_BUILD_QUEUE=compute requires late submissions (LARP_GPU_TIMING unset); disabled");
+        let trimmed = text.trim();
+        let m = match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => OFF,
+            "" | "compute" | "1" | "on" if crate::host::late() => COMPUTE,
+            "" | "compute" | "1" | "on" => {
+                if !trimmed.is_empty() {
+                    tracing::warn!("LARP_RT_BUILD_QUEUE=compute requires late submissions (LARP_GPU_TIMING unset); disabled");
+                }
                 OFF
             }
             other => {
@@ -34,7 +42,7 @@ pub(crate) fn mode() -> u8 {
             }
         };
         if m == COMPUTE {
-            tracing::info!("LARP_RT_BUILD_QUEUE=compute: movable BLAS builds routed to a dedicated compute queue");
+            tracing::info!("LARP_RT_BUILD_QUEUE=compute: movable BLAS builds routed to a dedicated compute queue (default ON; 0/off disables)");
         }
         m
     })
@@ -69,9 +77,20 @@ pub(crate) fn watching() -> bool {
     mode() == COMPUTE
 }
 
+/// Number of created `Pending` BLAS compute lists that have not yet launched or dropped.
+static PENDING_UNLAUNCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn has_any_work() -> bool {
+    if PENDING_UNLAUNCHED.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| q.signaled.load(Ordering::Acquire) > 0)
+}
+
 #[inline]
 pub(crate) fn trace_needs_cut(host: &HostList) -> bool {
-    mode() == COMPUTE && !host.rt_waits_before()
+    mode() == COMPUTE && !host.rt_waits_before() && has_any_work()
 }
 
 /// A title-queue reader of host acceleration structures (TLAS build, compacted-size build,
@@ -90,6 +109,10 @@ struct Queue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: Mutex<u64>,
+    signaled: AtomicU64,
+    /// Highest RT-compute fence value each host title queue (`GRAPHICS`, `COMPUTE`)
+    /// has already executed a `Wait` on, avoiding redundant GPU pipeline flushes.
+    waited: [AtomicU64; 2],
 }
 
 // SAFETY: D3D12 command queues and fences are free-threaded.
@@ -115,7 +138,13 @@ fn queue() -> Option<&'static Queue> {
                 Ok((queue, fence)) => {
                     crate::host::name(&queue, || "host ray tracing: structure builds (compute)".into());
                     tracing::info!("LARP_RT_BUILD_QUEUE=compute: dedicated compute queue created");
-                    Some(Queue { queue, fence, value: Mutex::new(0) })
+                    Some(Queue {
+                        queue,
+                        fence,
+                        value: Mutex::new(0),
+                        signaled: AtomicU64::new(0),
+                        waited: [AtomicU64::new(0), AtomicU64::new(0)],
+                    })
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: compute queue creation failed; staying inline");
@@ -130,6 +159,14 @@ fn queue() -> Option<&'static Queue> {
 pub(crate) struct Pending {
     list: Mutex<Option<HostList>>,
     launched: AtomicBool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !*self.launched.get_mut() {
+            PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 // SAFETY: `HostList` is accessed exclusively under `list` mutex; D3D12 objects are free-threaded.
@@ -186,6 +223,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         guard(WRONG_QUEUE);
         return None;
     }
+    PENDING_UNLAUNCHED.fetch_add(1, Ordering::AcqRel);
     let p = Arc::new(Pending { list: Mutex::new(Some(list)), launched: AtomicBool::new(false) });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -197,7 +235,7 @@ pub(super) fn with_list<R>(p: &Pending, f: impl FnOnce(&HostList) -> R) -> Optio
 }
 
 /// Executes launches and/or places the wait at a submission boundary on `queue`.
-pub(crate) fn boundary(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, mark: Option<u64>, b: &Boundary) {
+pub(crate) fn boundary(queue_idx: usize, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, mark: Option<u64>, b: &Boundary) {
     let Some(q) = self::queue() else {
         if !b.launches.is_empty() {
             guard(WRONG_QUEUE);
@@ -212,11 +250,14 @@ pub(crate) fn boundary(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, mark: Op
             guard(TRACE_EARLY);
         }
         let value = *q.value.lock().unwrap_or_else(|e| e.into_inner());
-        if value > 0 {
+        let slot = queue_idx.min(1);
+        if value > 0 && value > q.waited[slot].load(Ordering::Acquire) {
             // SAFETY: our queue and compute build queue's fence at an already-signalled value.
             if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
                 guard(TRACE_EARLY);
                 tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
+            } else {
+                q.waited[slot].store(value, Ordering::Release);
             }
         }
     }
@@ -227,6 +268,7 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
     if p.launched.swap(true, Ordering::AcqRel) {
         return;
     }
+    PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
     let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     list.close();
     // SAFETY: plain query on our closed list.
@@ -248,6 +290,7 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
         crate::host::fail(format_args!("LARP_RT_BUILD_QUEUE=compute: launch failed ({e})"));
     }
     *value += 1;
+    q.signaled.store(*value, Ordering::Release);
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((*value, IdleList(list)));
 }
 

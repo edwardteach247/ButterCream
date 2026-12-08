@@ -2401,6 +2401,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
 const HELD_LATELY: usize = 64;
 /// Places of a list's lock-free `pipes_lately` cache (power of two).
 const PIPES_LATELY: usize = 32;
+/// Places of a list's lock-free `uses_read_lately` cache (power of two).
+/// Compact 16-slot (128-byte / 2-cache-line) footprint keeps `HostList::clear` fast.
+const USES_LATELY: usize = 16;
 
 #[inline]
 fn lately_slot(ptr: usize) -> usize {
@@ -2495,9 +2498,14 @@ pub(crate) struct HostList {
     /// Pipeline label string pointers already noted in `pipelines`: a hit in
     /// `HostList::used_pipeline` returns without `Arc::clone` or locking `pipelines`.
     pipes_lately: [std::sync::atomic::AtomicUsize; PIPES_LATELY],
+    /// Texture copy pointers whose last use in `named` is read-only (`TEXTURE_READ`,
+    /// no own resting state, no copyback write): a repeat read-only `uses()` hit
+    /// returns `false` without locking `named`.
+    uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    has_scratch: std::sync::atomic::AtomicBool,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -2506,11 +2514,13 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    has_named: std::sync::atomic::AtomicBool,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    has_entries: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -2529,6 +2539,11 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    has_twins: std::sync::atomic::AtomicBool,
+    has_pipelines: std::sync::atomic::AtomicBool,
+    has_card_reads: std::sync::atomic::AtomicBool,
+    has_card_constants: std::sync::atomic::AtomicBool,
+    has_notes: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4793,8 +4808,10 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            if list.has_named.load(Ordering::Relaxed) {
+                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
             {
                 let deferred = list.deferred();
@@ -4827,8 +4844,10 @@ impl Touch {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if list.has_card_reads.load(Ordering::Relaxed) {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -7057,14 +7076,23 @@ impl Host {
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 pipes_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; PIPES_LATELY],
+                uses_read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY],
                 scratch: Mutex::default(),
+                has_scratch: std::sync::atomic::AtomicBool::new(false),
                 named: Mutex::default(),
+                has_named: std::sync::atomic::AtomicBool::new(false),
                 entries: Mutex::default(),
+                has_entries: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 gpu_work: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
+                has_pipelines: std::sync::atomic::AtomicBool::new(false),
+                has_card_reads: std::sync::atomic::AtomicBool::new(false),
+                has_card_constants: std::sync::atomic::AtomicBool::new(false),
+                has_notes: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -10001,7 +10029,7 @@ impl Host {
                 e += 1;
             }
             while let Some((_, b)) = rt.get(r).filter(|b| b.0 == at) {
-                crate::rt::buildq::boundary(&self.queues[queue], &self.fences[queue], mark, b);
+                crate::rt::buildq::boundary(queue, &self.queues[queue], &self.fences[queue], mark, b);
                 r += 1;
             }
         }
@@ -11657,43 +11685,67 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
+            let had_copies = !deferred.copies_held.is_empty();
+            let had_kept = !deferred.kept_ids.is_empty();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            if had_copies {
+                for held in &self.held_lately {
+                    held.store(0, Ordering::Relaxed);
+                }
             }
-            for kept in &self.kept_lately {
-                kept.store(0, Ordering::Relaxed);
-            }
-            for pipe in &self.pipes_lately {
-                pipe.store(0, Ordering::Relaxed);
+            if had_kept {
+                for kept in &self.kept_lately {
+                    kept.store(0, Ordering::Relaxed);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_away.store(false, Ordering::Relaxed);
+        if self.has_named.swap(false, Ordering::Relaxed) {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for read in &self.uses_read_lately {
+                read.store(0, Ordering::Relaxed);
+            }
+        }
+        if self.has_entries.swap(false, Ordering::Relaxed) {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_away.swap(false, Ordering::Relaxed) {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.dirty.store(false, Ordering::Relaxed);
         self.gpu_work.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_twins.swap(false, Ordering::Relaxed) {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_pipelines.swap(false, Ordering::Relaxed) {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for pipe in &self.pipes_lately {
+                pipe.store(0, Ordering::Relaxed);
+            }
+        }
+        if self.has_card_reads.swap(false, Ordering::Relaxed) {
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if crate::rt::buildq::mode() != crate::rt::buildq::OFF {
             self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if self.has_card_constants.swap(false, Ordering::Relaxed)
+            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
+        if self.has_notes.swap(false, Ordering::Relaxed) {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_scratch.swap(false, Ordering::Relaxed) {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
@@ -11720,6 +11772,14 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        let write = wanted & WRITE_STATES != 0;
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let read_only = copy.rest().is_none() && !write && !crate::copyback::writes(legal);
+        let read_slot = &self.uses_read_lately[lately_slot(key) & (USES_LATELY - 1)];
+        #[cfg(not(feature = "diagnostics"))]
+        if read_only && read_slot.load(Ordering::Relaxed) == key {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -11732,11 +11792,10 @@ impl HostList {
         }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -11746,6 +11805,12 @@ impl HostList {
             n.write |= write;
             (before, new)
         };
+        self.has_named.store(true, Ordering::Relaxed);
+        if read_only {
+            read_slot.store(key, Ordering::Relaxed);
+        } else if read_slot.load(Ordering::Relaxed) == key {
+            read_slot.store(0, Ordering::Relaxed);
+        }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
         // its twin's: the title has the texture in that layout all the
@@ -11804,13 +11869,18 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
+        self.has_named.store(true, Ordering::Relaxed);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        self.has_entries.store(true, Ordering::Relaxed);
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
@@ -11826,6 +11896,9 @@ impl HostList {
             return None;
         }
         let mut layout = copy.layouts().first()?.1;
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return Some(layout);
+        }
         for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;
@@ -11889,6 +11962,7 @@ impl HostList {
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        self.has_twins.store(true, Ordering::Relaxed);
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -11922,8 +11996,14 @@ impl HostList {
         }
         self.holds_twin(twin);
         if !colour {
+            let key = std::sync::Arc::as_ptr(depth) as usize;
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
+            self.has_named.store(true, Ordering::Relaxed);
+            let read_slot = &self.uses_read_lately[lately_slot(key) & (USES_LATELY - 1)];
+            if read_slot.load(Ordering::Relaxed) == key {
+                read_slot.store(0, Ordering::Relaxed);
+            }
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
@@ -12122,6 +12202,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((what, range));
+        self.has_notes.store(true, Ordering::Relaxed);
     }
 
     /// A submission takes this host list for a title list holding `repeat`.
@@ -12185,6 +12266,9 @@ impl HostList {
                 return false;
             }
         }
+        if !self.has_named.load(Ordering::Relaxed) {
+            return true;
+        }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -12200,6 +12284,7 @@ impl HostList {
         if !pipelines.iter().any(|p| p.raw_id() == id) {
             pipelines.push(name.to_owned());
         }
+        self.has_pipelines.store(true, Ordering::Relaxed);
         lately.store(id, Ordering::Relaxed);
     }
 
@@ -12307,11 +12392,13 @@ impl HostList {
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
+            self.has_card_constants.store(true, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
                 (address + len) as usize,
             ));
+            self.has_card_reads.store(true, Ordering::Relaxed);
             Some((buffer.clone(), at))
         }
     }
@@ -12671,6 +12758,7 @@ impl HostList {
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
+            self.has_scratch.store(true, Ordering::Relaxed);
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
         let at = s.used;
@@ -12682,6 +12770,9 @@ impl HostList {
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
     pub(crate) fn scratch_kept(&self) -> u64 {
+        if !self.has_scratch.load(Ordering::Relaxed) {
+            return 0;
+        }
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
     }

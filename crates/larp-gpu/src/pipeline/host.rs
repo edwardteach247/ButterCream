@@ -540,9 +540,13 @@ impl Plan {
 }
 
 impl Stage {
+    #[inline]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated_ready()
+        } else {
+            self.shader.translated_ready()
+        }
     }
 }
 
