@@ -91,6 +91,8 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+mod hostcaps;
+pub mod vendor;
 pub mod nvapi;
 mod indirect;
 pub mod list;

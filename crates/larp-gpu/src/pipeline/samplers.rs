@@ -18,9 +18,6 @@ use std::sync::OnceLock;
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-
-const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -69,20 +66,10 @@ unsafe impl Sync for Primed {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static PRIMED: OnceLock<Primed> = OnceLock::new();
 
-fn device_is_nvidia(device: &ID3D12Device) -> bool {
-    // SAFETY: plain DXGI factory and adapter queries for a live device.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|desc| desc.VendorId == NVIDIA_VENDOR_ID)
-    }
-}
-
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !device_is_nvidia(device) {
+    if crate::host::on_wine() || crate::vendor::vendor() != crate::vendor::NVIDIA {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());

@@ -26,6 +26,8 @@ mod crash;
 mod detour;
 mod hooks;
 pub mod prepare;
+pub mod ps5_rumble;
+pub mod vehicle_notch;
 mod after;
 pub mod callhook;
 mod relocate;

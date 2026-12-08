@@ -1,0 +1,24 @@
+[package]
+name = "larp-gpu-fixer"
+version = "0.1.0"
+edition = "2024"
+description = "Diagnoses and fixes D3D12 GPU selection, missing runtime files, and NVIDIA shader heap settings for Larp."
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
+
+[workspace]

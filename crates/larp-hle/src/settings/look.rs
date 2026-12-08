@@ -81,7 +81,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+prompts", "key_icons", "+ds_triggers"]),
         ],
     ),
     (
@@ -96,14 +96,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "ray_tracing"]),
+            ("look.section.detail", &["taa", "texture_detail", "ray_tracing", "graphics"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "dlss_mfg_unlock"]),
+            ("look.section.compat", &["mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],

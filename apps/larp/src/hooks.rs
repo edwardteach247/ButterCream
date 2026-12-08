@@ -2393,16 +2393,33 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    let mut changed: Vec<usize> = Vec::new();
     for site in &r.reads {
         // SAFETY: a direct call of this exact image, compared above; the hook has the called
         // function's signature; no title code runs yet.
         match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
-            Ok(()) => tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva),
-            Err(e) => panic!(
-                "the height map build's call at title+{:#x} not changed after it was compared: {e}; its two reads would \
-                 be of different ranges",
-                site.rva
-            ),
+            Ok(()) => {
+                changed.push(site.rva);
+                tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva);
+            }
+            Err(e) => {
+                // Its two reads would be of different ranges: roll back any
+                // call sites already patched instead of leaving half-patched code.
+                tracing::error!(
+                    "hook: the height map build's call at title+{:#x} not changed after it was compared: {e}; the \
+                     calls changed before it are put back: {WITHOUT}",
+                    site.rva
+                );
+                for s in r.reads.iter().filter(|s| changed.contains(&s.rva)) {
+                    // SAFETY: the 5 bytes this loop wrote a moment ago at a call of this
+                    // image, put back as they were; no title code runs yet.
+                    let now = unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, 5) }.to_vec();
+                    if let Err(e) = unsafe { larp_loader::patch(base + s.rva, &now, &s.bytes) } {
+                        tracing::error!("hook: the height map build's call at title+{:#x} not put back: {e}", s.rva);
+                    }
+                }
+                return;
+            }
         }
     }
 }

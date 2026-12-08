@@ -82,7 +82,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             // SAFETY: writes `options` of the given size.
             let asked =
                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
-            let supported = asked.is_ok() && options[1] != 0;
+            let supported = asked.is_ok() && options[1] != 0 && !crate::hostcaps::pretend_pascal();
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }

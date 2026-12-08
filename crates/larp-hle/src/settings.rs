@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
@@ -207,12 +207,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            if s.env == Some("LARP_FRAME_RATE") {
+                parse_frame_rate_value(&text)
+            } else {
+                text.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -235,7 +240,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::RayTracing => {
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::RayTracing | Target::Graphics => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -259,7 +264,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -410,6 +415,14 @@ fn ours(target: Target, value: Option<f64>) {
                 QUEUED.store(true, Ordering::Release);
             }
         }
+        Target::Graphics => {
+            let next = value == Some(1.0);
+            if GFX_ULTRA.swap(next, Ordering::Relaxed) != next {
+                GFX_DIRTY.store(true, Ordering::Release);
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
+        Target::KeyIcons => larp_game::prompts::hook::set_icons(value != Some(0.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
@@ -469,7 +482,13 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
-        Target::Language | Target::FirstPerson | Target::RayTracing | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::RayTracing
+        | Target::Graphics
+        | Target::KeyIcons
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -517,6 +536,9 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
@@ -828,6 +850,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::RayTracing
+            | Target::Graphics
+            | Target::KeyIcons
             | Target::NvapiCvv
             | Target::MfgUnlock
             | Target::MfgUnlocker
@@ -881,6 +905,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::RayTracing
+            | Target::Graphics
+            | Target::KeyIcons
             | Target::NvapiCvv
             | Target::MfgUnlock
             | Target::MfgUnlocker
@@ -942,7 +968,7 @@ pub unsafe fn applying(block: *mut u8) {
         };
         match effective_block_value(
             o.def.key,
-            floor(o.def.key, o.written(), was),
+            floor(o.def.key, ultra(o.def).or_else(|| o.written()), was),
             external_upscaler,
             keep_taa,
         ) {
@@ -959,12 +985,16 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
             Some(v) => {
-                if first {
+                // SAFETY: the caller supplies the complete writable settings block.
+    unsafe { apply_motion_blur_floor(block) };
+    if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
-                if first {
+                // SAFETY: the caller supplies the complete writable settings block.
+    unsafe { apply_motion_blur_floor(block) };
+    if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
                         o.def.key,
@@ -984,6 +1014,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // SAFETY: the caller supplies the complete writable settings block.
+    unsafe { apply_motion_blur_floor(block) };
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1057,6 +1089,7 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let rt_changed = RT_DIRTY.swap(false, Ordering::AcqRel);
+    let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel);
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     for o in &mut s.opts {
@@ -1068,7 +1101,7 @@ pub unsafe fn asking(manager: usize) {
             && let Some(title) = o.title
             && let Some(v) = effective_block_value(
                 o.def.key,
-                floor(o.def.key, pick.map(|i| o.def.choices[i].value), title),
+                floor(o.def.key, ultra(o.def).or_else(|| pick.map(|i| o.def.choices[i].value)), title),
                 external_upscaler,
                 keep_taa,
             )
@@ -1083,18 +1116,24 @@ pub unsafe fn asking(manager: usize) {
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }
-    if rt_changed {
+    if rt_changed || gfx_changed {
         for o in &s.opts {
-            if o.def.target.in_block()
-                && o.def.key.starts_with("rt_")
-                && let Some(title) = o.title
-            {
-                let v = floor(o.def.key, o.written(), title).unwrap_or(title);
+            if !o.def.target.in_block() {
+                continue;
+            }
+            let affected = (rt_changed && o.def.key.starts_with("rt_"))
+                || (gfx_changed && o.def.page == Page::Untested);
+            if affected && let Some(title) = o.title {
+                let v = floor(o.def.key, ultra(o.def).or_else(|| o.written()), title).unwrap_or(title);
                 // SAFETY: our copy, BLOCK_SIZE bytes.
                 unsafe { put(block, o.def.target, v) };
                 given.push(format!("{}={}", o.def.key, o.number(v)));
             }
         }
+    }
+    if !given.is_empty() {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_motion_blur_floor(block) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1132,12 +1171,75 @@ fn thread() -> String {
     format!("thread {id}")
 }
 
+/// Zero-motion-blur workaround: the title's own motion-blur pass breaks when
+/// turned completely off (`motion_blur = 0` / `limit = 0` / `scale = 0`), so
+/// keep its working path at the minimum blur unless `LARP_MOTION_BLUR_ZERO=1`.
+unsafe fn apply_motion_blur_floor(block: *mut u8) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("LARP_MOTION_BLUR_ZERO").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TARGETS: std::sync::OnceLock<Option<[Target; 3]>> = std::sync::OnceLock::new();
+    let Some([on, limit, scale]) = *TARGETS.get_or_init(|| {
+        let target = |key| SETTINGS.iter().find(|d| d.key == key).map(|d| d.target);
+        Some([
+            target("motion_blur")?,
+            target("motion_blur_limit")?,
+            target("motion_blur_scale")?,
+        ])
+    }) else {
+        return;
+    };
+    // SAFETY: these settings name fields in the caller's settings block.
+    let values = unsafe { (get(block, on), get(block, limit), get(block, scale)) };
+    if let (Some(o), Some(l), Some(s)) = values
+        && !(o > 0.0 && l > 0.0 && s > 0.0)
+    {
+        // SAFETY: the fields read above are writable for this call.
+        unsafe {
+            put(block, on, 1.0);
+            put(block, limit, 1.0);
+            put(block, scale, 0.1);
+        }
+    }
+}
+
+/// Parses a frame-rate cap value from `LARP_FRAME_RATE` (`1..=1000`, or
+/// `uncapped` / `unlimited` / `0` mapped to `1000`).
+fn parse_frame_rate_value(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("uncapped")
+        || t.eq_ignore_ascii_case("unlimited")
+        || t == "0"
+    {
+        return Some(1000.0);
+    }
+    t.parse::<u32>()
+        .ok()
+        .filter(|r| (1..=1000).contains(r))
+        .map(f64::from)
+}
+
 /// Ray tracing preset (`ray_tracing`, `LARP_RAY_TRACING`):
 /// `0` off (all `rt_*` forced to 0), `1` reduced (`rt_*_shadows` forced to 0), `2` full (default).
 static RT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 static RT_DIRTY: AtomicBool = AtomicBool::new(false);
+static GFX_ULTRA: AtomicBool = AtomicBool::new(false);
+static GFX_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// Applies the ray-tracing mode override and sun-shadow minimum floor.
+/// `graphics = ultra` (`LARP_GRAPHICS=ultra`): holds every quality setting of the
+/// title that has an `ultra` level at `ultra`, and its `rt_*` switches `on`.
+fn ultra(def: &Setting) -> Option<f64> {
+    if !GFX_ULTRA.load(Ordering::Relaxed) || def.page != Page::Untested {
+        return None;
+    }
+    let top = def.choices.last()?;
+    (top.text == "ultra" || (def.key.starts_with("rt_") && top.text == "on")).then_some(top.value)
+}
+
+/// Applies the ray-tracing mode override, sun-shadow minimum floor, and
+/// `rt_dynamic_shadows = 0` default (clears blocky 16x16 shadow tiles while
+/// keeping RT sun/local shadows intact).
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     match RT_MODE.load(Ordering::Relaxed) {
@@ -1147,6 +1249,9 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     }
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
+    }
+    if key == "rt_dynamic_shadows" && written.is_none() {
+        return Some(0.0);
     }
     written
 }
@@ -1164,11 +1269,27 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+        assert_eq!(floor("rt_dynamic_shadows", None, 1.0), Some(0.0));
+        assert_eq!(floor("rt_dynamic_shadows", Some(1.0), 0.0), Some(1.0));
         RT_MODE.store(1, Ordering::Relaxed);
         assert_eq!(floor("rt_directional_shadows", None, 2.0), Some(0.0));
         assert_eq!(floor("rt_local_shadows", None, 2.0), Some(0.0));
         RT_MODE.store(0, Ordering::Relaxed);
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 2.0), Some(0.0));
         RT_MODE.store(2, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn frame_rate_parser_accepts_custom_caps_and_uncapped() {
+        assert_eq!(parse_frame_rate_value("30"), Some(30.0));
+        assert_eq!(parse_frame_rate_value("75"), Some(75.0));
+        assert_eq!(parse_frame_rate_value("144"), Some(144.0));
+        assert_eq!(parse_frame_rate_value("240"), Some(240.0));
+        assert_eq!(parse_frame_rate_value("1000"), Some(1000.0));
+        assert_eq!(parse_frame_rate_value("uncapped"), Some(1000.0));
+        assert_eq!(parse_frame_rate_value(" unlimited "), Some(1000.0));
+        assert_eq!(parse_frame_rate_value("0"), Some(1000.0));
+        assert_eq!(parse_frame_rate_value("1001"), None);
+        assert_eq!(parse_frame_rate_value("abc"), None);
     }
 }

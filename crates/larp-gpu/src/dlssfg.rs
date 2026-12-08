@@ -2510,6 +2510,26 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
+    /// Opt-in debug overrides for Streamline FG motion-vector flags
+    /// (`LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED` = `0` or `1`),
+    /// cached once so unset defaults cost nothing per frame.
+    pub(crate) fn slfg_flag_overrides() -> [Option<bool>; 3] {
+        static FLAGS: OnceLock<[Option<bool>; 3]> = OnceLock::new();
+        *FLAGS.get_or_init(|| {
+            let parse = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+                    .map(|v| v != 0)
+            };
+            [
+                parse("LARP_SLFG_CAMERA"),
+                parse("LARP_SLFG_DILATED"),
+                parse("LARP_SLFG_JITTERED"),
+            ]
+        })
+    }
+
     /// Streamline's common constants of the frame. As Darner gives them
     /// (which shows generated frames under Proton): the jitter in render
     /// pixels as the title's upscaler takes it, and the motion vector scale
@@ -2520,6 +2540,7 @@ impl ForStreamline {
         let [right, up, forward, at] = self.view.axes();
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let [cam_ov, dil_ov, jit_ov] = Self::slfg_flag_overrides();
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: single(&self.view.to_clip),
@@ -2540,12 +2561,12 @@ impl ForStreamline {
             camera_aspect_ratio: self.view.aspect,
             motion_vectors_invalid_value: abi::INVALID_FLOAT,
             depth_inverted: abi::boolean(self.depth_inverted),
-            camera_motion_included: abi::TRUE,
+            camera_motion_included: abi::boolean(cam_ov.unwrap_or(true)),
             motion_vectors_3d: abi::FALSE,
             reset: abi::boolean(self.reset),
             orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
-            motion_vectors_jittered: abi::boolean(self.vectors_jittered),
+            motion_vectors_dilated: abi::boolean(dil_ov.unwrap_or(false)),
+            motion_vectors_jittered: abi::boolean(jit_ov.unwrap_or(self.vectors_jittered)),
             min_relative_linear_depth_object_separation: 40.0,
         }
     }
