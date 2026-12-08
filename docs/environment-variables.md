@@ -79,6 +79,12 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_FAST_PLAY` | `0`, `1` | `0` (off; full precompile) | Debug/iteration Fast-Play mode: holds menu input only until a minimal base set (`LARP_FAST_PLAY_BASE`, default `512`) is ready, skips blocking `frame_render_phases_create`, keeps the top background progress banner visible during play, dedicates only `LARP_FAST_PLAY_BG_CORES` (default `(logical/6).clamp(2,3)`) to background precompile, and reserves the remaining cores exclusively to priority-compile on-demand shaders needed by live draws. Launch with `Play-ButterCreme-FastPlay.cmd`. |
 | `LARP_FAST_PLAY_BG_CORES` | `0..(logical/2)` | `(logical/6).clamp(2,3)` | Background precompile worker count during gameplay in `LARP_FAST_PLAY=1` mode (`0` = pure on-demand). |
 | `LARP_FAST_PLAY_BASE` | `0..16384` | `512` | Maximum base pipelines held before menu unlock in `LARP_FAST_PLAY=1` mode (`0` = unlock immediately). |
+| `LARP_BENCH` | `<tour name or path>` | unset (off) | Enables the pure-Rust in-process `.zrox` benchmark director (`zrox_bench.dll`, built on **KLVS and Z-ROX**) and maps `BenchShare` at `0x5A52_4F59_0000` to run deterministic multi-scene tours (`schema: tour-v1`). Zero overhead when unset. |
+| `LARP_BENCH_DLL` | `<path>` | `<exe_dir>\zrox\zrox_bench.dll` | Override path to `zrox_bench.dll`. |
+| `LARP_BENCH_PHASES_OUT` | `<path>` | beside `LARP_FRAME_TIMES_FILE` | Output path for `tour-v1` `phases.json`. |
+| `LARP_BENCH_AUTO_EXIT` | `0`, `1` | `0` | Flush CSV + `phases.json` and exit cleanly on `TourComplete`. |
+| `LARP_ZROX` | `0`, `1` | `0` (off) | Opt-in in-process loader for a user-supplied `zrox_trainer.dll` (credit: **KLVS and Z-ROX**). Auto-enables `LARP_TRAINER=1`, avoids `F7`/`F9`/`F10` key collisions, and tags crash reports `zrox_mode=trainer`. |
+| `LARP_ZROX_DLL` | `<path>` | `<exe_dir>\zrox\zrox_trainer.dll` | Override path to a user-supplied Z-ROX trainer DLL. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |

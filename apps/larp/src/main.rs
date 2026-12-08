@@ -23,6 +23,7 @@ mod subrender;
 mod translate;
 mod weather;
 mod ziplogs;
+mod zrox_load;
 
 use std::path::PathBuf;
 

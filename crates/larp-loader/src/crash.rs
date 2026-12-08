@@ -32,6 +32,16 @@ pub(crate) const MAX_FRAMES: usize = 40;
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Tags crash reports with `zrox_mode=off|bench|trainer` for clean bug triage.
+static ZROX_MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn set_zrox_mode(mode: &'static str) {
+    let _ = ZROX_MODE.set(mode);
+}
+
+fn zrox_mode() -> &'static str {
+    ZROX_MODE.get().copied().unwrap_or("off")
+}
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
@@ -66,7 +76,12 @@ fn append_to_log(text: &str) {
         .map_or(0, |d| d.as_secs());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = write!(
+            f,
+            "unix time {now}, process {}, zrox_mode={}\n{text}\n",
+            std::process::id(),
+            zrox_mode()
+        );
     }
 }
 

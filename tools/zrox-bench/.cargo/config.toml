@@ -1,0 +1,12 @@
+# Freestanding no_std Windows DLL built with rust-lld for in-process .zrox linking
+# (derived from KLVS and Z-ROX, GPL-3.0-or-later; see NOTICE-ZROX.md).
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = [
+  "-C", "link-arg=/NOENTRY",
+  "-C", "link-arg=/NODEFAULTLIB",
+  "-C", "link-arg=/DYNAMICBASE",
+]

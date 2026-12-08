@@ -1,0 +1,609 @@
+//! Host <-> Guest Benchmark IPC Page (`BenchShare`) and `tour-v1` phase stamper.
+//!
+//! Mapped at fixed virtual address `0x5A52_4F59_0000` (immediately adjacent to
+//! Z-ROX's `menu_share` page at `0x5A52_4F58_0000`) **only** when `LARP_BENCH`
+//! is active. When disabled, [`on_frame_end`] executes a single relaxed atomic
+//! load (`ACTIVE`) and returns immediately with zero overhead.
+//!
+//! Attribution: Integrates with `zrox_bench.dll` built on Z-ROX (KLVS and Z-ROX,
+//! GPL-3.0-or-later; see `NOTICE-ZROX.md`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Fixed 64 KiB-aligned address for the host<->guest benchmark IPC page.
+pub const ADDRESS: usize = 0x5A52_4F59_0000;
+/// `"BCBM"` little-endian magic.
+pub const MAGIC: u32 = 0x4243_424D;
+/// ABI version.
+pub const VERSION: u32 = 1;
+
+/// Benchmark execution phase reported by `zrox_bench.dll`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchPhase {
+    Idle = 0,
+    WaitingForWorld = 1,
+    SetupEnv = 2,
+    Teleporting = 3,
+    StreamingBurst = 4,
+    Settle = 5,
+    SteadyHold = 6,
+    CameraPan = 7,
+    TourComplete = 8,
+    Error = 9,
+}
+
+impl BenchPhase {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Idle,
+            1 => Self::WaitingForWorld,
+            2 => Self::SetupEnv,
+            3 => Self::Teleporting,
+            4 => Self::StreamingBurst,
+            5 => Self::Settle,
+            6 => Self::SteadyHold,
+            7 => Self::CameraPan,
+            8 => Self::TourComplete,
+            _ => Self::Error,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::WaitingForWorld => "waiting_for_world",
+            Self::SetupEnv => "setup_env",
+            Self::Teleporting => "teleporting",
+            Self::StreamingBurst => "streaming_burst",
+            Self::Settle => "settle",
+            Self::SteadyHold => "steady_hold",
+            Self::CameraPan => "camera_pan",
+            Self::TourComplete => "tour_complete",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Shared memory page layout between `larp.exe` and `zrox_bench.dll`.
+#[repr(C)]
+pub struct BenchShare {
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    pub heartbeat: AtomicU32,
+    pub phase_seq: AtomicU32,
+
+    pub scene_index: AtomicU32,
+    pub scene_count: AtomicU32,
+    pub phase: AtomicU32,
+    pub flags: AtomicU32,
+
+    pub ped_count: AtomicU32,
+    pub ped_cap: AtomicU32,
+    pub veh_count: AtomicU32,
+    pub veh_cap: AtomicU32,
+    pub obj_count: AtomicU32,
+    pub obj_cap: AtomicU32,
+    pub clock_hm: AtomicU32,
+    pub weather_hash: AtomicU32,
+    pub pos_x_bits: AtomicU32,
+    pub pos_y_bits: AtomicU32,
+    pub pos_z_bits: AtomicU32,
+    pub hook_mean_us: AtomicU32,
+    pub hook_max_us: AtomicU32,
+
+    pub host_cmd: AtomicU32,
+    pub host_ready: AtomicU32,
+
+    pub scene_id: [u8; 64],
+    pub tour_path: [u8; 512],
+}
+
+const _: () = {
+    assert!(size_of::<BenchShare>() <= 4096);
+};
+
+#[derive(Clone, Debug)]
+pub struct PhaseEvent {
+    pub seq: u32,
+    pub unix_ms: u64,
+    pub scene_index: u32,
+    pub scene_count: u32,
+    pub scene_id: String,
+    pub phase: BenchPhase,
+    pub flags: u32,
+    pub ped_count: u32,
+    pub ped_cap: u32,
+    pub veh_count: u32,
+    pub veh_cap: u32,
+    pub obj_count: u32,
+    pub obj_cap: u32,
+    pub clock_hm: u32,
+    pub weather_hash: u32,
+    pub pos: [f32; 3],
+    pub hook_mean_us: u32,
+    pub hook_max_us: u32,
+    pub making_pso: u64,
+    pub waiting_pso: u64,
+}
+
+struct Recorder {
+    tour_path: String,
+    phases_out: PathBuf,
+    auto_exit: bool,
+    last_seq: u32,
+    written: bool,
+    events: Vec<PhaseEvent>,
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
+
+fn c_str_bytes(buf: &[u8]) -> String {
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+fn copy_c_str(dst: &mut [u8], src: &str) {
+    dst.fill(0);
+    let bytes = src.as_bytes();
+    let n = bytes.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+/// Maps `BenchShare` at [`ADDRESS`] and arms the zero-overhead phase recorder.
+/// Must only be called when `LARP_BENCH` is active.
+pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<(), String> {
+    if ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    let ptr = {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // SAFETY: reserving a single 4 KiB page at the dedicated fixed address.
+        let p = unsafe {
+            VirtualAlloc(
+                ADDRESS as *const std::ffi::c_void,
+                4096,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if p as usize != ADDRESS {
+            return Err(format!(
+                "BenchShare: VirtualAlloc at {ADDRESS:#x} failed (got {:#x})",
+                p as usize
+            ));
+        }
+        p as *mut BenchShare
+    };
+    #[cfg(not(windows))]
+    let ptr: *mut BenchShare = return Err("BenchShare requires Windows".into());
+
+    let tour_str = tour_path.to_string_lossy().into_owned();
+    // SAFETY: freshly committed zeroed 4 KiB RW page at ADDRESS.
+    unsafe {
+        let s = &mut *ptr;
+        s.magic.store(MAGIC, Ordering::Relaxed);
+        s.version.store(VERSION, Ordering::Relaxed);
+        s.heartbeat.store(0, Ordering::Relaxed);
+        s.phase_seq.store(0, Ordering::Relaxed);
+        s.scene_index.store(0, Ordering::Relaxed);
+        s.scene_count.store(0, Ordering::Relaxed);
+        s.phase.store(BenchPhase::Idle as u32, Ordering::Relaxed);
+        s.flags.store(0, Ordering::Relaxed);
+        s.host_cmd.store(1, Ordering::Relaxed); // 1 = start_tour
+        s.host_ready.store(0, Ordering::Relaxed);
+        copy_c_str(&mut s.tour_path, &tour_str);
+    }
+
+    let _ = RECORDER.set(Mutex::new(Recorder {
+        tour_path: tour_str.clone(),
+        phases_out: phases_out.clone(),
+        auto_exit,
+        last_seq: 0,
+        written: false,
+        events: Vec::new(),
+    }));
+    ACTIVE.store(true, Ordering::Release);
+    tracing::info!(
+        address = format_args!("{ADDRESS:#x}"),
+        tour = %tour_str,
+        phases_out = %phases_out.display(),
+        auto_exit,
+        "bench_ipc: BenchShare mapped and armed (KLVS and Z-ROX)"
+    );
+    Ok(())
+}
+
+/// Fast-path hook called once per presented frame from [`crate::hitch::frame_end`].
+/// Executes 1 relaxed atomic load when `LARP_BENCH` is off.
+#[inline]
+pub(crate) fn on_frame_end(now_unix_ms: u64, world_frames: u64) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    on_frame_end_active(now_unix_ms, world_frames);
+}
+
+#[cold]
+fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
+    let Some(rec_lock) = RECORDER.get() else { return };
+    // SAFETY: `ADDRESS` remains mapped for process lifetime once `ACTIVE` is true.
+    let share = unsafe { &*(ADDRESS as *const BenchShare) };
+
+    // Signal `host_ready = 1` once world has rendered >= 30 frames and startup prewarm settled.
+    if share.host_ready.load(Ordering::Relaxed) == 0 && world_frames >= 30 {
+        let [_, _, making, waiting] = crate::pipeline::host_counts();
+        if making == 0 && waiting == 0 && !crate::pipeline::holding_input() {
+            share.host_ready.store(1, Ordering::Release);
+            tracing::info!(
+                world_frames,
+                t_ms = now_unix_ms,
+                "bench_ipc: world ready & prewarm drained — signalling host_ready=1 to zrox_bench"
+            );
+        }
+    }
+
+    let seq = share.phase_seq.load(Ordering::Acquire);
+    let mut rec = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if seq == rec.last_seq {
+        return;
+    }
+    rec.last_seq = seq;
+
+    let ev = snapshot_share(share, seq, now_unix_ms);
+    let phase = ev.phase;
+    tracing::info!(
+        seq = ev.seq,
+        scene = %ev.scene_id,
+        scene_index = ev.scene_index,
+        scene_count = ev.scene_count,
+        phase = ev.phase.as_str(),
+        t_ms = ev.unix_ms,
+        peds = ev.ped_count,
+        vehs = ev.veh_count,
+        objs = ev.obj_count,
+        hook_mean_us = ev.hook_mean_us,
+        hook_max_us = ev.hook_max_us,
+        "bench_ipc: phase transition"
+    );
+    rec.events.push(ev);
+
+    if matches!(phase, BenchPhase::TourComplete | BenchPhase::Error) && !rec.written {
+        write_phases_json(&rec);
+        rec.written = true;
+        let auto_exit = rec.auto_exit;
+        drop(rec);
+        if auto_exit {
+            tracing::info!("bench_ipc: tour finished (LARP_BENCH_AUTO_EXIT=1); flushing CSV and closing cleanly");
+            crate::hitch::flush_csv_now();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::process::exit(0);
+            });
+        }
+    }
+}
+
+fn snapshot_share(share: &BenchShare, seq: u32, now_unix_ms: u64) -> PhaseEvent {
+    let [_, _, making_pso, waiting_pso] = crate::pipeline::host_counts();
+    let scene_id = c_str_bytes(&share.scene_id);
+    let phase = BenchPhase::from_u32(share.phase.load(Ordering::Relaxed));
+    PhaseEvent {
+        seq,
+        unix_ms: now_unix_ms,
+        scene_index: share.scene_index.load(Ordering::Relaxed),
+        scene_count: share.scene_count.load(Ordering::Relaxed),
+        scene_id,
+        phase,
+        flags: share.flags.load(Ordering::Relaxed),
+        ped_count: share.ped_count.load(Ordering::Relaxed),
+        ped_cap: share.ped_cap.load(Ordering::Relaxed),
+        veh_count: share.veh_count.load(Ordering::Relaxed),
+        veh_cap: share.veh_cap.load(Ordering::Relaxed),
+        obj_count: share.obj_count.load(Ordering::Relaxed),
+        obj_cap: share.obj_cap.load(Ordering::Relaxed),
+        clock_hm: share.clock_hm.load(Ordering::Relaxed),
+        weather_hash: share.weather_hash.load(Ordering::Relaxed),
+        pos: [
+            f32::from_bits(share.pos_x_bits.load(Ordering::Relaxed)),
+            f32::from_bits(share.pos_y_bits.load(Ordering::Relaxed)),
+            f32::from_bits(share.pos_z_bits.load(Ordering::Relaxed)),
+        ],
+        hook_mean_us: share.hook_mean_us.load(Ordering::Relaxed),
+        hook_max_us: share.hook_max_us.load(Ordering::Relaxed),
+        making_pso,
+        waiting_pso,
+    }
+}
+
+/// Flushes `phases.json` on normal exit if the tour didn't already write it.
+pub fn flush_on_exit() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(rec_lock) = RECORDER.get() {
+        let mut rec = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !rec.written && !rec.events.is_empty() {
+            write_phases_json(&rec);
+            rec.written = true;
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Formats collected phase transitions into `"schema": "tour-v1"` JSON.
+pub fn render_tour_json(tour_path: &str, events: &[PhaseEvent]) -> String {
+    use std::fmt::Write;
+    // Group events by scene_index into per-scene windows.
+    #[derive(Default)]
+    struct SceneAcc {
+        scene_index: u32,
+        scene_id: String,
+        streaming_burst_start_ms: Option<u64>,
+        streaming_burst_end_ms: Option<u64>,
+        settle_start_ms: Option<u64>,
+        steady_hold_start_ms: Option<u64>,
+        steady_hold_end_ms: Option<u64>,
+        camera_pan_start_ms: Option<u64>,
+        camera_pan_end_ms: Option<u64>,
+        ped_count: u32,
+        ped_cap: u32,
+        veh_count: u32,
+        veh_cap: u32,
+        obj_count: u32,
+        obj_cap: u32,
+        clock_hm: u32,
+        weather_hash: u32,
+        pos: [f32; 3],
+        hook_mean_us: u32,
+        hook_max_us: u32,
+        making_pso_max: u64,
+        waiting_pso_max: u64,
+    }
+
+    let mut scenes: Vec<SceneAcc> = Vec::new();
+    let mut final_hook_mean_us = 0u32;
+    let mut final_hook_max_us = 0u32;
+    let mut tour_start_ms: Option<u64> = None;
+    let mut tour_end_ms: Option<u64> = None;
+
+    for (idx, ev) in events.iter().enumerate() {
+        if ev.hook_mean_us > 0 {
+            final_hook_mean_us = ev.hook_mean_us;
+        }
+        if ev.hook_max_us > 0 {
+            final_hook_max_us = ev.hook_max_us;
+        }
+        if ev.phase == BenchPhase::TourComplete {
+            tour_end_ms = Some(ev.unix_ms);
+            continue;
+        }
+        if matches!(ev.phase, BenchPhase::Idle | BenchPhase::WaitingForWorld | BenchPhase::Error) {
+            continue;
+        }
+        if tour_start_ms.is_none() {
+            tour_start_ms = Some(ev.unix_ms);
+        }
+        let next_ms = events.get(idx + 1).map(|n| n.unix_ms);
+        let acc = match scenes.iter_mut().find(|s| s.scene_index == ev.scene_index) {
+            Some(s) => s,
+            None => {
+                scenes.push(SceneAcc {
+                    scene_index: ev.scene_index,
+                    scene_id: ev.scene_id.clone(),
+                    ..SceneAcc::default()
+                });
+                scenes.last_mut().unwrap()
+            }
+        };
+        if !ev.scene_id.is_empty() {
+            acc.scene_id = ev.scene_id.clone();
+        }
+        acc.making_pso_max = acc.making_pso_max.max(ev.making_pso);
+        acc.waiting_pso_max = acc.waiting_pso_max.max(ev.waiting_pso);
+        if ev.ped_cap > 0 || ev.phase == BenchPhase::SteadyHold {
+            acc.ped_count = ev.ped_count;
+            acc.ped_cap = ev.ped_cap;
+            acc.veh_count = ev.veh_count;
+            acc.veh_cap = ev.veh_cap;
+            acc.obj_count = ev.obj_count;
+            acc.obj_cap = ev.obj_cap;
+        }
+        if ev.clock_hm != 0 || ev.phase == BenchPhase::SteadyHold {
+            acc.clock_hm = ev.clock_hm;
+        }
+        if ev.weather_hash != 0 {
+            acc.weather_hash = ev.weather_hash;
+        }
+        if ev.pos != [0.0, 0.0, 0.0] {
+            acc.pos = ev.pos;
+        }
+        if ev.hook_mean_us > 0 {
+            acc.hook_mean_us = ev.hook_mean_us;
+        }
+        if ev.hook_max_us > 0 {
+            acc.hook_max_us = ev.hook_max_us;
+        }
+        match ev.phase {
+            BenchPhase::StreamingBurst => {
+                acc.streaming_burst_start_ms = Some(ev.unix_ms);
+                acc.streaming_burst_end_ms = next_ms;
+            }
+            BenchPhase::Settle => {
+                acc.settle_start_ms = Some(ev.unix_ms);
+                if acc.streaming_burst_end_ms.is_none() {
+                    acc.streaming_burst_end_ms = Some(ev.unix_ms);
+                }
+            }
+            BenchPhase::SteadyHold => {
+                acc.steady_hold_start_ms = Some(ev.unix_ms);
+                acc.steady_hold_end_ms = next_ms;
+            }
+            BenchPhase::CameraPan => {
+                acc.camera_pan_start_ms = Some(ev.unix_ms);
+                acc.camera_pan_end_ms = next_ms;
+                if acc.steady_hold_end_ms.is_none() {
+                    acc.steady_hold_end_ms = Some(ev.unix_ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut j = String::with_capacity(4096);
+    let _ = writeln!(j, "{{");
+    let _ = writeln!(j, "  \"schema\": \"tour-v1\",");
+    let _ = writeln!(j, "  \"attribution\": \"KLVS and Z-ROX\",");
+    let _ = writeln!(j, "  \"tour_path\": \"{}\",", json_escape(tour_path));
+    let _ = writeln!(j, "  \"tour_start_ms\": {},", tour_start_ms.unwrap_or(0));
+    let _ = writeln!(j, "  \"tour_end_ms\": {},", tour_end_ms.unwrap_or_else(|| events.last().map_or(0, |e| e.unix_ms)));
+    let _ = writeln!(j, "  \"hook_mean_us\": {final_hook_mean_us},");
+    let _ = writeln!(j, "  \"hook_max_us\": {final_hook_max_us},");
+    let _ = writeln!(j, "  \"scenes\": [");
+    for (i, s) in scenes.iter().enumerate() {
+        let comma = if i + 1 < scenes.len() { "," } else { "" };
+        let _ = writeln!(j, "    {{");
+        let _ = writeln!(j, "      \"scene_index\": {},", s.scene_index);
+        let _ = writeln!(j, "      \"scene_id\": \"{}\",", json_escape(&s.scene_id));
+        let _ = writeln!(j, "      \"streaming_burst_start_ms\": {},", s.streaming_burst_start_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"streaming_burst_end_ms\": {},", s.streaming_burst_end_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"settle_start_ms\": {},", s.settle_start_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"steady_hold_start_ms\": {},", s.steady_hold_start_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"steady_hold_end_ms\": {},", s.steady_hold_end_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"camera_pan_start_ms\": {},", s.camera_pan_start_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"camera_pan_end_ms\": {},", s.camera_pan_end_ms.unwrap_or(0));
+        let _ = writeln!(j, "      \"ped_count\": {}, \"ped_cap\": {},", s.ped_count, s.ped_cap);
+        let _ = writeln!(j, "      \"veh_count\": {}, \"veh_cap\": {},", s.veh_count, s.veh_cap);
+        let _ = writeln!(j, "      \"obj_count\": {}, \"obj_cap\": {},", s.obj_count, s.obj_cap);
+        let _ = writeln!(j, "      \"clock_hm\": {},", s.clock_hm);
+        let _ = writeln!(j, "      \"weather_hash\": {},", s.weather_hash);
+        let _ = writeln!(j, "      \"pos\": [{:.3}, {:.3}, {:.3}],", s.pos[0], s.pos[1], s.pos[2]);
+        let _ = writeln!(j, "      \"hook_mean_us\": {}, \"hook_max_us\": {},", s.hook_mean_us, s.hook_max_us);
+        let _ = writeln!(j, "      \"making_pso\": {}, \"waiting_pso\": {}", s.making_pso_max, s.waiting_pso_max);
+        let _ = writeln!(j, "    }}{comma}");
+    }
+    let _ = writeln!(j, "  ],");
+    let _ = writeln!(j, "  \"events\": [");
+    for (i, e) in events.iter().enumerate() {
+        let comma = if i + 1 < events.len() { "," } else { "" };
+        let _ = writeln!(
+            j,
+            "    {{\"seq\": {}, \"unix_ms\": {}, \"scene_index\": {}, \"scene_id\": \"{}\", \"phase\": \"{}\", \"flags\": {}, \"ped_count\": {}, \"veh_count\": {}, \"obj_count\": {}, \"clock_hm\": {}, \"weather_hash\": {}, \"making_pso\": {}}}{comma}",
+            e.seq,
+            e.unix_ms,
+            e.scene_index,
+            json_escape(&e.scene_id),
+            e.phase.as_str(),
+            e.flags,
+            e.ped_count,
+            e.veh_count,
+            e.obj_count,
+            e.clock_hm,
+            e.weather_hash,
+            e.making_pso,
+        );
+    }
+    let _ = writeln!(j, "  ]");
+    let _ = writeln!(j, "}}");
+    j
+}
+
+fn write_phases_json(rec: &Recorder) {
+    let json = render_tour_json(&rec.tour_path, &rec.events);
+    if let Some(parent) = rec.phases_out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&rec.phases_out, &json) {
+        Ok(()) => tracing::info!(path = %rec.phases_out.display(), events = rec.events.len(), "bench_ipc: wrote tour-v1 phases.json"),
+        Err(e) => tracing::warn!(error = %e, path = %rec.phases_out.display(), "bench_ipc: failed to write phases.json"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_share_layout_fits_single_page_and_matches_abi() {
+        assert!(size_of::<BenchShare>() <= 4096);
+        assert_eq!(std::mem::offset_of!(BenchShare, magic), 0);
+        assert_eq!(std::mem::offset_of!(BenchShare, version), 4);
+        assert_eq!(std::mem::offset_of!(BenchShare, heartbeat), 8);
+        assert_eq!(std::mem::offset_of!(BenchShare, phase_seq), 12);
+        assert_eq!(std::mem::offset_of!(BenchShare, host_ready), 88);
+        assert_eq!(std::mem::offset_of!(BenchShare, scene_id), 92);
+        assert_eq!(std::mem::offset_of!(BenchShare, tour_path), 156);
+    }
+
+    #[test]
+    fn render_tour_json_groups_scenes_and_windows() {
+        let events = vec![
+            PhaseEvent {
+                seq: 1, unix_ms: 1000, scene_index: 0, scene_count: 1, scene_id: "vice_beach".into(),
+                phase: BenchPhase::StreamingBurst, flags: 3, ped_count: 10, ped_cap: 128,
+                veh_count: 5, veh_cap: 64, obj_count: 40, obj_cap: 512, clock_hm: (12 << 8) | 0,
+                weather_hash: 0x36A8_3D84, pos: [100.0, 200.0, 10.5], hook_mean_us: 12, hook_max_us: 45,
+                making_pso: 0, waiting_pso: 0,
+            },
+            PhaseEvent {
+                seq: 2, unix_ms: 9000, scene_index: 0, scene_count: 1, scene_id: "vice_beach".into(),
+                phase: BenchPhase::Settle, flags: 7, ped_count: 11, ped_cap: 128,
+                veh_count: 5, veh_cap: 64, obj_count: 41, obj_cap: 512, clock_hm: (12 << 8) | 0,
+                weather_hash: 0x36A8_3D84, pos: [100.0, 200.0, 10.5], hook_mean_us: 14, hook_max_us: 48,
+                making_pso: 0, waiting_pso: 0,
+            },
+            PhaseEvent {
+                seq: 3, unix_ms: 12000, scene_index: 0, scene_count: 1, scene_id: "vice_beach".into(),
+                phase: BenchPhase::SteadyHold, flags: 7, ped_count: 12, ped_cap: 128,
+                veh_count: 6, veh_cap: 64, obj_count: 42, obj_cap: 512, clock_hm: (12 << 8) | 0,
+                weather_hash: 0x36A8_3D84, pos: [100.0, 200.0, 10.5], hook_mean_us: 15, hook_max_us: 50,
+                making_pso: 0, waiting_pso: 0,
+            },
+            PhaseEvent {
+                seq: 4, unix_ms: 32000, scene_index: 0, scene_count: 1, scene_id: "vice_beach".into(),
+                phase: BenchPhase::CameraPan, flags: 7, ped_count: 12, ped_cap: 128,
+                veh_count: 6, veh_cap: 64, obj_count: 42, obj_cap: 512, clock_hm: (12 << 8) | 0,
+                weather_hash: 0x36A8_3D84, pos: [100.0, 200.0, 10.5], hook_mean_us: 18, hook_max_us: 60,
+                making_pso: 0, waiting_pso: 0,
+            },
+            PhaseEvent {
+                seq: 5, unix_ms: 47000, scene_index: 0, scene_count: 1, scene_id: "vice_beach".into(),
+                phase: BenchPhase::TourComplete, flags: 0, ped_count: 12, ped_cap: 128,
+                veh_count: 6, veh_cap: 64, obj_count: 42, obj_cap: 512, clock_hm: (12 << 8) | 0,
+                weather_hash: 0x36A8_3D84, pos: [100.0, 200.0, 10.5], hook_mean_us: 19, hook_max_us: 60,
+                making_pso: 0, waiting_pso: 0,
+            },
+        ];
+        let json = render_tour_json("scripts/bench/tours/standard.txt", &events);
+        assert!(json.contains("\"schema\": \"tour-v1\""));
+        assert!(json.contains("\"attribution\": \"KLVS and Z-ROX\""));
+        assert!(json.contains("\"scene_id\": \"vice_beach\""));
+        assert!(json.contains("\"streaming_burst_start_ms\": 1000"));
+        assert!(json.contains("\"streaming_burst_end_ms\": 9000"));
+        assert!(json.contains("\"steady_hold_start_ms\": 12000"));
+        assert!(json.contains("\"steady_hold_end_ms\": 32000"));
+        assert!(json.contains("\"camera_pan_start_ms\": 32000"));
+        assert!(json.contains("\"camera_pan_end_ms\": 47000"));
+    }
+}

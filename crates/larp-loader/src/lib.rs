@@ -43,6 +43,7 @@ mod windows;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    set_zrox_mode,
 };
 pub use after::{after_routine_panics, after_unpaired, call_after};
 #[cfg(windows)]

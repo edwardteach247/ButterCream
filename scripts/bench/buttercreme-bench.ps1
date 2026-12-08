@@ -13,6 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$Preset = "counselor-5m",
+    [string]$Tour = "",
     [ValidateSet("release", "diag")]
     [string]$Profile = "release",
     [ValidateSet("maxfps", "1440p", "default")]
@@ -39,6 +40,18 @@ $exePath = Join-Path $binDir "larp.exe"
 $gameExe = Join-Path $GameDir "game_scarlett_master.exe"
 $presetPath = Join-Path $PSScriptRoot "presets\$Preset.json"
 $analyzerPath = Join-Path $PSScriptRoot "analyze_run.py"
+$tourMode = -not [string]::IsNullOrWhiteSpace($Tour)
+$tourPath = ""
+if ($tourMode) {
+    if (Test-Path -LiteralPath $Tour) {
+        $tourPath = (Resolve-Path -LiteralPath $Tour).Path
+    } else {
+        $named = if ($Tour.EndsWith(".txt")) { $Tour } else { "$Tour.txt" }
+        $cand = Join-Path $PSScriptRoot "tours\$named"
+        if (-not (Test-Path -LiteralPath $cand)) { throw "Missing tour file: $Tour (checked $cand)" }
+        $tourPath = (Resolve-Path -LiteralPath $cand).Path
+    }
+}
 
 if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing $exePath. Build first." }
 if (-not (Test-Path -LiteralPath $gameExe)) { throw "Missing $gameExe." }
@@ -64,7 +77,8 @@ if (-not $gitHead) { $gitHead = "unknown" }
 
 $ts = Get-Date -Format "yyyyMMdd-HHmmss"
 $safeLabel = ($Label -replace '[^a-zA-Z0-9._-]', '_')
-$runName = "cycle{0}-{1}-{2}-{3}" -f $Cycle, $Preset, $safeLabel, $ts
+$runTag = if ($tourMode) { "tour-" + ([IO.Path]::GetFileNameWithoutExtension($tourPath) -replace '[^a-zA-Z0-9._-]', '_') } else { $Preset }
+$runName = "cycle{0}-{1}-{2}-{3}" -f $Cycle, $runTag, $safeLabel, $ts
 $runDir = Join-Path $OutRoot $runName
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 
@@ -229,6 +243,13 @@ if ($CaptureWorld) {
     $envMap["LARP_CAPTURE"] = $capDir
     $envMap["LARP_CAPTURE_WORLD"] = "1"
 }
+if ($tourMode) {
+    $envMap["LARP_BENCH"] = $tourPath
+    $envMap["LARP_BENCH_PHASES_OUT"] = $phasesJson
+    $envMap["LARP_BENCH_AUTO_EXIT"] = "1"
+    $envMap["LARP_SKIP_INTRO"] = "1"
+    $envMap["LARP_SKIP_BINK"] = "1"
+}
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
 }
@@ -319,108 +340,129 @@ try {
     if (-not $script:logState.WorldEntered) { throw "Timed out waiting for world (draws >= $worldDraws) after ${worldTimeoutS}s (last draws=$($script:logState.LatestDraws))" }
 
     $worldEnteredS = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
-    Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
-
-    # 3. Warmup phase
-    $phaseEnd = $sw.Elapsed.TotalSeconds + $warmupS
-    while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
-        Poll-Logs
-        Sample-Process $proc $sw "warmup"
-        Start-Sleep -Seconds $sampleS
-    }
-    if ($proc.HasExited) { throw "larp.exe exited during warmup" }
-
-    # 4. Standing / Counselor phase
-    $standWallStart = $sw.Elapsed.TotalSeconds
-    $standStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Poll-Logs
-    Write-Host ("[buttercreme-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $script:logState.LatestFps, $script:logState.LatestDraws)
-
-    $nextLog = $sw.Elapsed.TotalSeconds + 30
-    $phaseEnd = $standWallStart + $standS
-    while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
-        Poll-Logs
-        Sample-Process $proc $sw "stand"
-        if ($sw.Elapsed.TotalSeconds -ge $nextLog) {
-            $rem = [Math]::Max(0, [int]($phaseEnd - $sw.Elapsed.TotalSeconds))
-            Write-Host ("[buttercreme-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
-            $nextLog = $sw.Elapsed.TotalSeconds + 30
-        }
-        $sleepMs = [Math]::Min($sampleS * 1000, [Math]::Max(100, [int](($phaseEnd - $sw.Elapsed.TotalSeconds) * 1000)))
-        Start-Sleep -Milliseconds $sleepMs
-    }
-    if ($proc.HasExited) { throw "larp.exe exited during STAND phase" }
-
-    $standEndMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-
-    # 5. Motion / Boat Drive Chaos phase
-    $motionStartMs = $standEndMs + 1
-    $motionWallStart = $sw.Elapsed.TotalSeconds
-    $motionWallEnd = $motionWallStart + $motionS
-    Write-Host ("[buttercreme-bench] Phase MOTION (Boat RT + 360 camera) starting ({0}s, unix_ms={1})..." -f $motionS, $motionStartMs)
-
-    Append-Pad "clear"
-    $heldTokens = New-Object System.Collections.Generic.List[string]
-    if ($cfg.motionHeldControls) {
-        foreach ($c in $cfg.motionHeldControls) { $heldTokens.Add([string]$c) }
-    }
-    if ($heldTokens.Count -gt 0) {
-        $holdDur = ($motionS + 3).ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
-        Append-Pad ("hold={0} {1}" -f $holdDur, ($heldTokens -join " "))
-    }
-
-    $steps = @($cfg.motionSteps)
-    $stepIdx = 0
-    $lastSample = $sw.Elapsed.TotalSeconds
-    while ($sw.Elapsed.TotalSeconds -lt $motionWallEnd -and -not $proc.HasExited) {
-        $st = $steps[$stepIdx % $steps.Count]
-        $stepIdx++
-        $remS = $motionWallEnd - $sw.Elapsed.TotalSeconds
-        if ($remS -le 0.05) { break }
-        $hold = [Math]::Min([double]$st.holdSeconds, $remS)
-        $inv = [System.Globalization.CultureInfo]::InvariantCulture
-        $parts = New-Object System.Collections.Generic.List[string]
-        $parts.Add(("hold={0}" -f $hold.ToString("0.###", $inv)))
-        foreach ($h in $heldTokens) { $parts.Add($h) }
-        if ($null -ne $st.lx) { $parts.Add(("lx={0}" -f ([double]$st.lx).ToString("0.###", $inv))) }
-        if ($null -ne $st.ly) { $parts.Add(("ly={0}" -f ([double]$st.ly).ToString("0.###", $inv))) }
-        if ($null -ne $st.rx) { $parts.Add(("rx={0}" -f ([double]$st.rx).ToString("0.###", $inv))) }
-        if ($null -ne $st.ry) { $parts.Add(("ry={0}" -f ([double]$st.ry).ToString("0.###", $inv))) }
-        if ($null -ne $st.lt) { $parts.Add(("lt={0}" -f ([double]$st.lt).ToString("0.###", $inv))) }
-        if ($null -ne $st.rt) { $parts.Add(("rt={0}" -f ([double]$st.rt).ToString("0.###", $inv))) }
-        if ($st.btn) { $parts.Add(("btn={0}" -f [string]$st.btn)) }
-        Append-Pad ($parts -join " ")
-
-        $stepEnd = $sw.Elapsed.TotalSeconds + $hold
-        while ($sw.Elapsed.TotalSeconds -lt $stepEnd -and -not $proc.HasExited) {
-            if (($sw.Elapsed.TotalSeconds - $lastSample) -ge $sampleS) {
-                Poll-Logs
-                Sample-Process $proc $sw "motion"
-                $lastSample = $sw.Elapsed.TotalSeconds
+    if ($tourMode) {
+        Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Handing off to zrox_bench tour ({3})..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, (Split-Path $tourPath -Leaf))
+        $tourDeadline = $sw.Elapsed.TotalSeconds + 900
+        $nextTourLog = $sw.Elapsed.TotalSeconds + 15
+        while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt $tourDeadline) {
+            Poll-Logs
+            Sample-Process $proc $sw "tour"
+            if ($sw.Elapsed.TotalSeconds -ge $nextTourLog) {
+                Write-Host ("[buttercreme-bench]   Tour running ({0:F0}s elapsed, fps={1:F1}, draws={2}, making={3})" -f $sw.Elapsed.TotalSeconds, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
+                $nextTourLog = $sw.Elapsed.TotalSeconds + 15
             }
-            Start-Sleep -Milliseconds 150
+            Start-Sleep -Seconds $sampleS
         }
-        if ($st.pauseAfterSeconds -and $st.pauseAfterSeconds -gt 0 -and -not $proc.HasExited) {
-            $pause = [Math]::Min([double]$st.pauseAfterSeconds, [Math]::Max(0, $motionWallEnd - $sw.Elapsed.TotalSeconds))
-            if ($pause -gt 0) { Start-Sleep -Milliseconds ([int]($pause * 1000)) }
-        }
-    }
-    Append-Pad "clear"
-    $motionEndMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Write-Host ("[buttercreme-bench] Phase MOTION complete at unix_ms={0}. Waiting 5.5s for final frame_times flush..." -f $motionEndMs)
-    Start-Sleep -Milliseconds 5500
-
-    # 6. Clean shutdown
-    Write-Host "[buttercreme-bench] Requesting clean shutdown..."
-    if (-not $proc.HasExited) {
-        $null = $proc.CloseMainWindow()
-        if (-not $proc.WaitForExit(10000)) {
-            Write-Host "[buttercreme-bench] Process still open after 10s; terminating cleanly."
+        if (-not $proc.HasExited) {
+            Write-Host "[buttercreme-bench] Tour timed out after 900s; shutting down."
             $proc.Kill()
             $null = $proc.WaitForExit(5000)
         }
+        $exitCode = $proc.ExitCode
+    } else {
+        Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
+
+        # 3. Warmup phase
+        $phaseEnd = $sw.Elapsed.TotalSeconds + $warmupS
+        while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
+            Poll-Logs
+            Sample-Process $proc $sw "warmup"
+            Start-Sleep -Seconds $sampleS
+        }
+        if ($proc.HasExited) { throw "larp.exe exited during warmup" }
+
+        # 4. Standing / Counselor phase
+        $standWallStart = $sw.Elapsed.TotalSeconds
+        $standStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Poll-Logs
+        Write-Host ("[buttercreme-bench] Phase STAND starting ({0}s, unix_ms={1}, fps={2:F1}, draws={3})..." -f $standS, $standStartMs, $script:logState.LatestFps, $script:logState.LatestDraws)
+
+        $nextLog = $sw.Elapsed.TotalSeconds + 30
+        $phaseEnd = $standWallStart + $standS
+        while ($sw.Elapsed.TotalSeconds -lt $phaseEnd -and -not $proc.HasExited) {
+            Poll-Logs
+            Sample-Process $proc $sw "stand"
+            if ($sw.Elapsed.TotalSeconds -ge $nextLog) {
+                $rem = [Math]::Max(0, [int]($phaseEnd - $sw.Elapsed.TotalSeconds))
+                Write-Host ("[buttercreme-bench]   STAND progress: {0}s left (fps={1:F1}, draws={2}, making={3})" -f $rem, $script:logState.LatestFps, $script:logState.LatestDraws, $script:logState.LatestMaking)
+                $nextLog = $sw.Elapsed.TotalSeconds + 30
+            }
+            $sleepMs = [Math]::Min($sampleS * 1000, [Math]::Max(100, [int](($phaseEnd - $sw.Elapsed.TotalSeconds) * 1000)))
+            Start-Sleep -Milliseconds $sleepMs
+        }
+        if ($proc.HasExited) { throw "larp.exe exited during STAND phase" }
+
+        $standEndMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+
+        # 5. Motion / Boat Drive Chaos phase
+        $motionStartMs = $standEndMs + 1
+        $motionWallStart = $sw.Elapsed.TotalSeconds
+        $motionWallEnd = $motionWallStart + $motionS
+        Write-Host ("[buttercreme-bench] Phase MOTION (Boat RT + 360 camera) starting ({0}s, unix_ms={1})..." -f $motionS, $motionStartMs)
+
+        Append-Pad "clear"
+        $heldTokens = New-Object System.Collections.Generic.List[string]
+        if ($cfg.motionHeldControls) {
+            foreach ($c in $cfg.motionHeldControls) { $heldTokens.Add([string]$c) }
+        }
+        if ($heldTokens.Count -gt 0) {
+            $holdDur = ($motionS + 3).ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
+            Append-Pad ("hold={0} {1}" -f $holdDur, ($heldTokens -join " "))
+        }
+
+        $steps = @($cfg.motionSteps)
+        $stepIdx = 0
+        $lastSample = $sw.Elapsed.TotalSeconds
+        while ($sw.Elapsed.TotalSeconds -lt $motionWallEnd -and -not $proc.HasExited) {
+            $st = $steps[$stepIdx % $steps.Count]
+            $stepIdx++
+            $remS = $motionWallEnd - $sw.Elapsed.TotalSeconds
+            if ($remS -le 0.05) { break }
+            $hold = [Math]::Min([double]$st.holdSeconds, $remS)
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $parts = New-Object System.Collections.Generic.List[string]
+            $parts.Add(("hold={0}" -f $hold.ToString("0.###", $inv)))
+            foreach ($h in $heldTokens) { $parts.Add($h) }
+            if ($null -ne $st.lx) { $parts.Add(("lx={0}" -f ([double]$st.lx).ToString("0.###", $inv))) }
+            if ($null -ne $st.ly) { $parts.Add(("ly={0}" -f ([double]$st.ly).ToString("0.###", $inv))) }
+            if ($null -ne $st.rx) { $parts.Add(("rx={0}" -f ([double]$st.rx).ToString("0.###", $inv))) }
+            if ($null -ne $st.ry) { $parts.Add(("ry={0}" -f ([double]$st.ry).ToString("0.###", $inv))) }
+            if ($null -ne $st.lt) { $parts.Add(("lt={0}" -f ([double]$st.lt).ToString("0.###", $inv))) }
+            if ($null -ne $st.rt) { $parts.Add(("rt={0}" -f ([double]$st.rt).ToString("0.###", $inv))) }
+            if ($st.btn) { $parts.Add(("btn={0}" -f [string]$st.btn)) }
+            Append-Pad ($parts -join " ")
+
+            $stepEnd = $sw.Elapsed.TotalSeconds + $hold
+            while ($sw.Elapsed.TotalSeconds -lt $stepEnd -and -not $proc.HasExited) {
+                if (($sw.Elapsed.TotalSeconds - $lastSample) -ge $sampleS) {
+                    Poll-Logs
+                    Sample-Process $proc $sw "motion"
+                    $lastSample = $sw.Elapsed.TotalSeconds
+                }
+                Start-Sleep -Milliseconds 150
+            }
+            if ($st.pauseAfterSeconds -and $st.pauseAfterSeconds -gt 0 -and -not $proc.HasExited) {
+                $pause = [Math]::Min([double]$st.pauseAfterSeconds, [Math]::Max(0, $motionWallEnd - $sw.Elapsed.TotalSeconds))
+                if ($pause -gt 0) { Start-Sleep -Milliseconds ([int]($pause * 1000)) }
+            }
+        }
+        Append-Pad "clear"
+        $motionEndMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Write-Host ("[buttercreme-bench] Phase MOTION complete at unix_ms={0}. Waiting 5.5s for final frame_times flush..." -f $motionEndMs)
+        Start-Sleep -Milliseconds 5500
+
+        # 6. Clean shutdown
+        Write-Host "[buttercreme-bench] Requesting clean shutdown..."
+        if (-not $proc.HasExited) {
+            $null = $proc.CloseMainWindow()
+            if (-not $proc.WaitForExit(10000)) {
+                Write-Host "[buttercreme-bench] Process still open after 10s; terminating cleanly."
+                $proc.Kill()
+                $null = $proc.WaitForExit(5000)
+            }
+        }
+        $exitCode = $proc.ExitCode
     }
-    $exitCode = $proc.ExitCode
 }
 finally {
     if ($gpuProc -and -not $gpuProc.HasExited) {
@@ -432,41 +474,63 @@ finally {
     foreach ($k in $savedEnv.Keys) {
         [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
     }
-    Start-Sleep -Milliseconds 300
-    # Combine stdout + stderr cleanly into buttercreme.log
+    if ($proc) {
+        try { $proc.WaitForExit(5000) | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 600
+    # Combine stdout + stderr cleanly into buttercreme.log (ReadWrite share avoids transient handle hold)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $outStream = New-Object System.IO.StreamWriter($logFile, $false, $utf8)
     try {
         foreach ($src in @($stdoutLog, $stderrLog)) {
             if (Test-Path -LiteralPath $src) {
-                $sr = New-Object System.IO.StreamReader($src, [System.Text.Encoding]::UTF8, $true)
+                $fsIn = [System.IO.File]::Open($src, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fsIn, [System.Text.Encoding]::UTF8, $true)
                 try {
                     while ($null -ne ($ln = $sr.ReadLine())) { $outStream.WriteLine($ln) }
-                } finally { $sr.Dispose() }
+                } finally {
+                    $sr.Dispose()
+                    $fsIn.Dispose()
+                }
             }
         }
     } finally { $outStream.Dispose() }
 }
 
-$phasesObj = [ordered]@{
-    run_name = $runName
-    cycle = $Cycle
-    label = $Label
-    preset = $Preset
-    profile = $Profile
-    mode = $Mode
-    git_head = $gitHead
-    exit_code = $exitCode
-    world_entered_s = $worldEnteredS
-    warmup_s = $warmupS
-    stand_s = $standS
-    motion_s = $motionS
-    stand_start_ms = $standStartMs
-    stand_end_ms = $standEndMs
-    motion_start_ms = $motionStartMs
-    motion_end_ms = $motionEndMs
+if ($tourMode -and (Test-Path -LiteralPath $phasesJson)) {
+    # Enrich host-written tour-v1 phases.json with harness run metadata.
+    $tourObj = Get-Content -LiteralPath $phasesJson -Raw | ConvertFrom-Json
+    $tourObj | Add-Member -NotePropertyName "run_name" -NotePropertyValue $runName -Force
+    $tourObj | Add-Member -NotePropertyName "cycle" -NotePropertyValue $Cycle -Force
+    $tourObj | Add-Member -NotePropertyName "label" -NotePropertyValue $Label -Force
+    $tourObj | Add-Member -NotePropertyName "preset" -NotePropertyValue $runTag -Force
+    $tourObj | Add-Member -NotePropertyName "profile" -NotePropertyValue $Profile -Force
+    $tourObj | Add-Member -NotePropertyName "mode" -NotePropertyValue $Mode -Force
+    $tourObj | Add-Member -NotePropertyName "git_head" -NotePropertyValue $gitHead -Force
+    $tourObj | Add-Member -NotePropertyName "exit_code" -NotePropertyValue $exitCode -Force
+    $tourObj | Add-Member -NotePropertyName "world_entered_s" -NotePropertyValue $worldEnteredS -Force
+    $tourObj | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $phasesJson -Encoding UTF8
+} else {
+    $phasesObj = [ordered]@{
+        run_name = $runName
+        cycle = $Cycle
+        label = $Label
+        preset = $runTag
+        profile = $Profile
+        mode = $Mode
+        git_head = $gitHead
+        exit_code = $exitCode
+        world_entered_s = $worldEnteredS
+        warmup_s = $warmupS
+        stand_s = $standS
+        motion_s = $motionS
+        stand_start_ms = $standStartMs
+        stand_end_ms = $standEndMs
+        motion_start_ms = $motionStartMs
+        motion_end_ms = $motionEndMs
+    }
+    $phasesObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $phasesJson -Encoding UTF8
 }
-$phasesObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $phasesJson -Encoding UTF8
 
 $pyArgs = @($analyzerPath, "--run-dir", $runDir, "--out-root", $OutRoot)
 if ($BaselineDir) {

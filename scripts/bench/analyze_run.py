@@ -188,6 +188,305 @@ def summarize_hitches(hitches: list[dict]) -> dict:
     return {"total_hitches": len(hitches), "by_culprit": ranked, "worst_15": worst}
 
 
+def analyze_tour_v1(
+    run_dir: Path,
+    out_root: Path,
+    phases: dict,
+    frames: list[tuple[int, int, int]],
+    ram_private: list[float],
+    ram_ws: list[float],
+    gpu_samples: list[tuple[int, float, float, float]],
+    host_samples: list[dict],
+    hitches: list[dict],
+    slow_ranked: list[dict],
+    mid_hitches: list[dict],
+    error_lines: list[str],
+    baseline_dir: str,
+) -> int:
+    def frames_in(lo: int, hi: int) -> list[tuple[int, int, int]]:
+        if lo <= 0 or hi <= lo:
+            return []
+        return [r for r in frames if lo <= r[0] <= hi]
+
+    def gpu_stats_for(lo: int, hi: int) -> dict:
+        vals = [g for g in gpu_samples if lo <= g[0] <= hi] if (lo > 0 and hi > lo) else []
+        if not vals:
+            return {"samples": 0, "avg_util_pct": 0.0, "med_util_pct": 0.0, "avg_clk_mhz": 0.0, "peak_vram_mb": 0.0}
+        utils = sorted(v[1] for v in vals)
+        return {
+            "samples": len(vals),
+            "avg_util_pct": round(sum(utils) / len(utils), 1),
+            "med_util_pct": round(utils[len(utils) // 2], 1),
+            "avg_clk_mhz": round(sum(v[2] for v in vals) / len(vals), 0),
+            "peak_vram_mb": round(max(v[3] for v in vals), 0),
+        }
+
+    scenes_in = phases.get("scenes", [])
+    all_burst_frames: list[tuple[int, int, int]] = []
+    all_steady_frames: list[tuple[int, int, int]] = []
+    all_pan_frames: list[tuple[int, int, int]] = []
+    all_tour_frames: list[tuple[int, int, int]] = []
+    in_tour_hitches: list[dict] = []
+    scene_reports: list[dict] = []
+
+    for sc in scenes_in:
+        bs, be = int(sc.get("streaming_burst_start_ms", 0)), int(sc.get("streaming_burst_end_ms", 0))
+        ss, se = int(sc.get("steady_hold_start_ms", 0)), int(sc.get("steady_hold_end_ms", 0))
+        ps, pe = int(sc.get("camera_pan_start_ms", 0)), int(sc.get("camera_pan_end_ms", 0))
+        bf = frames_in(bs, be)
+        sf = frames_in(ss, se)
+        pf = frames_in(ps, pe)
+        all_burst_frames.extend(bf)
+        all_steady_frames.extend(sf)
+        all_pan_frames.extend(pf)
+        all_tour_frames.extend(bf + sf + pf)
+
+        sc_lo = min((x for x in (bs, ss, ps) if x > 0), default=0)
+        sc_hi = max(be, se, pe)
+        sc_hitches = [h for h in hitches if sc_lo <= h["t_ms"] <= sc_hi] if sc_lo > 0 else []
+        in_tour_hitches.extend(sc_hitches)
+        scene_reports.append(
+            {
+                "scene_index": sc.get("scene_index", 0),
+                "scene_id": sc.get("scene_id", "unknown"),
+                "streaming_burst": compute_frame_stats(bf),
+                "steady_hold": compute_frame_stats(sf),
+                "camera_pan": compute_frame_stats(pf),
+                "ped_count": sc.get("ped_count", 0),
+                "ped_cap": sc.get("ped_cap", 0),
+                "veh_count": sc.get("veh_count", 0),
+                "veh_cap": sc.get("veh_cap", 0),
+                "obj_count": sc.get("obj_count", 0),
+                "obj_cap": sc.get("obj_cap", 0),
+                "clock_hm": sc.get("clock_hm", 0),
+                "weather_hash": sc.get("weather_hash", 0),
+                "pos": sc.get("pos", [0.0, 0.0, 0.0]),
+                "hook_mean_us": sc.get("hook_mean_us", 0),
+                "hook_max_us": sc.get("hook_max_us", 0),
+                "making_pso": sc.get("making_pso", 0),
+                "waiting_pso": sc.get("waiting_pso", 0),
+                "hitches": summarize_hitches(sc_hitches),
+            }
+        )
+
+    burst_stats = compute_frame_stats(all_burst_frames)
+    steady_stats = compute_frame_stats(all_steady_frames)
+    pan_stats = compute_frame_stats(all_pan_frames)
+    overall_stats = compute_frame_stats(all_tour_frames)
+    tour_lo = int(phases.get("tour_start_ms", 0))
+    tour_hi = int(phases.get("tour_end_ms", 0))
+    gpu_combined = gpu_stats_for(tour_lo, tour_hi)
+    prep_list = [s["prep_ms"] for s in host_samples]
+
+    summary = {
+        "schema": "tour-v1",
+        "attribution": phases.get("attribution", "KLVS and Z-ROX"),
+        "run_name": run_dir.name,
+        "cycle": phases.get("cycle"),
+        "label": phases.get("label"),
+        "preset": phases.get("preset"),
+        "profile": phases.get("profile"),
+        "mode": phases.get("mode"),
+        "git_head": phases.get("git_head"),
+        "exit_code": phases.get("exit_code"),
+        "world_entered_s": phases.get("world_entered_s"),
+        "hook_mean_us": phases.get("hook_mean_us", 0),
+        "hook_max_us": phases.get("hook_max_us", 0),
+        "standing": steady_stats,
+        "motion": pan_stats,
+        "streaming_burst": burst_stats,
+        "combined": overall_stats,
+        "scenes": scene_reports,
+        "cpu_prep_avg_ms": round(sum(prep_list) / len(prep_list), 2) if prep_list else 0.0,
+        "cpu_prep_max_ms": round(max(prep_list), 2) if prep_list else 0.0,
+        "dropped_pso_total": sum(s["dropped_pso"] for s in host_samples),
+        "ram_private_peak_mb": round(max(ram_private), 1) if ram_private else 0.0,
+        "ram_ws_peak_mb": round(max(ram_ws), 1) if ram_ws else 0.0,
+        "gpu_combined": gpu_combined,
+        "hitches_combined": summarize_hitches(in_tour_hitches),
+        "slow_calls": slow_ranked[:25],
+        "mid_hitches": mid_hitches[:25],
+        "error_count": len(error_lines),
+        "errors_sample": error_lines[:10],
+    }
+
+    baseline_summary = None
+    if baseline_dir:
+        bp = Path(baseline_dir) / "summary.json"
+        if bp.exists():
+            baseline_summary = json.loads(bp.read_text(encoding="utf-8"))
+
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    lines = [
+        f"# ButterCreme Deterministic Tour Report (`tour-v1`): `{run_dir.name}`",
+        "",
+        f"- **Director:** `zrox_bench.dll` (built on **KLVS and Z-ROX**, GPL-3.0-or-later) | **Hook Overhead:** mean `{summary['hook_mean_us']} us`, max `{summary['hook_max_us']} us`",
+        f"- **Cycle / Label:** `{summary['cycle']}` / `{summary['label']}` (`{summary['git_head']}`)",
+        f"- **Tour / Profile / Mode:** `{summary['preset']}` / `{summary['profile']}` / `{summary['mode']}`",
+        f"- **World Entered:** `{summary['world_entered_s']}s` | **Exit Code:** `{summary['exit_code']}` | **Errors:** `{summary['error_count']}`",
+        f"- **CPU Prep:** avg `{summary['cpu_prep_avg_ms']} ms` (max `{summary['cpu_prep_max_ms']} ms`) | **Peak Private RAM:** `{summary['ram_private_peak_mb']} MB` | **Peak WS:** `{summary['ram_ws_peak_mb']} MB`",
+    ]
+    if gpu_combined["samples"] > 0:
+        lines.append(
+            f"- **GPU Util (nvidia-smi):** avg `{gpu_combined['avg_util_pct']}%` (med `{gpu_combined['med_util_pct']}%`) | Avg Clock `{gpu_combined['avg_clk_mhz']:.0f} MHz` | Peak VRAM `{gpu_combined['peak_vram_mb']:.0f} MiB`"
+        )
+    if summary["hook_mean_us"] > 100:
+        lines.append(f"- **WARNING:** Benchmark hook mean overhead `{summary['hook_mean_us']} us` exceeds 100 us target!")
+
+    lines += [
+        "",
+        "## Aggregate Rollups",
+        "",
+        "| Rollup | Frames | Avg FPS | Med FPS | True 1% Low | True 0.1% Low | p95 ms | p99 ms | Worst ms | >=50ms | >=100ms | Avg Draws |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for title, st in [
+        ("All Steady Hold Combined", steady_stats),
+        ("All Camera Pan Combined", pan_stats),
+        ("All Streaming Burst Combined", burst_stats),
+        ("Overall Tour", overall_stats),
+    ]:
+        lines.append(
+            f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | "
+            f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | "
+            f"{st['p95_ms']:.1f} | {st['p99_ms']:.1f} | {st['worst_ms']:.1f} | "
+            f"{st['hitches_50ms']} | {st['hitches_100ms']} | {st['avg_draws']:.0f} |"
+        )
+
+    lines += [
+        "",
+        "## Per-Scene Breakdown",
+        "",
+        "| Scene | Phase | Frames | Avg FPS | True 1% Low | True 0.1% Low | p99 ms | Worst ms | >=50ms | Avg Draws |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for sc in scene_reports:
+        for pname, key in [("Burst", "streaming_burst"), ("Steady", "steady_hold"), ("Pan360", "camera_pan")]:
+            st = sc[key]
+            if st["frames"] == 0:
+                continue
+            lines.append(
+                f"| `{sc['scene_id']}` | {pname} | {st['frames']} | **{st['avg_fps']:.1f}** | "
+                f"**{st['true_1pct_low_fps']:.1f}** | {st['true_01pct_low_fps']:.1f} | "
+                f"{st['p99_ms']:.1f} | {st['worst_ms']:.1f} | {st['hitches_50ms']} | {st['avg_draws']:.0f} |"
+            )
+
+    lines += [
+        "",
+        "## Scene Equivalence Check",
+        "",
+        "| Scene | Clock | Weather | Peds | Vehs | Objs | Hook mean/max (us) | PSO Making | Status |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    base_scenes = {s["scene_id"]: s for s in baseline_summary.get("scenes", [])} if baseline_summary else {}
+    for sc in scene_reports:
+        hm = sc["clock_hm"]
+        clk = f"{(hm >> 8):02d}:{(hm & 0xFF):02d}"
+        flags = []
+        if sc["making_pso"] > 0:
+            flags.append("COLD CACHE")
+        if sc["hook_mean_us"] > 100:
+            flags.append("HIGH HOOK")
+        if sc["scene_id"] in base_scenes:
+            bs = base_scenes[sc["scene_id"]]
+            for fld, tag in [("ped_count", "peds"), ("veh_count", "vehs")]:
+                bv = bs.get(fld, 0)
+                cv = sc.get(fld, 0)
+                if bv >= 4 and abs(cv - bv) / bv > 0.25:
+                    flags.append(f"{tag} {bv}->{cv}")
+        status = ", ".join(flags) if flags else "OK"
+        lines.append(
+            f"| `{sc['scene_id']}` | `{clk}` | `0x{sc['weather_hash']:08X}` | "
+            f"{sc['ped_count']}/{sc['ped_cap']} | {sc['veh_count']}/{sc['veh_cap']} | {sc['obj_count']}/{sc['obj_cap']} | "
+            f"{sc['hook_mean_us']}/{sc['hook_max_us']} | {sc['making_pso']} | {status} |"
+        )
+
+    if baseline_summary:
+        lines += ["", f"## Delta vs Baseline (`{baseline_summary['run_name']}`)", ""]
+        for key, label in [("standing", "All Steady"), ("motion", "All Pan"), ("combined", "Overall Tour")]:
+            cur = summary[key]
+            base = baseline_summary.get(key, {})
+            d_avg = cur["avg_fps"] - base.get("avg_fps", 0.0)
+            d_1p = cur["true_1pct_low_fps"] - base.get("true_1pct_low_fps", 0.0)
+            d_01 = cur["true_01pct_low_fps"] - base.get("true_01pct_low_fps", 0.0)
+            lines.append(f"- **{label}:** Avg `{d_avg:+.1f} FPS` | 1% Low `{d_1p:+.1f} FPS` | 0.1% Low `{d_01:+.1f} FPS`")
+
+    (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # Update persistent cycle ledger cleanly
+    out_root.mkdir(parents=True, exist_ok=True)
+    ledger_json = out_root / "cycle_ledger.json"
+    ledger = json.loads(ledger_json.read_text(encoding="utf-8")) if ledger_json.exists() else []
+    top_culprit = (
+        summary["hitches_combined"]["by_culprit"][0]["culprit"]
+        if summary["hitches_combined"]["by_culprit"]
+        else "none"
+    )
+    entry = {
+        "run_name": summary["run_name"],
+        "cycle": summary["cycle"],
+        "label": summary["label"],
+        "git_head": summary["git_head"],
+        "preset": summary["preset"],
+        "mode": summary["mode"],
+        "stand_avg_fps": steady_stats["avg_fps"],
+        "stand_1pct_fps": steady_stats["true_1pct_low_fps"],
+        "stand_01pct_fps": steady_stats["true_01pct_low_fps"],
+        "stand_worst_ms": steady_stats["worst_ms"],
+        "stand_h50": steady_stats["hitches_50ms"],
+        "stand_h100": steady_stats["hitches_100ms"],
+        "motion_avg_fps": pan_stats["avg_fps"],
+        "motion_1pct_fps": pan_stats["true_1pct_low_fps"],
+        "motion_01pct_fps": pan_stats["true_01pct_low_fps"],
+        "motion_worst_ms": pan_stats["worst_ms"],
+        "motion_h50": pan_stats["hitches_50ms"],
+        "motion_h100": pan_stats["hitches_100ms"],
+        "comb_avg_fps": overall_stats["avg_fps"],
+        "comb_1pct_fps": overall_stats["true_1pct_low_fps"],
+        "comb_h50": overall_stats["hitches_50ms"],
+        "comb_h100": overall_stats["hitches_100ms"],
+        "comb_h250": overall_stats["hitches_250ms"],
+        "prep_ms": summary["cpu_prep_avg_ms"],
+        "ram_peak_mb": summary["ram_private_peak_mb"],
+        "top_culprit": top_culprit,
+    }
+    ledger = [e for e in ledger if e.get("run_name") != entry["run_name"]]
+    ledger.append(entry)
+    ledger_json.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    md = [
+        "# ButterCreme Benchmark Cycle Ledger",
+        "",
+        "| Cycle | Label | Commit | Preset | Stand Avg | Stand 1% | Stand Worst | Stand >=50/>=100 | Boat Avg | Boat 1% | Boat Worst | Boat >=50/>=100 | Comb Avg | Comb 1% | Comb >=250ms | Prep ms | Top Culprit |",
+        "| ---: | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for e in ledger:
+        md.append(
+            f"| {e['cycle']} | `{e['label']}` | `{e['git_head']}` | `{e['preset']}` | "
+            f"{e['stand_avg_fps']:.1f} | **{e['stand_1pct_fps']:.1f}** | {e['stand_worst_ms']:.0f}ms | {e['stand_h50']}/{e['stand_h100']} | "
+            f"{e['motion_avg_fps']:.1f} | **{e['motion_1pct_fps']:.1f}** | {e['motion_worst_ms']:.0f}ms | {e['motion_h50']}/{e['motion_h100']} | "
+            f"{e['comb_avg_fps']:.1f} | **{e['comb_1pct_fps']:.1f}** | {e['comb_h250']} | {e['prep_ms']:.1f} | `{e['top_culprit']}` |"
+        )
+    (out_root / "cycle_ledger.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+
+    print("")
+    print(f"=== BUTTERCREME TOUR SUMMARY (tour-v1): {run_dir.name} ===")
+    print(
+        f"  Steady  : Avg {steady_stats['avg_fps']:.1f} FPS | 1% Low {steady_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"0.1% Low {steady_stats['true_01pct_low_fps']:.1f} FPS | Worst {steady_stats['worst_ms']:.1f} ms"
+    )
+    print(
+        f"  Pan360  : Avg {pan_stats['avg_fps']:.1f} FPS | 1% Low {pan_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"0.1% Low {pan_stats['true_01pct_low_fps']:.1f} FPS | Worst {pan_stats['worst_ms']:.1f} ms"
+    )
+    print(
+        f"  Burst   : Avg {burst_stats['avg_fps']:.1f} FPS | 1% Low {burst_stats['true_1pct_low_fps']:.1f} FPS | "
+        f"Hook mean/max: {summary['hook_mean_us']}/{summary['hook_max_us']} us"
+    )
+    print(f"  Report  : {run_dir / 'report.md'}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
@@ -228,7 +527,7 @@ def main() -> int:
     if samples_path.exists():
         with samples_path.open("r", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
-                if row.get("phase") in ("stand", "motion"):
+                if row.get("phase") in ("stand", "motion", "tour"):
                     try:
                         ram_private.append(float(row["private_mb"]))
                         ram_ws.append(float(row["ws_mb"]))
@@ -362,14 +661,6 @@ def main() -> int:
                         }
                     )
 
-    stand_stats = compute_frame_stats(stand_frames)
-    motion_stats = compute_frame_stats(motion_frames)
-    combined_stats = compute_frame_stats(combined_frames)
-
-    in_phase_hitches = [h for h in hitches if h["phase"] in ("stand", "motion")]
-    stand_hitches = [h for h in hitches if h["phase"] == "stand"]
-    motion_hitches = [h for h in hitches if h["phase"] == "motion"]
-
     slow_ranked = sorted(
         (
             {
@@ -383,6 +674,31 @@ def main() -> int:
         key=lambda x: x["total_ms"],
         reverse=True,
     )
+
+    if phases.get("schema") == "tour-v1" or "scenes" in phases:
+        return analyze_tour_v1(
+            run_dir,
+            out_root,
+            phases,
+            frames,
+            ram_private,
+            ram_ws,
+            gpu_samples,
+            host_samples,
+            hitches,
+            slow_ranked,
+            mid_hitches,
+            error_lines,
+            args.baseline_dir,
+        )
+
+    stand_stats = compute_frame_stats(stand_frames)
+    motion_stats = compute_frame_stats(motion_frames)
+    combined_stats = compute_frame_stats(combined_frames)
+
+    in_phase_hitches = [h for h in hitches if h["phase"] in ("stand", "motion")]
+    stand_hitches = [h for h in hitches if h["phase"] == "stand"]
+    motion_hitches = [h for h in hitches if h["phase"] == "motion"]
 
     prep_list = [s["prep_ms"] for s in host_samples]
     summary = {

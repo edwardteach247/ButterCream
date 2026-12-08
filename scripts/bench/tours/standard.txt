@@ -1,0 +1,11 @@
+# ButterCreme Standard Deterministic Benchmark Tour (5 Scenes, ~3.5 minutes)
+# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# Coordinates are anchored to the live-scouted outdoor Keys/coastal area around
+# (-1739.3, -4256.4, 2.5) with raycast ground-height confirmation per teleport.
+# Format:
+# id | x,y,z (or CURRENT / REL:dx,dy,dz) | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode
+keys_clear_noon     | CURRENT             |  90.0 | 12:00 | 0x36A83D84 | 0.0 | 1 | 0.5 | 0.5 | 6 | 2 | 15 | 12 | 55.0 | 2.4 | pan360
+keys_rain_night     | -1740.3,-4352.8,2.5 | 180.0 | 23:30 | 0x7C1C4A13 | 1.0 | 0 | 0.8 | 0.8 | 6 | 2 | 15 | 12 | 55.0 | 2.4 | pan360
+keys_golden_horizon | -1700.0,-4295.0,2.5 | 270.0 | 17:30 | 0x614A1F91 | 0.0 | 1 | 0.5 | 0.5 | 6 | 2 | 15 | 12 | 55.0 | 2.4 | pan360
+keys_fog_foliage    | -1785.0,-4310.0,2.5 |   0.0 | 09:00 | 0xD61BDE01 | 0.0 | 0 | 0.6 | 0.6 | 6 | 2 | 15 | 12 | 55.0 | 2.4 | pan360
+keys_traffic_clouds | -1720.0,-4370.0,2.5 | 135.0 | 14:00 | 0x30FDAF5C | 0.0 | 0 | 1.0 | 1.0 | 6 | 2 | 15 | 12 | 55.0 | 2.4 | pan360

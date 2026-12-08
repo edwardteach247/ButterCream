@@ -1,0 +1,6 @@
+# ButterCreme Deterministic Benchmark Tour — 2-Scene Smoke & Coordinate Scout
+# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# Format:
+# id | x,y,z (or CURRENT / REL:dx,dy,dz) | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode
+spawn_clear_noon | CURRENT | 90.0 | 12:00 | 0x36A83D84 | 0.0 | 1 | 0.5 | 0.5 | 4 | 2 | 10 | 8 | 55.0 | 2.2 | pan360
+spawn_rain_night | CURRENT | 180.0 | 23:30 | 0x54A69840 | 1.0 | 0 | 0.8 | 0.8 | 4 | 2 | 10 | 8 | 55.0 | 2.2 | pan360
