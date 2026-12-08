@@ -80,7 +80,12 @@ fn has_any_work() -> bool {
     if PENDING_UNLAUNCHED.load(Ordering::Acquire) > 0 {
         return true;
     }
-    QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| q.signaled.load(Ordering::Acquire) > 0)
+    QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| {
+        let sig = q.signaled.load(Ordering::Acquire);
+        sig > 0
+            && (sig > q.waited[0].load(Ordering::Acquire)
+                || (crate::queues::compute_queue() && sig > q.waited[1].load(Ordering::Acquire)))
+    })
 }
 
 #[inline]
@@ -263,8 +268,10 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
     if p.launched.swap(true, Ordering::AcqRel) {
         return;
     }
-    PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
-    let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
+        return;
+    };
     list.close();
     // SAFETY: plain query on our closed list.
     if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
@@ -285,7 +292,10 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
         crate::host::fail(format_args!("LARP_RT_BUILD_QUEUE=compute: launch failed ({e})"));
     }
     *value += 1;
+    // Publish `signaled` BEFORE decrementing `PENDING_UNLAUNCHED` so `has_any_work()`
+    // never observes a gap where both are zero/stale.
     q.signaled.store(*value, Ordering::Release);
+    PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((*value, IdleList(list)));
 }
 
