@@ -50,9 +50,13 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
     if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
+        if larp_hle::modules::lifecycle::is_ending() {
+            tracing::debug!("audio: title tore down audio output during shutdown");
+        } else {
+            tracing::warn!(
+                "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+            );
+        }
     } else if !on && was {
         tracing::info!("audio: the title has an output again");
     }

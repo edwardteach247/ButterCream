@@ -1618,7 +1618,7 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    if self::lock::mode() != self::lock::Mode::Off || tuning().device_ms > 0 {
+    if dev::enabled() || self::lock::mode() != self::lock::Mode::Off || tuning().device_ms > 0 {
         dev::install();
     }
     let acp = Box::new(Acp {

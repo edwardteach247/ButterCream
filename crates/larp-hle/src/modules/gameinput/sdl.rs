@@ -80,7 +80,7 @@ const AXES: usize = 6;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
-const HINTS: [(&CStr, &CStr); 3] = [
+const HINTS: [(&CStr, &CStr); 7] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
     (c"SDL_TIMER_RESOLUTION", c"0"),
@@ -90,6 +90,12 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+    // Enable WGI / RawInput / HIDAPI backends so Xbox impulse triggers and
+    // DualSense adaptive trigger effects work cleanly under SDL3 on Windows.
+    (c"SDL_JOYSTICK_WGI", c"1"),
+    (c"SDL_JOYSTICK_RAWINPUT", c"1"),
+    (c"SDL_JOYSTICK_RAWINPUT_CORRELATE_XINPUT", c"1"),
+    (c"SDL_JOYSTICK_HIDAPI", c"1"),
 ];
 
 type Gamepad = *mut c_void;
@@ -97,9 +103,13 @@ type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    (
+        required { $($field:ident: $name:literal => $ty:ty,)* }
+        optional { $($opt_field:ident: $opt_name:literal => $opt_ty:ty,)* }
+    ) => {
         struct Api {
             $($field: $ty,)*
+            $($opt_field: Option<$opt_ty>,)*
         }
 
         impl Api {
@@ -110,6 +120,10 @@ macro_rules! api {
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($opt_field: find($opt_name).ok().map(|f| {
+                        // SAFETY: optional SDL3 export of that name and signature.
+                        unsafe { std::mem::transmute::<Export, $opt_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -117,24 +131,35 @@ macro_rules! api {
 }
 
 api! {
-    get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
-    set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
-    set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
-    init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
-    quit: c"SDL_Quit" => unsafe extern "C" fn(),
-    get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
-    free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
-    set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
-    set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
-    update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
-    get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
-    open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
-    close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
-    gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
-    get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
-    get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
-    get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
-    rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    required {
+        get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
+        set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
+        set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+        init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
+        quit: c"SDL_Quit" => unsafe extern "C" fn(),
+        get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
+        free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
+        set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
+        set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
+        update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
+        get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+        open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
+        close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
+        gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+        get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+        get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+        get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
+        rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    }
+    optional {
+        rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+        get_gamepad_properties: c"SDL_GetGamepadProperties" => unsafe extern "C" fn(Gamepad) -> u32,
+        get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
+        get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+        get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+        send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+        set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
+    }
 }
 
 impl Api {
@@ -232,9 +257,9 @@ struct Snapshot {
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
-    /// The motor speeds the title asked for last per slot (low, high) that
-    /// the thread has not sent yet.
-    rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// The 4 motor speeds `[low, high, left_trigger, right_trigger]` the title
+    /// asked for last per slot that the thread has not sent yet.
+    rumble: Mutex<[Option<[u16; 4]>; PADS]>,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -260,7 +285,7 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, motors| lock(&shared.rumble)[slot] = Some(motors))
     }
 }
 
@@ -334,8 +359,38 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
-    /// The speeds being held, and when they were last sent.
+    /// Main motor speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// Independent resend state for Xbox impulse triggers.
+    trigger_rumble_held: Option<((u16, u16), Instant)>,
+    /// Whether this pad advertises `SDL.gamepad.cap.trigger_rumble` (non-DualSense).
+    trigger_rumble: bool,
+    /// Sony pad classification (`DualSense` vs `DualShock4`) for SDL3 HIDAPI effect routing.
+    sony: Option<super::playstation::Sony>,
+    /// Last DualSense adaptive trigger effect sent through `SDL_SendGamepadEffect`.
+    ds_triggers: super::playstation::Triggers,
+    /// Last DualSense lightbar color sent through `SDL_SetGamepadLED`.
+    ds_lightbar: Option<[u8; 3]>,
+}
+
+/// Builds the 47-byte `DS5EffectsState_t` payload (starting at `ucEnableBits1`,
+/// with NO USB `0x02` or Bluetooth `0x31`/CRC headers — SDL3's HIDAPI driver wraps
+/// transport framing automatically). Sets ONLY trigger effect bits (`0x04`/`0x08`)
+/// so `SDL_RumbleGamepad` remains in charge of main rumble motors.
+fn build_ds5_trigger_effect(triggers: super::playstation::Triggers) -> Option<[u8; 47]> {
+    let mut eff = [0u8; 47];
+    let mut any = false;
+    if triggers.right[0] != 0 {
+        eff[0] |= 0x04;
+        eff[10..21].copy_from_slice(&triggers.right);
+        any = true;
+    }
+    if triggers.left[0] != 0 {
+        eff[0] |= 0x08;
+        eff[21..32].copy_from_slice(&triggers.left);
+        any = true;
+    }
+    any.then_some(eff)
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -460,6 +515,7 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            self.silence_pad(pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -486,7 +542,30 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let sony = match (self.api.get_gamepad_vendor, self.api.get_gamepad_product) {
+                (Some(vid_fn), Some(pid_fn)) => {
+                    // SAFETY: open gamepad.
+                    let (vid, pid) = unsafe { (vid_fn(gamepad), pid_fn(gamepad)) };
+                    super::playstation::Sony::of(vid, pid)
+                }
+                _ => None,
+            };
+            let trigger_rumble = sony != Some(super::playstation::Sony::DualSense)
+                && match (self.api.get_gamepad_properties, self.api.get_boolean_property) {
+                    (Some(props_fn), Some(bool_fn)) => {
+                        // SAFETY: open gamepad and NUL-terminated SDL property name.
+                        let props = unsafe { props_fn(gamepad) };
+                        props != 0
+                            && unsafe { bool_fn(props, c"SDL.gamepad.cap.trigger_rumble".as_ptr(), false) }
+                    }
+                    _ => false,
+                };
+            tracing::info!(
+                slot,
+                ?sony,
+                trigger_rumble,
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -494,6 +573,11 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                trigger_rumble_held: None,
+                trigger_rumble,
+                sony,
+                ds_triggers: super::playstation::Triggers::default(),
+                ds_lightbar: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -532,46 +616,140 @@ impl Thread<'_> {
         }
     }
 
+    /// Stops all vibration / trigger effects on a pad cleanly before closing.
+    fn silence_pad(&self, pad: &Pad) {
+        // SAFETY: open gamepad.
+        unsafe {
+            let _ = (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0);
+            if pad.sony == Some(super::playstation::Sony::DualSense) {
+                if let Some(send_effect) = self.api.send_gamepad_effect {
+                    let release = super::playstation::Triggers {
+                        left: super::playstation::effect_off(),
+                        right: super::playstation::effect_off(),
+                    };
+                    if let Some(eff) = build_ds5_trigger_effect(release) {
+                        let _ = send_effect(pad.gamepad, eff.as_ptr().cast(), eff.len() as c_int);
+                    }
+                }
+            } else if pad.trigger_rumble
+                && let Some(rumble_triggers) = self.api.rumble_gamepad_triggers
+            {
+                let _ = rumble_triggers(pad.gamepad, 0, 0, 0);
+            }
+        }
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    /// Routes Xbox impulse triggers through `SDL_RumbleGamepadTriggers` and
+    /// DualSense adaptive triggers / lightbar through `SDL_SendGamepadEffect` /
+    /// `SDL_SetGamepadLED` with zero HID collisions.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
-            let held = pad
+            // 1. Main low/high motors (all gamepads including DualSense).
+            let asked_main = asked[slot].map(|[low, high, _, _]| (low, high));
+            let held_main = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
-                continue;
-            };
-            let stop = speeds == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
-            if !sent && !self.rumble_refused {
-                self.rumble_refused = true;
-                tracing::warn!(
-                    slot,
-                    "host pads: SDL refused a rumble, the pad stays still: {}",
-                    self.api.error()
-                );
+            if let Some(speeds @ (low, high)) = asked_main.or(held_main) {
+                let stop = speeds == (0, 0);
+                // SAFETY: an open gamepad.
+                let sent = unsafe {
+                    (self.api.rumble_gamepad)(
+                        pad.gamepad,
+                        low,
+                        high,
+                        if stop { 0 } else { RUMBLE_HOLD_MS },
+                    )
+                };
+                if !sent && !self.rumble_refused {
+                    self.rumble_refused = true;
+                    tracing::warn!(
+                        slot,
+                        "host pads: SDL refused a rumble, the pad stays still: {}",
+                        self.api.error()
+                    );
+                }
+                pad.rumble = (!stop).then(|| (speeds, Instant::now()));
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+
+            // 2. DualSense adaptive triggers + lightbar via SDL3 HIDAPI (never call trigger rumble).
+            if pad.sony == Some(super::playstation::Sony::DualSense) {
+                if super::playstation::enabled() {
+                    if let Some(send_effect) = self.api.send_gamepad_effect {
+                        let wanted = super::playstation::triggers();
+                        let next = super::playstation::resolve_trigger_transition(pad.ds_triggers, wanted);
+                        if next != pad.ds_triggers {
+                            if let Some(eff) = build_ds5_trigger_effect(next) {
+                                // SAFETY: open DualSense gamepad and 47-byte `DS5EffectsState_t`.
+                                let ok = unsafe {
+                                    send_effect(pad.gamepad, eff.as_ptr().cast(), eff.len() as c_int)
+                                };
+                                if !ok {
+                                    tracing::debug!(
+                                        slot,
+                                        "host pads: SDL_SendGamepadEffect failed on DualSense: {}",
+                                        self.api.error()
+                                    );
+                                }
+                            }
+                            pad.ds_triggers = wanted;
+                        }
+                    }
+                    if let Some(set_led) = self.api.set_gamepad_led
+                        && let Some(rgb) = super::playstation::lightbar()
+                        && pad.ds_lightbar != Some(rgb)
+                    {
+                        // SAFETY: open DualSense gamepad.
+                        let _ = unsafe { set_led(pad.gamepad, rgb[0], rgb[1], rgb[2]) };
+                        pad.ds_lightbar = Some(rgb);
+                    }
+                }
+                continue;
+            }
+
+            // 3. Xbox One / Series X|S / Elite impulse triggers via `SDL_RumbleGamepadTriggers`.
+            if pad.trigger_rumble && super::trigger_rumble_enabled()
+                && let Some(rumble_triggers) = self.api.rumble_gamepad_triggers
+            {
+                let asked_trig = asked[slot].map(|[_, _, lt, rt]| (lt, rt));
+                let held_trig = pad
+                    .trigger_rumble_held
+                    .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
+                    .map(|(speeds, _)| speeds);
+                if let Some(speeds @ (lt, rt)) = asked_trig.or(held_trig) {
+                    let stop = speeds == (0, 0);
+                    // SAFETY: an open gamepad.
+                    let sent = unsafe {
+                        rumble_triggers(pad.gamepad, lt, rt, if stop { 0 } else { RUMBLE_HOLD_MS })
+                    };
+                    if !sent {
+                        tracing::debug!(
+                            slot,
+                            "host pads: SDL_RumbleGamepadTriggers unsupported on {}; disabling trigger rumble: {}",
+                            pad.name,
+                            self.api.error()
+                        );
+                        pad.trigger_rumble = false;
+                        pad.trigger_rumble_held = None;
+                    } else {
+                        pad.trigger_rumble_held = (!stop).then(|| (speeds, Instant::now()));
+                    }
+                }
+            }
         }
     }
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
-        for pad in self.pads.iter_mut().filter_map(Option::take) {
+        let pads = std::mem::take(&mut self.pads);
+        for pad in pads.into_iter().flatten() {
+            self.silence_pad(&pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }

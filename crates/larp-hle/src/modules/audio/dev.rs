@@ -48,6 +48,32 @@ const IID_AUDIO_RENDER_CLIENT: Guid = Guid {
     d3: 0x4483,
     d4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
 };
+const IID_SPATIAL_AUDIO_CLIENT: Guid = Guid {
+    d1: 0xBBF8_E066,
+    d2: 0xAAAA,
+    d3: 0x49BE,
+    d4: [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F],
+};
+
+// WASAPI error codes & stream flags for COM auto-recovery (WP-BC11).
+const AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = 0x8889_0008_u32 as i32;
+const AUDCLNT_E_DEVICE_IN_USE: i32 = 0x8889_000A_u32 as i32;
+const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = 0x8889_000E_u32 as i32;
+const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+const E_ABORT: i32 = 0x8000_4004_u32 as i32;
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+
+/// Opt-out switch `LARP_AUDIO_WASAPI_HOOK=0` (default ON for automatic WASAPI recovery).
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_AUDIO_WASAPI_HOOK").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
 
 type Obj = *mut c_void;
 type ReleaseFn = unsafe extern "system" fn(Obj) -> u32;
@@ -60,6 +86,7 @@ type PeriodFn = unsafe extern "system" fn(Obj, *mut i64, *mut i64) -> i32;
 type ServiceFn = unsafe extern "system" fn(Obj, *const Guid, *mut Obj) -> i32;
 type GetBufferFn = unsafe extern "system" fn(Obj, u32, *mut *mut u8) -> i32;
 
+const ACTIVATE: usize = 3;
 const RELEASE: usize = 2;
 const INITIALIZE: usize = 3;
 const GET_BUFFER_SIZE: usize = 4;
@@ -68,7 +95,7 @@ const GET_DEVICE_PERIOD: usize = 9;
 const GET_SERVICE: usize = 14;
 const GET_BUFFER: usize = 3;
 
-static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static ORIGINAL: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
 #[derive(Clone, Copy)]
 enum Hook {
@@ -76,6 +103,7 @@ enum Hook {
     Initialize,
     Service,
     GetBuffer,
+    Activate,
 }
 
 fn original(h: Hook) -> usize {
@@ -133,6 +161,54 @@ unsafe extern "system" fn h_release(this: Obj) -> u32 {
     left
 }
 
+unsafe extern "system" fn h_activate(
+    this: Obj,
+    iid: *const Guid,
+    clsctx: u32,
+    params: *const c_void,
+    out: *mut Obj,
+) -> i32 {
+    // SAFETY: the original `IMMDevice::Activate` method of this object.
+    let f = unsafe { std::mem::transmute::<usize, ActivateFn>(original(Hook::Activate)) };
+    let mut hr = unsafe { f(this, iid, clsctx, params, out) };
+    const BACKOFF_MS: [u64; 3] = [50, 75, 100];
+    for &delay in &BACKOFF_MS {
+        if !matches!(
+            hr,
+            AUDCLNT_E_DEVICE_IN_USE
+                | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+                | AUDCLNT_E_SERVICE_NOT_RUNNING
+                | E_ABORT
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        // SAFETY: retrying the caller's activation arguments after transient failure.
+        hr = unsafe { f(this, iid, clsctx, params, out) };
+    }
+    if hr < 0 {
+        let iface = if iid.is_null() {
+            "null"
+        } else {
+            // SAFETY: checked non-null.
+            let g = unsafe { *iid };
+            if g == IID_AUDIO_CLIENT {
+                "IAudioClient"
+            } else if g == IID_SPATIAL_AUDIO_CLIENT {
+                "ISpatialAudioClient"
+            } else {
+                "other"
+            }
+        };
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            interface = iface,
+            "audio device: IMMDevice::Activate failed"
+        );
+    }
+    hr
+}
+
 unsafe extern "system" fn h_initialize(
     this: Obj,
     mode: u32,
@@ -145,37 +221,82 @@ unsafe extern "system" fn h_initialize(
     // SAFETY: the original method of this object.
     let f = unsafe { std::mem::transmute::<usize, InitFn>(original(Hook::Initialize)) };
     let raise_to = i64::from(super::tuning().device_ms) * 10_000;
-    let shared = mode == 0;
+    let mut eff_mode = mode;
+    let mut eff_flags = flags;
+    let shared = eff_mode == 0;
     let asked = if shared && raise_to > duration {
         raise_to
     } else {
         duration
     };
     // SAFETY: the title's arguments, the buffer duration perhaps longer.
-    let mut hr = unsafe { f(this, mode, flags, asked, period, format, session) };
+    let mut hr = unsafe { f(this, eff_mode, eff_flags, asked, period, format, session) };
     let mut refused = false;
     if hr < 0 && asked != duration {
         // SAFETY: fallback to the title's original requested duration.
-        hr = unsafe { f(this, mode, flags, duration, period, format, session) };
+        hr = unsafe { f(this, eff_mode, eff_flags, duration, period, format, session) };
         refused = true;
     }
-    if hr < 0 {
-        tracing::info!(hr = format_args!("{hr:#x}"), mode, "audio device: Initialize failed");
-        return hr;
+    // Auto-recover shared-mode unsupported format via WASAPI AUTOCONVERTPCM.
+    if hr == AUDCLNT_E_UNSUPPORTED_FORMAT
+        && eff_mode == 0
+        && eff_flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM == 0
+    {
+        let retry_flags = eff_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // SAFETY: retrying in shared mode with Windows PCM format conversion enabled.
+        let retry_hr = unsafe { f(this, 0, retry_flags, duration, period, format, session) };
+        if retry_hr >= 0 {
+            tracing::info!(
+                orig_hr = format_args!("{hr:#x}"),
+                "audio device: Initialize recovered via AUTOCONVERTPCM"
+            );
+            eff_flags = retry_flags;
+            hr = retry_hr;
+        }
     }
-    let (rate, block_align, channels) = if format.is_null() {
-        (0, 0, 0)
+    // Auto-recover refused exclusive mode by falling back to shared mode + AUTOCONVERTPCM.
+    if eff_mode == 1 && matches!(hr, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED | AUDCLNT_E_DEVICE_IN_USE) {
+        let retry_flags = eff_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // SAFETY: retrying exclusive failure in shared mode with period 0.
+        let retry_hr = unsafe { f(this, 0, retry_flags, duration, 0, format, session) };
+        if retry_hr >= 0 {
+            tracing::info!(
+                orig_hr = format_args!("{hr:#x}"),
+                "audio device: exclusive Initialize recovered via shared-mode fallback"
+            );
+            eff_mode = 0;
+            eff_flags = retry_flags;
+            hr = retry_hr;
+        }
+    }
+    let (format_tag, channels, rate, block_align, bits) = if format.is_null() {
+        (0u16, 0u16, 0u32, 0u32, 0u16)
     } else {
-        // SAFETY: WAVEFORMATEX: channels at 2, rate at 4, block align at 12.
+        // SAFETY: WAVEFORMATEX: wFormatTag@0, nChannels@2, nSamplesPerSec@4, nBlockAlign@12, wBitsPerSample@14.
         unsafe {
             let b = format.cast::<u8>();
             (
+                b.cast::<u16>().read_unaligned(),
+                b.add(2).cast::<u16>().read_unaligned(),
                 b.add(4).cast::<u32>().read_unaligned(),
                 u32::from(b.add(12).cast::<u16>().read_unaligned()),
-                b.add(2).cast::<u16>().read_unaligned(),
+                b.add(14).cast::<u16>().read_unaligned(),
             )
         }
     };
+    if hr < 0 {
+        tracing::warn!(
+            hr = format_args!("{hr:#x}"),
+            share_mode = eff_mode,
+            stream_flags = format_args!("{eff_flags:#x}"),
+            format_tag,
+            channels,
+            rate,
+            bits,
+            "audio device: IAudioClient::Initialize failed"
+        );
+        return hr;
+    }
     let mut frames = 0u32;
     let (mut default_period, mut min_period) = (0i64, 0i64);
     // SAFETY: unhooked methods of the now-initialized client.
@@ -204,9 +325,9 @@ unsafe extern "system" fn h_initialize(
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Relaxed) < 8 {
         tracing::info!(
-            "audio device: client initialized: {} mode, flags {flags:#x}, asked {:.1} ms (period {:.1} ms), \
+            "audio device: client initialized: {} mode, flags {eff_flags:#x}, asked {:.1} ms (period {:.1} ms), \
              {} ({} Hz, {channels} ch, {block_align} B/frame); buffer given {:.1} ms; device period {:.1} ms (min {:.1} ms)",
-            if shared { "shared" } else { "exclusive" },
+            if eff_mode == 0 { "shared" } else { "exclusive" },
             duration as f64 / 1e4,
             period as f64 / 1e4,
             match (asked != duration, refused) {
@@ -267,7 +388,9 @@ unsafe extern "system" fn h_get_buffer(this: Obj, frames: u32, out: *mut *mut u8
 
 #[cfg(windows)]
 fn patch(table: *mut usize, slot: usize, ours: usize, hook: Hook) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a vtable entry in a pinned system COM DLL.
     unsafe {
         let entry = table.add(slot);
@@ -279,6 +402,7 @@ fn patch(table: *mut usize, slot: usize, ours: usize, hook: Hook) -> bool {
         entry.write_volatile(ours);
         let mut back: PAGE_PROTECTION_FLAGS = 0;
         VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
+        FlushInstructionCache(GetCurrentProcess(), entry.cast(), size_of::<usize>());
     }
     true
 }
@@ -324,9 +448,10 @@ pub(super) fn install() {
             let spawned = std::thread::Builder::new()
                 .name("larp audio device hooks".into())
                 .spawn(|| match probe() {
-                    Ok(()) => tracing::info!(
-                        "audio device: WASAPI hooks installed (Initialize, GetService, GetBuffer, Release)"
+                    Ok(true) => tracing::info!(
+                        "audio device: WASAPI hooks installed (Activate, Initialize, GetService, GetBuffer, Release)"
                     ),
+                    Ok(false) => tracing::debug!("audio device: no render endpoint present; WASAPI hooks skipped"),
                     Err(why) => tracing::warn!("audio device: WASAPI hooks not installed: {why}"),
                 });
             if let Err(e) = spawned {
@@ -337,7 +462,7 @@ pub(super) fn install() {
 }
 
 #[cfg(windows)]
-fn probe() -> Result<(), String> {
+fn probe() -> Result<bool, String> {
     type CoInit = unsafe extern "system" fn(*const c_void, u32) -> i32;
     type CoCreate = unsafe extern "system" fn(*const Guid, Obj, u32, *const Guid, *mut Obj) -> i32;
     type CoFree = unsafe extern "system" fn(*const c_void);
@@ -387,9 +512,11 @@ fn probe() -> Result<(), String> {
                 &mut device,
             );
             if hr < 0 {
-                return Err(format!("no default render device ({hr:#x})"));
+                // Headless / CI systems without an audio output endpoint: clean no-op.
+                return Ok(None);
             }
-            let hr = std::mem::transmute::<usize, ActivateFn>(method(device, 3))(
+            let device_table = *(device as *const *mut usize);
+            let hr = std::mem::transmute::<usize, ActivateFn>(method(device, ACTIVATE))(
                 device,
                 &IID_AUDIO_CLIENT,
                 CLSCTX_ALL,
@@ -431,7 +558,7 @@ fn probe() -> Result<(), String> {
             if client_table == render_table {
                 return Err("audio client and render client share one vtable".into());
             }
-            Ok((client_table, render_table))
+            Ok(Some((device_table, client_table, render_table)))
         })();
         release(render);
         release(client);
@@ -443,11 +570,14 @@ fn probe() -> Result<(), String> {
         if com >= 0 {
             uninit();
         }
-        let (client_table, render_table) = result?;
-        if !pin(client_table as usize) || !pin(render_table as usize) {
+        let Some((device_table, client_table, render_table)) = result? else {
+            return Ok(false);
+        };
+        if !pin(device_table as usize) || !pin(client_table as usize) || !pin(render_table as usize) {
             return Err("COM module could not be pinned".into());
         }
-        let hooks: [(*mut usize, usize, usize, Hook); 4] = [
+        let hooks: [(*mut usize, usize, usize, Hook); 5] = [
+            (device_table, ACTIVATE, h_activate as ActivateFn as usize, Hook::Activate),
             (client_table, RELEASE, h_release as ReleaseFn as usize, Hook::Release),
             (client_table, INITIALIZE, h_initialize as InitFn as usize, Hook::Initialize),
             (client_table, GET_SERVICE, h_service as ServiceFn as usize, Hook::Service),
@@ -459,5 +589,5 @@ fn probe() -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
