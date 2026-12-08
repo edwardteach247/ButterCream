@@ -2161,8 +2161,8 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
-    /// Cached flat snapshot of `spans` (rebuilt only when `spans` mutates).
-    spans_cache: Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
+    /// Cached pre-partitioned snapshot of `spans` (rebuilt only when `spans` mutates).
+    spans_cache: Option<std::sync::Arc<crate::host::HeapPassSpans>>,
     /// Reusable scratch buffer for parallel `HeapMirrorPool` outputs.
     results_scratch: Vec<Option<Picked>>,
     /// The slots whose view reads a copy.
@@ -2301,16 +2301,49 @@ impl Picks {
         }
     }
 
-    fn cached_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> {
+    fn cached_spans(&mut self) -> std::sync::Arc<crate::host::HeapPassSpans> {
         if let Some(cached) = &self.spans_cache {
             return cached.clone();
         }
-        let built: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> = self
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect::<Vec<_>>()
-            .into();
+        let n = self.spans.len();
+        let mut all = Vec::with_capacity(n);
+        let mut uploaded = Vec::new();
+        let mut refresh = Vec::new();
+        let mut only_held_ptrs = crate::host::FastSet::default();
+        only_held_ptrs.reserve(n);
+        #[cfg(feature = "diagnostics")]
+        let mut all_ptrs = crate::host::FastSet::default();
+        #[cfg(feature = "diagnostics")]
+        all_ptrs.reserve(n);
+        let mut total_bytes = 0u64;
+        for span in self.spans.values() {
+            let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
+                continue;
+            };
+            total_bytes += to.saturating_sub(from);
+            let shadow = &span.shadow;
+            let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+            all.push(shadow.clone());
+            #[cfg(feature = "diagnostics")]
+            all_ptrs.insert(ptr);
+            if shadow.only_held() {
+                only_held_ptrs.insert(ptr);
+                if let Some(object) = shadow.uploaded_object() {
+                    uploaded.push(object.clone());
+                }
+            } else {
+                refresh.push((shadow.clone(), from, to));
+            }
+        }
+        let built = std::sync::Arc::new(crate::host::HeapPassSpans {
+            all,
+            uploaded,
+            refresh,
+            only_held_ptrs,
+            #[cfg(feature = "diagnostics")]
+            all_ptrs,
+            total_bytes,
+        });
         self.spans_cache = Some(built.clone());
         built
     }
@@ -4488,11 +4521,11 @@ impl State {
             list.heap_pass_refresh(&spans, whole, frame);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(spans.all.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         let pass_us = started.elapsed().as_micros() as u64;
         HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
-        crate::hitch::record_extra(crate::hitch::Extra::HeapPass, pass_us, spans.len() as u64);
+        crate::hitch::record_extra(crate::hitch::Extra::HeapPass, pass_us, spans.all.len() as u64);
         if pass_us >= 15_000 && crate::hitch::enabled() {
             let collect_ms = t_collect.as_secs_f64() * 1000.0;
             let mirror_ms = (t_mirror.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
@@ -4501,7 +4534,7 @@ impl State {
                 target: "larp_gpu::hitch",
                 "heap_pass_detail frame={frame} all={all} slots={} spans={} total_ms={:.1} collect_ms={collect_ms:.1} mirror_ms={mirror_ms:.1} refresh_ms={refresh_ms:.1}",
                 slots.len(),
-                spans.len(),
+                spans.all.len(),
                 pass_us as f64 / 1000.0,
             );
         }
@@ -4510,11 +4543,11 @@ impl State {
         let seen = LOGGED.load(Ordering::Relaxed);
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
-            let bytes: u64 = if u64::from(views) > 0 { spans.iter().map(|s| s.2 - s.1).sum() } else { 0 };
+            let bytes: u64 = if u64::from(views) > 0 { spans.total_bytes } else { 0 };
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies = spans.all.len(),
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
