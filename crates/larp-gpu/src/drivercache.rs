@@ -34,6 +34,9 @@ const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
+/// Skip trimming tiny mapped driver-cache views (< 32 MiB) so periodic scans
+/// do not acquire Windows' `WorkingSetMutex` (`VirtualUnlock`) for ~0 MB gain.
+const MIN_VIEW_BYTES: usize = 32 << 20;
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 3072;
 
@@ -101,10 +104,18 @@ pub(crate) fn trigger_early_trim() {
 }
 
 fn run(every: u64) {
+    // Keep background VAS scans below gameplay/render/lander threads.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let mut done = Vec::new();
     let low_mb = low_mb();
     let mut looks = 0u32;
-    let period = Duration::from_secs(every);
+    let base_period = Duration::from_secs(every);
+    let mut period = base_period;
     loop {
         {
             let (lock, cv) = &WAKE;
@@ -116,7 +127,16 @@ fn run(every: u64) {
             *pending = false;
         }
         looks = looks.saturating_add(1);
-        let found = find();
+        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        if found.is_empty() {
+            // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
+            // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
+            if looks >= LOOKS {
+                period = base_period.max(Duration::from_secs(300));
+            }
+            continue;
+        }
+        period = base_period;
         let views = fresh(found.clone(), &done);
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) {
