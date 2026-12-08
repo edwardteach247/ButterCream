@@ -492,9 +492,17 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
+#[inline]
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
-    end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+    end != 0 && at >= RANGE[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// The fed heap's `[start, end)` title address range once its card buffer is made.
+#[inline]
+pub(crate) fn range() -> Option<(u64, u64)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    (end != 0).then(|| (RANGE[0].load(Ordering::Relaxed), end))
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
