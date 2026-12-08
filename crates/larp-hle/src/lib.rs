@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod firstperson;
 pub mod hookguard;
 mod host;
+pub mod joinwake;
 pub mod mousehook;
 pub mod modules;
 pub mod recguard;
