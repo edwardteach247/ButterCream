@@ -39,6 +39,7 @@ param(
     [int]$DurationSeconds = 20,
     [int]$HitchMs = 40,
     [switch]$TracyFine,
+    [switch]$WddmMemTrace,
     [switch]$SkipZip,
     [string]$GameDir = "",
     [string]$OutRoot = "",
@@ -772,13 +773,15 @@ try {
             "--duration=$DurationSeconds",
             "--kill=true",
             "--trace=wddm",
-            "--wddm-memory-trace=true",
             "--sample=process-tree",
-            "--cpuctxsw=process-tree",
+            "--cpuctxsw=none",
             "--resolve-symbols=true",
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
         )
+        if ($WddmMemTrace) {
+            $nsysArgs += "--wddm-memory-trace=true"
+        }
         $env:_NT_SYMBOL_PATH = "$binDir"
         $nsysArgs += @($exePath, "run", $gameExe, "--execute") + $consoleArgs
         Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
