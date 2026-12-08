@@ -390,6 +390,10 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// Variable-rate shading base rate and combiners (`RSSetShadingRate`).
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    /// Variable-rate shading screen-space image title resource (`RSSetShadingRateImage`).
+    shading_rate_image: usize,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2640,6 +2644,8 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            shading_rate,
+            shading_rate_image,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2702,6 +2708,8 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *shading_rate = None;
+        *shading_rate_image = 0;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -3226,6 +3234,16 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, base: u32, combiners: Option<[u32; 2]>) {
+        self.shading_rate = Some((base, combiners));
+        crate::draw::shading_rate(list, base, combiners);
+    }
+
+    pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, image: This) {
+        self.shading_rate_image = image as usize;
+        crate::draw::shading_rate_image(list, image);
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -3310,6 +3328,12 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((base, combiners)) = self.shading_rate {
+            crate::draw::shading_rate(list, base, combiners);
+        }
+        if self.shading_rate_image != 0 {
+            crate::draw::shading_rate_image(list, self.shading_rate_image as This);
         }
     }
 
@@ -7328,28 +7352,37 @@ impl State {
     }
 }
 
+/// Outcome of [`State::execute_indirect`]: distinguishes transient async-PSO
+/// skips (`PipelinePending`) from genuine unsupported/dropped indirect calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndirectOutcome {
+    Ran,
+    PipelinePending,
+    Dropped,
+}
+
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
-    ) -> bool {
+    ) -> IndirectOutcome {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return IndirectOutcome::PipelinePending;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return IndirectOutcome::PipelinePending;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -7357,7 +7390,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return IndirectOutcome::Ran;
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -7366,7 +7399,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return IndirectOutcome::PipelinePending;
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -7396,19 +7429,19 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return IndirectOutcome::Dropped;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
-            return false;
+            return IndirectOutcome::Dropped;
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return IndirectOutcome::Dropped;
                 }
             },
             None => None,
@@ -7418,7 +7451,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return false;
+            return IndirectOutcome::Dropped;
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -7461,7 +7494,7 @@ impl State {
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return IndirectOutcome::Dropped;
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -7491,7 +7524,7 @@ impl State {
         };
         if !ran {
             why("prepare failed");
-            return false;
+            return IndirectOutcome::Dropped;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7554,7 +7587,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        IndirectOutcome::Ran
     }
 }
 
@@ -8241,6 +8274,75 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+/// Forwards `RSSetShadingRate` with Tier-1/Tier-2 capability clamping and the
+/// NVIDIA 16×16 vs Xbox/AMD 8×8 tile-size guard (forces screen-space combiner[1]
+/// to `PASSTHROUGH` whenever `tile_size != 8`).
+pub(crate) fn shading_rate(list: &HostList, base: u32, combiners: Option<[u32; 2]>) {
+    let Some(host) = crate::host::host() else { return };
+    let (tier, tile_size, additional_rates) = host.vrs_caps();
+    if tier == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED {
+        return;
+    }
+    let clamped_base = if !additional_rates && matches!(base, 6 | 9 | 0xA) {
+        D3D12_SHADING_RATE_1X1
+    } else {
+        D3D12_SHADING_RATE(base as i32)
+    };
+    let tier2_8x8 = tier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0 && tile_size == 8;
+    let raw_comb = combiners.map(|c| {
+        [
+            if tier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0 {
+                D3D12_SHADING_RATE_COMBINER(c[0] as i32)
+            } else {
+                D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+            },
+            if tier2_8x8 {
+                D3D12_SHADING_RATE_COMBINER(c[1] as i32)
+            } else {
+                D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+            },
+        ]
+    });
+    // SAFETY: `list.list7` inherits `ID3D12GraphicsCommandList5`; `raw_comb` lives across the call.
+    unsafe {
+        list.list7.RSSetShadingRate(
+            clamped_base,
+            raw_comb.as_ref().map(|c| c.as_ptr()),
+        );
+    }
+}
+
+/// Forwards `RSSetShadingRateImage` ONLY when the host matches Xbox's 8×8 VRS
+/// tile size (`tier >= TIER_2 && tile_size == 8`). On NVIDIA (16×16 tiles),
+/// binding an Xbox 8×8 image would stretch the top-left quarter across the screen.
+pub(crate) fn shading_rate_image(list: &HostList, image: This) {
+    let Some(host) = crate::host::host() else { return };
+    let (tier, tile_size, _) = host.vrs_caps();
+    if tier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || tile_size != 8 {
+        if !image.is_null() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::debug!(
+                    tier = tier.0,
+                    tile_size,
+                    "VRS: skipping Xbox 8x8 shading-rate image on host with non-8x8 tile size"
+                );
+            });
+        }
+        return;
+    }
+    if image.is_null() {
+        // SAFETY: clearing the shading-rate image on a Tier-2 list.
+        unsafe { list.list7.RSSetShadingRateImage(None) };
+        return;
+    }
+    const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+    crate::list::uses(list, image, SHADING_RATE_SOURCE);
+    let host_tex = crate::resource::host_resource(image);
+    // SAFETY: live host texture (or None if missing) on an open Tier-2 list.
+    unsafe { list.list7.RSSetShadingRateImage(host_tex) };
 }
 
 #[cfg(test)]

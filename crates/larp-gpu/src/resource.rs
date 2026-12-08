@@ -670,6 +670,14 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own && format != target_format(own)).then_some(own)
 }
 
+/// Returns `(format, dimension, depth_or_array_size, sample_count)` for a null-desc
+/// RTV/DSV targeting a typeless host copy (`None` if the host copy is already typed).
+pub(crate) fn null_view_shape(this: This) -> Option<(u32, u32, u16, u32)> {
+    let fmt = view_format(this)?;
+    let desc = &resource(this).desc;
+    Some((fmt, desc.dimension, desc.depth_or_array_size, desc.sample_count))
+}
+
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.

@@ -2281,6 +2281,14 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn shading_rate(this: This, base: u32, combiners: *const [u32; 2]) {
+        // SAFETY: title passes null or pointer to 2 `D3D12_SHADING_RATE_COMBINER` u32s.
+        let comb = unsafe { combiners.as_ref().copied() };
+        with_state(this, |list, s| s.set_shading_rate(list, base, comb));
+    }
+    pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, image));
+    }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
@@ -2564,7 +2572,7 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut outcome = crate::draw::IndirectOutcome::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2572,9 +2580,9 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
         });
     } else {
@@ -2585,8 +2593,9 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
-        return;
+    match outcome {
+        crate::draw::IndirectOutcome::Ran | crate::draw::IndirectOutcome::PipelinePending => return,
+        crate::draw::IndirectOutcome::Dropped => {}
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2884,7 +2893,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2935,8 +2944,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (124, state::shading_rate as *const ()),       // 0x3e0 (0x3f0 on Scarlett) RSSetShadingRate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 (0x3f8 on Scarlett) RSSetShadingRateImage
+    (126, ignored_state as *const ()),             // 0x3f0 (0x400 on Scarlett) RSSetShadingRateX
+    (127, state::dispatch_mesh as *const ()),      // 0x3f8 (0x408 on Scarlett) mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [

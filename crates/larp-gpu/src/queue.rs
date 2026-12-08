@@ -493,14 +493,73 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// Bounded grace wait at `PresentX` before forcing unmet `Held::Value` waits
+/// (`LARP_PRESENT_WAIT_MS`, default `2` ms, `0` disables grace polling, max `20` ms).
+fn present_wait_grace() -> std::time::Duration {
+    static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let ms = std::env::var("LARP_PRESENT_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .min(20);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+fn has_held_value_waits() -> bool {
+    let queues = lock(&WAITING).clone();
+    for q in queues {
+        // SAFETY: queue entries stay live while present in `WAITING` (removed under lock).
+        let held = unsafe { &(*(q as *const Queue)).held };
+        if let Ok(h) = held.try_lock()
+            && matches!(h.first(), Some(Held::Value(_)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// At a present: drains ready work first, optionally polls briefly for any CPU-gate
+/// `Held::Value` wait to be written (`LARP_PRESENT_WAIT_MS`, default 2 ms) while
+/// releasing `RELEASING` between polls so `watch_values` and concurrent submitters
+/// never stall, and only forces remaining waits after the grace window expires.
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    let grace = present_wait_grace();
+    if !grace.is_zero() {
+        {
+            let _guard = releasing(Releaser::Present);
+            RECHECK.store(false, Ordering::SeqCst);
+            drain_held(false);
+        }
+        if !lock(&WAITING).is_empty() && has_held_value_waits() {
+            let started = std::time::Instant::now();
+            while started.elapsed() < grace {
+                if started.elapsed() < std::time::Duration::from_micros(500) {
+                    std::hint::spin_loop();
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                {
+                    let _guard = releasing(Releaser::Present);
+                    RECHECK.store(false, Ordering::SeqCst);
+                    drain_held(false);
+                }
+                if lock(&WAITING).is_empty() || !has_held_value_waits() {
+                    break;
+                }
+            }
+        }
+        if lock(&WAITING).is_empty() {
+            return;
+        }
+    }
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
@@ -1185,6 +1244,25 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
+/// `ID3D12CommandQueue::SuspendX(flags)` (older slot 21 / Scarlett slot 23 `0xb8`):
+/// flushes held submissions and settles in-flight GPU work cleanly on suspend/shutdown.
+extern "system" fn suspend_x(_this: This, flags: u32) -> HRESULT {
+    static IN_SUSPEND: AtomicBool = AtomicBool::new(false);
+    tracing::debug!(flags, "queues: SuspendX");
+    if !IN_SUSPEND.swap(true, Ordering::AcqRel) {
+        release_held(true, Releaser::Queue);
+        crate::host::settle_now(crate::host::WHY_SYNC);
+        IN_SUSPEND.store(false, Ordering::Release);
+    }
+    S_OK
+}
+
+/// `ID3D12CommandQueue::ResumeX()` (older slot 22 / Scarlett slot 24 `0xc0`).
+extern "system" fn resume_x(_this: This) -> HRESULT {
+    tracing::debug!("queues: ResumeX");
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1195,7 +1273,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1206,6 +1284,8 @@ const METHODS: [(usize, *const ()); 14] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (0xb8 on Scarlett)
+    (22, resume_x as *const ()),             // 0xb0 (0xc0 on Scarlett)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the

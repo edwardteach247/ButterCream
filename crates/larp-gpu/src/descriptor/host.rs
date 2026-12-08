@@ -2900,6 +2900,12 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     }
 }
 
+/// Required byte-offset alignment for `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`:
+/// `R32G32B32_*` (`5..=8`) allows 4-byte component alignment on Agility SDK.
+fn byte_offset_align(format: u32, element: u64) -> u64 {
+    if matches!(format, 5..=8) { 4 } else { element }
+}
+
 /// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
 /// address + len)`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
@@ -2960,6 +2966,59 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
+            // Primary path: `ID3D12Device15::TryCreateShaderResourceView` with
+            // `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET` allows 4-byte alignment
+            // for `R32G32B32_*` typed views on ANY buffer (fed or non-fed).
+            let fmt_u32 = desc.Format.0 as u32;
+            let is_typeless = fmt_u32 != 0
+                && crate::resource::family(fmt_u32) == fmt_u32
+                && crate::resource::family(fmt_u32 + 1) == fmt_u32;
+            if element > 0
+                && fmt_u32 != 0
+                && !is_typeless
+                && buffer.StructureByteStride == 0
+                && buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
+                && let Some(byte_start) = buffer.FirstElement.checked_mul(element).and_then(|f| offset.checked_add(f))
+                && byte_start.is_multiple_of(byte_offset_align(fmt_u32, element))
+                && let Some(host) = host()
+                && crate::byteviews::supported(&host.device)
+            {
+                let width = shadow.host_shape().0;
+                let count = ((width.saturating_sub(byte_start)) / element).min(u64::from(buffer.NumElements)) as u32;
+                if count == 0 {
+                    left_null(w::NO_ELEMENTS, false, address, len, element, buffer.FirstElement);
+                    null_buffer(w::NO_ELEMENTS);
+                    tracing::trace!(
+                        format = desc.Format.0,
+                        byte_start,
+                        element,
+                        width,
+                        "buffer view (byte offset): empty (count == 0), left null"
+                    );
+                    return None;
+                }
+                if crate::byteviews::srv_bytes(
+                    &host.device,
+                    &shadow.buffer,
+                    desc.Format,
+                    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    byte_start,
+                    u64::from(count) * element,
+                    0,
+                    D3D12_BUFFER_SRV_FLAG_NONE,
+                    at,
+                ) {
+                    #[cfg(feature = "diagnostics")]
+                    made_how(
+                        false,
+                        title_format,
+                        (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+                        window.map(|w| w.2),
+                        offset,
+                    );
+                    return Some((None, shift));
+                }
+            }
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
@@ -2992,6 +3051,19 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        tracing::trace!(
+            format = desc.Format.0,
+            first,
+            stride,
+            raw,
+            width,
+            "buffer view: empty (count == 0), left null"
+        );
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3108,6 +3180,22 @@ fn buffer_uav(
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    }
+    if count == 0 {
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        tracing::trace!(
+            format = desc.Format.0,
+            first,
+            stride,
+            raw,
+            width,
+            "unordered buffer view: empty (count == 0), left null"
+        );
+        if let Some(slot) = out_shadow {
+            *slot = Some((shadow, (address, len)));
+        }
+        return None;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -363,40 +363,208 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        if self.described != 0 {
+            let mut words = self.desc;
+            words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+            // SAFETY: 24-byte host view description in this layout.
+            return Some(unsafe {
+                (&raw const words)
+                    .cast::<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>()
+                    .read_unaligned()
+            });
+        }
+        let (fmt, dim, depth_or_array, samples) = crate::resource::null_view_shape(self.resource)?;
+        let fmt = crate::resource::target_format(crate::resource::pc_format(fmt));
+        build_null_rtv_desc(fmt, dim, depth_or_array, samples)
     }
 
     /// The depth view description in the host's type (the same layout).
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        if self.described != 0 {
+            let mut words = self.desc;
+            words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+            // SAFETY: 24-byte host view description in this layout.
+            return Some(unsafe {
+                (&raw const words)
+                    .cast::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>()
+                    .read_unaligned()
+            });
+        }
+        let (fmt, dim, depth_or_array, samples) = crate::resource::null_view_shape(self.resource)?;
+        let fmt = crate::resource::target_format(crate::resource::pc_format(fmt));
+        build_null_dsv_desc(fmt, dim, depth_or_array, samples)
     }
+}
 
-    /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
-        assert!(size_of::<T>() <= size_of::<[u32; 6]>());
-        let mut words = if self.described != 0 {
-            self.desc
-        } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        // A target or depth view: of a target, in its stand-in format.
-        words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
-        // SAFETY: both host view descriptions are 24 bytes in this layout.
-        Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
-    }
+/// Builds a typed `D3D12_RENDER_TARGET_VIEW_DESC` for a null-desc RTV on a typeless
+/// texture across all 7 D3D12 RTV dimensions (`TEX1D`, `TEX1DARRAY`, `TEX2D`,
+/// `TEX2DARRAY`, `TEX2DMS`, `TEX2DMSARRAY`, `TEX3D`).
+fn build_null_rtv_desc(
+    format: u32,
+    dimension: u32,
+    depth_or_array: u16,
+    sample_count: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    const RES_TEX1D: u32 = 2;
+    const RES_TEX2D: u32 = 3;
+    const RES_TEX3D: u32 = 4;
+    let array = u32::from(depth_or_array.max(1));
+    let msaa = sample_count > 1;
+    let fmt = DXGI_FORMAT(format as i32);
+    let desc = match dimension {
+        RES_TEX1D if array > 1 => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
+                    MipSlice: 0,
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                },
+            },
+        },
+        RES_TEX1D => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_RTV { MipSlice: 0 },
+            },
+        },
+        RES_TEX2D if msaa && array > 1 => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                },
+            },
+        },
+        RES_TEX2D if msaa => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_RTV::default(),
+            },
+        },
+        RES_TEX2D if array > 1 => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: 0,
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                    PlaneSlice: 0,
+                },
+            },
+        },
+        RES_TEX2D => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        },
+        RES_TEX3D => D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_RTV {
+                    MipSlice: 0,
+                    FirstWSlice: 0,
+                    WSize: array,
+                },
+            },
+        },
+        _ => return None,
+    };
+    Some(desc)
+}
+
+/// Builds a typed `D3D12_DEPTH_STENCIL_VIEW_DESC` for a null-desc DSV on a typeless
+/// texture across all 6 D3D12 DSV dimensions (`TEX1D`, `TEX1DARRAY`, `TEX2D`,
+/// `TEX2DARRAY`, `TEX2DMS`, `TEX2DMSARRAY`), returning `None` for invalid `TEX3D`.
+fn build_null_dsv_desc(
+    format: u32,
+    dimension: u32,
+    depth_or_array: u16,
+    sample_count: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    const RES_TEX1D: u32 = 2;
+    const RES_TEX2D: u32 = 3;
+    let array = u32::from(depth_or_array.max(1));
+    let msaa = sample_count > 1;
+    let fmt = DXGI_FORMAT(format as i32);
+    let desc = match dimension {
+        RES_TEX1D if array > 1 => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_DSV {
+                    MipSlice: 0,
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                },
+            },
+        },
+        RES_TEX1D => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE1D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_DSV { MipSlice: 0 },
+            },
+        },
+        RES_TEX2D if msaa && array > 1 => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_DSV {
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                },
+            },
+        },
+        RES_TEX2D if msaa => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DMS,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_DSV::default(),
+            },
+        },
+        RES_TEX2D if array > 1 => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                    MipSlice: 0,
+                    FirstArraySlice: 0,
+                    ArraySize: array,
+                },
+            },
+        },
+        RES_TEX2D => D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        },
+        _ => return None,
+    };
+    Some(desc)
 }
 
 /// Device method: records the view at `handle` (descriptor memory).
@@ -2299,3 +2467,63 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod null_view_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn null_rtv_covers_all_seven_dimensions() {
+        let r1 = build_null_rtv_desc(28, 2, 1, 1).unwrap();
+        assert_eq!(r1.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1D);
+
+        let r1a = build_null_rtv_desc(28, 2, 4, 1).unwrap();
+        assert_eq!(r1a.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1DARRAY);
+        assert_eq!(unsafe { r1a.Anonymous.Texture1DArray.ArraySize }, 4);
+
+        let r2 = build_null_rtv_desc(28, 3, 1, 1).unwrap();
+        assert_eq!(r2.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+
+        let r2a = build_null_rtv_desc(28, 3, 6, 1).unwrap();
+        assert_eq!(r2a.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(unsafe { r2a.Anonymous.Texture2DArray.ArraySize }, 6);
+
+        let r2ms = build_null_rtv_desc(28, 3, 1, 4).unwrap();
+        assert_eq!(r2ms.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DMS);
+
+        let r2msa = build_null_rtv_desc(28, 3, 3, 4).unwrap();
+        assert_eq!(r2msa.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY);
+        assert_eq!(unsafe { r2msa.Anonymous.Texture2DMSArray.ArraySize }, 3);
+
+        let r3 = build_null_rtv_desc(28, 4, 16, 1).unwrap();
+        assert_eq!(r3.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE3D);
+        assert_eq!(unsafe { r3.Anonymous.Texture3D.WSize }, 16);
+    }
+
+    #[test]
+    fn null_dsv_covers_all_six_dimensions_and_rejects_3d() {
+        let d1 = build_null_dsv_desc(40, 2, 1, 1).unwrap();
+        assert_eq!(d1.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE1D);
+
+        let d1a = build_null_dsv_desc(40, 2, 4, 1).unwrap();
+        assert_eq!(d1a.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE1DARRAY);
+        assert_eq!(unsafe { d1a.Anonymous.Texture1DArray.ArraySize }, 4);
+
+        let d2 = build_null_dsv_desc(40, 3, 1, 1).unwrap();
+        assert_eq!(d2.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2D);
+
+        let d2a = build_null_dsv_desc(40, 3, 6, 1).unwrap();
+        assert_eq!(d2a.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(unsafe { d2a.Anonymous.Texture2DArray.ArraySize }, 6);
+
+        let d2ms = build_null_dsv_desc(40, 3, 1, 4).unwrap();
+        assert_eq!(d2ms.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DMS);
+
+        let d2msa = build_null_dsv_desc(40, 3, 3, 4).unwrap();
+        assert_eq!(d2msa.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY);
+        assert_eq!(unsafe { d2msa.Anonymous.Texture2DMSArray.ArraySize }, 3);
+
+        assert!(build_null_dsv_desc(40, 4, 8, 1).is_none());
+    }
+}
