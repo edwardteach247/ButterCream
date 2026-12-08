@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod bench_ipc;
 pub mod hitch;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

@@ -1,0 +1,29 @@
+[package]
+name = "zrox-bench"
+description = "Minimal freestanding benchmark director DLL for ButterCreme (built on KLVS and Z-ROX, GPL-3.0-or-later)."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "zrox_bench"
+crate-type = ["cdylib"]
+
+[dependencies]
+zrox = { path = "../../../Z-ROX/Source/base/crates/zrox" }
+zrox-rt = { path = "../../../Z-ROX/Source/base/crates/zrox-rt" }
+libm = "0.2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

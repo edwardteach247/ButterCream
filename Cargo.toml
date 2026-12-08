@@ -22,6 +22,7 @@ larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-simd = { path = "crates/larp-simd" }
+zrox-link = { path = "crates/zrox-link" }
 
 # External crates
 anyhow = "1.0.104"
