@@ -1,0 +1,135 @@
+// Z-ROX attribution (GPL-3.0-or-later, section 7(b)):
+// Built on the Z-ROX SDK by KLVS and Z-ROX. See `NOTICE-ZROX.md`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use zrox::Vec3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoordKind {
+    Absolute,
+    Current,
+    Relative,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CamMode {
+    Pan360,
+    Static,
+    Scout,
+}
+
+#[derive(Clone)]
+pub struct SceneSpec {
+    pub id: String,
+    pub coord_kind: CoordKind,
+    pub pos: Vec3,
+    pub heading_deg: f32,
+    pub hour: u32,
+    pub minute: u32,
+    pub weather_hash: u32,
+    pub rain: f32,
+    pub clear_area: bool,
+    pub traffic: f32,
+    pub parked: f32,
+    pub burst_s: u32,
+    pub settle_s: u32,
+    pub steady_s: u32,
+    pub pan_s: u32,
+    pub cam_fov: f32,
+    pub cam_dz: f32,
+    pub cam_mode: CamMode,
+}
+
+fn parse_u32_hex_or_dec(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+fn parse_f32(s: &str) -> Option<f32> {
+    s.trim().parse::<f32>().ok()
+}
+
+fn parse_hm(s: &str) -> Option<(u32, u32)> {
+    let mut parts = s.trim().split(':');
+    let h = parts.next()?.trim().parse::<u32>().ok()?;
+    let m = parts.next()?.trim().parse::<u32>().ok()?;
+    if h < 24 && m < 60 { Some((h, m)) } else { None }
+}
+
+fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("CURRENT") {
+        return Some((CoordKind::Current, Vec3::ZERO));
+    }
+    let (kind, rest) = if let Some(r) = t.strip_prefix("REL:").or_else(|| t.strip_prefix("rel:")) {
+        (CoordKind::Relative, r)
+    } else {
+        (CoordKind::Absolute, t)
+    };
+    let mut it = rest.split(',');
+    let x = parse_f32(it.next()?)?;
+    let y = parse_f32(it.next()?)?;
+    let z = parse_f32(it.next()?)?;
+    Some((kind, Vec3::new(x, y, z)))
+}
+
+/// Parses ButterCreme pipe-delimited `tour.txt` into a list of scenes:
+/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode`
+pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
+    let mut scenes = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 16 {
+            continue;
+        }
+        let Some((coord_kind, pos)) = parse_coord(cols[1]) else { continue };
+        let Some(heading_deg) = parse_f32(cols[2]) else { continue };
+        let Some((hour, minute)) = parse_hm(cols[3]) else { continue };
+        let Some(weather_hash) = parse_u32_hex_or_dec(cols[4]) else { continue };
+        let rain = parse_f32(cols[5]).unwrap_or(-1.0);
+        let clear_area = cols[6] == "1" || cols[6].eq_ignore_ascii_case("true");
+        let traffic = parse_f32(cols[7]).unwrap_or(0.5);
+        let parked = parse_f32(cols[8]).unwrap_or(0.5);
+        let burst_s = cols[9].parse::<u32>().unwrap_or(8);
+        let settle_s = cols[10].parse::<u32>().unwrap_or(3);
+        let steady_s = cols[11].parse::<u32>().unwrap_or(20);
+        let pan_s = cols[12].parse::<u32>().unwrap_or(15);
+        let cam_fov = parse_f32(cols[13]).unwrap_or(55.0).clamp(15.0, 110.0);
+        let cam_dz = parse_f32(cols[14]).unwrap_or(2.5);
+        let cam_mode = match cols[15] {
+            "static" | "STATIC" => CamMode::Static,
+            "scout" | "SCOUT" => CamMode::Scout,
+            _ => CamMode::Pan360,
+        };
+        scenes.push(SceneSpec {
+            id: String::from(cols[0]),
+            coord_kind,
+            pos,
+            heading_deg,
+            hour,
+            minute,
+            weather_hash,
+            rain,
+            clear_area,
+            traffic,
+            parked,
+            burst_s,
+            settle_s,
+            steady_s,
+            pan_s,
+            cam_fov,
+            cam_dz,
+            cam_mode,
+        });
+    }
+    scenes
+}

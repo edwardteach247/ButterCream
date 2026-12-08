@@ -457,12 +457,15 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
     let drawn = crate::draw::drawn();
     let prev_drawn = LAST_DRAWN.swap(drawn, Relaxed);
     let draws_delta = if prev_drawn == 0 { 0 } else { drawn.saturating_sub(prev_drawn) };
-    if draws_delta >= 100 {
-        WORLD_FRAMES.fetch_add(1, Relaxed);
-    }
+    let world_frames = if draws_delta >= 100 {
+        WORLD_FRAMES.fetch_add(1, Relaxed) + 1
+    } else {
+        WORLD_FRAMES.load(Relaxed)
+    };
 
     PRESENT_COUNT.fetch_add(1, Relaxed);
     LAST_PRESENT_MS.store(now_ms, Relaxed);
+    crate::bench_ipc::on_frame_end(now_unix_ms, world_frames);
 
     if !enabled() {
         return (now_unix_ms, draws_delta);
@@ -611,5 +614,13 @@ pub(crate) fn report_intervals(samples: &[(u64, u32, u64)]) {
         && let Some(tx) = csv_sender()
     {
         let _ = tx.send(samples.to_vec());
+    }
+}
+
+/// Triggers an immediate empty flush batch on the frame-time CSV writer thread
+/// (used right before clean auto-exit on benchmark tour completion).
+pub(crate) fn flush_csv_now() {
+    if let Some(tx) = CSV_TX.get().and_then(Option::as_ref) {
+        let _ = tx.send(Vec::new());
     }
 }

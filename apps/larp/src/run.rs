@@ -41,6 +41,12 @@ pub fn run(
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
+    let want_zrox = crate::zrox_load::requested();
+    let zrox_res = if want_zrox {
+        crate::zrox_load::reserve_near(image.base(), image.info().size_of_image, 8 << 20)
+    } else {
+        None
+    };
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`) or during long layer waits (`stallfeed`).
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
@@ -200,7 +206,12 @@ pub fn run(
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
     }
-    drop(original);
+    let original_for_zrox = if want_zrox {
+        Some(original)
+    } else {
+        drop(original);
+        None
+    };
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -265,6 +276,10 @@ pub fn run(
     // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
     #[cfg(windows)]
     larp_loader::patches_start(image.base());
+    if let Some(original_exe) = original_for_zrox {
+        crate::zrox_load::install(&image, &original_exe, zrox_res, title_dir)?;
+        drop(original_exe);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -281,6 +296,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::bench_ipc::flush_on_exit();
     larp_hle::joinwake::at_exit();
     println!("title exited with {code}");
     Ok(())
