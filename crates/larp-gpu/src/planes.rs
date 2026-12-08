@@ -58,39 +58,129 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float4 adjust_plane(float4 col, float exposure, uint mode) {
-    // mode & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((mode & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+float3 srgb_to_linear(float3 c) {
+    float3 x = max(c, 0.0);
+    return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
+}
+float3 bt709_to_bt2020(float3 lin709) {
+    return float3(
+        0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+        0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+        0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+    );
+}
+// flags bits:
+//   bit 0 (1):  output_pq
+//   bit 1 (2):  output_scrgb
+//   bit 2 (4):  ui_is_hdr
+//   bit 3 (8):  ui_linear_premul (source UI texture was _SRGB, stripped to _UNORM)
+//   bit 4 (16): ten_bit_rt (SDR R10G10B10A2 quantization match)
+//   bit 5 (32): overlay_pass (Paint::Overlay in texel())
+float4 texel(Corner c) : SV_Target {
+    float4 col = plane.Sample(stretch, c.uv);
+    bool output_pq = (flags & 1u) != 0u;
+    bool output_scrgb = (flags & 2u) != 0u;
+    bool ui_is_hdr = (flags & 4u) != 0u;
+    bool ui_linear_premul = (flags & 8u) != 0u;
+    bool is_overlay = (flags & 32u) != 0u;
+    if (is_overlay) {
+        if (output_pq) {
+            if (ui_is_hdr) {
+                return col;
+            }
+            // Two-pass fallback over HDR10 PQ: unpremultiply, convert to PQ nits,
+            // then re-multiply by alpha so hardware ONE / INV_SRC_ALPHA blend
+            // avoids bright AA text halos.
+            float3 lin709;
+            if (ui_linear_premul) {
+                float3 premul = srgb_to_linear(saturate(col.rgb));
+                lin709 = (col.a > 1e-4) ? saturate(premul / col.a) : float3(0.0, 0.0, 0.0);
+            } else {
+                float3 straight = (col.a > 1e-4) ? saturate(col.rgb / col.a) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight);
+            }
+            float3 pq_rgb = linear_to_pq(bt709_to_bt2020(lin709) * paper_white_nits);
+            return float4(pq_rgb * col.a, col.a);
+        }
+        if (output_scrgb) {
+            if (ui_is_hdr) {
+                return col;
+            }
+            float3 lin709;
+            if (ui_linear_premul) {
+                lin709 = srgb_to_linear(saturate(col.rgb));
+            } else {
+                float3 straight = (col.a > 1e-4) ? saturate(col.rgb / col.a) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight) * col.a;
+            }
+            return float4(lin709 * (paper_white_nits / 80.0), col.a);
+        }
         return col;
     }
-    if (exposure != 1.0) {
-        if ((mode & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure);
+    if (exposure_mul != 1.0) {
+        if (output_pq) {
+            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+        } else if (output_scrgb) {
+            col.rgb = col.rgb * exposure_mul;
         } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure;
+            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
     return col;
 }
-float4 texel(Corner c) : SV_Target {
-    return adjust_plane(plane.Sample(stretch, c.uv), exposure_mul, flags);
-}
 float4 composite(Corner c) : SV_Target {
-    float4 video = adjust_plane(plane.Sample(stretch, c.uv), exposure_mul, flags);
-    float4 ui = adjust_plane(interface_plane.Sample(stretch, c.uv), 1.0, (flags & 1u) << 1);
+    float4 vid = plane.Sample(stretch, c.uv);
+    float4 ui = interface_plane.Sample(stretch, c.uv);
+    bool output_pq = (flags & 1u) != 0u;
+    bool output_scrgb = (flags & 2u) != 0u;
+    bool ui_is_hdr = (flags & 4u) != 0u;
+    bool ui_linear_premul = (flags & 8u) != 0u;
+    if (output_pq) {
+        float3 video_nits = pq_to_linear(vid.rgb) * exposure_mul;
+        float3 ui_nits;
+        if (ui_is_hdr) {
+            float3 straight_pq = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
+            ui_nits = pq_to_linear(straight_pq) * ui.a;
+        } else {
+            float3 lin709;
+            if (ui_linear_premul) {
+                lin709 = srgb_to_linear(saturate(ui.rgb));
+            } else {
+                float3 straight = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight) * ui.a;
+            }
+            ui_nits = bt709_to_bt2020(lin709) * paper_white_nits;
+        }
+        float3 out_nits = ui_nits + video_nits * (1.0 - ui.a);
+        return float4(linear_to_pq(out_nits), 1.0);
+    }
+    if (output_scrgb) {
+        float3 video_scrgb = vid.rgb * exposure_mul;
+        float3 ui_scrgb;
+        if (ui_is_hdr) {
+            ui_scrgb = ui.rgb;
+        } else {
+            float3 lin709;
+            if (ui_linear_premul) {
+                lin709 = srgb_to_linear(saturate(ui.rgb));
+            } else {
+                float3 straight = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
+                lin709 = srgb_to_linear(straight) * ui.a;
+            }
+            ui_scrgb = lin709 * (paper_white_nits / 80.0);
+        }
+        return float4(ui_scrgb + video_scrgb * (1.0 - ui.a), 1.0);
+    }
+    if (exposure_mul != 1.0) {
+        float3 lin = pow(max(vid.rgb, 0.0), 2.2) * exposure_mul;
+        vid.rgb = pow(saturate(lin), 1.0 / 2.2);
+    }
     // Match the render-target conversion that used to happen before blending.
-    float4 levels = (flags & 4u) != 0u ? float4(1023.0, 1023.0, 1023.0, 3.0) : float4(255.0, 255.0, 255.0, 255.0);
-    video = round(saturate(video) * levels) / levels;
+    float4 levels = (flags & 16u) != 0u ? float4(1023.0, 1023.0, 1023.0, 3.0) : float4(255.0, 255.0, 255.0, 255.0);
+    vid = round(saturate(vid) * levels) / levels;
     ui = saturate(ui);
-    return ui + video * (1.0 - ui.a);
+    return ui + vid * (1.0 - ui.a);
 }
 "#;
 
@@ -376,6 +466,13 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// Metadata for an overlay/UI plane drawn over the primary scene plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UiFlags {
+    pub is_hdr: bool,
+    pub linear_premul: bool,
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -385,9 +482,10 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    ui_flags: UiFlags,
 ) -> bool {
     let paint = if blend { Paint::Overlay } else { Paint::Video };
-    record_draw(host, list, back, size, format, (plane, viewed), None, paint)
+    record_draw(host, list, back, size, format, (plane, viewed), None, paint, ui_flags)
 }
 
 type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
@@ -402,15 +500,22 @@ pub(crate) fn record_composite(
     format: DXGI_FORMAT,
     video: Surface<'_>,
     ui: Surface<'_>,
+    ui_flags: UiFlags,
 ) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LARP_PLANE_COMPOSITE").is_none_or(|v| v != "0"))
-        || !matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+        || !matches!(
+            format,
+            DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+        )
         || (u64::from(size[0]) * 9 != u64::from(size[1]) * 16 && fit_ui_aspect(size, ui.0))
     {
         return false;
     }
-    record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite)
+    record_draw(host, list, back, size, format, video, Some(ui), Paint::Composite, ui_flags)
 }
 
 fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
@@ -431,6 +536,7 @@ fn record_draw(
     video: Surface<'_>,
     ui: Option<Surface<'_>>,
     paint: Paint,
+    ui_flags: UiFlags,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(root) = pass.root(&host.device, paint) else { return false };
@@ -460,17 +566,16 @@ fn record_draw(
         list.SetGraphicsRootSignature(root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        let output_pq = crate::hdr::hdr_pq_active();
+        let output_scrgb = crate::hdr::hdr_scrgb_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let flags = flags | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2);
+        let flags: u32 = u32::from(output_pq)
+            | (u32::from(output_scrgb) << 1)
+            | (u32::from(ui_flags.is_hdr) << 2)
+            | (u32::from(ui_flags.linear_premul) << 3)
+            | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 4)
+            | (u32::from(blend) << 5);
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);

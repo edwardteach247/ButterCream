@@ -41,6 +41,12 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HDR10 PQ / scRGB output enable (`larp_gpu::hdr`): 0 off, 1 on.
+    Hdr,
+    /// Live SDR UI paper-white luminance in nits under HDR (`larp_gpu::hdr`): 80 to 500.
+    HdrPaperWhite,
+    /// Peak HDR luminance override in nits (`larp_gpu::hdr`): 0 auto (EDID), else 400..=4000.
+    HdrMaxNits,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -87,6 +93,9 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
+            Target::HdrMaxNits => Some("auto"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("off"),
@@ -116,6 +125,9 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrMaxNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -233,8 +245,9 @@ const fn untested(
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering). HDR output,
+/// UI paper white and peak luminance are configured via the layer's own
+/// HDR controls (`Target::{Hdr, HdrPaperWhite, HdrMaxNits}`).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -394,6 +407,55 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR output",
+        about: "HDR10 PQ / scRGB presentation when Windows HDR is enabled on the display. Takes effect at the next start.",
+        target: Target::Hdr,
+        choices: SWITCH,
+        when: When::Start("HDR swap-chain and display luminance negotiation happen at start"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR UI paper white",
+        about: "Brightness of SDR HUD, menus and overlay text in nits on an HDR display (80 to 500 nits). Works immediately.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("200", 200.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_max_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Peak HDR luminance in nits reported to the game and display metadata (auto uses Windows display EDID). Takes effect at the next start.",
+        target: Target::HdrMaxNits,
+        choices: &[
+            c("auto", 0.0),
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("HDR display luminance is reported to the title once, at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
     },
     Setting {
         key: "frame_generation",

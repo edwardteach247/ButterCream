@@ -436,6 +436,10 @@ impl Context {
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }
+        // Intentionally only set F_HDR for linear scRGB (FP16): mvfg.hlsl uses
+        // F_HDR solely to PQ-encode linear scRGB into perceptual [0..255] space.
+        // HDR10 R10G10B10A2_UNORM is already PQ-encoded, so setting F_HDR on PQ
+        // would double-PQ-encode every pixel and crush dynamic range to [0..0.28].
         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
             flags |= F_HDR;
         }
