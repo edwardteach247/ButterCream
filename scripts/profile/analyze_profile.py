@@ -250,31 +250,116 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
             return set()
         return {row[1] for row in cur.execute(f'PRAGMA table_info("{name}")')}
 
-    # 1. CPU sampling hotspots (present when nsys ran elevated with --sample=process-tree)
+    # 1. Hardware GPU Metrics (present when nsys ran with --gpu-metrics-devices=all)
+    if {"GPU_METRICS", "TARGET_INFO_GPU_METRICS"}.issubset(tables):
+        try:
+            gm_rows = cur.execute(
+                """
+                SELECT m.metricName, AVG(g.value) AS avg_v, MAX(g.value) AS max_v, COUNT(*) AS cnt
+                FROM GPU_METRICS g
+                JOIN TARGET_INFO_GPU_METRICS m ON g.metricId = m.metricId
+                GROUP BY g.metricId
+                ORDER BY m.metricId
+                """
+            ).fetchall()
+            if gm_rows:
+                lines.append("### Hardware GPU Metrics (`--gpu-metrics-devices=all`)")
+                lines.append("| Metric | Avg | Max | Samples |")
+                lines.append("| --- | ---: | ---: | ---: |")
+                for name, avg_v, max_v, cnt in gm_rows:
+                    if "[Avg]" in name or "Cycles Active" in name or "Avg Warps" in name or "Requests" in name:
+                        continue
+                    if "Clock Frequency [MHz]" in name and avg_v > 1e5:
+                        avg_v /= 1e6
+                        max_v /= 1e6
+                    lines.append(f"| `{name}` | **{avg_v:.2f}** | {max_v:.2f} | {cnt} |")
+                lines.append("")
+        except sqlite3.Error as e:
+            lines.append(f"_Note: GPU metrics query skipped ({e})_\n")
+
+    # 2. CPU sampling hotspots (Running threads only, excluding sleeping ntdll waits)
     if {"COMPOSITE_EVENTS", "SAMPLING_CALLCHAINS", "StringIds"}.issubset(tables):
         cc_cols = table_cols("SAMPLING_CALLCHAINS")
+        comp_cols = table_cols("COMPOSITE_EVENTS")
         if "symbol" in cc_cols and "stackDepth" in cc_cols:
+            has_mod = "module" in cc_cols
+            has_km = "kernelMode" in cc_cols
+            has_state = "threadState" in comp_cols and "id" in comp_cols and "id" in cc_cols
             try:
-                rows = cur.execute(
-                    """
-                    SELECT s.value AS sym, COUNT(*) AS hits
-                    FROM SAMPLING_CALLCHAINS c
-                    JOIN StringIds s ON c.symbol = s.id
-                    WHERE c.stackDepth = 0
-                    GROUP BY c.symbol
-                    ORDER BY hits DESC
-                    LIMIT 25
-                    """
-                ).fetchall()
-                total_hits = sum(r[1] for r in rows)
-                if rows:
-                    lines.append("### Top 25 Self-Time CPU Sampling Hotspots (Leaf Symbols)")
-                    lines.append("| Symbol | Samples | Share (of top 25) |")
-                    lines.append("| --- | ---: | ---: |")
-                    for sym, hits in rows:
-                        pct = (100.0 * hits / total_hits) if total_hits else 0.0
-                        lines.append(f"| `{sym}` | {hits} | {pct:.1f}% |")
-                    lines.append("")
+                if has_mod and has_km and has_state:
+                    # 2a. Active CPU breakdown by module (Running user-mode threads)
+                    mod_rows = cur.execute(
+                        """
+                        SELECT COALESCE(m.value, '[Unknown]') AS mod, COUNT(*) AS hits
+                        FROM SAMPLING_CALLCHAINS c
+                        JOIN COMPOSITE_EVENTS e ON c.id = e.id
+                        LEFT JOIN StringIds m ON c.module = m.id
+                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1
+                        GROUP BY c.module
+                        ORDER BY hits DESC
+                        LIMIT 12
+                        """
+                    ).fetchall()
+                    total_mod = sum(r[1] for r in mod_rows)
+                    if mod_rows:
+                        lines.append("### Running User-Mode CPU Share by Module (`threadState = Running`)")
+                        lines.append("| Module | Samples | Share (top 12) |")
+                        lines.append("| --- | ---: | ---: |")
+                        for mod, hits in mod_rows:
+                            pct = (100.0 * hits / total_mod) if total_mod else 0.0
+                            lines.append(f"| `{os.path.basename(mod) if mod else '[Unknown]'}` | {hits} | **{pct:.1f}%** |")
+                        lines.append("")
+
+                    # 2b. Top 25 leaf hotspots in larp.exe + D3D12 + GPU drivers
+                    rows = cur.execute(
+                        """
+                        SELECT s.value AS sym, COALESCE(m.value, '?') AS mod, COUNT(*) AS hits
+                        FROM SAMPLING_CALLCHAINS c
+                        JOIN COMPOSITE_EVENTS e ON c.id = e.id
+                        JOIN StringIds s ON c.symbol = s.id
+                        LEFT JOIN StringIds m ON c.module = m.id
+                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1
+                          AND (LOWER(m.value) LIKE '%larp.exe'
+                               OR LOWER(m.value) LIKE '%d3d12%'
+                               OR LOWER(m.value) LIKE '%nvwgf%'
+                               OR LOWER(m.value) LIKE '%amdxc%'
+                               OR LOWER(m.value) LIKE '%dxgi%')
+                        GROUP BY c.symbol, c.module
+                        ORDER BY hits DESC
+                        LIMIT 25
+                        """
+                    ).fetchall()
+                    total_hits = sum(r[2] for r in rows)
+                    if rows:
+                        lines.append("### Top 25 Running CPU Hotspots (`larp.exe` + D3D12 + GPU Driver)")
+                        lines.append("| Symbol | Module | Samples | Share (top 25) |")
+                        lines.append("| --- | --- | ---: | ---: |")
+                        for sym, mod, hits in rows:
+                            pct = (100.0 * hits / total_hits) if total_hits else 0.0
+                            mod_short = os.path.basename(mod) if mod else "?"
+                            lines.append(f"| `{sym}` | `{mod_short}` | {hits} | {pct:.1f}% |")
+                        lines.append("")
+                else:
+                    rows = cur.execute(
+                        """
+                        SELECT s.value AS sym, COUNT(*) AS hits
+                        FROM SAMPLING_CALLCHAINS c
+                        JOIN StringIds s ON c.symbol = s.id
+                        WHERE c.stackDepth = 0
+                        GROUP BY c.symbol
+                        ORDER BY hits DESC
+                        LIMIT 25
+                        """
+                    ).fetchall()
+                    total_hits = sum(r[1] for r in rows)
+                    if rows:
+                        lines.append("### Top 25 Self-Time CPU Sampling Hotspots (Leaf Symbols)")
+                        lines.append("| Symbol | Samples | Share (of top 25) |")
+                        lines.append("| --- | ---: | ---: |")
+                        for sym, hits in rows:
+                            pct = (100.0 * hits / total_hits) if total_hits else 0.0
+                            lines.append(f"| `{sym}` | {hits} | {pct:.1f}% |")
+                        lines.append("")
             except sqlite3.Error as e:
                 lines.append(f"_Note: CPU sampling query skipped ({e})_\n")
 
