@@ -78,10 +78,10 @@ impl Drop for Shader {
         }
         use std::sync::atomic::Ordering::Relaxed;
         KEPT[0].fetch_sub(1, Relaxed);
-        KEPT[1].fetch_sub(self.container.len() as u64, Relaxed);
+        KEPT[1].fetch_sub(self.container.resident_len() as u64, Relaxed);
         if let Some(Some(translated)) = self.translated.get() {
             KEPT[2].fetch_sub(1, Relaxed);
-            KEPT[3].fetch_sub(translated.dxil_len() as u64, Relaxed);
+            KEPT[3].fetch_sub(translated.dxil_resident_len() as u64, Relaxed);
         }
     }
 }
@@ -146,13 +146,82 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
-/// The shared container for `bytes`.
-fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shader_hashed(stage, bytes, blake3::hash(bytes))
+/// Drops RAM copies of all disk-backed shader containers (`created-shaders.bin`)
+/// and translated DXIL bytecodes (`shader_cache`) after pipeline warmup drains,
+/// reclaiming ~950 MB of resident Rust heap with zero disk writes while keeping
+/// on-demand `seek_read` reload for any rare unseen pipeline compiled later.
+pub(crate) fn evict_disk_backed() {
+    if crate::memman::tracks()
+        || matches!(std::env::var("LARP_KEEP_SHADER_RAM").ok().as_deref(), Some("1" | "true" | "on"))
+    {
+        return;
+    }
+    let Some(shaders) = mem_shaders() else { return };
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut freed_containers, mut freed_dxil, mut n_containers, mut n_dxil) = (0u64, 0u64, 0u64, 0u64);
+    for shader in &shaders {
+        // Evict container only once translated (or failed to translate) so any
+        // in-flight compile never re-reads its container seconds later.
+        if shader.translated.get().is_some() {
+            let n = shader.container.evict_disk_backed();
+            if n > 0 {
+                freed_containers += n;
+                n_containers += 1;
+                if shader.counted {
+                    KEPT[1].fetch_sub(n, Relaxed);
+                }
+            }
+        }
+        if let Some(Some(t)) = shader.translated.get() {
+            let n = t.dxil.evict_disk_backed();
+            if n > 0 {
+                freed_dxil += n;
+                n_dxil += 1;
+                if shader.counted {
+                    KEPT[3].fetch_sub(n, Relaxed);
+                }
+            }
+        }
+        if let Some(Some(q)) = shader.quad.get() {
+            let n = q.dxil.evict_disk_backed();
+            if n > 0 {
+                freed_dxil += n;
+                n_dxil += 1;
+            }
+        }
+    }
+    if freed_containers + freed_dxil > 0 {
+        tracing::info!(
+            containers_mb = freed_containers >> 20,
+            containers = n_containers,
+            dxil_mb = freed_dxil >> 20,
+            dxil = n_dxil,
+            total_mb = (freed_containers + freed_dxil) >> 20,
+            "shaders: evicted disk-backed warmup payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
+        );
+    }
 }
 
-/// `full` was computed from these bytes, not from a pipeline's short recorded name.
+/// The shared container for `bytes`.
+fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    shader_hashed_backed(stage, bytes, blake3::hash(bytes), None)
+}
+
+/// Like [`shader_hashed_backed`], with no on-disk container backing.
+#[allow(dead_code)]
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
+    shader_hashed_backed(stage, bytes, full, None)
+}
+
+/// Like [`shader_hashed`], optionally attaching an immutable on-disk backing
+/// (`created-shaders.bin` path + byte offset) so post-warmup RAM eviction can
+/// drop the container bytes with zero disk writes.
+fn shader_hashed_backed(
+    stage: &'static str,
+    bytes: &[u8],
+    full: blake3::Hash,
+    backing: Option<(Arc<std::path::Path>, u64)>,
+) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -165,7 +234,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash,
-                container: crate::memman::Spillable::keyed(bytes.to_vec(), *full.as_bytes()),
+                container: crate::memman::Spillable::disk_backed(bytes.to_vec(), Some(*full.as_bytes()), backing),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
@@ -211,12 +280,18 @@ impl Translated {
         self.dxil.len()
     }
 
+    #[inline]
+    pub(crate) fn dxil_resident_len(&self) -> usize {
+        self.dxil.resident_len()
+    }
+
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         self.plan.get_or_init(|| Arc::new(host::Plan::of(self))).clone()
     }
 
-    fn seal_dxil(&mut self) {
-        self.dxil = crate::memman::Spillable::new(std::mem::take(&mut self.host.dxil));
+    fn seal_dxil(&mut self, cache_path: Option<std::path::PathBuf>) {
+        let backing = cache_path.map(|p| (Arc::from(p.into_boxed_path()), crate::shader_cache::DXIL_OFFSET));
+        self.dxil = crate::memman::Spillable::disk_backed(std::mem::take(&mut self.host.dxil), None, backing);
     }
 }
 
@@ -229,7 +304,11 @@ impl Shader {
             || {
                 let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&container, false);
+                let mut dxil_cache_path = None;
+                let mut done = translate(&container, false).map(|(t, path)| {
+                    dxil_cache_path = path;
+                    t
+                });
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -244,6 +323,7 @@ impl Shader {
                         "shader: does not translate, its replacement is used without a translation"
                     );
                     done = Ok(t);
+                    dxil_cache_path = None;
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
@@ -288,7 +368,8 @@ impl Shader {
                              since they met"
                         );
                     }
-                    t.seal_dxil();
+                    let backing = if t.replaced || without { None } else { dxil_cache_path.take() };
+                    t.seal_dxil(backing);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.dxil_len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -366,8 +447,8 @@ impl Shader {
                 let done = translate(&container, true);
                 drop(zone);
                 match done {
-                    Ok(mut t) => {
-                        t.seal_dxil();
+                    Ok((mut t, path)) => {
+                        t.seal_dxil(path);
                         let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -510,7 +591,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -519,12 +600,12 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, path) = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked_cached(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader_cached(container)?
     };
-    Ok(native_half(host, programs))
+    Ok((native_half(host, programs), path))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
