@@ -198,6 +198,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::Hdr {
+        ["LARP_HDR", "DARNER_HDR"].into_iter().find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::HdrPaperWhite {
+        ["LARP_HDR_PAPER_WHITE", "DARNER_HDR_PAPER_WHITE"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::HdrMaxNits {
+        ["LARP_HDR_MAX_NITS", "DARNER_HDR_MAX_NITS"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
     } else {
         std::env::var(var).ok()?
     };
@@ -238,6 +248,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+        },
+        Target::Hdr => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+        Target::HdrMaxNits => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (200.0..=10_000.0).contains(v)),
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::RayTracing | Target::Graphics => {
@@ -404,6 +424,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.unwrap_or(150.0) as f32),
+        Target::HdrMaxNits => larp_gpu::hdr::ask_max_nits(value.unwrap_or(0.0) as f32),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -476,6 +499,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::Hdr | Target::HdrPaperWhite | Target::HdrMaxNits => larp_gpu::hdr::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -846,6 +870,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrMaxNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -901,6 +928,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrMaxNits
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

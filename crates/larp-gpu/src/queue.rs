@@ -745,10 +745,27 @@ pub(crate) struct Plane {
     resources: *const This,
     _source: *const u8,
     _placement: *const u8,
-    _colour_space: u32,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+
+/// Classifies a present plane as HDR from its GDKX `DXGI_COLOR_SPACE_TYPE`
+/// (offset `0x28`), falling back to format + `LARP_HDR` when `colour_space == 0`.
+fn is_hdr_plane(tex: &crate::resource::HostTexture, cs: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    if matches!(cs, 1 | 12 | 14 | 0x1000_0000..=0x1000_0003) {
+        return true;
+    }
+    if cs == 0 && crate::hdr::hdr_enabled() {
+        // SAFETY: live host texture resource.
+        let fmt = unsafe { tex.texture.GetDesc().Format };
+        return matches!(fmt, DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+    false
+}
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1033,40 +1050,97 @@ extern "system" fn present(
         crate::capture::dump_targets(frame);
     }
     if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+        && !plane_parameters.is_null()
         && let Some(host) = crate::host::host()
     {
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+        // Collect all valid present planes with their title resource pointer and GDKX color space.
+        let mut resolved: Vec<(This, std::sync::Arc<crate::resource::HostTexture>, u32)> =
+            Vec::with_capacity(planes as usize);
+        for i in 0..planes as usize {
+            // SAFETY: the title passes `planes` plane descriptions; each lists `count` resources.
+            let plane = unsafe { &*plane_parameters.add(i) };
+            if plane.count > 0 && !plane.resources.is_null() {
+                // SAFETY: checked non-null and count > 0.
+                let res = unsafe { *plane.resources };
+                if let Some((tex, _)) = crate::resource::host_side(res) {
+                    resolved.push((res, tex, plane.colour_space));
+                }
+            }
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
-            .collect();
-        let reflex = crate::reflex::present_begin();
-        if ahead::on() {
-            ahead::present_number(reflex);
+        if let Some((scene_res, scene, over)) = match resolved.len() {
+            0 => None,
+            1 => {
+                let (r0, t0, _) = resolved.remove(0);
+                Some((r0, t0, Vec::new()))
+            }
+            2 => {
+                let (r1, t1, cs1) = resolved.pop().unwrap();
+                let (r0, t0, cs0) = resolved.pop().unwrap();
+                let h0 = is_hdr_plane(&t0, cs0);
+                let h1 = is_hdr_plane(&t1, cs1);
+                match (h0, h1) {
+                    // SDR scene + SDR UI
+                    (false, false) => Some((r0, t0, vec![(t1, false)])),
+                    // GDKX HDR + SDR UI ordering: plane[0] = SDR UI, plane[1] = HDR scene -> SWAP!
+                    (false, true) => {
+                        static SWAPPED_ONCE: AtomicBool = AtomicBool::new(false);
+                        if !SWAPPED_ONCE.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                cs0,
+                                cs1,
+                                "present: GDKX HDR + SDR UI plane order detected (swapping plane[1] scene under plane[0] UI)"
+                            );
+                        }
+                        Some((r1, t1, vec![(t0, false)]))
+                    }
+                    // GDKX HDR + GameDVR SDR tone-mapped duplicate: drop plane[1]!
+                    (true, false) => {
+                        static DROPPED_ONCE: AtomicBool = AtomicBool::new(false);
+                        if !DROPPED_ONCE.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                cs0,
+                                cs1,
+                                "present: GDKX HDR + GameDVR SDR duplicate plane detected (dropping SDR plane[1])"
+                            );
+                        }
+                        Some((r0, t0, Vec::new()))
+                    }
+                    // HDR scene + HDR UI
+                    (true, true) => Some((r0, t0, vec![(t1, true)])),
+                }
+            }
+            _ => {
+                let mut iter = resolved.into_iter();
+                let (r0, t0, _) = iter.next().unwrap();
+                let over = iter
+                    .map(|(_, t, cs)| {
+                        let is_hdr = is_hdr_plane(&t, cs);
+                        (t, is_hdr)
+                    })
+                    .collect();
+                Some((r0, t0, over))
+            }
+        } {
+            #[cfg(feature = "diagnostics")]
+            if crate::capture::listed(frame) {
+                tracing::debug!(
+                    frame,
+                    resource = ?scene_res,
+                    layouts = ?scene.layouts(),
+                    "present: a captured frame's picture"
+                );
+            }
+            let reflex = crate::reflex::present_begin();
+            if ahead::on() {
+                ahead::present_number(reflex);
+            }
+            let shown = host.present(&scene, &over, frame);
+            crate::reflex::present_end(reflex);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, scene_res, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (scene_res, shown);
         }
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]

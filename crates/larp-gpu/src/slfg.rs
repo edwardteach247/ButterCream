@@ -752,6 +752,8 @@ struct State {
     generated: u32,
     /// The most the card generates, as DLSS-G said (0 not asked yet).
     most: u32,
+    /// Last DXGI_FORMAT reported to Streamline via `dlssg_set_options`.
+    last_format: u32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -873,7 +875,12 @@ pub(crate) fn tag_on_list(
 /// `size` (the back buffer's): updates frame generation options based on
 /// whether [`tag_on_list`] tagged this frame's inputs. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], tagged: bool) {
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    tagged: bool,
+) {
     if !live() {
         return;
     }
@@ -887,22 +894,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], tagged: bool) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, format);
         return;
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, size, format);
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(
+    functions: &Functions,
+    state: &mut State,
+    on: bool,
+    wanted: u32,
+    size: [u32; 2],
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    let format_u32 = format.0 as u32;
     if on && state.most == 0 {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.color_buffer_format = format_u32;
+        options.hud_less_buffer_format = format_u32;
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -915,7 +932,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.most.max(1)
     };
     let generated = if on { crate::mfg_unlock::allowed(wanted.min(max_gen)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    if on == state.on && generated == state.generated && format_u32 == state.last_format {
         return;
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
@@ -924,13 +941,23 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];
+    options.color_buffer_format = format_u32;
+    options.hud_less_buffer_format = format_u32;
     options.on_error_callback = Some(present_error);
     // SAFETY: filled options for viewport 0, on the presenting thread.
     let code = unsafe { set_options(&viewport, &options) };
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(
+        on,
+        times = if on { generated + 1 } else { 1 },
+        format = format_u32,
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation switched"
+    );
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         state.on = on;
         state.generated = generated;
+        state.last_format = format_u32;
         if !on {
             FG_PER.store(1, Relaxed);
         }
@@ -965,9 +992,11 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
+        let invalid_hdr = (state.status & 4) != 0;
         tracing::warn!(
             status = format_args!("{:#x}", state.status),
-            "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+            invalid_hdr_format = invalid_hdr,
+            "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 eFailInvalidHDRFormat, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
     static RECOVERY: Mutex<crate::dlssfg::StreamlineRecovery> = Mutex::new(crate::dlssfg::StreamlineRecovery::new());
@@ -996,6 +1025,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.last_format = 0;
         FG_PER.store(1, Relaxed);
     }
 }
