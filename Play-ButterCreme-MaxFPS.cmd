@@ -29,7 +29,7 @@ rem   --console series-s       -> lighter RT / GI / BVH / shadow budgets
 rem   1280x720 + 0.333 scale   -> minimizes pixel shading load (auto-picks DLSS if available, else FSR 3.1)
 rem   LARP_REFLEX=off          -> keeps CPU->GPU frame overlap fed for max GPU util & FPS (override on/boost for strict latency)
 if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1280x720"
-if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
+if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=144"
 if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=0.333"
 if not defined LARP_REFLEX set "LARP_REFLEX=off"
 if not defined LARP_PERF_OVERLAY set "LARP_PERF_OVERLAY=1"

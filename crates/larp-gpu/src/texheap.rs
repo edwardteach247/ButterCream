@@ -53,17 +53,17 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 /// Target number of pre-allocated spare 64 MiB texture heaps kept ready off-thread
-/// (`LARP_TEXHEAP_SPARES`, default 3; set 0 to disable). Eliminates synchronous
+/// (`LARP_TEXHEAP_SPARES`, default 5; set 0 to disable). Eliminates synchronous
 /// 13-65 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
 /// scene transitions and 1440p streaming bursts without pushing VRAM past budget
-/// (still strictly gated by `cardmem::may_grow(BLOCK)`).
+/// (still strictly gated by `cardmem::may_grow(BLOCK + PREWARM_HEADROOM)`).
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(3)
+            .unwrap_or(5)
             .min(8)
     })
 }
@@ -196,11 +196,18 @@ fn spare_pool() -> &'static Arc<SparePool> {
                         let effective = effective_spare_target(base_target);
                         let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
+                        // Fill the emptiest eligible bucket first so multiple alignment/flag
+                        // buckets (e.g. non-RTDS 64 KiB, non-RTDS 4 KiB, RTDS) never starve
+                        // each other before each has at least one ready spare.
                         let needed = if total_heaps < effective {
-                            st.buckets.iter().find_map(|b| {
-                                let t = bucket_target(b.spec, effective, has_rtds);
-                                (b.heaps.len() < t).then_some((b.spec, t))
-                            })
+                            st.buckets
+                                .iter()
+                                .filter_map(|b| {
+                                    let t = bucket_target(b.spec, effective, has_rtds);
+                                    (b.heaps.len() < t).then_some((b.heaps.len(), b.spec, t))
+                                })
+                                .min_by_key(|&(have, _, _)| have)
+                                .map(|(_, spec, t)| (spec, t))
                         } else {
                             None
                         };
