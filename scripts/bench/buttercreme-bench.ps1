@@ -99,6 +99,42 @@ function Append-Pad([string]$Line) {
 
 $script:hostRegex = [regex]'larp_gpu::host:\s+([\d.]+)\s+fps,.*?(\d+)\s+draws/frame;.*?\((\d+)\s+being made\)'
 $script:ansiRegex = [regex]'\x1b\[[0-9;]*m'
+
+Add-Type -ErrorAction SilentlyContinue @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class LarpBenchWinShow {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    public static IntPtr EnsureVisible(int pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint p;
+            GetWindowThreadProcessId(hWnd, out p);
+            if ((int)p == pid) {
+                var sb = new StringBuilder(64);
+                GetWindowTextW(hWnd, sb, sb.Capacity);
+                if (sb.ToString() == "larp") {
+                    if (!IsWindowVisible(hWnd)) {
+                        ShowWindow(hWnd, 1); // SW_SHOWNORMAL
+                    }
+                    SetForegroundWindow(hWnd);
+                    found = hWnd;
+                    return false;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+"@
 $script:logState = @{
     FirstHostLine = $false
     WorldEntered = $false
@@ -235,17 +271,20 @@ try {
                 -RedirectStandardOutput $gpuCsv -NoNewWindow -PassThru
         } catch {}
     }
-    $proc = Start-Process -FilePath $exePath -ArgumentList ($cliArgs -join " ") -WorkingDirectory $binDir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+    $proc = Start-Process -FilePath $exePath -ArgumentList ($cliArgs -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 
     # 1. Wait for startup
     Write-Host "[buttercreme-bench] Waiting for game startup..."
     while ($sw.Elapsed.TotalSeconds -lt $winTimeoutS -and -not $proc.HasExited) {
         Poll-Logs
         $proc.Refresh()
-        if ($proc.MainWindowHandle -ne [IntPtr]::Zero -or $script:logState.FirstHostLine) { break }
+        $shown = [IntPtr]::Zero
+        try { $shown = [LarpBenchWinShow]::EnsureVisible($proc.Id) } catch {}
+        if ($shown -ne [IntPtr]::Zero -or $proc.MainWindowHandle -ne [IntPtr]::Zero -or $script:logState.FirstHostLine) { break }
         Start-Sleep -Milliseconds 250
     }
     if ($proc.HasExited) { throw "larp.exe exited during boot (code=$($proc.ExitCode))" }
+    try { $null = [LarpBenchWinShow]::EnsureVisible($proc.Id) } catch {}
 
     # 2. Wait for startup pipeline prewarm to settle, then press A until draws >= worldDraws
     Write-Host ("[buttercreme-bench] Boot detected at {0:F1}s; waiting {1}s before menu input..." -f $sw.Elapsed.TotalSeconds, $menuWaitS)
@@ -257,7 +296,11 @@ try {
 
     $presses = 0
     $nextPress = $sw.Elapsed.TotalSeconds
+    $shownWin = $false
     while (-not $script:logState.WorldEntered -and $sw.Elapsed.TotalSeconds -lt $worldTimeoutS -and -not $proc.HasExited) {
+        if (-not $shownWin) {
+            try { if ([LarpBenchWinShow]::EnsureVisible($proc.Id) -ne [IntPtr]::Zero) { $shownWin = $true } } catch {}
+        }
         Poll-Logs
         if ($script:logState.WorldEntered) { break }
         if ($sw.Elapsed.TotalSeconds -ge $nextPress) {
