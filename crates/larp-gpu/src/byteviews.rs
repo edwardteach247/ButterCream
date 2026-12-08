@@ -111,6 +111,60 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Whether `ID3D12Device15::TryCreateShaderResourceView` with
+/// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET` is supported on `device`.
+pub(crate) fn supported(device: &ID3D12Device) -> bool {
+    by_offset(device).is_some()
+}
+
+/// Creates a buffer SRV by explicit byte offset and byte size via
+/// `ID3D12Device15::TryCreateShaderResourceView`. Returns `true` if created;
+/// `false` if unavailable or refused by the runtime.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn srv_bytes(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    mapping: u32,
+    offset: u64,
+    size: u64,
+    stride: u32,
+    flags: D3D12_BUFFER_SRV_FLAGS,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(by_offset) = by_offset(device) else {
+        return false;
+    };
+    let by_bytes = Desc {
+        format,
+        dimension: BYTE_OFFSET,
+        mapping,
+        offset,
+        size,
+        stride,
+        flags,
+    };
+    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
+    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+    if made.is_ok() {
+        crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        return true;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            error = %windows::core::Error::from(made),
+            format = format.0,
+            offset = format_args!("{:#x}", by_bytes.offset),
+            size = format_args!("{:#x}", by_bytes.size),
+            stride = by_bytes.stride,
+            flags = by_bytes.flags.0,
+            "buffer view by byte offset: refused, its slot is left as it was"
+        );
+    });
+    false
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -123,40 +177,23 @@ pub(crate) fn srv(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+    if element == 0 || !supported(device) {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
-    };
+    }
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
-    let by_bytes = Desc {
-        format: desc.Format,
-        dimension: BYTE_OFFSET,
-        mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
-        stride: view.StructureByteStride,
-        flags: view.Flags,
-    };
-    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
-    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
-    if made.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
-            );
-        });
-    }
+    let _ = srv_bytes(
+        device,
+        buffer,
+        desc.Format,
+        desc.Shader4ComponentMapping,
+        view.FirstElement * element,
+        u64::from(view.NumElements) * element,
+        view.StructureByteStride,
+        view.Flags,
+        at,
+    );
 }

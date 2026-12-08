@@ -5107,7 +5107,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -6952,6 +6952,41 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host device: depth bounds test");
             supported
+        })
+    }
+
+    /// Variable-rate shading capabilities (`D3D12_FEATURE_D3D12_OPTIONS6`):
+    /// `(tier, shading_rate_image_tile_size, additional_shading_rates_supported)`.
+    pub(crate) fn vrs_caps(&self) -> (D3D12_VARIABLE_SHADING_RATE_TIER, u32, bool) {
+        static CAPS: OnceLock<(D3D12_VARIABLE_SHADING_RATE_TIER, u32, bool)> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of its size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let caps = if ok {
+                (
+                    options.VariableShadingRateTier,
+                    options.ShadingRateImageTileSize,
+                    options.AdditionalShadingRatesSupported.as_bool(),
+                )
+            } else {
+                (D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED, 0, false)
+            };
+            tracing::info!(
+                tier = caps.0.0,
+                tile_size = caps.1,
+                additional_rates = caps.2,
+                "host device: variable-rate shading"
+            );
+            caps
         })
     }
 
@@ -16212,16 +16247,18 @@ impl Host {
     /// and `LARP_FED_HEAP_DIRECT` is enabled. Falls back (`None`) cleanly when
     /// unsupported so the caller uses the default VRAM + copy-queue path.
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap_direct(
+    pub(crate) fn uav_buffer_in_heap_direct_at(
         &self,
         pool: Pool,
         size: u64,
+        offset: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
         if !Self::fed_heap_direct_enabled() || !self.gpu_upload_supported() {
             return None;
         }
+        let heap_size = size.saturating_add(offset).max(1);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: heap_size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
                 ..Default::default()
@@ -16239,7 +16276,7 @@ impl Host {
                 return None;
             }
         };
-        let Some(buffer) = self.uav_buffer_from(&heap, 0, size) else {
+        let Some(buffer) = self.uav_buffer_from(&heap, offset, size) else {
             return None;
         };
         let mut data = std::ptr::null_mut();
@@ -16248,21 +16285,27 @@ impl Host {
             tracing::warn!(error = %e, size, "fed graphics heap: GPU_UPLOAD Map failed, falling back to DEFAULT + copy queue");
             return None;
         }
-        crate::made::at("card buffer (GPU_UPLOAD direct)", size);
+        crate::made::at("card buffer (GPU_UPLOAD direct)", heap_size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(heap_size, Ordering::Relaxed);
         crate::hostmem::heap(pool, &heap);
         note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
 
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
+    pub(crate) fn uav_buffer_in_heap_at(
+        &self,
+        pool: Pool,
+        size: u64,
+        offset: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        let heap_size = size.saturating_add(offset).max(1);
+        crate::made::at("card buffer", heap_size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(heap_size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: heap_size,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -16281,7 +16324,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, offset, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }

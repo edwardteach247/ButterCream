@@ -58,6 +58,11 @@ const DECOMMIT_NS: usize = 7;
 /// Frames presented when [`figures`] last took the per-frame counts.
 static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes currently committed in the on-demand write-combined heap.
+pub fn committed_bytes() -> usize {
+    COUNTS[0].load(Relaxed) as usize
+}
+
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
 /// committed. Call before the title runs.

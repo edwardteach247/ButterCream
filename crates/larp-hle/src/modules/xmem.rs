@@ -10,8 +10,9 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -23,10 +24,7 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -36,6 +34,104 @@ const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+// Lock-free title memory accounting for `XMemGetWorkingSetStatistics` (WP-BC8).
+/// `XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED` (0x280) / `_PREFERRED` (0x380) flag bit.
+const GPU_OPTIMAL_BIT: u64 = 0x200;
+/// GDKX 120-byte `XMEM_WORKING_SET_STATISTICS` flag bit (`which & 0x2000_0000 != 0`).
+const WORKING_SET_GDKX_FLAG: u32 = 0x2000_0000;
+static PHYS_PAGES_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static PHYS_PAGES_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_DEFAULT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static VALLOC_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+static VALLOC_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
+static TITLE_USED_PEAK: AtomicUsize = AtomicUsize::new(0);
+static VALLOC_REGIONS: LazyLock<Mutex<BTreeMap<usize, (usize, bool)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_sub_sat(counter: &AtomicUsize, delta: usize) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(delta))
+    });
+}
+
+fn track_valloc_commit(base: usize, size: usize, gpu_opt: bool) {
+    let aligned = size.next_multiple_of(4096);
+    if aligned == 0 {
+        return;
+    }
+    let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((old_size, old_gpu)) = regions.insert(base, (aligned, gpu_opt)) {
+        atomic_sub_sat(&VALLOC_COMMITTED, old_size);
+        if old_gpu {
+            atomic_sub_sat(&VALLOC_GPU_OPT, old_size);
+        }
+    }
+    VALLOC_COMMITTED.fetch_add(aligned, Ordering::Relaxed);
+    if gpu_opt {
+        VALLOC_GPU_OPT.fetch_add(aligned, Ordering::Relaxed);
+    }
+}
+
+fn untrack_valloc_commit(base: usize) {
+    let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((old_size, old_gpu)) = regions.remove(&base) {
+        atomic_sub_sat(&VALLOC_COMMITTED, old_size);
+        if old_gpu {
+            atomic_sub_sat(&VALLOC_GPU_OPT, old_size);
+        }
+    }
+}
+
+fn sweep_valloc_regions(force: bool) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if !force {
+        let prev = LAST_SWEEP_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 100 {
+            return;
+        }
+        if LAST_SWEEP_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    } else {
+        LAST_SWEEP_MS.store(now_ms, Ordering::Relaxed);
+    }
+    let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut freed_total = 0usize;
+    let mut freed_gpu = 0usize;
+    regions.retain(|&base, &mut (size, gpu_opt)| {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process's address space.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                base as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let alive = got != 0 && mbi.State == MEM_COMMIT;
+        if !alive {
+            freed_total = freed_total.saturating_add(size);
+            if gpu_opt {
+                freed_gpu = freed_gpu.saturating_add(size);
+            }
+        }
+        alive
+    });
+    drop(regions);
+    if freed_total > 0 {
+        atomic_sub_sat(&VALLOC_COMMITTED, freed_total);
+    }
+    if freed_gpu > 0 {
+        atomic_sub_sat(&VALLOC_GPU_OPT, freed_gpu);
+    }
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -171,6 +267,8 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
+    } else if !at.is_null() && kind & MEM_COMMIT != 0 {
+        track_valloc_commit(at as usize, size, flags & GPU_OPTIMAL_BIT != 0);
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
@@ -313,6 +411,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    ALLOC_DEFAULT_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -333,11 +432,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            untrack_valloc_commit(address as usize);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        atomic_sub_sat(&ALLOC_DEFAULT_BYTES, size);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -360,10 +461,10 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its bytes, which of its places hold a page, whether it is the
+/// alias pool's ([`alias_pool_pages`]), and whether it was requested with
+/// GPU-optimal bandwidth (`flags & 0x200 != 0`).
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -693,7 +794,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let gpu_optimal = flags & GPU_OPTIMAL_BIT != 0;
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, gpu_optimal));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -702,6 +804,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         physical.pages.insert(number, Page { section: section.clone(), place: None });
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
+    }
+    PHYS_PAGES_TOTAL.fetch_add(n, Ordering::Relaxed);
+    if gpu_optimal {
+        PHYS_PAGES_GPU_OPT.fetch_add(n, Ordering::Relaxed);
     }
     1
 }
@@ -717,9 +823,23 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let mut freed_total = 0usize;
+    let mut freed_gpu_opt = 0usize;
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+            freed_total += 1;
+            if page.section.5 {
+                freed_gpu_opt += 1;
+            }
+        }
+    }
+    drop(physical);
+    if freed_total > 0 {
+        atomic_sub_sat(&PHYS_PAGES_TOTAL, freed_total);
+    }
+    if freed_gpu_opt > 0 {
+        atomic_sub_sat(&PHYS_PAGES_GPU_OPT, freed_gpu_opt);
     }
     1
 }
@@ -1351,10 +1471,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
 }
 
-/// The oldest layout we know; newer titles pass other flag values (Minecraft
-/// 0x20000001) and read the same leading fields.
+/// 80-byte ERA `XMEM_WORKING_SET_STATISTICS` prefix (`0x00..0x50`).
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct WorkingSet {
     pub title_limit: usize,
     pub title_used: usize,
@@ -1369,50 +1488,96 @@ pub struct WorkingSet {
     pub kernel_pool_used: u32,
     pub kernel_pool_limit: u32,
 }
+const _: () = assert!(size_of::<WorkingSet>() == 80);
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+/// 120-byte GDKX `XMEM_WORKING_SET_STATISTICS` (`which & 0x2000_0000 != 0`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkingSetGdkx {
+    pub base: WorkingSet,
+    pub direct_storage_used: u32,
+    pub frame_preserve_buffer_size: u32,
+    pub game_used_peak: usize,
+    pub gpu_page_table_size: u32,
+    pub cpu_page_table_size: u32,
+    pub reserved1: [usize; 2],
+}
+const _: () = assert!(size_of::<WorkingSetGdkx>() == 120);
+
+/// Reports accurate title memory statistics from lock-free title counters +
+/// `wcdemand::committed_bytes()` + lazy 100 ms `VirtualQueryEx` sweep (zero
+/// `K32GetProcessMemoryInfo` syscalls, no host D3D12/driver inflation).
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    sweep_valloc_regions(false);
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
-    let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+    let title_limit = (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    let wc = larp_gpu::wcdemand::committed_bytes();
+    let phys_pages = PHYS_PAGES_TOTAL.load(Ordering::Relaxed);
+    let phys_gpu_pages = PHYS_PAGES_GPU_OPT.load(Ordering::Relaxed);
+    let valloc_total = VALLOC_COMMITTED.load(Ordering::Relaxed);
+    let valloc_gpu = VALLOC_GPU_OPT.load(Ordering::Relaxed);
+    let default_bytes = ALLOC_DEFAULT_BYTES.load(Ordering::Relaxed);
+    let gpu_opt_used = phys_gpu_pages
+        .saturating_mul(PAGE)
+        .saturating_add(valloc_gpu)
+        .saturating_add(wc)
+        .min(gpu_optimal);
+    let title_used = phys_pages
+        .saturating_mul(PAGE)
+        .saturating_add(valloc_total)
+        .saturating_add(wc)
+        .saturating_add(default_bytes);
+    let peak = TITLE_USED_PEAK.fetch_max(title_used, Ordering::Relaxed).max(title_used);
+    let base = WorkingSet {
+        title_limit,
+        title_used,
+        tools_limit: 0,
+        tools_used: 0,
+        stack_used: 0,
+        physical_pages: phys_pages.min(u32::MAX as usize) as u32,
         gpu_optimal_limit: gpu_optimal,
-        ..Default::default()
+        gpu_optimal_used: gpu_opt_used,
+        tools_gpu_optimal_limit: 0,
+        tools_gpu_optimal_used: 0,
+        kernel_pool_used: 0,
+        kernel_pool_limit: 0,
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
-    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
         tracing::debug!(
             asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            which = format_args!("{which:#x}"),
+            gdkx = (which & WORKING_SET_GDKX_FLAG) != 0,
+            limit_mb = base.title_limit >> 20,
+            used_mb = base.title_used >> 20,
+            peak_mb = peak >> 20,
+            gpu_opt_mb = base.gpu_optimal_used >> 20,
+            phys_pages = base.physical_pages,
             "title memory: the title asked how much it uses"
         );
     }
-    // SAFETY: checked non-null; the title passes room for the structure.
-    unsafe { out.write(stats) };
+    // CRITICAL ABI SAFETY GUARD: write the trailing 40 GDKX bytes ONLY when
+    // `which & 0x2000_0000 != 0` so 80-byte ERA callers are never overwritten.
+    if which & WORKING_SET_GDKX_FLAG != 0 {
+        let gdkx = WorkingSetGdkx {
+            base,
+            direct_storage_used: 0,
+            frame_preserve_buffer_size: 0,
+            game_used_peak: peak,
+            gpu_page_table_size: 0,
+            cpu_page_table_size: 0,
+            reserved1: [0; 2],
+        };
+        // SAFETY: GDKX caller passed a 120-byte `XMEM_WORKING_SET_STATISTICS`.
+        unsafe { out.cast::<WorkingSetGdkx>().write(gdkx) };
+    } else {
+        // SAFETY: ERA caller passed an 80-byte `WorkingSet`.
+        unsafe { out.write(base) };
+    }
     1
 }
 
@@ -1550,5 +1715,62 @@ pub mod low_room {
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
         tracing::info!("memory: room under 4 GiB given up to a 32-bit request");
         true
+    }
+}
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::*;
+
+    #[test]
+    fn working_set_respects_era_80b_and_gdkx_120b_abi_and_tracks_allocs() {
+        // Guard against any 80-byte ERA overwrite using a 120-byte buffer with canary bytes.
+        let mut buf = [0xA5u8; 120];
+        let ok = XMemGetWorkingSetStatistics(1, buf.as_mut_ptr().cast::<WorkingSet>());
+        assert_eq!(ok, 1);
+        assert!(
+            buf[80..120].iter().all(|&b| b == 0xA5),
+            "ERA call (which=1) must NEVER touch bytes 80..120"
+        );
+
+        // Allocate 2 GPU-optimal physical pages (128 KiB) + 64 KiB XMemVirtualAlloc.
+        let mut count = 2usize;
+        let mut pages = [0usize; 2];
+        assert_eq!(XMemAllocatePhysicalPages(0x280, &mut count, pages.as_mut_ptr()), 1);
+        let va = XMemVirtualAlloc(std::ptr::null_mut(), 64 * 1024, MEM_RESERVE | MEM_COMMIT, GRAPHICS | GPU_OPTIMAL_BIT, PAGE_READWRITE);
+        assert!(!va.is_null());
+
+        let mut gdkx = WorkingSetGdkx::default();
+        assert_eq!(
+            XMemGetWorkingSetStatistics(0x2000_001F, (&raw mut gdkx).cast::<WorkingSet>()),
+            1
+        );
+        assert!(gdkx.base.physical_pages >= 2);
+        assert!(gdkx.base.title_used >= 3 * 64 * 1024);
+        assert!(gdkx.base.gpu_optimal_used >= 3 * 64 * 1024);
+        assert!(gdkx.game_used_peak >= gdkx.base.title_used);
+
+        let before_free_used = gdkx.base.title_used;
+        let before_free_peak = gdkx.game_used_peak;
+
+        // Free physical pages and release the VA directly via Win32 VirtualFree.
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        // SAFETY: releasing our own allocation from above.
+        unsafe { VirtualFree(va, 0, MEM_RELEASE) };
+        sweep_valloc_regions(true);
+
+        let mut after = WorkingSetGdkx::default();
+        assert_eq!(
+            XMemGetWorkingSetStatistics(0x2000_001F, (&raw mut after).cast::<WorkingSet>()),
+            1
+        );
+        assert!(
+            after.base.title_used <= before_free_used.saturating_sub(3 * 64 * 1024),
+            "freed physical pages and VirtualFree region must be pruned from title_used"
+        );
+        assert!(
+            after.game_used_peak >= before_free_peak,
+            "peak must stay monotonic after frees"
+        );
     }
 }
