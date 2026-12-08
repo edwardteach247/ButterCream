@@ -1,0 +1,106 @@
+# ButterCreme Engineering & Profiling Rules (`AGENTS.md`)
+
+This file governs **all** AI agents and developers working on ButterCreme (an Xbox Series → D3D12 compatibility layer / fork of `larp`). Follow this paradigm on every optimization, port, and bug-fix round.
+
+---
+
+## 1. Core Mandate: Profile-First Architectural Efficiency (No Blind A/B Toggle-Switching)
+
+We are building the **fastest, cleanest, most efficient architecture possible** — not accumulating env-var workarounds or blindly disabling features when a single FPS number dips.
+
+### Non-Negotiable Rules
+1. **Profile FIRST, hypothesize SECOND.** Never port a feature or propose a performance change without first identifying the actual #1–#3 measured bottlenecks on the target regime (`MaxFPS` CPU-bound vs `1440p` GPU-bound).
+2. **Never disable/revert a feature on a single lower FPS run without diagnosing WHY it lost.** Every regression must be triaged into one of **4 buckets** before deciding its fate:
+   - **Bucket 1 — Implementation Overhead / Bug** *(e.g. duplicate guest-memory reads + heap `Box<dyn Any>` allocations in `viewhold`, or stale VRAM bleeding on unwritten RT pixels in `poolheap`)*: **Fix the hot path or semantics**, then re-profile. Do not discard a sound architecture because a first draft was sloppy.
+   - **Bucket 2 — Shifted Bottleneck** *(speeding up Stage A causes threads to slam into Mutex B harder)*: **Profile lock contention** (`Lock`, `LineWait`, `drawstat`, Tracy/ETW wait-chains) and fix Mutex B too.
+   - **Bucket 3 — Regime-Specific Tradeoff** *(e.g. saves 600 MB VRAM / helps `1440p` or 8 GB GPUs, slightly costs CPU-bound `MaxFPS`)*: **Gate cleanly by hardware/regime** (VRAM budget, resolution, GPU vendor) rather than disabling globally.
+   - **Bucket 4 — Genuinely Net-Negative** *(redundant with an existing optimization or synchronization cost exceeds saved work)*: **Delete the dead code cleanly** — do not leave flag-soup branches rotting on hot paths.
+3. **Know which bottleneck regime you are optimizing:**
+   - **`1440p` (`Series X`, ~99% GPU util):** GPU-bound. CPU optimizations will **not** raise average FPS here — only GPU work reduction (shader/DXIL efficiency, RT/BVH cost, fewer copies/barriers, eliminating VRAM→RAM spill) raises `1440p` avg FPS. CPU work on `1440p` targets **1% / 0.1% lows and hitches**.
+   - **`MaxFPS` (`Series S 1280x720 / 432x240`, ~85–92% GPU util):** CPU-bound. Target the critical path holding back submission (recording threads, descriptor bind tables, `Host::submit`, `heap_pass`, D3D12 command recording, thread priority / lock waits).
+4. **Never measure Release CPU ceilings or FPS with `diag`!** `target\diag\larp.exe` (`--features diagnostics` + `LARP_CARD_TIMES=1`) adds ~35–45% CPU overhead and forcibly disables `opt_skip_empty_lists`. Use `diag` **only** for GPU pass ranking (`cardzones`), lock counters (`drawstat`), and hitch/stall attribution. Always profile CPU hotspots on `target\release\larp.exe` (which retains `debug = "line-tables-only"` PDB symbols) or `target\tracy\larp.exe`.
+
+---
+
+## 2. Mandatory Profiling Workflow (Run Every Round)
+
+Use our automated harness so profiling is never skipped or misconfigured:
+
+### Step 0 — Check Installed Tools (Once Per Session)
+```powershell
+.\scripts\profile\buttercreme-profile.ps1 -Tool inventory
+```
+This reports GPU vendor (NVIDIA / AMD / Intel), Admin elevation status, built binaries (`release` / `diag` / `tracy`), and exact paths of every profiler on the machine.
+
+### Step 1 — Capture an Automated Profile Before Coding
+- **CPU / D3D12 Submission Bottleneck (`MaxFPS`, Release):**
+  ```powershell
+  # Auto-picks best tool (nsys on NVIDIA, ETW if Admin, Tracy if installed, else cardtimes)
+  .\scripts\profile\buttercreme-profile.ps1 -Tool auto -Mode maxfps -Label before-fix
+  # Or double-click / invoke: .\Profile-ButterCreme-CPU-MaxFPS.cmd
+  ```
+- **GPU Pass Ranking, Queue Idle Gaps & Lock Counters (`1440p` or `maxfps`, works non-elevated on ALL GPUs):**
+  ```powershell
+  .\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Mode 1440p -Label before-gpu
+  # Or double-click / invoke: .\Profile-ButterCreme-GPU-1440p.cmd
+  ```
+- **Inspect the generated Markdown report** in `C:\projects\GTAVI CL\runs\buttercreme-profiles\<timestamp>-...\profile_summary.md` (auto-built by `scripts\profile\analyze_profile.py`). You can also re-analyze any existing log/trace directly:
+  ```powershell
+  python .\scripts\profile\analyze_profile.py --cardtimes-log <path.log> --out summary.md
+  python .\scripts\profile\analyze_profile.py --nsys-sqlite <trace.sqlite> --out summary.md
+  python .\scripts\profile\analyze_profile.py --xperf-txt <etw_cpu.txt> --out summary.md
+  python .\scripts\profile\analyze_profile.py --tracy-csv <zones.csv> --out summary.md
+  ```
+
+### Step 2 — Implement Cleanly & Unit Test
+- Minimize hot-path branches and allocations; prefer single-pass lock-free preparation over redundant pre-checks.
+- Run unit tests: `cargo test -p larp-gpu --lib` (and workspace tests when touching other crates).
+
+### Step 3 — Build Final Full Fat-LTO Binaries
+- Always build final binaries with full fat-LTO (`lto = "fat"`, `codegen-units = 1` in `Cargo.toml`):
+  ```powershell
+  cargo build --release -p larp
+  cargo build --profile diag -p larp --features diagnostics
+  ```
+- `CARGO_PROFILE_RELEASE_LTO=false` is permitted **only** for temporary bisect builds — **never** for final performance numbers or shipped binaries.
+
+### Step 4 — Verify Performance (Noise-Aware) & Visuals
+- Run standardized benchmarks via `.\scripts\bench\buttercreme-bench.ps1` (`-Mode maxfps` and `-Mode 1440p`, comparing against the latest baseline in `C:\projects\GTAVI CL\runs\buttercreme-bench\cycle_ledger.md`).
+- **Noise Discipline:** Single `mandy-chaos` runs have ~2–3 FPS variance from menu-load `WorldEntered` drift and ~30 MHz GPU clock drift. Always verify **subsystem metrics** (`submit_ms`, `CPU Prep`, `create_heap`, `heap_pass`, `TextureSend`, `CardWait`, `GPU Util %`, `Peak VRAM`, `Private RAM`) alongside FPS, and re-run 2+ warm passes for deltas under 3%.
+- **Visual Proof:** Any change touching shaders, barriers, render targets, descriptors, upscalers, or memory aliasing (`poolheap`, `cardmem`) **must** be visually verified via captured PNGs (`LARP_CAPTURE`) inspected directly.
+
+---
+
+## 3. Profiling Tool Matrix (Cross-Vendor, NVIDIA & AMD)
+
+Agents must select the right profiler for the exact question being asked:
+
+| Question / Bottleneck | Best Tool(s) | Vendor | Admin Needed? | How to Run / Extract Data |
+| --- | --- | --- | --- | --- |
+| **Top GPU passes/shaders + GPU idle gaps + descriptor lock waits** | **Built-in `CardTimes` (`diag`)** | All (NV / AMD / Intel) | No | `.\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Mode 1440p` → `profile_summary.md` (`LARP_CARD_TIMES=1`, `drawstat`, `slow_call`). |
+| **CPU zone timeline + GPU `CardRow` queue timeline (microsecond precision)** | **Tracy 0.14.1 (`larp-tracy`)** | All | No | Build once: `cargo build --profile tracy -p larp --features tracy`. Run `.\scripts\profile\buttercreme-profile.ps1 -Tool tracy` (`LARP_TRACY_WAIT=15`, add `-TracyFine` for `LARP_TRACY_FINE=1`). Listens on `127.0.0.1:8086`. Export headless via `tracy-capture` + `tracy-csvexport`. |
+| **Release CPU call-stack sampling + thread wait-chains + DirectStorage I/O** | **Windows ETW (`wpr` / `xperf` / `wpa` / `GPUView`)** | All | Yes | `.\scripts\profile\buttercreme-profile.ps1 -Tool etw -Mode maxfps` (uses `target\release\larp.pdb` via `xperf -symbols -a profile -detail` → `profile_summary.md`; open `.etl` in `wpa.exe` or `GPUView` for deep wait-chain & WDDM queue inspection). |
+| **CPU stacks + WDDM GPU queues + VRAM paging + hardware GPU metrics (injection-free)** | **NVIDIA Nsight Systems (`nsys`)** | NVIDIA | Yes | `.\scripts\profile\buttercreme-profile.ps1 -Tool nsys -Mode maxfps` → runs injection-free (`--trace=wddm --wddm-memory-trace=true --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all`), exports `.sqlite` + `profile_summary.md`. **Never pass `--trace=dx12`** (user-mode DLL hook crashes `larp.exe` at startup with `0xC0000005`). |
+| **Unit-level GPU throughput, SM occupancy, RT cores, barrier bubbles (NVIDIA)** | **NVIDIA Nsight Graphics (`ngfx`)** | NVIDIA | No | Launch `target\release\larp.exe` under Nsight Graphics **GPU Trace** (throughput/occupancy/RT bottlenecks) or **Frame Debugger** (shader/RT state). |
+| **Compute shader roofline / GPU crash dumps (NVIDIA)** | **Nsight Compute (`ncu`)** & **Nsight Aftermath** | NVIDIA | Varies | `ncu` for deep kernel analysis; Aftermath crash dump hooks are built into `crates/larp-gpu/src/aftermath.rs` (plus `LARP_D3D12_DRED=1`). |
+| **AMD equivalent of Nsight Graphics GPU Trace (wavefront occupancy, async compute, barriers)** | **AMD Radeon GPU Profiler (`RGP`)** *(in AMD RDTS)* | AMD | No | Start `RadeonDeveloperPanel` / `RadeonDeveloperServiceCLI`, enable RGP profiling, launch `target\release\larp.exe`, press `Ctrl+Shift+C` in-world to capture `.rgp` SQTT thread trace. |
+| **AMD VRAM / heap aliasing (`poolheap` / `texheap`) & paging analysis** | **AMD Radeon Memory Visualizer (`RMV`)** *(in AMD RDTS)* | AMD | No | Capture `.rmv` via Radeon Developer Panel to inspect D3D12 heap residency, placed-resource aliasing, fragmentation, and VRAM eviction. |
+| **AMD DXR Raytracing BVH / TLAS / BLAS inspection** | **AMD Radeon Raytracing Analyzer (`RRA`)** *(in AMD RDTS)* | AMD | No | Capture `.rra` via Radeon Developer Panel to measure SAH cost, AABB overlap, and ray traversal hotspots. |
+| **AMD offline shader ISA / VGPR / register spill analysis** | **AMD Radeon GPU Analyzer (`RGA` / `rga.exe`)** | AMD | No | Compile translated DXIL shaders from `larp-shader` offline to target RDNA ISA to catch VGPR spills and low wave occupancy. |
+| **AMD Ryzen CPU hardware-PMC profiling (L3/CCD cache misses, IPC)** | **AMD uProf (`AMDuProfCLI.exe`)** | AMD CPU | Yes | `AMDuProfCLI collect --config assess --output-dir <dir> -- target\release\larp.exe ...` then `AMDuProfCLI report` for hardware cache/branch counters. |
+| **Cross-vendor D3D12 GPU timing, Enhanced Barriers, descriptor & aliasing debugger** | **Microsoft PIX for Windows (`pixtool` / `WinPix`)** | All | No | `.\scripts\profile\buttercreme-profile.ps1 -Tool pix` (when installed) or launch in PIX GUI for `.wpix` Timing Captures & GPU Captures (best tool for D3D12 barrier/aliasing validation). |
+| **Visual corruption / pixel history / RT inspection** | **RenderDoc** & **Built-in `LARP_CAPTURE`** | All | No | Use `LARP_CAPTURE=<dir>` + `LARP_CAPTURE_WORLD=1` (or `F7` / `LARP_DUMP_TARGETS` in `diag`) for fast frame/RT dumps; use RenderDoc for pixel-history shader debugging. |
+
+> **Important Tracy Version Note:** `crates/larp-tracy` pins `tracy-client = 0.19.0` (**Tracy protocol 0.14.1**). When installing `tracy-profiler.exe` / `tracy-capture.exe` / `tracy-csvexport.exe`, match **v0.14.1** (or set `LARP_TRACY_DIR` to its folder).
+
+---
+
+## 4. Repo-Specific Pitfalls & Conventions
+
+- **Shell:** Windows PowerShell 5.1 — use `;` and `$LASTEXITCODE` (never `&&` or `||`), no POSIX utilities (`grep`/`head`/`rm -rf`).
+- **Line Endings:** Keep all `.cmd` / `.bat` files as **CRLF**.
+- **Shader Cache Safety:** Toggling shader-translation switches (`LARP_MESH_EXACT`, `LARP_TILE_ALLOC_PATCH`, `larp_shader::SWITCHES`) invalidates the ~87k on-disk PSO/shader cache and forces multi-minute recompilation. Keep bisect/A-B tests of runtime flags separate from shader switches.
+- **Alias Pool (`poolheap.rs`) Caution:** On NVIDIA D3D12, `LAYOUT_UNDEFINED + DISCARD` does **not** zero aliased VRAM; any partially-written RT/UAV (like depth-masked water/translucency passes) will bleed stale data (`#8080FF` normals) from aliased siblings unless explicitly cleared or excluded.
+- **Background GPU Apps:** Before trusting stutter/1%-low data, ensure remote-desktop/overlay apps (RustDesk, OBS, ShadowPlay, RivaTuner) are closed — external GPU preemption inflates `CardWait` and `no_wait` gaps.
+- **No User-Mode DLL Injection in `nsys`:** Never pass `--trace=dx12` to `nsys profile` on `larp.exe` — Nsight Systems' user-mode D3D12 hook crashes `larp.exe` before `main()` (`0xC0000005`). Always use injection-free kernel/ETW collection (`--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all` via an Admin shell), Tracy (`larp-tracy`, compiled-in), or built-in `CardTimes`.
+- **Clean Workspace:** Put scratch scripts outside git; write benchmark/profile outputs under `C:\projects\GTAVI CL\runs\`. Never push or tag unless explicitly asked.
