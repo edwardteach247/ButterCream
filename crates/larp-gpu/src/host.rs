@@ -15077,8 +15077,13 @@ impl Host {
             // compositing so SDR UI blends cleanly in linear light instead of
             // hardware PQ-space blending.
             let hdr_composite = !sl_valid_hwnd && over.len() == 1 && crate::hdr::hdr_active();
-            let copy_first = whole && !hdr_composite;
-            let reads = if copy_first { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
+            let want_copy_first = whole && !hdr_composite;
+            let reads = if want_copy_first && !sharpen_present {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -15086,6 +15091,22 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // Native-TAAU (`upscaler = off`) sharpening runs on the scene plane
+            // BEFORE HUD/UI overlay compositing so UI text stays untouched.
+            let sharpened = if sharpen_present {
+                let color_mode = if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active() {
+                    crate::sharpen::ColorMode::PqHdr
+                } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    crate::sharpen::ColorMode::LinearHdr
+                } else {
+                    crate::sharpen::ColorMode::Sdr
+                };
+                crate::sharpen::record_present(self, list, texture, format, color_mode)
+            } else {
+                None
+            };
+            let copy_first = want_copy_first && (!sharpen_present || sharpened.is_some());
+            let scene_tex: &ID3D12Resource = sharpened.as_ref().unwrap_or(texture);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !copy_first || !over.is_empty();
@@ -15097,7 +15118,7 @@ impl Host {
             let mut composed = false;
             if copy_first {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, scene_tex);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -15110,7 +15131,7 @@ impl Host {
                             &back,
                             [width, height],
                             format,
-                            (texture, format),
+                            (scene_tex, format),
                             (&ui.texture, *viewed),
                             *ui_flags,
                         ),
@@ -15123,7 +15144,7 @@ impl Host {
                         &back,
                         [width, height],
                         format,
-                        texture,
+                        scene_tex,
                         format,
                         false,
                         crate::planes::UiFlags::default(),
@@ -15173,7 +15194,7 @@ impl Host {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
-                        crate::capture::read_back(&self.device, list, texture)
+                        crate::capture::read_back(&self.device, list, scene_tex)
                     }
                 })
                 .flatten();
@@ -15189,6 +15210,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            if let Some(sharpened) = sharpened {
+                list.ResourceBarrier(&[transition(
+                    &sharpened,
+                    crate::sharpen::PRESENT_OUT_AFTER,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                copy.hold(Box::new(sharpened));
+            }
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             if !pq_live {
                 crate::cardzones::layer_close(list);

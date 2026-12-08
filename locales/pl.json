@@ -362,7 +362,7 @@
     "setting.upscaler.label": "Skaler obrazu",
     "setting.upscaler_mode.about": "Skala renderowania przy DLSS/FSR: jakość 0,667, zrównoważony 0,58, wydajność 0,5, ultra wydajność 0,333.",
     "setting.upscaler_mode.label": "Tryb skalera",
-    "setting.upscaler_sharpening.about": "Wyostrzanie obrazu po skalowaniu: RCAS dla FSR, NVIDIA Image Scaling dla DLSS, brak dla skalera gry.",
+    "setting.upscaler_sharpening.about": "Wyostrzanie obrazu: własne FSR pod FSR, NVIDIA Image Scaling (lub AMD FidelityFX CAS z LARP_SHARPEN_MODE=cas) pod DLSS, DLSS-RR i własnym TAAU gry (przed HUD). DittoSR korzysta z dittosr.ini.",
     "setting.upscaler_sharpening.label": "Wyostrzanie skalera",
     "setting.vehicle_hd_count.about": "Liczba pojazdów w wysokiej szczegółowości naraz.",
     "setting.vehicle_hd_count.label": "Pojazdy HD",
