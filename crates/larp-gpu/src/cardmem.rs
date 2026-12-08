@@ -161,8 +161,14 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
+    let cap = match (asked, pascal) {
+        (0, p) => p,
+        (a, None) => Some(a),
+        (a, Some(p)) => Some(a.min(p)),
+    };
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: cap.map_or(system, |c| system.min(c)),
         system,
         used,
     });

@@ -53,6 +53,10 @@ pub enum Target {
     TextureDetail,
     /// Ray tracing preset (`LARP_RAY_TRACING`): 0 off, 1 reduced (RT shadows off), 2 full.
     RayTracing,
+    /// Graphics preset (`LARP_GRAPHICS`): 0 default, 1 ultra.
+    Graphics,
+    /// Keyboard button prompt icons (`LARP_KEY_ICONS`): 0 off, 1 on.
+    KeyIcons,
     /// Opt-in RTX 40 multi-frame-generation unlock (`larp_gpu::mfg_unlock`): 0 off, 1 on.
     MfgUnlock,
     /// Opt-in external `MFGUnlocker.dll` loader (`larp_gpu::mfg_unlocker`): 0 off, 1 on.
@@ -90,6 +94,8 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::RayTracing => Some("full"),
+            Target::Graphics => Some("default"),
+            Target::KeyIcons => Some("on"),
             Target::NvapiCvv => Some("off"),
             Target::MfgUnlock => Some("off"),
             Target::MfgUnlocker => Some("off"),
@@ -114,6 +120,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::RayTracing
+            | Target::Graphics
+            | Target::KeyIcons
             | Target::NvapiCvv
             | Target::MfgUnlock
             | Target::MfgUnlocker
@@ -281,7 +289,16 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("92", 92.0), c("120", 120.0), c("144", 144.0)],
+        choices: &[
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("92", 92.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+            c("uncapped", 1000.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -447,6 +464,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
         when: When::Now,
         env: Some("LARP_RAY_TRACING"),
+    },
+    Setting {
+        key: "graphics",
+        page: Page::Picture,
+        label: "Graphics",
+        about: "Ultra holds every quality setting of the title that has an ultra level at ultra, and its ray-traced switches on, whatever the Untested page says. Costs frame rate.",
+        target: Target::Graphics,
+        choices: &[c("default", 0.0), c("ultra", 1.0)],
+        when: When::Reset,
+        env: Some("LARP_GRAPHICS"),
+    },
+    Setting {
+        key: "key_icons",
+        page: Page::Picture,
+        label: "Keyboard icons",
+        about: "Key caps in place of the gamepad button pictures when prompt redrawing is installed. Takes effect when the game next loads its icons.",
+        target: Target::KeyIcons,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_KEY_ICONS"),
     },
     Setting {
         key: "nvapi_cvv",

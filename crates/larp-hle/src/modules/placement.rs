@@ -264,6 +264,7 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    boost_start();
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -725,6 +726,119 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// What `LARP_PRIORITY_BOOST` asks for about the title's
+/// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
+/// the whole process at startup, so the layer's threads lose it too):
+/// - unset/`0`: passed on as asked (default);
+/// - `report`: counted and logged, passed on as asked;
+/// - `keep`: calls asking to disable priority boost are answered done without
+///   calling Windows, keeping wake boost on; calls asking it on pass through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Boost {
+    Off,
+    Report,
+    Keep,
+}
+
+fn parse_boost(raw: Option<&str>) -> Boost {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") => Boost::Off,
+        Some("report") => Boost::Report,
+        Some("keep") => Boost::Keep,
+        Some(other) => {
+            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is neither report nor keep; off");
+            Boost::Off
+        }
+    }
+}
+
+fn boost_mode() -> Boost {
+    static MODE: OnceLock<Boost> = OnceLock::new();
+    *MODE.get_or_init(|| parse_boost(std::env::var("LARP_PRIORITY_BOOST").ok().as_deref()))
+}
+
+fn boost_text() -> &'static str {
+    match boost_mode() {
+        Boost::Off => "unset",
+        Boost::Report => "report",
+        Boost::Keep => "keep",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` calls: all, asking boost off, held back.
+static BOOST_CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn boost_now() -> Option<bool> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+    let mut disabled = 0i32;
+    (get(process, &mut disabled) != 0).then_some(disabled != 0)
+}
+
+fn boost_now_text() -> &'static str {
+    match boost_now() {
+        Some(true) => "off",
+        Some(false) => "on",
+        None => "not told",
+    }
+}
+
+/// Opt-in `SetProcessPriorityBoost` interception (`LARP_PRIORITY_BOOST=report|keep`).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    let mode = boost_mode();
+    if mode == Boost::Off {
+        return set(process, disable);
+    }
+    BOOST_CALLS[0].fetch_add(1, Relaxed);
+    if disable != 0 {
+        BOOST_CALLS[1].fetch_add(1, Relaxed);
+    }
+    let own = {
+        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
+        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
+    };
+    if disable != 0 && mode == Boost::Keep {
+        BOOST_CALLS[2].fetch_add(1, Relaxed);
+        tracing::info!(
+            disable,
+            own_process = own,
+            calls = BOOST_CALLS[0].load(Relaxed),
+            boost_now = boost_now_text(),
+            "priority boost (LARP_PRIORITY_BOOST=keep): title asked wake boost off; answered done, not passed on"
+        );
+        return 1;
+    }
+    let done = set(process, disable);
+    tracing::info!(
+        disable,
+        own_process = own,
+        done,
+        calls = BOOST_CALLS[0].load(Relaxed),
+        boost_now = boost_now_text(),
+        "priority boost (LARP_PRIORITY_BOOST={}): title SetProcessPriorityBoost passed on as asked",
+        boost_text()
+    );
+    done
+}
+
+fn boost_start() {
+    if boost_mode() == Boost::Off {
+        return;
+    }
+    tracing::info!(
+        "priority boost (LARP_PRIORITY_BOOST={}): {}; process wake boost is {} now",
+        boost_text(),
+        if boost_mode() == Boost::Keep {
+            "calls asking wake boost off are answered done and not passed on"
+        } else {
+            "calls are counted and passed on as asked"
+        },
+        boost_now_text()
+    );
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -734,7 +848,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
@@ -818,5 +937,16 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn priority_boost_defaults_off_and_parses_report_keep() {
+        use super::{Boost, parse_boost};
+        assert_eq!(parse_boost(None), Boost::Off);
+        assert_eq!(parse_boost(Some("")), Boost::Off);
+        assert_eq!(parse_boost(Some("0")), Boost::Off);
+        assert_eq!(parse_boost(Some("report")), Boost::Report);
+        assert_eq!(parse_boost(Some(" keep ")), Boost::Keep);
+        assert_eq!(parse_boost(Some("bogus")), Boost::Off);
     }
 }

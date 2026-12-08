@@ -116,8 +116,8 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title gets nothing until released or the deadline elapses.
+    swallow_until: Option<Instant>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -362,16 +362,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow = false;
+            s.menu.swallow_until = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
+        if let Some(until) = s.menu.swallow_until
+            && anything
+            && Instant::now() < until
+        {
             return true;
         }
-        s.menu.swallow = false;
+        s.menu.swallow_until = None;
         return false;
     }
     let now = Instant::now();
@@ -407,7 +410,7 @@ pub(super) fn close(s: &mut State) {
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow_until = Some(Instant::now() + Duration::from_millis(400));
     overlay::hide();
 }
 

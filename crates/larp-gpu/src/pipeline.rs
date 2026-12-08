@@ -1020,6 +1020,11 @@ pub fn precompile(used_only: bool) -> Result<u64, &'static str> {
     make::precompile(used_only)
 }
 
+/// The pipeline cache folder, if there is one.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {

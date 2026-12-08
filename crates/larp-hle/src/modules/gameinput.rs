@@ -26,7 +26,11 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod taps;
+// The PS5 build's haptics on a DualSense's actuators (LARP_DS_HAPTICS), ported from Darner.
+mod haptics;
 mod playstation;
+// The PS5 build's trigger effects and their DualSense encodings, ported from Darner.
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -54,9 +58,12 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook (with the PS5 R2 vehicle notch and rumble
+/// curve) unless `LARP_DS_TRIGGERS=0`, and the DualSense haptics unless `LARP_DS_HAPTICS=0`;
+/// both default to on when a PlayStation controller is connected.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    haptics::install();
 }
 
 /// The documented errors.
@@ -481,28 +488,51 @@ impl PadState {
                 .iter()
                 .any(|v| v.abs() > 0.25)
     }
+
+    /// Digital buttons and triggers only, ignoring analog stick axes that may drift.
+    fn buttons_pressed(&self) -> bool {
+        self.buttons != 0 || self.left_trigger > 0.5 || self.right_trigger > 0.5
+    }
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+struct PadActivity {
+    until: [AtomicU64; PADS],
+    stick_down: [std::sync::atomic::AtomicBool; PADS],
+}
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
-
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+    const fn new() -> Self {
+        Self {
+            until: [const { AtomicU64::new(0) }; PADS],
+            stick_down: [const { std::sync::atomic::AtomicBool::new(false) }; PADS],
         }
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
+        // Rising-edge rule for analog sticks so a held or drifting stick does
+        // not keep renewing controller focus over keyboard/mouse.
+        let pushed = [pad.left_x, pad.left_y, pad.right_x, pad.right_y]
+            .iter()
+            .any(|v| v.abs() > 0.5);
+        let was_pushed = self.stick_down[slot].swap(pushed, Ordering::Relaxed);
+        let new_stick = pushed && !was_pushed;
+        if new_stick || pad.buttons != 0 || pad.left_trigger > 0.25 || pad.right_trigger > 0.25 {
+            self.until[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+    }
+
+    fn gone(&self, slot: usize) {
+        self.until[slot].store(0, Ordering::Relaxed);
+        self.stick_down[slot].store(false, Ordering::Relaxed);
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
+            mouse::ControlsMode::Auto => !self.until.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
@@ -537,6 +567,17 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_stick_does_not_keep_renewing_controller_priority() {
+    let activity = PadActivity::new();
+    let pad = PadState { left_x: 0.8, ..Default::default() };
+    activity.observe(0, &pad, 100);
+    activity.observe(0, &pad, 290_100);
+    assert!(!activity.maps_keys(mouse::ControlsMode::Auto, true, 300_099));
+    assert!(activity.maps_keys(mouse::ControlsMode::Auto, true, 300_100));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -592,7 +633,10 @@ impl Packets {
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
-        if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
+        if self.packet[slot].take().is_some() {
+            self.down[slot] = 0;
+            ACTIVITY.gone(slot);
+        }
     }
 }
 
@@ -645,6 +689,39 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// Whether all host pads are joined into one always-connected virtual gamepad
+/// on slot 0 (`LARP_MERGE_PADS=0` restores per-slot devices). Prevents analog
+/// keyboards (Wooting) or reconnecting pads from dropping or hijacking slot 0.
+fn merge_pads() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("LARP_MERGE_PADS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    });
+    *ON
+}
+
+/// The host's pads as one: every button held on any of them, each trigger its
+/// furthest press, each stick the one pushed furthest.
+fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
+    let reach = |x: f32, y: f32| x * x + y * y;
+    let mut all = PadState::default();
+    for pad in pads.iter().flatten() {
+        all.buttons |= pad.buttons;
+        all.left_trigger = all.left_trigger.max(pad.left_trigger);
+        all.right_trigger = all.right_trigger.max(pad.right_trigger);
+        if reach(pad.left_x, pad.left_y) > reach(all.left_x, all.left_y) {
+            (all.left_x, all.left_y) = (pad.left_x, pad.left_y);
+        }
+        if reach(pad.right_x, pad.right_y) > reach(all.right_x, all.right_y) {
+            (all.right_x, all.right_y) = (pad.right_x, pad.right_y);
+        }
+    }
+    all
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -761,11 +838,12 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         }
     }
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+    let pad_buttons = pads.iter().flatten().any(PadState::buttons_pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pad_pressed;
+    let anything = !keys.is_empty() || pad_buttons;
     menu::input_with_keys(held, anything, &raw_vks)
 }
 
@@ -1069,8 +1147,20 @@ impl Hub {
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
+    /// time, the newest per pad. When `LARP_MERGE_PADS` is on, slot 0 is the
+    /// single merged pad so its rumble reaches whichever host slot holds the pad.
     fn rumble(&self) {
+        if merge_pads() {
+            let wanted = self.rumble[0].swap(0, Ordering::Relaxed);
+            if wanted & RUMBLE_SET != 0 {
+                let mut rumbler = lock(&self.rumbler);
+                let (low, high) = ((wanted >> 16) as u16, wanted as u16);
+                for slot in 0..PADS {
+                    rumbler(slot, low, high);
+                }
+            }
+            return;
+        }
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
             if wanted & RUMBLE_SET != 0 {
@@ -1165,7 +1255,6 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1174,16 +1263,26 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
-        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        if merge_pads() {
+            let keys_pad = self.taps[0].poll(typed, capture, now);
+            let pad = with_keys(merged(&pads), &keys_pad);
+            self.update(devices, 0, Some(Value::Pad(pad)), now, &mut events);
+            for slot in 1..=FALLBACK {
+                self.update(devices, slot, None, now, &mut events);
+            }
+        } else {
+            let any_pad = pads.iter().any(Option::is_some);
+            let fallback = (!any_pad).then(PadState::default);
+            for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+                // The keyboard also presses every connected pad: hosts list
+                // pads that press nothing (a keyboard's analog-joystick
+                // interface, a virtual copy of a pad), and with one listed the
+                // stand-in is gone, so a title waiting on "its" pad (at its
+                // start screen) never heard the keyboard.
+                let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+                let pad = pad.map(|p| with_keys(p, &keys));
+                self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            }
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1238,9 +1337,19 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from XInput and the native PlayStation HID reader
+/// when a DualSense / DualShock 4 is connected at start, else from SDL when
+/// it starts, else from XInput; the keyboard either way.
+///
+/// SDL's path sends a PlayStation pad plain rumble only: the title's PS5
+/// trigger effects, light bar, R2 vehicle notch and haptics reach the pad only
+/// through the HID reader. `LARP_DUALSENSE=0` turns the HID reader off, and
+/// with it this choice, so SDL reads the pad as before.
 fn host() -> Box<dyn Source> {
+    if playstation::present() {
+        tracing::info!("host pads: a PlayStation pad is connected: from XInput and HID, not SDL");
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {

@@ -16,6 +16,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod dev;
+mod lock;
+
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -59,8 +62,6 @@ struct Block {
     layout: Layout,
     /// From the non-cached heap (`APU_ALLOC_NONCACHED`).
     non_cached: bool,
-    /// Held in the process's working set (`LARP_AUDIO_LOCK`).
-    locked: bool,
 }
 
 struct Heap {
@@ -161,8 +162,9 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
+    let (bytes, eff_align) = self::lock::heap_layout(size.max(1), align.max(16));
     let mut heap = heap_write();
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
+    let fit = Layout::from_size_align(bytes, eff_align)
         .ok()
         .and_then(|layout| {
             let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
@@ -179,9 +181,9 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
             len_bytes: layout.size(),
         });
     }
-    let locked = lock_audio_pages(ptr, layout.size());
+    self::lock::heap_block(ptr as usize, layout.size());
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
+        .insert(ptr as usize, Block { size, apu, layout, non_cached });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -199,122 +201,9 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
-    }
+    self::lock::heap_unblock(ptr as usize);
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
-}
-
-
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// Whether a `LARP_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
-}
-
-/// Whether APU heap blocks stay in the process's working set
-/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
-/// heap; when a long session has paged most of larp's committed memory out,
-/// a burst of new voices (a camera move) waits on those pages and the mixer
-/// misses its deadline, which is heard as crackle. Locking the heap keeps
-/// those pages resident. Off until asked; at most 1 GiB is locked.
-fn audio_lock() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
-}
-
-/// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
-static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const AUDIO_LOCK_CAP: usize = 1 << 30;
-
-/// Holds a newly allocated APU heap block in the working set; false if the
-/// switch is off, the cap is full, or Windows refused.
-fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
-    if !audio_lock() || size == 0 {
-        return false;
-    }
-    let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    if held.saturating_add(size) > AUDIO_LOCK_CAP {
-        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::VirtualLock;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
-        };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
-        }
-        // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
-        if ok {
-            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-            if size >= 1 << 20 {
-                tracing::info!(
-                    mb = size >> 20,
-                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
-                );
-            }
-        } else {
-            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
-        }
-        ok
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = ptr;
-        false
-    }
-}
-
-fn unlock_audio_pages(ptr: *mut u8, size: usize) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::VirtualUnlock;
-        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
-        unsafe { VirtualUnlock(ptr.cast(), size) };
-        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (ptr, size);
-    }
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -525,7 +414,26 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         .collect();
     // Pre-allocate voice PCM & frame buffers once up front so the audio and
     // decoder threads never contend on the process heap while playing.
-    *lock(&BUFFERS) = (0..count).map(|_| new_buffers()).collect();
+    let buffers: Vec<(VecDeque<i16>, Vec<i16>)> = (0..count).map(|_| new_buffers()).collect();
+    if self::lock::mode() != self::lock::Mode::Off {
+        for (pcm, frame) in &buffers {
+            let (a, b) = pcm.as_slices();
+            if !a.is_empty() {
+                self::lock::region(self::lock::DECODE, a.as_ptr() as usize, size_of_val(a));
+            }
+            if !b.is_empty() {
+                self::lock::region(self::lock::DECODE, b.as_ptr() as usize, size_of_val(b));
+            }
+            if pcm.capacity() > 0 {
+                // Lock the underlying allocation for empty pre-allocated queues.
+                self::lock::region(self::lock::DECODE, a.as_ptr() as usize, pcm.capacity() * size_of::<i16>());
+            }
+            if frame.capacity() > 0 {
+                self::lock::region(self::lock::DECODE, frame.as_ptr() as usize, frame.capacity() * size_of::<i16>());
+            }
+        }
+    }
+    *lock(&BUFFERS) = buffers;
     S_OK
 }
 
@@ -578,6 +486,7 @@ struct Tuning {
     lead_ms: u32,
     hold_ms: u32,
     refill: bool,
+    device_ms: u32,
 }
 
 fn parse_ms(value: Option<&str>, default: u32, max: u32) -> u32 {
@@ -593,13 +502,15 @@ fn tuning() -> &'static Tuning {
             lead_ms: parse_ms(var("LARP_AUDIO_BUFFER_MS").as_deref(), 60, 500),
             hold_ms: parse_ms(var("LARP_XMA_HOLD_MS").as_deref(), 50, 1000),
             refill: var("LARP_XMA_REFILL").is_none_or(|v| v.trim() != "0"),
+            device_ms: parse_ms(var("LARP_AUDIO_DEVICE_MS").as_deref(), 0, 200),
         };
         tracing::info!(
             priority = tuning.priority,
             buffer_ms = tuning.lead_ms,
             hold_ms = tuning.hold_ms,
             refill = tuning.refill,
-            "audio switches (LARP_AUDIO_PRIORITY, LARP_AUDIO_BUFFER_MS, LARP_XMA_HOLD_MS, LARP_XMA_REFILL)"
+            device_ms = tuning.device_ms,
+            "audio switches (LARP_AUDIO_PRIORITY, LARP_AUDIO_BUFFER_MS, LARP_XMA_HOLD_MS, LARP_XMA_REFILL, LARP_AUDIO_DEVICE_MS)"
         );
         tuning
     })
@@ -1008,6 +919,7 @@ impl Xma {
 
     /// Moves the title's read block on, which frees output space.
     fn advance_read(&self, index: u32, blocks: u32) {
+        self::lock::this_thread_stack("the title's XMA reader");
         let Some(context) = self.context(index) else {
             return;
         };
@@ -1435,6 +1347,7 @@ fn wake_decoder() {
                 .spawn(move || {
                     // Fading voices decode to denormal floats otherwise.
                     super::placement::console_float_mode();
+                    self::lock::this_thread_stack("the XMA decoder");
                     if let Some(priority) = explicit {
                         tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
                         #[cfg(windows)]
@@ -1455,6 +1368,7 @@ fn wake_decoder() {
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
+                        self::lock::tick();
                         xma().pump_with(&mut busy);
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
@@ -1704,6 +1618,9 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    if self::lock::mode() != self::lock::Mode::Off || tuning().device_ms > 0 {
+        dev::install();
+    }
     let acp = Box::new(Acp {
         vtable: &ACP_METHODS,
         state: Mutex::new(State {
@@ -1745,14 +1662,16 @@ mod tests {
 
     #[test]
     fn audio_lock_is_off_until_asked() {
-        assert!(!env_switch_on_value(None));
-        assert!(!env_switch_on_value(Some("")));
-        assert!(!env_switch_on_value(Some("0")));
-        assert!(!env_switch_on_value(Some(" off ")));
-        assert!(!env_switch_on_value(Some("False")));
-        assert!(env_switch_on_value(Some("1")));
-        assert!(env_switch_on_value(Some("on")));
-        assert!(env_switch_on_value(Some("TRUE")));
+        use super::lock::{Mode, parse_mode};
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("")), Mode::Off);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some(" off ")), Mode::Off);
+        assert_eq!(parse_mode(Some("False")), Mode::Off);
+        assert_eq!(parse_mode(Some("report")), Mode::Report);
+        assert_eq!(parse_mode(Some("1")), Mode::On);
+        assert_eq!(parse_mode(Some("on")), Mode::On);
+        assert_eq!(parse_mode(Some("TRUE")), Mode::On);
     }
 
     #[test]
