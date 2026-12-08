@@ -1742,19 +1742,29 @@ struct Bits {
 }
 
 impl Bits {
+    #[inline]
     fn test(&self, n: usize) -> bool {
         self.words.get(n / 64).is_some_and(|w| w & 1 << (n % 64) != 0)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, at: usize) {
+        self.words.resize(at + 1, 0);
+    }
+
+    #[inline]
     fn set(&mut self, n: usize) {
-        let at = n / 64;
+        let at = n >> 6;
         if at >= self.words.len() {
-            self.words.resize(at + 1, 0);
+            self.grow(at);
         }
-        if self.words[at] == 0 {
+        let word = &mut self.words[at];
+        let prev = *word;
+        if prev == 0 {
             self.set.push(at as u32);
         }
-        self.words[at] |= 1 << (n % 64);
+        *word = prev | (1u64 << (n & 63));
     }
 
     fn clear(&mut self) {
@@ -3298,8 +3308,10 @@ impl State {
         traces
     }
 
-    pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+    pub(crate) fn set_pipeline(&mut self, pipeline: This) -> bool {
+        let next = pipeline as usize;
+        let changed = self.pipeline != next;
+        self.pipeline = next;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -3308,6 +3320,7 @@ impl State {
         }
         self.quad_mask = None;
         self.quad_classed = None;
+        changed
     }
 
     /// The title's quad sample mask (slot 142, vt+0x470): sixteen bits of
@@ -8407,12 +8420,9 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
+#[inline]
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
-    let stage = p.stages.first().filter(|_| p.compute)?;
-    let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    p.group_base
 }
 
 /// The host command signature for one argument of `kind` with records
@@ -8561,22 +8571,37 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     bytes_word_from(list, host, &mut dummy, &r)
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn bytes_word_hold_slow(
+    list: &HostList,
+    fed_held_list: &mut u64,
+    at: u64,
+    len: u32,
+    units: u32,
+) -> Option<u32> {
+    let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+    hold_fed_list(list, fed_held_list, copy, at, u64::from(len), Who::TableSrv);
+    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+}
+
+#[inline(always)]
 fn bytes_word_from(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     fed_held_list: &mut u64,
     r: &crate::descriptor::Record,
 ) -> Option<u32> {
+    if !crate::descriptor::stage::is_carried_bytes(&r.carried) {
+        return None;
+    }
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     #[cfg(not(feature = "diagnostics"))]
     if *fed_held_list == list.id() {
         return Some(larp_shader::emit::BYTES_IN_HEAP | units);
     }
-    let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
-    hold_fed_list(list, fed_held_list, copy, at, u64::from(len), Who::TableSrv);
-    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+    bytes_word_hold_slow(list, fed_held_list, at, len, units)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

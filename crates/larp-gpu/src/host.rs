@@ -8494,8 +8494,14 @@ impl Host {
         if !buffers.is_empty() {
             retire_release(0, buffers);
         }
+        // Keep `Arc<Hosted>` alive until `reap_now` drops them off-thread so
+        // dropping `seen`'s `ID3D12Resource` clones never triggers final COM Release
+        // on the critical submit thread.
+        let seen_hosted: Vec<_> = seen.iter().map(|s| s.hosted.clone()).collect();
         drop(seen);
-        drop(ops);
+        if !seen_hosted.is_empty() || !ops.is_empty() {
+            reap_now(0, (seen_hosted, ops));
+        }
         let mut all_slots = Vec::new();
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
@@ -11869,6 +11875,7 @@ impl HostList {
     /// Whether the use is another than the list's last of the texture: a
     /// write after a read or another write, a read after a write, or the
     /// first ([`Named::last`]).
+    #[inline]
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
@@ -11880,6 +11887,20 @@ impl HostList {
         if !write && no_rest && lately_has(&self.uses_read_lately, slot, key) {
             return false;
         }
+        self.uses_slow(resource, copy, wanted, write, key, slot, no_rest)
+    }
+
+    #[cfg_attr(feature = "diagnostics", track_caller)]
+    fn uses_slow(
+        &self,
+        resource: crate::object::This,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        write: bool,
+        key: usize,
+        slot: usize,
+        no_rest: bool,
+    ) -> bool {
         let legal = legal_for(copy.flags(), wanted);
         let read_only = no_rest && !write && !crate::copyback::writes(legal);
         if !no_rest {
@@ -13105,12 +13126,20 @@ impl HostList {
     /// place in `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
+    #[inline]
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let slot = lately_slot(copy);
-        let first = if lately_has(&self.held_lately, slot, copy) {
-            false
-        } else {
+        if lately_has(&self.held_lately, slot, copy) {
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+            return false;
+        }
+        self.hold_copy_miss(shadow, copy, slot)
+    }
+
+    fn hold_copy_miss(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, copy: usize, slot: usize) -> bool {
+        let first = {
             let mut deferred = self.deferred();
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -13140,6 +13169,7 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    #[inline]
     pub(crate) fn keep(&self, object: &impl Interface) {
         let raw = object.as_raw();
         let id = raw as usize;
@@ -13147,6 +13177,10 @@ impl HostList {
         if lately_has(&self.kept_lately, slot, id) {
             return;
         }
+        self.keep_raw_miss(raw, id, slot);
+    }
+
+    fn keep_raw_miss(&self, raw: *mut std::ffi::c_void, id: usize, slot: usize) {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them. Every COM
