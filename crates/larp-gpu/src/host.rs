@@ -3543,8 +3543,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Offload excess scratch chunk COM destruction off `larp-lander` / recording threads.
+    if !freed.is_empty() {
+        reap_now(0, freed);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -12113,9 +12115,9 @@ impl HostList {
     }
 
     /// Batched recording of all texture barriers from one `Barrier()` call
-    /// (`crate::barriers::title_groups`): takes `self.named` (at most once,
-    /// skipped entirely when every entry is read-only and already in
-    /// `uses_read_lately`) and `self.entries` once instead of 2*N locks.
+    /// (`crate::barriers::title_groups`): single pass over `says`, lazily
+    /// taking `self.named` at most once (skipped completely when every entry is
+    /// read-only and already in `uses_read_lately`) and `self.entries` once.
     pub(crate) fn stated_batch(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
@@ -12125,24 +12127,18 @@ impl HostList {
         if textures.is_empty() {
             return;
         }
-        let needs_named = says.iter().any(|&(at, written)| {
-            if written {
-                return true;
+        let mut named_guard = None;
+        for &(at, written) in says {
+            let copy = &copies[at];
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
+                continue;
             }
-            let key = std::sync::Arc::as_ptr(&copies[at]) as usize;
-            let slot = lately_slot_for::<USES_LATELY>(key);
-            !lately_has(&self.uses_read_lately, slot, key)
-        });
-        if needs_named {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            for &(at, written) in says {
-                let copy = &copies[at];
-                let key = std::sync::Arc::as_ptr(copy) as usize;
-                if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
-                    continue;
-                }
-                named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
-            }
+            let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
+            named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
+        }
+        if named_guard.is_some() {
+            drop(named_guard);
             self.has_named.store(true, Ordering::Relaxed);
         }
         {

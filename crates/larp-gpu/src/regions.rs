@@ -175,6 +175,104 @@ static OWNED_POOL_SPANS: [(AtomicUsize, AtomicUsize); OWNED_POOL_INLINE] =
 static OWNED_TAKEN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OWNED_TAKEN_MAX: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free 8 KiB occupancy bitmap over a 4 GiB window at 64 KiB page
+/// granularity covering taken WC-heap buffers (`Owner::Taken`). A zero bit
+/// guarantees no taken buffer overlaps that 64 KiB page, eliminating `OWNED`
+/// `RwLock` + `BTreeMap` lookups for non-taken WC-heap gaps.
+const TAKEN_PAGE_SHIFT: usize = 16; // 64 KiB pages
+const TAKEN_PAGE_SIZE: usize = 1 << TAKEN_PAGE_SHIFT;
+const TAKEN_PAGE_WORDS: usize = 1024; // 65,536 pages = 4 GiB
+const TAKEN_PAGE_SPAN: usize = TAKEN_PAGE_WORDS * 64 * TAKEN_PAGE_SIZE;
+static TAKEN_PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_PAGE_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_PAGES: [AtomicU64; TAKEN_PAGE_WORDS] = [const { AtomicU64::new(0) }; TAKEN_PAGE_WORDS];
+
+/// Marks pages covered by `[start, end)` in [`TAKEN_PAGES`], or increments
+/// [`TAKEN_PAGE_OVERFLOW`] if outside the 4 GiB bitmap window. Must hold `OWNED.write()`.
+fn taken_pages_add(start: usize, end: usize) {
+    let mut base = TAKEN_PAGE_BASE.load(Relaxed);
+    if base == 0 {
+        let wc_base = if WC_HEAPS.count.load(Acquire) > 0 {
+            let b = WC_HEAPS.slots[0].0.load(Relaxed) & !(TAKEN_PAGE_SIZE - 1);
+            if b != 0 && b <= start && end <= b.saturating_add(TAKEN_PAGE_SPAN) { b } else { 0 }
+        } else {
+            0
+        };
+        base = if wc_base != 0 { wc_base } else { start & !(TAKEN_PAGE_SIZE - 1) };
+        TAKEN_PAGE_BASE.store(base, Release);
+    }
+    if start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
+        TAKEN_PAGE_OVERFLOW.fetch_add(1, Release);
+        return;
+    }
+    let first = (start - base) >> TAKEN_PAGE_SHIFT;
+    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
+    let w0 = first >> 6;
+    let w1 = last >> 6;
+    if w0 == w1 {
+        let bits = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
+        TAKEN_PAGES[w0].fetch_or(bits, Release);
+    } else {
+        TAKEN_PAGES[w0].fetch_or(u64::MAX << (first & 63), Release);
+        for w in (w0 + 1)..w1 {
+            TAKEN_PAGES[w].store(u64::MAX, Release);
+        }
+        TAKEN_PAGES[w1].fetch_or(u64::MAX >> (63 - (last & 63)), Release);
+    }
+}
+
+/// Clears any page bit in `[start, end)` that no remaining `Owner::Taken` entry
+/// in `owned` overlaps. Must hold `OWNED.write()` after removing `start`.
+fn taken_pages_remove(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
+    let base = TAKEN_PAGE_BASE.load(Relaxed);
+    if base == 0 || start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
+        TAKEN_PAGE_OVERFLOW.fetch_sub(1, Release);
+        return;
+    }
+    let first = (start - base) >> TAKEN_PAGE_SHIFT;
+    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
+    for page in first..=last {
+        let p_start = base + (page << TAKEN_PAGE_SHIFT);
+        let p_end = p_start + TAKEN_PAGE_SIZE;
+        if !meeting(owned, p_start, p_end).any(|r| r.2 == Owner::Taken) {
+            TAKEN_PAGES[page >> 6].fetch_and(!(1u64 << (page & 63)), Release);
+        }
+    }
+}
+
+/// Returns `true` if `[at, end)` is guaranteed to overlap NO `Owner::Taken`
+/// buffer according to the lock-free 64 KiB page bitmap.
+#[inline]
+fn taken_pages_empty(at: usize, end: usize) -> bool {
+    if TAKEN_PAGE_OVERFLOW.load(Acquire) != 0 {
+        return false;
+    }
+    let base = TAKEN_PAGE_BASE.load(Acquire);
+    if base == 0 || at < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
+        return false;
+    }
+    let first = (at - base) >> TAKEN_PAGE_SHIFT;
+    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
+    if last - first > 256 {
+        return false;
+    }
+    let w0 = first >> 6;
+    let w1 = last >> 6;
+    if w0 == w1 {
+        let mask = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
+        return TAKEN_PAGES[w0].load(Acquire) & mask == 0;
+    }
+    if TAKEN_PAGES[w0].load(Acquire) & (u64::MAX << (first & 63)) != 0 {
+        return false;
+    }
+    for w in (w0 + 1)..w1 {
+        if TAKEN_PAGES[w].load(Acquire) != 0 {
+            return false;
+        }
+    }
+    TAKEN_PAGES[w1].load(Acquire) & (u64::MAX >> (63 - (last & 63))) == 0
+}
+
 #[derive(Clone, Copy)]
 struct OwnedSnapshot {
     pool_count: usize,
@@ -560,7 +658,7 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
             return true;
         }
     }
-    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max) {
+    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
         return false;
     }
     owned_slow(at, end)
@@ -585,7 +683,7 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
             return true;
         }
     }
-    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max) {
+    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
         return false;
     }
     touches_owned_slow(at, end)
@@ -607,7 +705,7 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     }
     let end = at.saturating_add(len.max(1));
     let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max {
+    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
         return false;
     }
     touches_taken_slow(at, end)
@@ -627,7 +725,7 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     }
     let end = at.saturating_add(len.max(1));
     let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max {
+    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
         return false;
     }
     in_taken_slow(at, end)
@@ -646,7 +744,7 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     }
     let end = at.saturating_add(len.max(1));
     let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max {
+    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
         return Vec::new();
     }
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
@@ -662,6 +760,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
         return false;
     }
     owned.insert(start, (end, Owner::Taken));
+    taken_pages_add(start, end);
     let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
     let prev_max = OWNED_TAKEN_MAX.load(Relaxed);
     let new_min = prev_min.min(start);
@@ -683,6 +782,7 @@ pub(crate) fn untake(start: usize) -> bool {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
     owned.remove(&start);
+    taken_pages_remove(&owned, start, end);
     let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
     let prev_max = OWNED_TAKEN_MAX.load(Relaxed);
     if start == prev_min || end == prev_max {
@@ -1961,18 +2061,23 @@ mod tests {
         assert_eq!(pool_range_of(pool_base + 0x400), Some((pool_base, pool_base + pool_len)));
 
         assert!(take(taken_a, 0x4000));
-        assert!(take(taken_b, 0x8000));
+        assert!(take(taken_a + 0x5000, 0x2000)); // shares 64 KiB page with `taken_a`
+        assert!(take(taken_b, 0x28000)); // spans multiple 64 KiB pages
         assert!(owned(taken_a + 0x100, 0x200));
-        assert!(in_taken(taken_b, 0x8000));
+        assert!(in_taken(taken_b, 0x28000));
         assert!(touches_taken(taken_a - 0x100, 0x200));
-        assert!(!touches_taken(taken_a + 0x5000, 0x1000));
+        assert!(!touches_taken(taken_a + 0x4000, 0x1000));
+        assert!(!touches_taken(taken_a + 0x20000, 0x1000)); // empty 64 KiB page gap inside [taken_min, taken_max)
         assert!(!touches_owned(0x7200_0000_0000, 0x1000));
 
         assert!(untake(taken_a));
         assert!(!touches_taken(taken_a, 0x4000));
+        assert!(in_taken(taken_a + 0x5000, 0x2000)); // shared page bit stays set!
+        assert!(untake(taken_a + 0x5000));
+        assert!(!touches_taken(taken_a, 0x10000));
         assert!(in_taken(taken_b + 0x100, 0x100));
         assert!(untake(taken_b));
-        assert!(!touches_taken(taken_b, 0x8000));
+        assert!(!touches_taken(taken_b, 0x28000));
 
         // Cut the pool away to restore global state.
         own(pool_base, pool_len, 0, 0, 0, false);
