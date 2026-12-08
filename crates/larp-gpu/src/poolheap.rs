@@ -293,10 +293,14 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
-    // (The pages come in address order.)
+    // (The pages come in address order: `(vpage_va, physical_page)`.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).map(move |&(vpage, phys)| {
+            let start = from.saturating_sub(vpage);
+            let end = to.saturating_sub(vpage).min(PAGE);
+            (phys, vpage, start, end)
+        })
     };
     struct One {
         address: usize,
@@ -308,16 +312,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let share_buffers = crate::cardmem::share_buffers();
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         if !share_buffers && m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
+        for (page, vpage, start, end) in under(address, m.end) {
+            if start < end {
+                by_page.entry(page).or_default().push((ones.len(), vpage, start, end));
+                any = true;
+            }
         }
         if !any {
             continue;
@@ -328,7 +334,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                by_page.values_mut().for_each(|v| v.retain(|&(idx, ..)| idx != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -343,9 +349,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
+        for &(i, va_i, s_i, e_i) in there {
+            for &(j, va_j, s_j, e_j) in there {
+                if i != j && page_entries_alias(va_i, s_i, e_i, va_j, s_j, e_j) {
+                    shares[i][j] = true;
+                }
             }
         }
     }
@@ -464,6 +472,14 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
+/// Two entries mapped to the same physical 64 KiB page genuinely alias if they
+/// live at different virtual pages (remapped physical page) or if their byte
+/// ranges within the same virtual page overlap. Sub-64 KiB resources packed
+/// side-by-side inside the same virtual page do NOT alias and can be live together.
+fn page_entries_alias(va_a: usize, s_a: usize, e_a: usize, va_b: usize, s_b: usize, e_b: usize) -> bool {
+    va_a != va_b || (s_a < e_b && s_b < e_a)
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -488,4 +504,16 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_entries_alias;
+
+    #[test]
+    fn sub_page_disjoint_siblings_do_not_alias() {
+        assert!(!page_entries_alias(0x10000, 0x0000, 0x4000, 0x10000, 0x4000, 0x8000));
+        assert!(page_entries_alias(0x10000, 0x0000, 0x5000, 0x10000, 0x4000, 0x8000));
+        assert!(page_entries_alias(0x10000, 0x0000, 0x4000, 0x20000, 0x4000, 0x8000));
+    }
 }

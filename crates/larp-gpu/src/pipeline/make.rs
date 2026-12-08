@@ -151,6 +151,10 @@ pub(crate) struct Pending {
     /// made again ([`Pending::make`], [`ready`]).
     out_of_memory: AtomicU32,
     retry_at: AtomicU64,
+    /// Win32 thread ID of the worker currently building this pipeline (0 when none),
+    /// so a foreground draw blocking in [`wait_for`] or [`until_made`] can boost a
+    /// `THREAD_PRIORITY_LOWEST` background worker and avoid multi-second priority inversion.
+    maker_tid: AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -232,6 +236,7 @@ impl Pending {
             base: None,
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            maker_tid: AtomicU32::new(0),
         }
     }
 
@@ -259,6 +264,7 @@ impl Pending {
             base: Some(base.clone()),
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
+            maker_tid: AtomicU32::new(0),
         }
     }
 
@@ -785,11 +791,22 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let mut boosted_tid = 0u32;
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() && !p.backed_off() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            let tid = p.maker_tid.load(Ordering::Acquire);
+            if tid != 0 && tid != boosted_tid {
+                boost_maker_thread(tid);
+                boosted_tid = tid;
+            }
+            let step = if boosted_tid == 0 {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(1)
+            };
+            held = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1016,18 +1033,40 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Temporarily promotes the worker building `p` to `ABOVE_NORMAL` when a
+/// foreground title thread blocks waiting on it (`made_here = false`), preventing
+/// priority inversion against `THREAD_PRIORITY_LOWEST` background compilation.
+fn boost_maker_thread(tid: u32) {
+    // SAFETY: valid Win32 thread ID query/boost; handle is closed immediately.
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::*;
+        if tid == GetCurrentThreadId() {
+            return;
+        }
+        if let Ok(handle) = OpenThread(THREAD_SET_LIMITED_INFORMATION, false, tid) {
+            let _ = SetThreadPriority(handle, THREAD_PRIORITY_ABOVE_NORMAL);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 /// Builds `p`, catching panics so counters, waiters, and `WAITING` always settle
 /// and a failure in an `extern "system"` call path cannot abort the process.
 fn run_make(p: &Pending, active: &AtomicU64) -> bool {
-    struct Scope<'a>(&'a AtomicU64);
+    struct Scope<'a>(&'a AtomicU64, &'a AtomicU32);
     impl Drop for Scope<'_> {
         fn drop(&mut self) {
+            self.1.store(0, Ordering::Release);
             self.0.fetch_sub(1, Ordering::Relaxed);
             finished();
         }
     }
+    // SAFETY: plain Win32 query of current thread ID.
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    p.maker_tid.store(tid, Ordering::Release);
     active.fetch_add(1, Ordering::Relaxed);
-    let _scope = Scope(active);
+    let _scope = Scope(active, &p.maker_tid);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
     if let Err(payload) = result {
         let msg = panic_message(payload);
@@ -1145,6 +1184,10 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    let tid = p.maker_tid.load(Ordering::Acquire);
+    if tid != 0 {
+        boost_maker_thread(tid);
+    }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1418,7 +1461,10 @@ fn compile_memory_wait() {
     }
     const MIN_COMMIT_HEADROOM: u64 = 4u64 << 30;
     let mut waited_ms = 0u32;
-    while BUSY.load(Ordering::Relaxed) >= 1 && waited_ms < 5_000 {
+    while BUSY.load(Ordering::Relaxed) >= 1
+        && IN_WAIT.load(Ordering::Relaxed) == 0
+        && waited_ms < 5_000
+    {
         let mut status: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX =
             // SAFETY: plain POD struct with dwLength initialized.
             unsafe { std::mem::zeroed() };
@@ -1908,12 +1954,11 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                     let _ = SetThreadPriority(GetCurrentThread(), prio);
                 }
             }
+            compile_memory_wait();
             let asked = Instant::now();
             let (p, requested) = next();
             crate::host::bulk_thread("pipelines");
-            compile_memory_wait();
-            let boosted = requested && !boot_prio;
-            if boosted {
+            if requested && !boot_prio {
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
@@ -1925,12 +1970,17 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
             }
-            if boosted {
-                // SAFETY: a plain call on our own thread.
-                unsafe {
-                    use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-                }
+            // Unconditionally restore base priority in case `wait_for` boosted
+            // this thread from `LOWEST` to `ABOVE_NORMAL` mid-compile.
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let base = if boot_prio {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                } else {
+                    THREAD_PRIORITY_LOWEST
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), base);
             }
             let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);

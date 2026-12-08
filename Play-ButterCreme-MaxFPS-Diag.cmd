@@ -63,6 +63,8 @@ for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss
 set "LOG_FILE=%LOG_DIR%\buttercreme-maxfps-diag-%TS%.log"
 
 echo Launching ButterCreme ^(a fork of larp^) [Max-FPS + DIAGNOSTICS]...
+echo   NOTE : Diag build ^(--features diagnostics + LARP_CARD_TIMES=1 + debug log^) adds ~35-45%% CPU overhead
+echo          and lowers GPU utilization. Use Play-ButterCreme-MaxFPS.cmd for full-speed gameplay!
 echo   Exe  : %LARP%
 echo   Game : %LARP_GAME_DIR%\game_scarlett_master.exe
 echo   Log  : %LOG_FILE%
