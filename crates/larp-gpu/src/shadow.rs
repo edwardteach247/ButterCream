@@ -145,13 +145,17 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// The host heap a copy's buffer is placed over (at `origin`), and the buffers
+/// placed in it from another 64 KiB line on ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// Byte offset in `heap` where the copy's main buffer begins (128 KiB pad
+    /// on the fed heap so 12-byte `R32G32B32` views at any offset >= 0 have
+    /// valid `-64 KiB` and `-128 KiB` aliases).
+    origin: u64,
+    /// The heap's total bytes (`origin + copy_size`).
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
+    /// By heap offset `from`: the buffer from `from` to `bytes`. Made at the
     /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
@@ -2103,14 +2107,18 @@ impl Shadow {
     }
 
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+        /// 128 KiB front padding (`2 * 64 KiB` lines) so `Shadow::on_element`
+        /// can shift any 12-byte `R32G32B32` offset (even `< 128 KiB`) onto an
+        /// element boundary when `LARP_BYTE_VIEWS=0` or on vkd3d-proton.
+        const PAD: u64 = 2 << 16;
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let (buffer, heap, fed_direct) = if !crate::heapfeed::check_on()
-            && let Some((b, h, d)) = host.uav_buffer_in_heap_direct(crate::hostmem::Pool::FedHeap, size)
+            && let Some((b, h, d)) = host.uav_buffer_in_heap_direct_at(crate::hostmem::Pool::FedHeap, size, PAD)
         {
             (b, h, d)
         } else {
-            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            let (b, h) = host.uav_buffer_in_heap_at(crate::hostmem::Pool::FedHeap, size, PAD)?;
             (b, h, std::ptr::null_mut())
         };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
@@ -2121,7 +2129,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.fed_direct = fed_direct;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, origin: PAD, bytes: size + PAD, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
 
@@ -2165,22 +2173,11 @@ impl Shadow {
     /// `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
-            return None;
-        }
-        let bytes = lines.bytes - from;
+        let (from, view_offset, bytes) = select_element_grid(lines.origin, lines.bytes, offset, element)?;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), view_offset, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2192,8 +2189,8 @@ impl Shadow {
             bytes >> 20,
             lines.bytes >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, view_offset, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5314,4 +5311,47 @@ mod tests {
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
     }
+
+    #[test]
+    fn padded_fed_heap_resolves_all_12_byte_offsets_from_zero() {
+        const PAD: u64 = 2 << 16;
+        const TITLE_SIZE: u64 = 16 << 20;
+        const HEAP_BYTES: u64 = PAD + TITLE_SIZE;
+        for offset in [4u64, 8, 13_232, 25_408, 65_540, 131_080] {
+            let (from, view_offset, bytes) =
+                select_element_grid(PAD, HEAP_BYTES, offset, 12).expect("12-byte grid must exist");
+            assert_eq!(from % (1 << 16), 0, "placed offset must be 64 KiB aligned");
+            assert_eq!(view_offset % 12, 0, "view offset must be a multiple of 12");
+            assert_eq!(from + view_offset, PAD + offset, "must address exact title byte");
+            assert_eq!(from + bytes, HEAP_BYTES, "buffer end must stay clamped to title end");
+            assert!(view_offset < bytes);
+        }
+    }
+}
+
+/// Chooses a 64 KiB-aligned heap offset `from` in a padded heap `[0, heap_bytes)`
+/// whose title buffer starts at `origin`, such that `(origin + offset) - from` is a
+/// whole multiple of `element`. Returns `(from, view_offset, buffer_bytes)`.
+fn select_element_grid(origin: u64, heap_bytes: u64, offset: u64, element: u64) -> Option<(u64, u64, u64)> {
+    if element == 0 {
+        return None;
+    }
+    let line = 1u64 << 16;
+    let abs_offset = origin.checked_add(offset)?;
+    // Prefer back-steps into the front pad (`from < origin`): valid for ANY `offset >= 0`.
+    let back_lines = origin / line;
+    for k in 1..=back_lines {
+        let from = origin - k * line;
+        let view_offset = abs_offset - from;
+        if view_offset.is_multiple_of(element) && from < heap_bytes {
+            return Some((from, view_offset, heap_bytes - from));
+        }
+    }
+    // Forward steps for any non-12-byte element stride that needs more than `back_lines` phases.
+    let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
+    let from = origin.checked_add(k * line)?;
+    if from >= heap_bytes {
+        return None;
+    }
+    Some((from, abs_offset - from, heap_bytes - from))
 }
