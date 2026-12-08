@@ -72,11 +72,6 @@ pub(super) fn movable(jobs: &[super::Job]) -> bool {
     jobs.iter().all(|j| !j.top && j.posts.is_empty())
 }
 
-#[inline]
-pub(crate) fn watching() -> bool {
-    mode() == COMPUTE
-}
-
 /// Number of created `Pending` BLAS compute lists that have not yet launched or dropped.
 static PENDING_UNLAUNCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
