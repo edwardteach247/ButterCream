@@ -2403,26 +2403,32 @@ const HELD_LATELY: usize = 128;
 /// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
 const PIPE_RING: usize = 64;
 /// Places of a list's lock-free `uses_read_lately` cache (power of two, 64 sets x 2 ways).
-/// Matches `HELD_LATELY` (128) so 40+ texture draws have <4% collision rate into `self.named.lock()`.
+/// Matches `HELD_LATELY` (128): ETW showed larger sizes add `HostList::clear` cost without cutting misses.
 const USES_LATELY: usize = HELD_LATELY;
 
 #[inline]
-fn lately_slot(ptr: usize) -> usize {
+fn lately_slot_for<const N: usize>(ptr: usize) -> usize {
+    const { assert!(N.is_power_of_two() && N >= 2) };
     let mut x = (ptr as u64) >> 6;
     x ^= x >> 3;
-    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize & (HELD_LATELY - 1)
+    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - N.trailing_zeros())) as usize
+}
+
+#[inline]
+fn lately_slot(ptr: usize) -> usize {
+    lately_slot_for::<HELD_LATELY>(ptr)
 }
 
 /// 2-way set-associative lookup on an aligned 2-slot pair in a `*_lately` cache.
 #[inline(always)]
-fn lately_has(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) -> bool {
+fn lately_has<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
     let p = slot & !1;
     cache[p].load(Ordering::Relaxed) == key || cache[p + 1].load(Ordering::Relaxed) == key
 }
 
 /// 2-way MRU insert into a `*_lately` cache pair (same 16-byte cache line).
 #[inline(always)]
-fn lately_put(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) {
+fn lately_put<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
     let p = slot & !1;
     let prev = cache[p].load(Ordering::Relaxed);
     if prev != key {
@@ -2433,7 +2439,7 @@ fn lately_put(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize
 
 /// Evicts `key` from both ways of its `*_lately` cache pair.
 #[inline(always)]
-fn lately_evict(cache: &[std::sync::atomic::AtomicUsize; HELD_LATELY], slot: usize, key: usize) {
+fn lately_evict<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
     let p = slot & !1;
     if cache[p].load(Ordering::Relaxed) == key {
         cache[p].store(0, Ordering::Relaxed);
@@ -4134,7 +4140,9 @@ impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
     /// capacity ([`Reuse`]): the counts of [`Drop`] first, then each field
     /// in the order of its declaration, the order they were dropped in.
-    fn clear(&mut self) {
+    /// Returns any non-empty upload resources and `held` boxes so the caller
+    /// can drop them outside `self.deferred()` via `reap_now`.
+    fn clear(&mut self) -> (usize, Vec<ID3D12Resource>, Vec<Box<dyn std::any::Any + Send>>) {
         let Deferred {
             copies,
             uploads,
@@ -4165,14 +4173,15 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        let reap_upload_bytes = *upload_bytes as usize;
+        let reap_uploads = if uploads.is_empty() { Vec::new() } else { std::mem::take(uploads) };
+        let reap_held = if held.is_empty() { Vec::new() } else { std::mem::take(held) };
         copies.reuse();
-        uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held_spans.reuse();
-        held.reuse();
         staged_directories.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -4191,6 +4200,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        (reap_upload_bytes, reap_uploads, reap_held)
     }
 }
 
@@ -11793,11 +11803,11 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
-        {
+        let (reap_upload_bytes, reap_uploads, reap_held) = {
             let mut deferred = self.deferred();
             let had_copies = !deferred.copies_held.is_empty();
             let had_kept = !deferred.kept_ids.is_empty();
-            deferred.clear();
+            let reaped = deferred.clear();
             if had_copies {
                 for held in &self.held_lately {
                     held.store(0, Ordering::Relaxed);
@@ -11808,6 +11818,10 @@ impl HostList {
                     kept.store(0, Ordering::Relaxed);
                 }
             }
+            reaped
+        };
+        if !reap_uploads.is_empty() || !reap_held.is_empty() {
+            reap_now(reap_upload_bytes, (reap_uploads, reap_held));
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -11880,7 +11894,7 @@ impl HostList {
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
         let key = std::sync::Arc::as_ptr(copy) as usize;
-        let slot = lately_slot(key);
+        let slot = lately_slot_for::<USES_LATELY>(key);
         let no_rest = copy.rest().is_none();
         // `legal_for` only clears state bits, so `!write` implies `!copyback::writes(legal)`.
         #[cfg(not(feature = "diagnostics"))]
@@ -11901,6 +11915,29 @@ impl HostList {
         slot: usize,
         no_rest: bool,
     ) -> bool {
+        #[cfg(not(feature = "diagnostics"))]
+        if !write && no_rest {
+            // `!write` implies `!copyback::writes(legal_for(flags, wanted))` and `use_class(wanted) == TEXTURE_READ`.
+            let before = {
+                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                match named.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        std::mem::replace(&mut o.get_mut().last, TEXTURE_READ)
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(Named { _copy: copy.clone(), last: TEXTURE_READ, seen: 0, write: false });
+                        self.has_named.store(true, Ordering::Relaxed);
+                        0
+                    }
+                }
+            };
+            lately_put(&self.uses_read_lately, slot, key);
+            if before == TEXTURE_READ {
+                return false;
+            }
+            self.uses_changed.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let legal = legal_for(copy.flags(), wanted);
         let read_only = no_rest && !write && !crate::copyback::writes(legal);
         if !no_rest {
@@ -12123,7 +12160,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
-            lately_evict(&self.uses_read_lately, lately_slot(key), key);
+            lately_evict(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
@@ -12817,7 +12854,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, 256, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -12833,24 +12870,74 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at(len, 256, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu, data))
+    }
+
+    /// As [`Self::scratch_view`], with caller-specified power-of-two alignment
+    /// (e.g., 16 bytes for raw `ByteAddressBuffer` `SLOT_TABLES` lists instead of 256-byte CBV alignment).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_view_aligned(
+        &self,
+        len: u64,
+        align: u64,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+        let (place, gpu, data) = self.scratch_at(len, align, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
     /// [`Self::scratch_view`] says, and the offset in it.
+    #[inline]
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
-        // SAFETY: a buffer the list holds until its reset or release, which
-        // a recording call that borrows the list does not see happen
-        // ([`Self::scratch_view`]).
+    fn scratch_at(
+        &self,
+        len: u64,
+        align: u64,
+        place: bool,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+        debug_assert!(align.is_power_of_two() && align <= 256);
+        let mask = align - 1;
+        let len = (len.max(1) + mask) & !mask;
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if s.current < s.chunks.len() {
+            let at = (s.used + mask) & !mask;
+            let entry = &s.chunks[s.current];
+            if at.saturating_add(len) <= entry.1 {
+                let (data, gpu) = (entry.0.data, entry.0.gpu);
+                // SAFETY: a buffer the list holds until its reset or release, which
+                // a recording call that borrows the list does not see happen
+                // ([`Self::scratch_view`]).
+                let place = place.then(|| {
+                    let r = unsafe {
+                        windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(entry.0.buffer.as_raw()))
+                    };
+                    (r, at)
+                });
+                s.used = at + len;
+                return Some((place, gpu + at, (data + at as usize) as *mut u8));
+            }
+        }
+        self.scratch_at_slow(s, len, mask, place)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn scratch_at_slow(
+        &self,
+        mut s: std::sync::MutexGuard<'_, Scratch>,
+        len: u64,
+        mask: u64,
+        place: bool,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         let lent = |buffer: &ID3D12Resource| unsafe {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -12862,25 +12949,28 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len() {
+            let at = (s.used + mask) & !mask;
+            if at.saturating_add(len) <= s.chunks[s.current].1 {
+                s.used = at + len;
+                let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+                let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+                return Some((place, gpu + at, (data + at as usize) as *mut u8));
+            }
             (s.current, s.used) = (s.current + 1, 0);
         }
-        if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
-            let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
-            s.used = 0;
-            self.has_scratch.store(true, Ordering::Relaxed);
-        }
+        let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
+            SCRATCH_FIRST
+        } else {
+            SCRATCH_CHUNK
+        };
+        let chunk = take_chunk(host, size)?;
+        s.chunks.push((chunk, size));
+        s.used = len;
+        self.has_scratch.store(true, Ordering::Relaxed);
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
-        Some((place, gpu + at, (data + at as usize) as *mut u8))
+        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), 0));
+        Some((place, gpu, data as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -16780,7 +16870,7 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod lately_slot_tests {
-    use super::{HELD_LATELY, intern_pipe_name, lately_slot, resolve_pipe_names};
+    use super::{HELD_LATELY, USES_LATELY, intern_pipe_name, lately_slot, lately_slot_for, resolve_pipe_names};
     use std::collections::HashSet;
 
     #[test]
@@ -16790,6 +16880,9 @@ mod lately_slot_tests {
         // Multiplicative mixing spreads 512-byte mimalloc-aligned pointers across all slots
         // instead of collapsing to slot 0 as `(ptr >> 6) % 8` did.
         assert!(slots.len() >= HELD_LATELY / 2, "expected broad slot spread, got {} distinct slots", slots.len());
+        let use_slots: HashSet<usize> = (0..USES_LATELY).map(|i| lately_slot_for::<USES_LATELY>(base + i * 512)).collect();
+        assert!(use_slots.len() >= USES_LATELY / 2, "expected broad uses slot spread, got {} distinct slots", use_slots.len());
+        assert!(use_slots.iter().all(|&s| s < USES_LATELY));
     }
 
     #[test]

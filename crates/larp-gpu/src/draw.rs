@@ -4187,6 +4187,8 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            // The title may release the pipeline before it submits the list.
+            list.keep(&p.root);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -4199,7 +4201,6 @@ impl State {
             list.used_pipeline(p.name_id);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
-            list.keep(&p.root);
         }
         if let Some(bias) = p.depth_bias
             && (changed_pipeline || self.host_depth_bias != Some(bias))
@@ -6382,12 +6383,13 @@ impl State {
                     continue;
                 }
             } else {
-                *stage_counts = None;
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, &mut built);
                 self.lent = Some(std::mem::replace(self.built_existing_mut(compute, at), built));
-                stood?;
+                if stood? {
+                    *stage_counts = None;
+                }
             }
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -6608,8 +6610,9 @@ impl State {
         now: Counts,
         reads: Reads<'_>,
         built: &mut Built,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         use crate::tablefill::{self, N};
+        let mut touched_counts = false;
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()
@@ -6656,8 +6659,12 @@ impl State {
                 let mut changed = false;
                 let (mut carried, mut next_bytes) = (0u64, 0usize);
                 let owing_words = built.words.len().div_ceil(64);
-                built.owing.clear();
-                built.owing.resize(owing_words, 0);
+                if built.owing.len() != owing_words {
+                    built.owing.clear();
+                    built.owing.resize(owing_words, 0);
+                } else if built.owed > 0 {
+                    built.owing[built.owing_lo..built.owing_hi].fill(0);
+                }
                 built.owed = 0;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
@@ -6691,7 +6698,9 @@ impl State {
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
-                        built.entries[i] = next_e;
+                        if next_e != old {
+                            built.entries[i] = next_e;
+                        }
                         if next_e & OWED != 0 {
                             let w = k as usize / 64;
                             built.owing[w] |= 1 << (k % 64);
@@ -6724,18 +6733,21 @@ impl State {
                             built.bytes.push(slot);
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
-                        None => self.list_entry(
-                            list,
-                            in_range,
-                            host,
-                            heap_key,
-                            staged_here,
-                            handle(k),
-                            entry_kind(old),
-                            read_k,
-                            kept,
-                            Some(parsed),
-                        )?,
+                        None => {
+                            touched_counts = true;
+                            self.list_entry(
+                                list,
+                                in_range,
+                                host,
+                                heap_key,
+                                staged_here,
+                                handle(k),
+                                entry_kind(old),
+                                read_k,
+                                kept,
+                                Some(parsed),
+                            )?
+                        }
                     };
                     if entry.owed {
                         let w = k as usize / 64;
@@ -6754,7 +6766,6 @@ impl State {
                     }
                     changed |= entry.word != built.words[k as usize];
                     built.words[k as usize] = entry.word;
-                    built.at[k as usize] = i as u16 + 1;
                     built.records[i] = record;
                     built.entries[i] = walked(old, &entry);
                 }
@@ -6860,7 +6871,7 @@ impl State {
                 tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
-                return Some(());
+                return Some(true);
             }
         }
         if built.counts.moved != now.moved {
@@ -6917,7 +6928,7 @@ impl State {
                 (built.chunk, built.offset) = place;
             }
             built.counts = now;
-            return Some(());
+            return Some(true);
         }
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
@@ -6947,51 +6958,60 @@ impl State {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
             }
-            return Some(());
+            return Some(touched_counts);
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
-        let mut worked = 0;
-        let mut work = |state: &mut Self, built: &mut Built, k: u32| {
-            let i = usize::from(built.at[k as usize]) - 1;
-            let e = built.entries[i];
-            worked += 1;
-            // Standing persistent tables (`built.writes == writes`) and transient tables both
-            // hold exact 32-byte records in `built.records[i]`, avoiding stripe seqlock reads.
-            let cached_raw = built.records.get(i).copied().filter(|&r| r != NO_RECORD);
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), cached_raw) {
-                built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                built.owed -= 1;
-                built.owing[k as usize / 64] &= !(1 << (k % 64));
-            }
-        };
+        let mut worked = 0u64;
         let hi = built.owing_hi.min(reads.bits.len());
-        if built.found.is_empty() {
-            for at in built.owing_lo..hi {
-                let mut both = built.owing[at] & reads.bits[at];
-                while both != 0 {
-                    work(self, built, at as u32 * 64 + both.trailing_zeros());
-                    both &= both - 1;
+        let has_found = !built.found.is_empty();
+        for at in built.owing_lo..hi {
+            let mask = if has_found {
+                built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0)
+            } else {
+                built.owing[at] & reads.bits[at]
+            };
+            let mut both = mask;
+            if both == 0 {
+                continue;
+            }
+            let base = at as u32 * 64;
+            let mut cleared = 0u64;
+            while both != 0 {
+                let bit = both.trailing_zeros();
+                both &= both - 1;
+                let k = base + bit;
+                let i = usize::from(built.at[k as usize]) - 1;
+                let e = built.entries[i];
+                worked += 1;
+                let cached_raw = built.records.get(i);
+                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), cached_raw) {
+                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                    built.owed -= 1;
+                    cleared |= 1u64 << bit;
                 }
             }
-            for &k in reads.picks {
-                if !reads.names(k) && built.owes(k) {
-                    work(self, built, k);
+            if cleared != 0 {
+                built.owing[at] &= !cleared;
+            }
+        }
+        for &k in reads.picks {
+            if !reads.names(k)
+                && built.owes(k)
+                && (!has_found || !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0))
+            {
+                let i = usize::from(built.at[k as usize]) - 1;
+                let e = built.entries[i];
+                worked += 1;
+                let cached_raw = built.records.get(i);
+                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), cached_raw) {
+                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
                 }
             }
-        } else {
-            for at in built.owing_lo..hi {
-                let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
-                while both != 0 {
-                    work(self, built, at as u32 * 64 + both.trailing_zeros());
-                    both &= both - 1;
-                }
-            }
-            for &k in reads.picks {
-                if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
-                    work(self, built, k);
-                }
-            }
+        }
+        if has_found {
             built.found.clear();
         }
         if built.owed == 0 {
@@ -7006,7 +7026,7 @@ impl State {
             tablefill::add(N::Worked, 1);
             tablefill::add(N::WorkedEntries, worked);
         }
-        Some(())
+        Some(touched_counts || worked > 0)
     }
 
     /// Diagnostics builds: the word a build finds
@@ -7074,6 +7094,7 @@ impl State {
     /// the record names, found with nothing taken or made: a staged view at
     /// the slot the record gives with one load (`stage::quick`), else the
     /// record's own view. `title`: as for [`State::list_entry`].
+    #[inline]
     fn read_entry(
         &mut self,
         list: &HostList,
@@ -7081,9 +7102,8 @@ impl State {
         word: u32,
         handle: u64,
         kind: ResourceType,
-        cached_raw: Option<[u64; 4]>,
+        cached_raw: Option<&[u64; 4]>,
     ) -> Option<Lasts> {
-        use crate::descriptor::{ParsedRecord, stage};
         if title.is_none() {
             return Some(Lasts::List);
         }
@@ -7092,22 +7112,51 @@ impl State {
         // same view (and `is_texture`) until `self.live.end()`, so a ready hit in `self.seen`
         // skips record decoding and `TABLE`/`PLACED_TABLE` lookup completely.
         #[cfg(not(feature = "diagnostics"))]
-        if let Some(n) = stage::numbered(word)
-            && self.seen.named.test(n)
-            && let Some(lasts) = self.seen.ready(list, n, kind, self.seen.is_texture.test(n))
-        {
-            return Some(lasts);
+        let mut pre_named: Option<bool> = None;
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(n) = crate::descriptor::stage::numbered(word) {
+            let named = self.seen.named.test(n);
+            pre_named = Some(named);
+            if named
+                && let Some(lasts) = self.seen.ready(list, n, kind, self.seen.is_texture.test(n))
+            {
+                return Some(lasts);
+            }
         }
+        #[cfg(feature = "diagnostics")]
+        let pre_named: Option<bool> = None;
+        self.read_entry_slow(list, word, handle, kind, cached_raw, pre_named)
+    }
+
+    #[inline(never)]
+    fn read_entry_slow(
+        &mut self,
+        list: &HostList,
+        word: u32,
+        handle: u64,
+        kind: ResourceType,
+        cached_raw: Option<&[u64; 4]>,
+        pre_named: Option<bool>,
+    ) -> Option<Lasts> {
+        use crate::descriptor::{ParsedRecord, stage};
         let parsed = match cached_raw {
-            Some(raw) => crate::descriptor::parse_raw_record(raw),
-            None => crate::descriptor::read_parsed_record(handle).1,
+            Some(&raw) if raw != NO_RECORD => crate::descriptor::parse_raw_record(raw),
+            _ => crate::descriptor::read_parsed_record(handle).1,
         };
         match parsed {
             ParsedRecord::Staged(r) => {
                 if let Some(n) = stage::numbered(word) {
-                    let named = self.seen.named.test(n);
-                    match stage::read_staged(&r, word, &self.live, |texture| {
-                        named.then(|| self.seen.ready(list, n, kind, texture)).flatten()
+                    let named = pre_named.unwrap_or_else(|| self.seen.named.test(n));
+                    match stage::read_staged(&r, word, &self.live, |_texture| {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            named.then(|| self.seen.ready(list, n, kind, _texture)).flatten()
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        {
+                            // Already checked `self.seen.ready` on the fast path in `read_entry`.
+                            None
+                        }
                     }) {
                         stage::ReadStaged::Ready(lasts, _texture) => {
                             #[cfg(feature = "diagnostics")]
@@ -7182,7 +7231,10 @@ impl State {
     ) -> Option<(usize, u64, *mut u32)> {
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        // `SLOT_TABLES` is read via 4-byte aligned `rawBufferLoad` in translated
+        // shaders (`larp-shader::emit::lower::heap_slot`), so 16-byte alignment
+        // packs ~16x more table lists into `SCRATCH_FIRST` than 256-byte CBV alignment.
+        let Some((buffer, offset, _, to)) = list.scratch_view_aligned(n as u64 * 4, 16) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
