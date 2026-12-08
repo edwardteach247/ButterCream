@@ -2375,8 +2375,78 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
     Ok(dynamic_bias)
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's lock-free `held_lately` / `kept_lately` caches (power of two).
+/// 64 slots + multiplicative pointer mixing avoids collisions on 256/512-byte
+/// mimalloc-aligned `Shadow` / COM pointers where `(ptr >> 6) % 8` all fell on slot 0.
+const HELD_LATELY: usize = 64;
+/// Places of a list's lock-free `pipes_lately` cache (power of two).
+const PIPES_LATELY: usize = 32;
+
+#[inline]
+fn lately_slot(ptr: usize) -> usize {
+    ((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (HELD_LATELY - 1)
+}
+
+/// Zero-allocation pipeline label stored on `HostList::pipelines` for slow-submission
+/// and device-removal diagnostics without `String` cloning or B-tree node allocations
+/// on the draw/bind hot path.
+#[derive(Clone)]
+pub(crate) enum PipeName {
+    Static(&'static str),
+    Shared(std::sync::Arc<str>),
+}
+
+/// Borrowed pipeline label passed to [`HostList::used_pipeline`] so hot hits avoid
+/// `Arc::clone` atomic refcount bouncing and mutex locking altogether.
+#[derive(Clone, Copy)]
+pub(crate) enum PipeNameRef<'a> {
+    Static(&'static str),
+    Shared(&'a std::sync::Arc<str>),
+}
+
+impl PipeName {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    #[inline]
+    fn raw_id(&self) -> usize {
+        self.as_str().as_ptr() as usize
+    }
+
+    #[cfg(test)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        self.raw_id() == other.raw_id() && self.as_str().len() == other.as_str().len()
+    }
+}
+
+impl PipeNameRef<'_> {
+    #[inline]
+    fn raw_id(self) -> usize {
+        match self {
+            Self::Static(s) => s.as_ptr() as usize,
+            Self::Shared(s) => s.as_ptr() as usize,
+        }
+    }
+
+    #[inline]
+    fn to_owned(self) -> PipeName {
+        match self {
+            Self::Static(s) => PipeName::Static(s),
+            Self::Shared(s) => PipeName::Shared(std::sync::Arc::clone(s)),
+        }
+    }
+}
+
+impl std::fmt::Debug for PipeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -2399,6 +2469,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// COM interface pointers already kept in `Deferred::kept_ids`: a hit in
+    /// `HostList::keep` returns without locking `deferred`.
+    kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Pipeline label string pointers already noted in `pipelines`: a hit in
+    /// `HostList::used_pipeline` returns without `Arc::clone` or locking `pipelines`.
+    pipes_lately: [std::sync::atomic::AtomicUsize; PIPES_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2458,7 +2534,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<Vec<PipeName>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -5739,7 +5815,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -6958,7 +7034,9 @@ impl Host {
                 alloc_kind: kind,
                 rt_boundary: Mutex::default(),
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                pipes_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; PIPES_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10932,7 +11010,7 @@ impl Host {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipeline_names();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11003,7 +11081,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11012,7 +11090,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11021,7 +11099,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -11207,7 +11285,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -11562,6 +11640,12 @@ impl HostList {
             deferred.clear();
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
+            }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
+            for pipe in &self.pipes_lately {
+                pipe.store(0, Ordering::Relaxed);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -12084,12 +12168,29 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+    /// Notes a pipeline the list binds (lock-free fast path + pointer-deduped Vec;
+    /// zero `Arc::clone`, zero mutex lock, and zero alloc on repeated binds).
+    pub(crate) fn used_pipeline(&self, name: PipeNameRef<'_>) {
+        let id = name.raw_id();
+        let lately = &self.pipes_lately[lately_slot(id) & (PIPES_LATELY - 1)];
+        if lately.load(Ordering::Relaxed) == id {
+            return;
         }
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if !pipelines.iter().any(|p| p.raw_id() == id) {
+            pipelines.push(name.to_owned());
+        }
+        lately.store(id, Ordering::Relaxed);
+    }
+
+    /// Cold-path sorted set of pipeline names bound by this list (for slow-submission / DRED reports).
+    fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -12800,8 +12901,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[lately_slot(copy)];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -12838,14 +12938,20 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let id = object.as_raw() as usize;
+        let lately = &self.kept_lately[lately_slot(id)];
+        if lately.load(Ordering::Relaxed) == id {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(id)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        lately.store(id, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -13580,7 +13686,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -16353,3 +16459,35 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod lately_slot_tests {
+    use super::{HELD_LATELY, PipeName, PipeNameRef, lately_slot};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn aligned_512b_pointers_spread_across_lately_slots() {
+        let base = 0x2000_0000_0000usize;
+        let slots: HashSet<usize> = (0..HELD_LATELY).map(|i| lately_slot(base + i * 512)).collect();
+        // Multiplicative mixing spreads 512-byte mimalloc-aligned pointers across all slots
+        // instead of collapsing to slot 0 as `(ptr >> 6) % 8` did.
+        assert!(slots.len() >= HELD_LATELY / 2, "expected broad slot spread, got {} distinct slots", slots.len());
+    }
+
+    #[test]
+    fn pipe_name_ptr_eq_dedups_shared_and_static() {
+        let s: Arc<str> = Arc::from("vs+ps");
+        let r = PipeNameRef::Shared(&s);
+        let a = r.to_owned();
+        let b = PipeName::Shared(Arc::clone(&s));
+        assert_eq!(r.raw_id(), a.raw_id());
+        assert_ne!(r.raw_id(), 0);
+        assert!(a.ptr_eq(&b));
+        assert_eq!(a.as_str(), "vs+ps");
+        let st1 = PipeNameRef::Static("[layer]").to_owned();
+        let st2 = PipeName::Static("[layer]");
+        assert!(st1.ptr_eq(&st2));
+        assert!(!a.ptr_eq(&st1));
+    }
+}
