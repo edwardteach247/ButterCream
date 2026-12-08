@@ -68,19 +68,20 @@ fn spare_target() -> usize {
     })
 }
 
-/// Tapers the spare texture heap target only under real host physical RAM pressure
-/// (`< 2 GiB` -> 1, `< 1 GiB` -> 0). Because `D3D12_HEAP_TYPE_DEFAULT` lives in VRAM
-/// (already guarded by `cardmem::may_grow(BLOCK)`) and `LARP_FILES_BUFFERED=1` uses
-/// host RAM for the Windows file cache, tapering at `< 4 GiB` prematurely starved
-/// spare VRAM heaps and caused synchronous `CreateHeap` stalls during transitions.
+/// Tapers the spare texture heap target only under severe host physical RAM
+/// pressure (`< 512 MiB` -> 0, `< 1 GiB` -> 2). Because `D3D12_HEAP_TYPE_DEFAULT`
+/// lives in GPU VRAM (already guarded by `cardmem::may_grow`), tapering to `1`
+/// at `< 2 GiB` allowed the Windows file cache (`LARP_FILES_BUFFERED=1`) to
+/// collapse the pool to a single spare that RTDS (`0x1084`) could hold while
+/// starving non-RTDS (`0x1044`) into 83 ms 12-thread `CreateHeap` freezes.
 fn effective_spare_target(base: usize) -> usize {
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
     if base == 0 {
         return 0;
     }
     match crate::host::available_physical_ram() {
-        Some(avail) if avail < GIB => 0,
-        Some(avail) if avail < 2 * GIB => base.min(1),
+        Some(avail) if avail < 512 * MIB => 0,
+        Some(avail) if avail < 1024 * MIB => base.min(2),
         _ => base,
     }
 }
@@ -267,9 +268,8 @@ fn spare_pool() -> &'static Arc<SparePool> {
                         let effective = effective_spare_target(base_target);
                         let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
-                        // Fill the emptiest eligible bucket first so multiple alignment/flag
-                        // buckets (e.g. non-RTDS 64 KiB, non-RTDS 4 KiB, RTDS) never starve
-                        // each other before each has at least one ready spare.
+                        // Fill the emptiest eligible bucket first, breaking ties in favor of
+                        // non-RTDS (`!is_rtds`) since streamed textures consume ~95% of blocks.
                         let needed = if total_heaps < effective {
                             st.buckets
                                 .iter()
@@ -277,7 +277,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     let t = bucket_target(b.spec, effective, has_rtds);
                                     (b.heaps.len() < t).then_some((b.heaps.len(), b.spec, t))
                                 })
-                                .min_by_key(|&(have, _, _)| have)
+                                .min_by_key(|&(have, spec, _)| (have, is_rtds(spec)))
                         } else {
                             None
                         };
