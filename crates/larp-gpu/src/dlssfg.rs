@@ -936,10 +936,10 @@ struct OwnList {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<(ID3D12Resource, DXGI_FORMAT, crate::planes::UiFlags)>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Width, height, format and UI flags of each of the title's planes over it.
+    over_for: Vec<(u64, u32, i32, crate::planes::UiFlags)>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1251,9 +1251,12 @@ impl Presenting {
         crate::host::presentq::back_buffer_written(host);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
+        // Under HDR with a single UI overlay, always composite in one linear pass.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        let hdr_composite = pictures.over.len() == 1 && crate::hdr::hdr_active();
+        let copy_first = whole && !hdr_composite;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_on_present_queue(host, |list| {
@@ -1269,16 +1272,16 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
-                if whole {
+                if copy_first {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                if !copy_first || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     let viewed = DXGI_FORMAT(pictures.made_for.2);
-                    let composed = !whole
+                    let composed = !copy_first
                         && match &pictures.over[..] {
-                            [(ui, ui_format)] => crate::planes::record_composite(
+                            [(ui, ui_format, ui_flags)] => crate::planes::record_composite(
                                 host,
                                 list,
                                 &back,
@@ -1286,15 +1289,26 @@ impl Presenting {
                                 format,
                                 (source, viewed),
                                 (ui, *ui_format),
+                                *ui_flags,
                             ),
                             _ => false,
                         };
                     if !composed {
-                        if !whole {
-                            crate::planes::record(host, list, &back, size, format, source, viewed, false);
+                        if !copy_first {
+                            crate::planes::record(
+                                host,
+                                list,
+                                &back,
+                                size,
+                                format,
+                                source,
+                                viewed,
+                                false,
+                                crate::planes::UiFlags::default(),
+                            );
                         }
-                        for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        for (plane, viewed, ui_flags) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true, *ui_flags);
                         }
                     }
                 }
@@ -1360,7 +1374,13 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over
+            .iter()
+            .map(|plane| {
+                let (d, (w, h, f)) = describe(&plane.0.texture);
+                (d, (w, h, f, plane.2))
+            })
+            .unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
@@ -1387,7 +1407,7 @@ impl Presenting {
             .map(|(mut desc, plane)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                Some((texture(&desc, OVER_REST)?, plane.1, plane.2))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1605,7 +1625,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    let color_hdr = e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0
+        || (e.pictures.made_for.2 == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM.0
+            && crate::hdr::hdr_pq_active());
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(color_hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -1663,7 +1686,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
 
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT, crate::planes::UiFlags);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -1919,7 +1942,7 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for ((ours, _, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
