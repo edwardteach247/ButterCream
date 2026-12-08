@@ -196,7 +196,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            host.mirror_by_discard(index, handle, by);
         }
         return;
     }
@@ -971,34 +971,47 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Compact 32 KiB L1-resident TLS cache mapping shape hash -> `(hash_hi32, number + 1)`
+    /// (instead of storing 120-byte `Shape` copies = 491 KiB/thread). Verified collision-free
+    /// via lock-free read-only `shape_at(number)`.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Refused shapes (only populated if `SHAPES` ever fills up; 0 bytes in normal runs).
+    static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A cached shape number, or a cached refusal when the bounded shape table
 /// cannot represent the shape. `None` means this thread has not cached it.
-fn cached_shape_number(
-    kept: &[Option<(Shape, u32)>],
-    at: usize,
-    shape: &Shape,
-) -> Option<Option<u32>> {
-    match kept.get(at) {
-        Some(Some((stored, number))) if *stored == *shape => {
-            Some((*number != SHAPE_REFUSED).then_some(*number))
-        }
-        _ => None,
+#[inline]
+fn cached_shape_number(kept: &[(u32, u32)], at: usize, h: u64, shape: &Shape) -> Option<Option<u32>> {
+    let &(tag, stored) = kept.get(at)?;
+    if stored == 0 || tag != (h >> 32) as u32 {
+        return None;
     }
+    if stored == SHAPE_REFUSED {
+        return REFUSED_SHAPES.with_borrow(|r| r.contains(shape).then_some(None));
+    }
+    let number = stored - 1;
+    (shape_at(number as usize) == Some(shape)).then_some(Some(number))
 }
 
 /// Remember a positive or negative shape-number lookup in the thread-local cache.
-fn remember_shape_number(shape: Shape, at: usize, number: u32) {
+fn remember_shape_number(shape: Shape, h: u64, at: usize, number: u32) {
+    let tag = (h >> 32) as u32;
+    let stored = if number == SHAPE_REFUSED {
+        REFUSED_SHAPES.with_borrow_mut(|r| {
+            if r.len() < 64 && !r.contains(&shape) {
+                r.push(shape);
+            }
+        });
+        SHAPE_REFUSED
+    } else {
+        number + 1
+    };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBERS_KEPT, (0, 0));
         }
-        kept[at] = Some((shape, number));
+        kept[at] = (tag, stored);
     });
 }
 
@@ -1007,8 +1020,8 @@ fn remember_shape_number(shape: Shape, at: usize, number: u32) {
 fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, &shape)) {
+    let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, &shape)) {
         Some(Some(number)) => {
             #[cfg(feature = "diagnostics")]
             had(0);
@@ -1033,13 +1046,13 @@ fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
             {
                 Some(n) => n,
                 None => {
-                    remember_shape_number(shape, at, SHAPE_REFUSED);
+                    remember_shape_number(shape, h, at, SHAPE_REFUSED);
                     return None;
                 }
             }
         }
     };
-    remember_shape_number(shape, at, n);
+    remember_shape_number(shape, h, at, n);
     Some(n)
 }
 
@@ -1056,18 +1069,18 @@ fn shape_number(shape: Shape) -> Option<u32> {
 fn shape_insert_missed(shape: Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     match VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .shape(shape, h)
     {
         Some(n) => {
-            remember_shape_number(shape, at, n);
+            remember_shape_number(shape, h, at, n);
             Some(n)
         }
         None => {
-            remember_shape_number(shape, at, SHAPE_REFUSED);
+            remember_shape_number(shape, h, at, SHAPE_REFUSED);
             None
         }
     }
@@ -1077,8 +1090,8 @@ fn shape_insert_missed(shape: Shape, h: u64) -> Option<u32> {
 fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, shape)) {
+    let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
+    if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
         #[cfg(feature = "diagnostics")]
         if cached.is_some() {
             had(0);
@@ -1088,7 +1101,7 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
     if let Ok(n) = shape_indexed(shape, h) {
         #[cfg(feature = "diagnostics")]
         had(1);
-        remember_shape_number(*shape, at, n);
+        remember_shape_number(*shape, h, at, n);
         return Some(Some(n));
     }
     None
@@ -1232,6 +1245,17 @@ pub(crate) fn is_ring_named(i: u32, generation: u32) -> bool {
     generation >> KIND_SHIFT == PLACED
         && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
         && setnames::on()
+}
+
+/// Whether `(i, generation)` is an inline permanent key (inline constant, mip,
+/// or non-ring placed view) whose `view_at` can never expire to `None`.
+#[inline]
+pub(crate) fn key_never_expires(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        CONSTANT | MIP => true,
+        PLACED => !is_ring_named(i, generation),
+        _ => false,
+    }
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle
@@ -2484,8 +2508,21 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 0 {
+            if let Some((heap, base)) = shader_slot(dst)
+                && u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
+                && let Some(host_opt) = heap.host.get()
+            {
+                if let Some(host) = host_opt {
+                    for i in 0..count {
+                        host.mirror_by_discard(base + i, dst + u64::from(i) * step, host::By::Write);
+                    }
+                }
+            } else {
+                for i in 0..u64::from(count) {
+                    mirror(dst + i * step, host::By::Write);
+                }
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

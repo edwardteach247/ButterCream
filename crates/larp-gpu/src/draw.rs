@@ -432,6 +432,9 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// Cached `stage::region_in(&host_heap.heap)` for `host_heaps[0]`, updated
+    /// once per `SetDescriptorHeaps` instead of queried on every `State::bind`.
+    host_heaps_staged: bool,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -658,49 +661,86 @@ impl Memo {
         }
         let end = address.checked_add(len.max(1))?;
         if self.recent_filled > 0 {
-            for idx in 0..self.recent.len() {
-                let matched = match &self.recent[idx] {
-                    Some(b) if b.from <= address && address < b.until && end <= b.end => {
-                        if b.object.as_ref().is_none_or(|o| o.in_class()) {
-                            Some(true)
-                        } else {
-                            Some(false)
+            let hit0 = match &self.recent[0] {
+                Some(b) if b.from <= address && address < b.until && end <= b.end => {
+                    Some(b.object.as_ref().is_none_or(|o| o.in_class()))
+                }
+                _ => None,
+            };
+            match hit0 {
+                Some(true) => {
+                    let shadow = &self.recent[0].as_ref().unwrap().copy;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                        if crate::perf_flags::diag_checks() {
+                            let fresh = crate::shadow::find(address, len);
+                            resolved_check::compare(
+                                asker.words(),
+                                "the draw state's memo",
+                                address,
+                                len,
+                                self.seq,
+                                None,
+                                Some((shadow, address, len)),
+                                fresh.as_ref().map(|f| (f, address, len)),
+                            );
                         }
                     }
-                    _ => None,
-                };
-                match matched {
-                    Some(true) => {
-                        if idx > 0 {
-                            self.recent.swap(0, idx);
-                        }
-                        let shadow = &self.recent[0].as_ref().unwrap().copy;
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            drawstat::add(drawstat::RESOLVED_MEMO, 1);
-                            if crate::perf_flags::diag_checks() {
-                                let fresh = crate::shadow::find(address, len);
-                                resolved_check::compare(
-                                    asker.words(),
-                                    "the draw state's memo",
-                                    address,
-                                    len,
-                                    self.seq,
-                                    None,
-                                    Some((shadow, address, len)),
-                                    fresh.as_ref().map(|f| (f, address, len)),
-                                );
+                    shadow.used_again();
+                    return Some(shadow);
+                }
+                Some(false) => {
+                    self.recent[0] = None;
+                    self.recent_filled = self.recent_filled.saturating_sub(1);
+                }
+                None => {
+                    for idx in 1..self.recent.len() {
+                        let matched = match &self.recent[idx] {
+                            Some(b) if b.from <= address && address < b.until && end <= b.end => {
+                                Some(b.object.as_ref().is_none_or(|o| o.in_class()))
                             }
+                            _ => None,
+                        };
+                        match matched {
+                            Some(true) => {
+                                // Keep slot 0/1 alternating buffer pairs in place to avoid
+                                // copying 128B on every alternating hit; promote deeper slots.
+                                let out_idx = if idx >= 2 {
+                                    self.recent.swap(0, idx);
+                                    0
+                                } else {
+                                    idx
+                                };
+                                let shadow = &self.recent[out_idx].as_ref().unwrap().copy;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    drawstat::add(drawstat::RESOLVED_MEMO, 1);
+                                    if crate::perf_flags::diag_checks() {
+                                        let fresh = crate::shadow::find(address, len);
+                                        resolved_check::compare(
+                                            asker.words(),
+                                            "the draw state's memo",
+                                            address,
+                                            len,
+                                            self.seq,
+                                            None,
+                                            Some((shadow, address, len)),
+                                            fresh.as_ref().map(|f| (f, address, len)),
+                                        );
+                                    }
+                                }
+                                shadow.used_again();
+                                return Some(shadow);
+                            }
+                            Some(false) => {
+                                self.recent[idx] = None;
+                                self.recent_filled = self.recent_filled.saturating_sub(1);
+                                break;
+                            }
+                            None => {}
                         }
-                        shadow.used_again();
-                        return Some(shadow);
                     }
-                    Some(false) => {
-                        self.recent[idx] = None;
-                        self.recent_filled = self.recent_filled.saturating_sub(1);
-                        break;
-                    }
-                    None => {}
                 }
             }
         }
@@ -1147,18 +1187,20 @@ struct Counts {
 /// constant, or moved halves through), in order.
 #[derive(Clone, Copy)]
 struct Reads<'a> {
-    named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
 }
 
 impl Reads<'_> {
+    #[inline]
     fn names(&self, k: u32) -> bool {
-        self.named.get(k as usize).is_some_and(Option::is_some)
+        let idx = (k >> 6) as usize;
+        self.bits.get(idx).is_some_and(|&w| (w >> (k & 63)) & 1 != 0)
     }
 
+    #[inline]
     fn has(&self, k: u32) -> bool {
-        self.names(k) || self.picks.binary_search(&k).is_ok()
+        self.names(k) || (!self.picks.is_empty() && self.picks.binary_search(&k).is_ok())
     }
 }
 
@@ -3026,8 +3068,12 @@ impl Sent {
             add(N::RootConstantsSame, 1);
             return;
         }
-        had_words.clear();
-        had_words.extend_from_slice(values);
+        if had_words.len() == values.len() {
+            had_words.copy_from_slice(values);
+        } else {
+            had_words.clear();
+            had_words.extend_from_slice(values);
+        }
         if p < SENT_INLINE {
             self.kinds[c][p] = k;
         } else {
@@ -3123,6 +3169,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            host_heaps_staged,
             heap_tables,
             dynamic,
             held,
@@ -3196,6 +3243,7 @@ impl State {
         *host_depth_bias = None;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        *host_heaps_staged = false;
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         if !held.is_empty() {
@@ -3819,6 +3867,7 @@ impl State {
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_heaps_staged = false;
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
@@ -4223,10 +4272,14 @@ impl State {
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
-            for &h in &self.heaps {
+            let mut staged0 = false;
+            for (hi, &h) in self.heaps.iter().enumerate() {
                 if h != 0
                     && let Some(host_heap) = crate::descriptor::heap(h as This).host()
                 {
+                    if hi == 0 {
+                        staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
+                    }
                     list.keep(&host_heap.heap);
                     if n < heaps.len() {
                         heaps[n] = Some(host_heap.heap.clone());
@@ -4237,6 +4290,7 @@ impl State {
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
+            self.host_heaps_staged = staged0;
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
@@ -4333,7 +4387,7 @@ impl State {
                                         heap,
                                         host,
                                         heap_key: std::ptr::from_ref(heap) as usize,
-                                        staged_here: crate::descriptor::stage::region_in(&host.heap),
+                                        staged_here: self.host_heaps_staged,
                                     }
                                 })
                             }
@@ -4395,8 +4449,9 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 let dwords_usize = dwords as usize;
                 let made_slice: &[(u8, u32)] = made.as_deref().unwrap_or(&[]);
-                let mut stack_buf = [0u32; 64];
-                let mut spill = if dwords_usize > stack_buf.len() {
+                let mut stack_small = [0u32; 16];
+                let mut stack_med = [0u32; 64];
+                let mut spill = if dwords_usize > 64 {
                     let mut v = std::mem::take(&mut self.scratch.values);
                     v.clear();
                     v.resize(dwords_usize, 0);
@@ -4405,9 +4460,12 @@ impl State {
                     None
                 };
                 {
-                    let values: &mut [u32] = match spill.as_mut() {
-                        Some(v) => v.as_mut_slice(),
-                        None => &mut stack_buf[..dwords_usize],
+                    let values: &mut [u32] = if let Some(v) = spill.as_mut() {
+                        v.as_mut_slice()
+                    } else if dwords_usize <= 16 {
+                        &mut stack_small[..dwords_usize]
+                    } else {
+                        &mut stack_med[..dwords_usize]
                     };
                     let idx = usize::from(compute);
                     for u in &t.host.user_data {
@@ -6380,7 +6438,7 @@ impl State {
                 &selected[..]
             };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reads = Reads { bits: &table_plan.named_bits, picks };
             let writes = match described {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
@@ -9354,21 +9412,20 @@ mod retained_capacity_tests {
         built.owing = vec![0b1010];
         built.owing_lo = 0;
         built.owing_hi = 1;
-        let named = [None, Some(ResourceType::Srv), None, None];
         let bits_hit = [0b0010u64];
         let bits_miss = [0b0100u64];
-        assert!(built_owes_reads(&built, Reads { named: &named, bits: &bits_hit, picks: &[] }));
-        assert!(!built_owes_reads(&built, Reads { named: &named, bits: &bits_miss, picks: &[] }));
-        assert!(built_owes_reads(&built, Reads { named: &named, bits: &bits_miss, picks: &[3] }));
-        assert!(!built_owes_reads(&built, Reads { named: &named, bits: &bits_miss, picks: &[2] }));
+        assert!(built_owes_reads(&built, Reads { bits: &bits_hit, picks: &[] }));
+        assert!(!built_owes_reads(&built, Reads { bits: &bits_miss, picks: &[] }));
+        assert!(built_owes_reads(&built, Reads { bits: &bits_miss, picks: &[3] }));
+        assert!(!built_owes_reads(&built, Reads { bits: &bits_miss, picks: &[2] }));
 
         // High-word owed bit with short `reads.bits` skips scanning lower zero words.
         let mut high = Built::default();
         high.owing = vec![0, 0, 1u64 << 5];
         high.owing_lo = 2;
         high.owing_hi = 3;
-        assert!(!built_owes_reads(&high, Reads { named: &named, bits: &[u64::MAX], picks: &[] }));
-        assert!(built_owes_reads(&high, Reads { named: &named, bits: &[0, 0, 1u64 << 5], picks: &[] }));
-        assert!(built_owes_reads(&high, Reads { named: &named, bits: &[0], picks: &[128 + 5] }));
+        assert!(!built_owes_reads(&high, Reads { bits: &[u64::MAX], picks: &[] }));
+        assert!(built_owes_reads(&high, Reads { bits: &[0, 0, 1u64 << 5], picks: &[] }));
+        assert!(built_owes_reads(&high, Reads { bits: &[0], picks: &[128 + 5] }));
     }
 }
