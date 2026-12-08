@@ -1507,7 +1507,9 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                // Long-lived BLAS slabs and structure blocks belong in `CardPinned`,
+                // not `CardTransient`, so they never pin/fragment 1-frame RT scratch heaps.
+                (buffer_in(crate::heaps::Kind::CardPinned, size, STATE, what)?, None)
             }
         };
         // SAFETY: a live buffer.

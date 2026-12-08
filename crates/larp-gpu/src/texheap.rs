@@ -60,12 +60,15 @@ use windows::core::{HRESULT, Interface};
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        let default = if block_size() <= BLOCK_LOW_VRAM { 6 } else { 5 };
+        // On 32 MiB blocks (<= 12 GB GPUs), 10 spares (9 non-RTDS + 1 RTDS = 320 MiB)
+        // matches the 64 MiB default's 320 MiB cushion and absorbs 10+ block scene bursts
+        // without synchronous WDDM CreateHeap fallbacks (still trimmed immediately on overshoot).
+        let default = if block_size() <= BLOCK_LOW_VRAM { 10 } else { 5 };
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(default)
-            .min(8)
+            .min(12)
     })
 }
 
