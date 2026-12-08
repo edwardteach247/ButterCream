@@ -1776,7 +1776,7 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 256;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -2096,6 +2096,61 @@ pub(crate) struct Record {
     pub(crate) i: u32,
     pub(crate) generation: u32,
     pub(crate) carried: [u32; 5],
+}
+
+/// Parsed 32-byte view record decoded in a single read (avoiding separate
+/// `staged_record` + `view` seqlock round-trips for constant and empty slots).
+#[derive(Clone, Copy)]
+pub(crate) enum ParsedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+    Empty,
+}
+
+/// Parses an already-loaded 32-byte slot (`[u64; 4]`) with zero extra memory
+/// loads or stripe seqlock fences (used for thread-private immutable transient
+/// descriptor tables and snapshots).
+#[inline]
+pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return ParsedRecord::Empty;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if generation >> KIND_SHIFT == CONSTANT {
+        let View::Constant(address, size) = constant_of(i, generation) else {
+            unreachable!()
+        };
+        return ParsedRecord::Constant(address, size);
+    }
+    let a = (raw[1] >> 32) as u32;
+    let b = raw[2] as u32;
+    let c = (raw[2] >> 32) as u32;
+    let d = raw[3] as u32;
+    let e = (raw[3] >> 32) as u32;
+    ParsedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Reads the 32-byte record at `handle` ONCE under its stripe seqlock and
+/// returns both raw words and parsed form.
+#[inline]
+pub(crate) fn read_parsed_record(handle: u64) -> ([u64; 4], ParsedRecord) {
+    let words = read_record::<8>(handle);
+    let raw = [
+        u64::from(words[0]) | (u64::from(words[1]) << 32),
+        u64::from(words[2]) | (u64::from(words[3]) << 32),
+        u64::from(words[4]) | (u64::from(words[5]) << 32),
+        u64::from(words[6]) | (u64::from(words[7]) << 32),
+    ];
+    (raw, parse_raw_record(raw))
+}
+
+/// Resolves the [`View`] named by an already-read [`Record`] without reading
+/// `handle` again through the stripe seqlock.
+#[inline]
+pub(crate) fn view_from_record(record: &Record) -> Option<View> {
+    view_at(record.i, record.generation)
 }
 
 /// The record at `handle` (a slot of a view heap), if it names a view that
@@ -2525,5 +2580,37 @@ mod null_view_tests {
         assert_eq!(unsafe { d2msa.Anonymous.Texture2DMSArray.ArraySize }, 3);
 
         assert!(build_null_dsv_desc(40, 4, 8, 1).is_none());
+    }
+
+    #[test]
+    fn parse_raw_record_decodes_empty_constant_and_staged_identically() {
+        assert!(matches!(parse_raw_record([0, 0, 0, 0]), ParsedRecord::Empty));
+
+        let addr = 0x1234_5678_9000u64;
+        let size = 4096u32;
+        let [ci, cgen] = constant_words(addr, size).expect("aligned CBV fits in record");
+        let raw_cbv = [u64::from(VIEW_TAG) | (u64::from(ci) << 32), u64::from(cgen), 0, 0];
+        match parse_raw_record(raw_cbv) {
+            ParsedRecord::Constant(a, s) => {
+                assert_eq!(a, addr);
+                assert_eq!(s, size);
+            }
+            _ => panic!("expected ParsedRecord::Constant"),
+        }
+
+        let raw_staged = [
+            u64::from(VIEW_TAG) | (u64::from(42u32) << 32),
+            u64::from(7u32) | (u64::from(11u32) << 32),
+            u64::from(22u32) | (u64::from(33u32) << 32),
+            u64::from(44u32) | (u64::from(55u32) << 32),
+        ];
+        match parse_raw_record(raw_staged) {
+            ParsedRecord::Staged(r) => {
+                assert_eq!(r.i, 42);
+                assert_eq!(r.generation, 7);
+                assert_eq!(r.carried, [11, 22, 33, 44, 55]);
+            }
+            _ => panic!("expected ParsedRecord::Staged"),
+        }
     }
 }

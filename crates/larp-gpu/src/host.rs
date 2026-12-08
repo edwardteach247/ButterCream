@@ -2396,19 +2396,21 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
 }
 
 /// Places of a list's lock-free `held_lately` / `kept_lately` caches (power of two).
-/// 64 slots + multiplicative pointer mixing avoids collisions on 256/512-byte
-/// mimalloc-aligned `Shadow` / COM pointers where `(ptr >> 6) % 8` all fell on slot 0.
-const HELD_LATELY: usize = 64;
+/// 128 slots + multiplicative pointer mixing avoids collisions on 256/512-byte
+/// mimalloc-aligned `Shadow` / COM pointers in heavy draws.
+const HELD_LATELY: usize = 128;
 /// Ring slots of interned `u32` pipeline name IDs stored lock-free on each `HostList`
 /// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
 const PIPE_RING: usize = 64;
 /// Places of a list's lock-free `uses_read_lately` cache (power of two).
-/// Compact 16-slot (128-byte / 2-cache-line) footprint keeps `HostList::clear` fast.
-const USES_LATELY: usize = 16;
+/// Sized to 64 (up from 16) so 20-30 texture draws stop colliding into `self.named.lock()`.
+const USES_LATELY: usize = 64;
 
 #[inline]
 fn lately_slot(ptr: usize) -> usize {
-    ((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (HELD_LATELY - 1)
+    let mut x = (ptr as u64) >> 6;
+    x ^= x >> 3;
+    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize & (HELD_LATELY - 1)
 }
 
 /// Global interner of pipeline shader-name strings (1-based `u32` IDs; `0` = none).
