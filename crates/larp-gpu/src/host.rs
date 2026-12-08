@@ -4037,7 +4037,7 @@ struct Deferred {
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// Shared `Picks::cached_spans()` snapshots held alive for the list's lifetime
     /// with 1 `Arc::clone` instead of ~6,400 per-shadow clones/drops per frame.
-    held_spans: Vec<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
+    held_spans: Vec<std::sync::Arc<HeapPassSpans>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4766,6 +4766,30 @@ struct TexUse {
     bracket: bool,
 }
 
+/// Pre-partitioned snapshot of picked heap buffer views from
+/// `draw::State::heap_buffers`. Rebuilt only when `Picks::spans` mutates
+/// (not every frame), allowing:
+/// - `HostList::heap_pass_refresh` to skip pure-hold (`only_held && uploaded.is_none()`)
+///   shadows completely and skip all `uploaded` objects in O(1) when `!bufobj::any_open_lock()`.
+/// - `Touch::of` to retain ~5,900 `only_held` shadow keys in O(1) (`Arc::clone`)
+///   instead of hashing ~5,900 pointers into a fresh `FastSet` inside `Host::submit` every frame.
+pub(crate) struct HeapPassSpans {
+    /// All picked shadows kept alive for the lifetime of any list holding this snapshot.
+    pub(crate) all: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Uploaded buffer objects (`only_held && uploaded_object().is_some()`), scanned only
+    /// when `bufobj::any_open_lock()` is true.
+    pub(crate) uploaded: Vec<std::sync::Arc<crate::bufobj::Object>>,
+    /// Non-owned shadows (`!only_held`) requiring `Step::Refresh` on submission.
+    pub(crate) refresh: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Pointer set of `only_held` shadows for O(1) `Touch::names` / `meet` queries.
+    pub(crate) only_held_ptrs: FastSet<usize>,
+    /// Pointer set of all shadows for O(1) diagnostic `HostList::holds_copy`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) all_ptrs: FastSet<usize>,
+    /// Total covered bytes across all picked spans (for debug growth log).
+    pub(crate) total_bytes: u64,
+}
+
 /// What a submission's lists and the layer's work in them touch, as far as
 /// the layer tracks it: the textures they name and those the layer takes
 /// to a copy layout, the ranges of host copies they bring up to date
@@ -4786,6 +4810,9 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// Shared `HeapPassSpans` snapshots holding precomputed `only_held_ptrs`
+    /// in O(1) without cloning/hashing ~5,900 keys per frame in `Touch::of`.
+    held_spans: Vec<std::sync::Arc<HeapPassSpans>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -4830,10 +4857,10 @@ impl Touch {
                     t.held.insert(key);
                 }
                 for spans in &deferred.held_spans {
-                    for (shadow, _, _) in spans.iter() {
-                        if shadow.only_held() {
-                            t.held.insert(Arc::as_ptr(shadow) as usize);
-                        }
+                    if !spans.only_held_ptrs.is_empty()
+                        && !t.held_spans.iter().any(|s| Arc::ptr_eq(s, spans))
+                    {
+                        t.held_spans.push(Arc::clone(spans));
                     }
                 }
             }
@@ -4867,11 +4894,20 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_spans.iter().any(|s| s.only_held_ptrs.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+
+    /// Iterates every `only_held` host copy key named directly or via `held_spans`.
+    fn iter_held(&self) -> impl Iterator<Item = usize> + '_ {
+        self.held
+            .iter()
+            .copied()
+            .chain(self.held_spans.iter().flat_map(|s| s.only_held_ptrs.iter().copied()))
     }
 }
 
@@ -4943,7 +4979,12 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a
+        .held_spans
+        .iter()
+        .any(|sa| b.held_spans.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb)))
+        || a.iter_held().any(|k| b.names(k))
+        || b.iter_held().any(|k| a.names(k));
     s
 }
 
@@ -8780,7 +8821,11 @@ impl Host {
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            t.iter_held()
+                                .chain(t.reads.keys().copied())
+                                .chain(t.writes.keys().copied())
+                                .chain(t.steps.keys().copied())
+                                .chain(t.card.iter().copied()),
                         ),
                         _ => named = None,
                     }
@@ -12538,41 +12583,35 @@ impl HostList {
     }
 
     /// Batched refresh/hold pass for `draw::State::heap_buffers`: acquires
-    /// `self.deferred()` ONCE for all ~6,000 picked buffer spans and keeps
-    /// `only_held` shadows alive via a single `Arc::clone(spans)` instead of
-    /// cloning/inserting/dropping ~6,400 individual `Arc<Shadow>`s per frame.
+    /// `self.deferred()` ONCE, keeps all ~6,000 shadows alive via a single
+    /// `Arc::clone(spans)`, iterates ONLY the tiny `!only_held` refresh subset,
+    /// and skips all ~2,600 `uploaded` buffer objects in O(1) when zero write
+    /// locks are open (`!bufobj::any_open_lock()`).
     pub(crate) fn heap_pass_refresh(
         &self,
-        spans: &std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>,
+        spans: &std::sync::Arc<HeapPassSpans>,
         whole: &mut FastMap<usize, u64>,
         frame: u64,
     ) {
         use crate::askwhy::{Ask, Who};
-        let mut deferred = self.deferred();
-        if !spans.is_empty()
-            && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
-        {
-            deferred.held_spans.push(std::sync::Arc::clone(spans));
-        }
-        let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
-        for (shadow, from, to) in spans.iter() {
-            let asked = to - from;
-            if shadow.unwatched() {
-                let key = shadow.id() as usize;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + 1 => continue,
-                    _ => {
-                        whole.insert(key, frame);
+        if !spans.all.is_empty() || !spans.refresh.is_empty() {
+            let mut deferred = self.deferred();
+            if !spans.all.is_empty()
+                && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
+            {
+                deferred.held_spans.push(std::sync::Arc::clone(spans));
+            }
+            for (shadow, from, to) in &spans.refresh {
+                let asked = to - from;
+                if shadow.unwatched() {
+                    let key = shadow.id() as usize;
+                    match whole.get(&key) {
+                        Some(&last) if frame < last + 1 => continue,
+                        _ => {
+                            whole.insert(key, frame);
+                        }
                     }
                 }
-            }
-            if shadow.only_held() {
-                if let Some(object) = shadow.uploaded_object()
-                    && object.lock_open()
-                {
-                    open_objects.push(object.clone());
-                }
-            } else {
                 let (start, total_len) = shadow.span();
                 let len = asked.min(start + total_len - *from) as usize;
                 let addr = *from as usize;
@@ -12587,9 +12626,12 @@ impl HostList {
                 }
             }
         }
-        drop(deferred);
-        for object in &open_objects {
-            let _ = self.note_open_use(object);
+        if !spans.uploaded.is_empty() && crate::bufobj::any_open_lock() {
+            for object in &spans.uploaded {
+                if object.lock_open() {
+                    let _ = self.note_open_use(object);
+                }
+            }
         }
     }
 
@@ -13076,10 +13118,7 @@ impl HostList {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let deferred = self.deferred();
         deferred.copies_held.contains_key(&key)
-            || deferred
-                .held_spans
-                .iter()
-                .any(|spans| spans.iter().any(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize == key))
+            || deferred.held_spans.iter().any(|spans| spans.all_ptrs.contains(&key))
     }
 
     /// Keeps `object` alive until the list is reset.

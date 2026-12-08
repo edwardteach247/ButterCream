@@ -55,7 +55,7 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
@@ -164,6 +164,15 @@ pub(crate) struct Object {
     /// `None` inside when its bytes could not be read.
     #[cfg(feature = "diagnostics")]
     check: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        let open = *self.open.get_mut() as usize;
+        if open > 0 {
+            let _ = OPEN_NOW.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(open)));
+        }
+    }
 }
 
 impl Object {
@@ -496,11 +505,22 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// Write locks opened on objects so far, counted after the object's own
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
+/// Write locks currently open across all buffer objects (lock-free fast path
+/// so `HostList::heap_pass_refresh` skips scanning ~2,600 uploaded objects
+/// when zero write locks are open).
+static OPEN_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any buffer object currently has an open write lock.
+#[inline]
+pub(crate) fn any_open_lock() -> bool {
+    OPEN_NOW.load(std::sync::atomic::Ordering::Acquire) != 0
+}
 
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
+    OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -521,6 +541,13 @@ pub(crate) fn opened() -> u64 {
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        let _ = OPEN_NOW.fetch_update(
+            std::sync::atomic::Ordering::Release,
+            Relaxed,
+            |cur| Some(cur.saturating_sub(1)),
+        );
+    }
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
