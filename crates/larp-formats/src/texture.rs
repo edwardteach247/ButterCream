@@ -158,6 +158,20 @@ pub struct Tail {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct MipRuns {
+    /// Body runs' byte offsets in the tiled row when every body run has uniform
+    /// length `chunk_size` (`8`, `16`, or `32`); empty when `chunk_size == 0`.
+    uniform_offsets: Box<[u32]>,
+    /// General runs `(tiled_off, linear_off, len)` used when `chunk_size == 0`,
+    /// plus any trailing irregular last run.
+    general: Box<[(u32, u32, u32)]>,
+    /// Uniform body run size (`8`, `16`, `32`), or `0` for general path.
+    chunk_size: u8,
+    /// Maximum `tiled_off + len` across all runs in this mip (for one-shot row bounds check).
+    max_tiled_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
     /// Block dimensions in elements (linear: the pitch alignment, 1, 1).
@@ -177,6 +191,8 @@ pub struct Layout {
     /// Byte offsets inside a block of each element coordinate bit, per
     /// axis; empty for linear and unsupported modes.
     pattern: [Vec<u32>; 3],
+    /// Precomputed per-mip horizontal contiguous copy runs (empty for linear/unsupported).
+    mip_runs: Vec<MipRuns>,
 }
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
@@ -323,6 +339,7 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: Default::default(),
+            mip_runs: Vec::new(),
         }
     }
 
@@ -494,7 +511,7 @@ impl Layout {
         } else {
             Default::default()
         };
-        Layout {
+        let mut layout = Layout {
             desc: d,
             block,
             thick,
@@ -505,7 +522,58 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            mip_runs: Vec::new(),
+        };
+        if addressable {
+            layout.mip_runs = layout.build_mip_runs();
         }
+        layout
+    }
+
+    fn build_mip_runs(&self) -> Vec<MipRuns> {
+        let n = self.desc.element_bytes as usize;
+        let mut out = Vec::with_capacity(self.mips.len());
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        for m in &self.mips {
+            runs.clear();
+            let bytes = m.width as usize * n;
+            let mut first_linear = 0usize;
+            let mut first_tiled = self.column(m, 0) as usize;
+            for x in 1..m.width {
+                let offset = self.column(m, x) as usize;
+                let at = x as usize * n;
+                if offset != first_tiled + (at - first_linear) {
+                    runs.push((first_tiled as u32, first_linear as u32, (at - first_linear) as u32));
+                    first_tiled = offset;
+                    first_linear = at;
+                }
+            }
+            runs.push((first_tiled as u32, first_linear as u32, (bytes - first_linear) as u32));
+            let max_tiled_end = runs.iter().map(|&(t, _, l)| t as usize + l as usize).max().unwrap_or(0);
+            let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+            let uniform = body.first().map(|r| r.2).filter(|&sz| {
+                matches!(sz, 8 | 16 | 32) && body.iter().all(|&(_, _, len)| len == sz)
+            });
+            if let Some(sz) = uniform {
+                let fold_last = last.first().is_some_and(|r| r.2 == sz);
+                let uniform_slice = if fold_last { &runs[..] } else { body };
+                let general_slice = if fold_last { &[][..] } else { last };
+                out.push(MipRuns {
+                    uniform_offsets: uniform_slice.iter().map(|&(t, ..)| t).collect(),
+                    general: general_slice.to_vec().into_boxed_slice(),
+                    chunk_size: sz as u8,
+                    max_tiled_end,
+                });
+            } else {
+                out.push(MipRuns {
+                    uniform_offsets: Box::new([]),
+                    general: runs.clone().into_boxed_slice(),
+                    chunk_size: 0,
+                    max_tiled_end,
+                });
+            }
+        }
+        out
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
@@ -681,30 +749,7 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
-        // A mip can end partway through the last run. Check the other runs
-        // once so each row can copy them as fixed-size chunks.
-        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-            body.iter()
-                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-        });
+        let mr = if linear { None } else { Some(&self.mip_runs[mip as usize]) };
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -714,20 +759,64 @@ impl Layout {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
                 } else {
+                    let mr = mr.unwrap();
                     let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                    let (tiled_slice_len, linear_slice_len) = if DETILE {
+                        (src.len(), dst.len())
+                    } else {
+                        (dst.len(), src.len())
+                    };
+                    if tiled_row + mr.max_tiled_end <= tiled_slice_len
+                        && linear_row + bytes <= linear_slice_len
+                    {
+                        match mr.chunk_size {
+                            8 => copy_uniform_unchecked::<8, DETILE>(
+                                src,
+                                dst,
+                                &mr.uniform_offsets,
+                                tiled_row,
+                                linear_row,
+                            ),
+                            16 => copy_uniform_unchecked::<16, DETILE>(
+                                src,
+                                dst,
+                                &mr.uniform_offsets,
+                                tiled_row,
+                                linear_row,
+                            ),
+                            32 => copy_uniform_unchecked::<32, DETILE>(
+                                src,
+                                dst,
+                                &mr.uniform_offsets,
+                                tiled_row,
+                                linear_row,
+                            ),
+                            _ => {}
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                        for &(t, l, len) in &mr.general {
+                            copy_run_unchecked::<DETILE>(
+                                src,
+                                dst,
+                                tiled_row + t as usize,
+                                linear_row + l as usize,
+                                len as usize,
+                            );
                         }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                    } else {
+                        let step = usize::from(mr.chunk_size);
+                        for (idx, &t) in mr.uniform_offsets.iter().enumerate() {
+                            copy_run::<DETILE>(src, dst, tiled_row + t as usize, linear_row + idx * step, step);
                         }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        for &(t, l, len) in &mr.general {
+                            copy_run::<DETILE>(
+                                src,
+                                dst,
+                                tiled_row + t as usize,
+                                linear_row + l as usize,
+                                len as usize,
+                            );
+                        }
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
         }
@@ -735,6 +824,7 @@ impl Layout {
     }
 }
 
+#[inline(always)]
 fn copy_run<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
@@ -750,31 +840,54 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+#[inline(always)]
+fn copy_run_unchecked<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
-    runs: &[(usize, usize, usize)],
+    tiled: usize,
+    linear: usize,
+    len: usize,
+) {
+    let (from, to) = if DETILE {
+        (tiled, linear)
+    } else {
+        (linear, tiled)
+    };
+    // SAFETY: Caller verified `tiled_row + max_tiled_end <= tiled.len()` and `linear_row + bytes <= linear.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(from), dst.as_mut_ptr().add(to), len);
+    }
+}
+
+/// Fast bounds-check-free scatter/gather for uniform horizontal runs (`N = 8, 16, 32`).
+/// Caller verified `tiled_row + max_tiled_end <= tiled.len()` and `linear_row + runs.len() * N <= linear.len()`.
+#[inline(always)]
+fn copy_uniform_unchecked<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    offsets: &[u32],
     tiled_row: usize,
     linear_row: usize,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+    if DETILE {
+        // SAFETY: Bounds verified once per row by caller; `src` and `dst` do not overlap.
+        unsafe {
+            let tiled_base = src.as_ptr().add(tiled_row);
+            let mut lin = dst.as_mut_ptr().add(linear_row);
+            for &off in offsets {
+                std::ptr::copy_nonoverlapping(tiled_base.add(off as usize), lin, N);
+                lin = lin.add(N);
+            }
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        // SAFETY: Bounds verified once per row by caller; `src` and `dst` do not overlap.
+        unsafe {
+            let tiled_base = dst.as_mut_ptr().add(tiled_row);
+            let mut lin = src.as_ptr().add(linear_row);
+            for &off in offsets {
+                std::ptr::copy_nonoverlapping(lin, tiled_base.add(off as usize), N);
+                lin = lin.add(N);
+            }
         }
     }
 }
@@ -900,5 +1013,95 @@ impl Texture {
             size,
             alignment,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_layout_roundtrip(desc: Desc) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        assert!(layout.addressable());
+        let mut tiled = vec![0u8; layout.size as usize];
+        let bpe = desc.element_bytes as usize;
+        for mip in 0..desc.mips {
+            let m = &layout.mips[mip as usize];
+            let slices = if desc.dimension == Dimension::Tex3d { 1 } else { desc.depth };
+            for slice in 0..slices {
+                let row_pitch = (m.width as usize * bpe).next_multiple_of(256);
+                let depth_pitch = row_pitch * m.height as usize;
+                let mut expected = vec![0u8; depth_pitch * m.depth as usize];
+                for z in 0..m.depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let val = (mip.wrapping_mul(31)
+                                ^ slice.wrapping_mul(17)
+                                ^ z.wrapping_mul(13)
+                                ^ y.wrapping_mul(7)
+                                ^ x)
+                                .wrapping_mul(0x9e37_79b9);
+                            let dst_off = z as usize * depth_pitch + y as usize * row_pitch + x as usize * bpe;
+                            let bytes = val.to_le_bytes();
+                            for k in 0..bpe {
+                                expected[dst_off + k] = bytes[k % 4].wrapping_add(k as u8);
+                            }
+                        }
+                    }
+                }
+                layout.tile(&mut tiled, mip, slice, &expected, row_pitch, depth_pitch).unwrap();
+                // Cross-check every single element against `Layout::offset`.
+                for z in 0..m.depth {
+                    let z_coord = if desc.dimension == Dimension::Tex3d { z } else { slice };
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                            let exp_off = z as usize * depth_pitch + y as usize * row_pitch + x as usize * bpe;
+                            assert_eq!(
+                                &tiled[off..off + bpe],
+                                &expected[exp_off..exp_off + bpe],
+                                "tile mismatch at mip={mip} x={x} y={y} z={z_coord} desc={desc:?}"
+                            );
+                        }
+                    }
+                }
+                let mut got = vec![0xAAu8; expected.len()];
+                layout.detile(&tiled, mip, slice, &mut got, row_pitch, depth_pitch).unwrap();
+                for z in 0..m.depth {
+                    for y in 0..m.height {
+                        let off = z as usize * depth_pitch + y as usize * row_pitch;
+                        let row_bytes = m.width as usize * bpe;
+                        assert_eq!(
+                            &got[off..off + row_bytes],
+                            &expected[off..off + row_bytes],
+                            "detile mismatch at mip={mip} slice={slice} y={y} z={z} desc={desc:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_mip_runs_match_offset_across_swizzles_and_shapes() {
+        let cases = [
+            // Bink-like 1-byte Y/UV planes (4KB & 64KB standard/display, non-pow2 width)
+            Desc { dimension: Dimension::Tex2d, width: 1920, height: 1080, depth: 1, mips: 1, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 960, height: 540, depth: 1, mips: 1, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 193, height: 71, depth: 1, mips: 5, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D },
+            // BC1/BC7 (8B / 16B elements, 4x4 blocks, full mip chain with mip tail)
+            Desc { dimension: Dimension::Tex2d, width: 256, height: 128, depth: 2, mips: 9, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 132, height: 68, depth: 1, mips: 6, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_4KB_S },
+            // 2B / 4B / 16B display & 256B micro-tiled
+            Desc { dimension: Dimension::Tex2d, width: 67, height: 39, depth: 1, mips: 4, element_bytes: 2, block: 1, samples: 1, swizzle: Swizzle::SW_256B_S },
+            Desc { dimension: Dimension::Tex2d, width: 73, height: 45, depth: 1, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_256B_D },
+            // 3D thick texture with mip chain
+            Desc { dimension: Dimension::Tex3d, width: 32, height: 24, depth: 16, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            // Linear
+            Desc { dimension: Dimension::Tex2d, width: 113, height: 29, depth: 2, mips: 3, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR },
+        ];
+        for desc in cases {
+            verify_layout_roundtrip(desc);
+        }
     }
 }

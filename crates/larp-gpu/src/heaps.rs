@@ -382,8 +382,16 @@ fn start_warmer() {
                         }
                         let desc = heap_desc(kind);
                         let mut heap: Option<ID3D12Heap> = None;
+                        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
                         // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
                         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                        if let Some(t0) = t0 {
+                            crate::hitch::record_extra(
+                                crate::hitch::Extra::CreateHeap,
+                                t0.elapsed().as_micros() as u64,
+                                hs,
+                            );
+                        }
                         let Some(heap) = made.ok().and(heap) else { break };
                         crate::made::at("heap of placed buffers (prewarmed)", hs);
                         crate::hostmem::heap_of_pieces(kind.place(), hs);

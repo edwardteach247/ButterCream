@@ -7402,7 +7402,7 @@ impl Host {
         };
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+            .partition(|send| send.copy.readback().is_some() || send.copy.is_slab());
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -7422,7 +7422,7 @@ impl Host {
                         to: &send.copy.buffer,
                         from: &send.upload,
                         offset: send.offset,
-                        at: 0,
+                        at: send.copy.base(),
                         len: send.len,
                     });
                 }
@@ -7477,7 +7477,7 @@ impl Host {
                         to: &send.copy.buffer,
                         from: &send.upload,
                         offset: send.offset,
-                        at: 0,
+                        at: send.copy.base(),
                         len: send.len,
                     });
                 }
@@ -7531,7 +7531,12 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, mut early_readbacks: Vec<crate::shadow::OwnedSend>) {
+    fn small_and_heap_send(
+        &self,
+        number: u64,
+        mut early_readbacks: Vec<crate::shadow::OwnedSend>,
+        pre: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -7541,7 +7546,7 @@ impl Host {
         };
         let (mut owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+            .partition(|send| send.copy.readback().is_some() || send.copy.is_slab());
         if !early_readbacks.is_empty() {
             early_readbacks.append(&mut owned);
             owned = early_readbacks;
@@ -7566,7 +7571,7 @@ impl Host {
                         to: &send.copy.buffer,
                         from: &send.upload,
                         offset: send.offset,
-                        at: 0,
+                        at: send.copy.base(),
                         len: send.len,
                     });
                 }
@@ -7612,7 +7617,7 @@ impl Host {
                         to: &send.copy.buffer,
                         from: &send.upload,
                         offset: send.offset,
-                        at: 0,
+                        at: send.copy.base(),
                         len: send.len,
                     });
                 }
@@ -7653,39 +7658,78 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| {
+        self.graphics_send_mode(crate::queues::SEND_READBACK, pre.is_some(), |t| {
             owned
                 .iter()
-                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
+                .any(|send| send.copy.is_slab() || t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
         });
         let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list to send readback objects' bytes up"));
+            fail(format_args!("no host list to send readback/slab objects' bytes up"));
         };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        if pre.is_some() {
+            crate::cardzones::layer_at(&list, 0, "layer: readback and slab objects' bytes up");
+        } else {
+            crate::cardzones::layer(&list, true, "layer: readback and slab objects' bytes up");
+        }
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
+                let mut seen_copies = FastSet::default();
+                let mut seen_dsts = FastSet::default();
+                let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    let copy_key = std::sync::Arc::as_ptr(&send.copy) as usize;
+                    if !seen_copies.insert(copy_key) {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }]);
+                    }
+                    list.CopyBufferRegion(
+                        &send.copy.buffer,
+                        send.copy.base(),
+                        &send.upload,
+                        send.offset,
+                        send.len,
+                    );
+                    if seen_dsts.insert(send.copy.buffer.as_raw() as usize) {
+                        back_barriers.push(transition(
+                            &send.copy.buffer,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ));
+                    }
+                }
+                if !back_barriers.is_empty() {
+                    list.ResourceBarrier(&back_barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
+                let batched = pre.is_some();
+                if let Some(out) = pre {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                    out.push(Some(list.cast()?));
+                } else {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        list.Close()?;
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        Ok(())
+                    })?;
+                }
+                Ok(batched)
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
+        let batched = match sent {
+            Ok(b) => b,
+            Err(e) => fail(format_args!("readback/slab objects' bytes could not be sent up ({e})")),
+        };
+        if !batched {
+            self.card_sent(crate::queues::GRAPHICS);
         }
-        self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -7708,7 +7752,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let (owned, up): (Vec<_>, Vec<_>) = owned
+            .into_iter()
+            .partition(|send| send.copy.readback().is_some() || send.copy.is_slab());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
@@ -7717,7 +7763,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base(),
                     len: send.len,
                 })
                 .collect();
@@ -7749,7 +7795,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -11167,7 +11213,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, early_readbacks);
+            self.small_and_heap_send(this_submission, early_readbacks, pre_lists.as_mut());
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -16200,7 +16246,7 @@ impl Host {
     /// `Shadow::uploaded_copy`) are placed in `crate::heaps` 128 MiB pools
     /// instead of creating individual committed WDDM resources (`LARP_PLACED_SHADOWS`,
     /// default ON; `0`/`off` disables).
-    fn placed_shadows_enabled() -> bool {
+    pub(crate) fn placed_shadows_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             !matches!(

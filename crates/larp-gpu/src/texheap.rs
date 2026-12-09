@@ -61,10 +61,11 @@ use windows::core::{HRESULT, Interface};
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        // On 32 MiB blocks (<= 12 GB GPUs), 10 spares (8 non-RTDS + 2 RTDS = 320 MiB)
-        // absorbs 2-block RTDS bursts and 8-block streamed-texture bursts without
-        // synchronous WDDM CreateHeap fallbacks (still trimmed immediately on overshoot).
-        let default = if block_size() <= BLOCK_LOW_VRAM { 10 } else { 6 };
+        // On 32 MiB blocks (<= 12 GB GPUs), with `poolheap` now owning alias-pool
+        // RTDS textures, 5 spares (4 non-RTDS + 1 RTDS = 160 MiB) absorbs streaming
+        // bursts without synchronous CreateHeap fallbacks while reclaiming 160 MiB
+        // of idle VRAM + WC commit compared to 10 spares (320 MiB).
+        let default = if block_size() <= BLOCK_LOW_VRAM { 5 } else { 6 };
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -320,8 +321,16 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 Flags: D3D12_HEAP_FLAGS(spec.flags as i32),
                             };
                             let mut heap: Option<ID3D12Heap> = None;
+                            let t0 = crate::hitch::enabled().then(std::time::Instant::now);
                             // SAFETY: live device, valid heap desc matching D3D12MA's `MemoryBlock::Init`.
                             let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                            if let Some(t0) = t0 {
+                                crate::hitch::record_extra(
+                                    crate::hitch::Extra::CreateHeap,
+                                    t0.elapsed().as_micros() as u64,
+                                    spec.size,
+                                );
+                            }
                             made.ok().and(heap)
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));
