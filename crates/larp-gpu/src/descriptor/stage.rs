@@ -2379,10 +2379,11 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     ways::add(way);
     let Some(heap) = heap() else { return [0; 5] };
     let words = with_mine(|m| {
-        m.begin();
+        m.refresh_heap();
         if !within(&m.heap, range.0, range.1) {
             return None;
         }
+        m.begin_frame();
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
             return None;
         };
@@ -2466,11 +2467,6 @@ impl Mine {
         if frame != self.framed_in || self.made >= FRAMED_MOST {
             self.next_set(frame);
         }
-    }
-
-    fn begin(&mut self) {
-        self.begin_frame();
-        self.refresh_heap();
     }
 
     /// Ends the thread's set of views of per-frame memory and begins
