@@ -192,6 +192,14 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
     for i in 0..u64::from(h.count.min(super::MOST_GEOMETRIES)) {
         let g = h.descs + i * 56;
         let mut raw = super::read::<[u64; 7]>(g).ok_or(W_UNREADABLE)?;
+        // Fast bail-out before `describe` / transform reads / hashing: streamed
+        // geometry lives in `pieces` (non-CPU-mapped addresses), which `readable`
+        // rejects with `W_OWNED`.
+        if (raw[5] != 0 && crate::pieces::holds(raw[5], 1))
+            || (raw[4] != 0 && crate::pieces::holds(raw[4], 1))
+        {
+            return Err(W_OWNED);
+        }
         let desc = super::describe(g, 0).map_err(|_| W_UNREADABLE)?;
         raw[1] = u64::from(raw[1] != 0);
         raw[4] = 0;
