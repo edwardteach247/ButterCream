@@ -1438,12 +1438,17 @@ impl HostHeap {
         }
         // Counted: slots written with a placed texture view, and with a
         // view of a texture object (only logged under `DEBUG` / `diagnostics`).
-        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
-            match view {
-                Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+        // Fast-skip buffer views (which never match either texture arm) so
+        // 460k/sec `create_placed_srv` buffer calls never query `tracing::enabled!`.
+        if let Some(v) = view
+            && !v.is_buffer()
+            && (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+        {
+            match v {
+                View::Placed(false, resource, _) if resource[0] != 1 => {
                     PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+                View::Shader(r, _) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
                     OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 _ => {}
@@ -1805,7 +1810,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from_with(index, handle, by, true, true, None, false);
+        let _ = self.make_from_with(index, handle, by, true, true, None, None, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1815,19 +1820,35 @@ impl HostHeap {
     }
 
     /// Mirrors slot `index` for [`crate::draw`]'s heap buffer pass (`By::Draw`)
-    /// and returns `(view, buffer_copy_watched)` reusing the host shadow already
-    /// resolved during view creation so `shadow::view_extent` and `shadow::found`
-    /// are not looked up twice per newly-written buffer slot.
+    /// and returns `(view, entry, buffer_copy_watched)` reusing both the record
+    /// words already loaded under the stripe lock (no second `read_record`) and
+    /// the host shadow already resolved during view creation.
     #[allow(clippy::type_complexity)]
     pub(crate) fn mirror_for_pass(
         &self,
         index: u32,
         handle: u64,
-    ) -> Option<(View, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
+    ) -> Option<(View, Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), true)?;
+        let mut entry = None;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
-        Some((view, watched))
+        Some((view, entry, watched))
+    }
+
+    /// Like [`mirror_for_pass`] for parallel `HeapMirrorPool` workers that do
+    /// not need the 128-byte `View` moved across the return boundary.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mirror_for_pass_entry(
+        &self,
+        index: u32,
+        handle: u64,
+    ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
+        let mut hint = None;
+        let mut entry = None;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true)?;
+        let watched = buffer_copy_watched_with_hint(&view, hint);
+        Some((entry, watched))
     }
 
     /// Fast `By::Write` mirror for a buffer view (`view.is_buffer() == true`)
@@ -1859,7 +1880,7 @@ impl HostHeap {
             }
         }
         if self.sampler || index >= self.count {
-            let _ = self.make_from_with(index, handle, By::Write, again, true, None, false);
+            let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
             return;
         }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
@@ -1911,7 +1932,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, again, true, None, false);
+        let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -1919,14 +1940,14 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from_with(index, handle, by, false, true, None, true)
+        self.make_from_with(index, handle, by, false, true, None, None, true)
     }
 
     /// Like [`HostHeap::mirror_by`], for write/copy callers that discard the
     /// returned `Option<View>`: skips `view_at` reconstruction completely when
     /// `!again && prev_made == key` on a permanent inline key.
     pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
-        let _ = self.make_from_with(index, handle, by, false, true, None, false);
+        let _ = self.make_from_with(index, handle, by, false, true, None, None, false);
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2001,6 +2022,7 @@ impl HostHeap {
         again: bool,
         mark_changed: bool,
         mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+        out_entry: Option<&mut Option<u32>>,
         need_view: bool,
     ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
@@ -2057,6 +2079,9 @@ impl HostHeap {
         };
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
+        if let Some(slot) = out_entry {
+            *slot = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
+        }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let reg_word = (index as usize) >> 6;

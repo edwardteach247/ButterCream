@@ -734,8 +734,6 @@ fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
-    /// Each used stage's container.
-    shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
@@ -779,7 +777,7 @@ fn bound_first(this: This, p: &Pipeline) {
         return;
     }
     let frame = crate::frame::current();
-    for shader in &p.shaders {
+    for shader in p.host.shaders() {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
@@ -888,7 +886,7 @@ fn has_skip_pipelines() -> bool {
 
 #[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    has_skip_pipelines() && !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    has_skip_pipelines() && !this.is_null() && skipped_shader(pipeline(this).host.shaders()).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -899,7 +897,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(&p.shaders)
+        skipped_shader(p.host.shaders())
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| {
                 let why = make::missing(&p.host);
@@ -928,7 +926,7 @@ pub(crate) fn note_why_of(this: This, why: String) {
         let mut line = format!("DROPPED {why}");
         if !this.is_null() {
             let p = pipeline(this);
-            for shader in &p.shaders {
+            for shader in p.host.shaders() {
                 line.push_str(" | ");
                 line.push_str(&shader.hash);
                 if p.builder {
@@ -966,23 +964,23 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
-    let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
+    let host = make::Pending::new(shaders, graphics);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
-    let host = if builder || shaders.is_empty() {
+    let host = if builder || host.shaders().is_empty() {
         Arc::new(host)
     } else {
-        for s in &shaders {
+        for s in host.shaders() {
             record.shader(s);
         }
-        created::note(host.key(), &record, &shaders);
+        created::note(host.key(), &record, host.shaders());
         make::created(host)
     };
     let quad = OnceLock::new();
@@ -992,7 +990,6 @@ fn hand_out(
         host,
         quad,
         builder,
-        shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -1128,7 +1125,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at += size;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(graphics.intern()), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

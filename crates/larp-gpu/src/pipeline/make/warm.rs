@@ -240,7 +240,7 @@ pub(super) fn defers(p: &Arc<Pending>) -> bool {
     if mode == WarmMode::Off {
         return true;
     }
-    if p.computes() || p.keep_resident.load(Relaxed) || super::used_at_start().contains(&p.key) {
+    if p.computes() || p.keep_resident.load(Relaxed) || super::used_at_start().contains(p.key()) {
         if !p.computes() && !p.deferred.load(Relaxed) {
             note_drawn(p);
         }
