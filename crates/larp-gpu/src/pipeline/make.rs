@@ -166,14 +166,20 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 /// Maximum number of previously-drawn graphics PSOs (plus shader-set siblings)
-/// kept resident at boot (`LARP_KEEP_USED_PSOS`, default `12288`; `0` disables).
+/// kept resident at boot (`LARP_KEEP_USED_PSOS`, default `16384` on >= 24 GiB
+/// RAM hosts, `12288` otherwise; `0` disables).
 fn keep_used_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
+        let default_cap = if crate::host::total_physical_ram().is_some_and(|b| b >= 24u64 << 30) {
+            16_384
+        } else {
+            12_288
+        };
         std::env::var("LARP_KEEP_USED_PSOS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(12_288)
+            .unwrap_or(default_cap)
     })
 }
 
@@ -1403,6 +1409,10 @@ fn listed() {
             }
         });
         if promote_siblings && !used_shader_sets.is_empty() {
+            // Promote non-async-geometry (`graphics_no_depth` / fullscreen / UI /
+            // post-FX) siblings first because those cannot compile asynchronously
+            // without flashing and would otherwise stall live draws mid-gameplay.
+            sibling_candidates.sort_by_key(|(_, p)| p.is_async_geometry());
             for (sig, p) in sibling_candidates {
                 if kept_resident_total >= cap {
                     break;
@@ -2433,15 +2443,19 @@ fn workers() -> bool {
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let logical = crate::cpus::usable();
         let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, 30);
+        let urgent_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
             in_play,
             startup,
+            urgent_lanes,
             "host pipeline workers: pool sized (BELOW_NORMAL boot, LOWEST play + urgent-blob lane)"
         );
         for i in 0..startup {
             running |= spawn_worker(i, in_play);
         }
-        spawn_urgent_blob_worker();
+        for i in 0..urgent_lanes {
+            spawn_urgent_blob_worker(i);
+        }
         running
     })
 }
@@ -2536,9 +2550,9 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
     }
 }
 
-fn spawn_urgent_blob_worker() {
+fn spawn_urgent_blob_worker(idx: usize) {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let mut builder = std::thread::Builder::new().name("larp-pipelines-urgent-blob".into());
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-urgent-blob-{idx}"));
     if let Some(stack) = worker_stack() {
         builder = builder.stack_size(stack);
     }
@@ -2615,7 +2629,20 @@ fn say_drained() {
             && LISTED_QUEUED.load(Ordering::Relaxed)
             && WAITING.load(Ordering::Relaxed) == 0
         {
-            super::evict_disk_backed();
+            // Evict disk-backed warmup payloads ONCE off-thread (never on a
+            // live title recording thread inside `make_here` and never re-scanning
+            // 19k+ shaders on late mid-gameplay batches to free 0 MB).
+            static EVICTED_ONCE: std::sync::Once = std::sync::Once::new();
+            EVICTED_ONCE.call_once(|| {
+                let _ = std::thread::Builder::new().name("larp-shader-evict".into()).spawn(|| {
+                    // SAFETY: plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    super::evict_disk_backed();
+                });
+            });
             crate::drivercache::trigger_early_trim();
         }
     }

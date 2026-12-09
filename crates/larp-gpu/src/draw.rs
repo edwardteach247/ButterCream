@@ -2354,10 +2354,10 @@ impl HeapMirrorPool {
         static POOL: std::sync::OnceLock<HeapMirrorPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
             let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-            // Cap helpers to at most 3 (4 total threads with caller) and boost priority
-            // to match frame threads so a busy scene transition never leaves the 7th
-            // unboosted helper stalled 30-58 ms in Windows' run queue while `KEPT` is held.
-            let helpers = (logical / 4).clamp(1, 3);
+            // Allow up to 7 helpers (8 total threads with caller) at frame priority so
+            // massive 40k+ slot `all=true` world-entry sweeps scale across cores while
+            // small normal passes still wake only 0-1 helpers.
+            let helpers = (logical / 2).clamp(1, 7);
             let shared: &'static HeapMirrorShared = Box::leak(Box::new(HeapMirrorShared {
                 dispatch: std::sync::Mutex::new(HeapMirrorDispatch { epoch: 0, tickets: 0 }),
                 work_cv: std::sync::Condvar::new(),
@@ -2431,9 +2431,13 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
-        // Wake ONLY the exact number of helpers needed (~256 slots per worker) via
-        // ticket-gated `notify_one`, never waking idle helpers that stall `done_cv`.
-        let wake_helpers = (slots.len() / 256).saturating_sub(1).min(self.helpers);
+        // Wake all helpers on massive `all=true` (>= 4096 slot) sweeps, and scale
+        // conservatively (~1024 slots per helper) on normal passes to avoid wakeup tail.
+        let wake_helpers = if slots.len() >= 4096 {
+            self.helpers
+        } else {
+            (slots.len() / 1024).min(self.helpers)
+        };
         if wake_helpers == 0 {
             for (k, &index) in slots.iter().enumerate() {
                 out[k] = mirror_heap_slot(heap, host, index);

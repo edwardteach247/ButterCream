@@ -190,6 +190,12 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has immediate map/dead work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check for whether [`send`] currently has pending tile map/dead work.
+#[inline]
+pub(crate) fn has_pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
 /// Earliest `now_us()` timestamp at which the front of `idle` expires (`u64::MAX` when empty);
 /// lets `send()` return immediately without locking `SPARSE` during the 2-second idle window.
 static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);

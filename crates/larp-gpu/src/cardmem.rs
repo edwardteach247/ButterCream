@@ -116,10 +116,18 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under: the budget less a safety margin
+    /// (at least [`MARGIN_LEAST`]). 12 GB-class GPUs (`10..13 GiB` DXGI budget)
+    /// reserve a 10% margin instead of 1/16 so kept-mip eviction and idle
+    /// sparse-tile unmapping engage before physical VRAM reaches the WDDM
+    /// paging cliff (~94%+ alongside desktop/DWM overhead).
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if self.budget >= LOW_VRAM_UNDER && self.budget < HIGH_VRAM_FROM {
+            self.budget / 10
+        } else {
+            self.budget / 16
+        };
+        self.budget.saturating_sub(margin.max(MARGIN_LEAST))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -273,7 +281,15 @@ pub(crate) fn over_target() -> bool {
 }
 
 fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
-    if low_vram { budget / 2 } else { budget / 10 * 8 }
+    if low_vram {
+        budget / 2
+    } else if budget < HIGH_VRAM_FROM {
+        // 12 GB-class GPUs: spill late-arriving `Pool::Copies` past 70% of DXGI
+        // budget to system RAM before physical VRAM nears the WDDM paging cliff.
+        budget / 10 * 7
+    } else {
+        budget / 10 * 8
+    }
 }
 
 pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
@@ -339,6 +355,8 @@ pub(crate) fn share_buffers() -> bool {
 
 /// Budget under which aggressive 8 GB low-VRAM caps engage (`< 10 GiB` DXGI budget).
 const LOW_VRAM_UNDER: u64 = 10 << 30;
+/// Budget at or above which high-VRAM 16/24 GB relaxed margins apply (`>= 13 GiB` DXGI budget).
+const HIGH_VRAM_FROM: u64 = 13 << 30;
 
 /// Budget under which alias-pool sharing engages (`< 10 GiB` DXGI budget, matching
 /// [`LOW_VRAM_UNDER`]). Kept off by default on 12 GB+ GPUs (~10.3-11.2 GiB Windows budget):
@@ -435,13 +453,24 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_triggers_low_vram, budget_triggers_share, placeable_cap};
+    use super::{Figures, budget_triggers_low_vram, budget_triggers_share, placeable_cap};
 
     #[test]
     fn low_vram_placeable_cap_reserves_half_budget() {
-        let budget = 8u64 << 30;
-        assert_eq!(placeable_cap(budget, true), budget / 2);
-        assert_eq!(placeable_cap(budget, false), budget / 10 * 8);
+        let b8 = 8u64 << 30;
+        assert_eq!(placeable_cap(b8, true), b8 / 2);
+        let b12 = (10u64 << 30) + (716u64 << 20);
+        assert_eq!(placeable_cap(b12, false), b12 / 10 * 7);
+        let b16 = 14u64 << 30;
+        assert_eq!(placeable_cap(b16, false), b16 / 10 * 8);
+    }
+
+    #[test]
+    fn mid_vram_target_reserves_ten_percent_headroom() {
+        let f12 = Figures { budget: 10_380u64 << 20, system: 10_380u64 << 20, used: 0 };
+        assert_eq!(f12.target(), f12.budget - f12.budget / 10);
+        let f16 = Figures { budget: 14_800u64 << 20, system: 14_800u64 << 20, used: 0 };
+        assert_eq!(f16.target(), f16.budget - f16.budget / 16);
     }
 
     #[test]

@@ -274,9 +274,10 @@ const fn warm_threshold(kind: Kind) -> u64 {
         // prewarm as soon as no single heap has strictly > 32 MiB left so a
         // full 32 MiB slot still sits ready while the next 64 MiB heap builds.
         Kind::Upload => MOST + STEP,
-        // For all 32 MiB pools, prewarm once no single heap has >= 16 MiB free
-        // (4 full 4 MiB geometry chunks of runway).
-        _ => hs / 2,
+        // For all 32 MiB pools, prewarm once no active heap has >= 24 MiB free
+        // (6 full 4 MiB geometry chunks of runway) so `larp-heap-warm` finishes
+        // CreateHeap (22-48 ms) before foreground allocations drain the heap.
+        _ => hs * 3 / 4,
     }
 }
 
@@ -284,13 +285,33 @@ const fn warm_threshold(kind: Kind) -> u64 {
 const fn spare_cap_for(kind: usize, card_pressure: bool) -> usize {
     match kind {
         // Under VRAM budget pressure, drop all empty card spares immediately;
-        // otherwise keep at most 1 empty 32 MiB spare per card pool (<= 128 MiB
-        // total worst-case across all 4 segregated card pools) so scene bursts
-        // never fall into synchronous foreground CreateHeap stalls.
-        0 | 4 | 5 | 6 => if card_pressure { 0 } else { 1 },
-        // PC pools keep 1 empty spare (released on pressure via ram_release_spare_pc).
+        // otherwise keep up to 2 empty 32 MiB spares for bursty geometry streaming
+        // (`CardGeometry`) and 1 spare for the other segregated card pools so
+        // world/camera bursts never fall into synchronous foreground CreateHeap stalls.
+        4 => if card_pressure { 0 } else { 2 },
+        0 | 5 | 6 => if card_pressure { 0 } else { 1 },
+        // Upload (PC RAM) keeps 2 empty spares to absorb back-to-back 32 MiB
+        // upload rings (trimmed to 1 under RAM pressure via `ram_release_spare_pc`).
+        1 => 2,
+        // Other PC pools keep 1 empty spare.
         _ => 1,
     }
+}
+
+#[inline]
+fn pool_needs_warm(pool: &Pool, kind: Kind, hs: u64, target_spares: usize) -> bool {
+    if pool.refused || target_spares == 0 || pool.empty_count >= target_spares {
+        return false;
+    }
+    let max_active_free = pool
+        .heaps
+        .iter()
+        .flatten()
+        .filter(|h| !h.empty(hs))
+        .map(|h| h.free_bytes)
+        .max()
+        .unwrap_or(0);
+    max_active_free < warm_threshold(kind)
 }
 
 fn start_warmer() {
@@ -338,48 +359,46 @@ fn start_warmer() {
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
                     let hs = heap_size(kind);
-                    // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps.
-                    if kind.is_card() && !crate::cardmem::may_grow(hs) {
-                        continue;
-                    }
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
-                    // Re-check under the per-kind pool lock before allocating: skip if
-                    // we already have an empty spare or a single heap with >= thresh free.
-                    let thresh = warm_threshold(kind);
-                    let need = {
-                        let pool = pool(idx);
-                        let max_free = pool
-                            .heaps
-                            .iter()
-                            .flatten()
-                            .map(|h| h.free_bytes)
-                            .max()
-                            .unwrap_or(0);
-                        !pool.refused && pool.empty_count == 0 && max_free < thresh
-                    };
-                    if !need {
-                        continue;
+                    loop {
+                        let card_pressure =
+                            kind.is_card() && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+                        let target_spares = spare_cap_for(idx, card_pressure);
+                        if target_spares == 0 {
+                            break;
+                        }
+                        // Never overshoot the card's VRAM budget by speculatively prewarming Card heaps.
+                        if kind.is_card() && !crate::cardmem::may_grow(hs) {
+                            break;
+                        }
+                        // Re-check under the per-kind pool lock before allocating.
+                        let need = {
+                            let pool = pool(idx);
+                            pool_needs_warm(&pool, kind, hs, target_spares)
+                        };
+                        if !need {
+                            break;
+                        }
+                        let desc = heap_desc(kind);
+                        let mut heap: Option<ID3D12Heap> = None;
+                        // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
+                        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                        let Some(heap) = made.ok().and(heap) else { break };
+                        crate::made::at("heap of placed buffers (prewarmed)", hs);
+                        crate::hostmem::heap_of_pieces(kind.place(), hs);
+                        crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
+                        let mut free = BTreeMap::new();
+                        free.insert(0, hs);
+                        let entry = Heap { heap, free, free_bytes: hs };
+                        let mut pool = pool(idx);
+                        match pool.heaps.iter().position(Option::is_none) {
+                            Some(i) => pool.heaps[i] = Some(entry),
+                            None => pool.heaps.push(Some(entry)),
+                        }
+                        pool.total_free += hs;
+                        pool.empty_count += 1;
                     }
-                    let desc = heap_desc(kind);
-                    let mut heap: Option<ID3D12Heap> = None;
-                    // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
-                    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                    let Some(heap) = made.ok().and(heap) else { continue };
-                    crate::made::at("heap of placed buffers (prewarmed)", hs);
-                    crate::hostmem::heap_of_pieces(kind.place(), hs);
-                    crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
-                    let mut free = BTreeMap::new();
-                    free.insert(0, hs);
-                    let entry = Heap { heap, free, free_bytes: hs };
-                    let mut pool = pool(idx);
-                    match pool.heaps.iter().position(Option::is_none) {
-                        Some(i) => pool.heaps[i] = Some(entry),
-                        None => pool.heaps.push(Some(entry)),
-                    }
-                    pool.total_free += hs;
-                    pool.empty_count += 1;
-                    drop(pool);
                     drop(_creating);
                 }
             }
@@ -406,7 +425,11 @@ fn request_warm(kind: Kind) {
     if !prewarm_enabled() {
         return;
     }
-    if kind.is_card() && !crate::cardmem::may_grow(heap_size(kind)) {
+    if kind.is_card()
+        && (crate::cardmem::low_vram()
+            || crate::cardmem::over_target()
+            || !crate::cardmem::may_grow(heap_size(kind)))
+    {
         return;
     }
     start_warmer();
@@ -449,12 +472,8 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         if was_empty && len > 0 {
             pool.empty_count = pool.empty_count.saturating_sub(1);
         }
-        let max_free = if pool.empty_count > 0 {
-            hs
-        } else {
-            pool.heaps.iter().flatten().map(|h| h.free_bytes).max().unwrap_or(0)
-        };
-        let should_warm = !pool.refused && pool.empty_count == 0 && max_free < warm_threshold(kind);
+        let target_spares = spare_cap_for(kind as usize, false);
+        let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
         return Ok(Some((heap, i, at, should_warm)));
     }
     if pool.refused { Err(()) } else { Ok(None) }
@@ -530,12 +549,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if is_empty {
         pool.empty_count += 1;
     }
-    let max_free = if pool.empty_count > 0 {
-        hs
-    } else {
-        pool.heaps.iter().flatten().map(|h| h.free_bytes).max().unwrap_or(0)
-    };
-    let should_warm = !pool.refused && pool.empty_count == 0 && max_free < warm_threshold(kind);
+    let target_spares = spare_cap_for(kind as usize, false);
+    let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
     drop(pool);
     drop(_creating);
     if should_warm {
@@ -915,7 +930,11 @@ mod tests {
         }
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
-        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+        assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false), 2);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true), 0);
+        assert_eq!(spare_cap_for(Kind::Upload as usize, false), 2);
+        for k in [Kind::Card, Kind::CardTransient, Kind::CardPinned] {
             assert_eq!(spare_cap_for(k as usize, false), 1);
             assert_eq!(spare_cap_for(k as usize, true), 0);
         }
