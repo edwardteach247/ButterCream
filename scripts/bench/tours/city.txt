@@ -1,0 +1,10 @@
+# ButterCreme Vice City Streaming & Dense Urban Tour (3 Moving City Scenes, ~75s in-world)
+# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# Live-scouted & visually verified Vice City districts (Downtown Metromover, Vice Beach, Brickell/South VC).
+# Uses `glide:dx,dy,dz` to move camera + player + streaming focus ~2.6 km across Vice City, triggering
+# sustained 10k-15k draw-call city loads, DirectStorage/BCPack streaming bursts, and heavy RAM/VRAM pressure.
+# Format:
+# id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode
+vice_downtown_glide         | -400.0,-300.0,2.01   |  90.0 | 12:00 | 0x36A83D84 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 15 | 58.0 | 16.0 | glide:350,400,0
+vice_beach_night_glide      | 1920.0,650.0,2.91    |   0.0 | 23:30 | 0x7C1C4A13 | 1.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 15 | 58.0 | 14.0 | glide:-120,450,0
+vice_brickell_skyline_glide | -900.0,-1500.0,2.79  |  90.0 | 17:30 | 0x614A1F91 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 | 6 | 15 | 58.0 | 16.0 | glide:800,150,0

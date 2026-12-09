@@ -12,11 +12,14 @@ pub enum CoordKind {
     Relative,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum CamMode {
     Pan360,
     Static,
     Scout,
+    /// Smoothly moves camera + player + streaming focus from `pos` to `pos + delta`
+    /// during `pan_s`, continuously triggering heavy city streaming loads.
+    Glide(Vec3),
 }
 
 #[derive(Clone)]
@@ -59,6 +62,25 @@ fn parse_hm(s: &str) -> Option<(u32, u32)> {
     let h = parts.next()?.trim().parse::<u32>().ok()?;
     let m = parts.next()?.trim().parse::<u32>().ok()?;
     if h < 24 && m < 60 { Some((h, m)) } else { None }
+}
+
+fn parse_cam_mode(s: &str) -> CamMode {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("glide:").or_else(|| t.strip_prefix("GLIDE:")) {
+        let mut it = rest.split(',');
+        if let (Some(x), Some(y), Some(z)) = (
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+            it.next().and_then(parse_f32),
+        ) {
+            return CamMode::Glide(Vec3::new(x, y, z));
+        }
+    }
+    match t {
+        "static" | "STATIC" => CamMode::Static,
+        "scout" | "SCOUT" => CamMode::Scout,
+        _ => CamMode::Pan360,
+    }
 }
 
 fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
@@ -105,11 +127,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let pan_s = cols[12].parse::<u32>().unwrap_or(15);
         let cam_fov = parse_f32(cols[13]).unwrap_or(55.0).clamp(15.0, 110.0);
         let cam_dz = parse_f32(cols[14]).unwrap_or(2.5);
-        let cam_mode = match cols[15] {
-            "static" | "STATIC" => CamMode::Static,
-            "scout" | "SCOUT" => CamMode::Scout,
-            _ => CamMode::Pan360,
-        };
+        let cam_mode = parse_cam_mode(cols[15]);
         scenes.push(SceneSpec {
             id: String::from(cols[0]),
             coord_kind,
