@@ -56,7 +56,7 @@ fn bound() -> u64 {
         std::env::var("LARP_RT_STRUCT_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(64)
+            .unwrap_or(192)
     }) << 20
 }
 
@@ -66,7 +66,7 @@ fn age() -> std::time::Duration {
         std::env::var("LARP_RT_STRUCT_CACHE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(30)
+            .unwrap_or(60)
     }))
 }
 
@@ -122,44 +122,48 @@ const W_OWNED: usize = 2;
 const W_UNREADABLE: usize = 3;
 
 fn readable(at: u64, len: u64) -> Result<(), usize> {
-    if len == 0 {
-        return Ok(());
+    match crate::pieces::check_unwritten_range(at, len) {
+        crate::pieces::UnwrittenRead::Ok => Ok(()),
+        crate::pieces::UnwrittenRead::Owned => Err(W_OWNED),
+        crate::pieces::UnwrittenRead::Unreadable => Err(W_UNREADABLE),
     }
-    if crate::pieces::holds(at, len) || crate::regions::owned(at as usize, len as usize) {
-        return Err(W_OWNED);
-    }
-    Ok(())
 }
 
 fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
-    let mut buf = Vec::new();
-    let mut take = |h: &mut Hasher, from: u64, n: u64| -> Result<(), usize> {
-        buf.resize(n as usize, 0);
-        if !crate::host::read_into((at + from) as *const u8, &mut buf) {
-            return Err(W_UNREADABLE);
-        }
-        h.word(from);
-        h.bytes(&buf);
-        Ok(())
-    };
-    if full || len <= 8 << 10 {
-        let mut from = 0;
-        while from < len {
-            let n = (len - from).min(64 << 10);
-            take(h, from, n)?;
-            from += n;
-        }
-    } else {
-        take(h, 0, 4 << 10)?;
-        let span = len - (8 << 10);
-        for k in 0..32u64 {
-            let from = (4 << 10) + (span * k / 32) / 256 * 256;
-            take(h, from, 256u64.min(len - (4 << 10) - from))?;
-        }
-        take(h, len - (4 << 10), 4 << 10)?;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    h.word(len);
-    Ok(())
+    SCRATCH.with_borrow_mut(|buf| {
+        let mut take = |h: &mut Hasher, from: u64, n: u64| -> Result<(), usize> {
+            buf.resize(n as usize, 0);
+            match crate::pieces::read_unwritten_into(at, from, buf) {
+                crate::pieces::UnwrittenRead::Ok => {}
+                crate::pieces::UnwrittenRead::Owned => return Err(W_OWNED),
+                crate::pieces::UnwrittenRead::Unreadable => return Err(W_UNREADABLE),
+            }
+            h.word(from);
+            h.bytes(buf);
+            Ok(())
+        };
+        if full || len <= 8 << 10 {
+            let mut from = 0;
+            while from < len {
+                let n = (len - from).min(64 << 10);
+                take(h, from, n)?;
+                from += n;
+            }
+        } else {
+            take(h, 0, 4 << 10)?;
+            let span = len - (8 << 10);
+            for k in 0..32u64 {
+                let from = (4 << 10) + (span * k / 32) / 256 * 256;
+                take(h, from, 256u64.min(len - (4 << 10) - from))?;
+            }
+            take(h, len - (4 << 10), 4 << 10)?;
+        }
+        h.word(len);
+        Ok(())
+    })
 }
 
 pub(super) fn key(d: u64) -> Option<Keyed> {
@@ -192,14 +196,6 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
     for i in 0..u64::from(h.count.min(super::MOST_GEOMETRIES)) {
         let g = h.descs + i * 56;
         let mut raw = super::read::<[u64; 7]>(g).ok_or(W_UNREADABLE)?;
-        // Fast bail-out before `describe` / transform reads / hashing: streamed
-        // geometry lives in `pieces` (non-CPU-mapped addresses), which `readable`
-        // rejects with `W_OWNED`.
-        if (raw[5] != 0 && crate::pieces::holds(raw[5], 1))
-            || (raw[4] != 0 && crate::pieces::holds(raw[4], 1))
-        {
-            return Err(W_OWNED);
-        }
         let desc = super::describe(g, 0).map_err(|_| W_UNREADABLE)?;
         raw[1] = u64::from(raw[1] != 0);
         raw[4] = 0;

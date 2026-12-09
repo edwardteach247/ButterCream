@@ -1019,10 +1019,10 @@ pub(crate) enum Wait {
 }
 
 fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Opt-in (`LARP_SCOPED_COPY_BARRIER=1`, default OFF): narrows buffer-only copy
+/// Default ON (`LARP_SCOPED_COPY_BARRIER=0` disables): narrows buffer-only copy
 /// waits so active `RENDER_TARGET`/`DEPTH_STENCIL` work is not drained.
 pub(crate) fn scoped_copy_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2062,7 +2062,7 @@ mod scoped_copy_tests {
 
     #[test]
     fn scoped_buffer_copy_wait_omits_rt_ds_and_keeps_texture_full() {
-        assert!(!parse_scoped_copy_barriers(None));
+        assert!(parse_scoped_copy_barriers(None));
         assert!(!parse_scoped_copy_barriers(Some("0")));
         assert!(parse_scoped_copy_barriers(Some("1")));
         for rt in [false, true] {

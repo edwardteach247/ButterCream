@@ -296,8 +296,10 @@ pub fn bulk_mode() -> BulkMode {
     })
 }
 
-/// Slow (E-core) logical CPU mask on hybrid hosts within the process affinity mask.
-/// Returns `None` on uniform (non-hybrid) CPUs.
+/// Slow (E-core) or secondary-CCD logical CPU mask within the process affinity mask.
+/// On Intel hybrid CPUs returns the E-core mask; on dual-CCD AMD Ryzen (X3D or
+/// multi-CCD with uniform efficiency class) returns the non-preferred CCD (`allowed & !better`).
+/// Returns `None` on single-CCD uniform CPUs.
 pub fn slow_cores() -> Option<usize> {
     static SLOW: OnceLock<Option<usize>> = OnceLock::new();
     *SLOW.get_or_init(|| {
@@ -309,11 +311,19 @@ pub fn slow_cores() -> Option<usize> {
         }
         let cores = classed_cores().ok()?;
         let fastest = cores.iter().map(|core| core.0).max()?;
-        if cores.iter().all(|core| core.0 == fastest) {
-            return None;
+        if !cores.iter().all(|core| core.0 == fastest) {
+            let slow = cores
+                .iter()
+                .filter(|core| core.0 != fastest)
+                .fold(0u64, |all, core| all | core.1)
+                & allowed as u64;
+            if slow != 0 && slow != allowed as u64 {
+                return Some(slow as usize);
+            }
         }
-        let slow = cores.iter().filter(|core| core.0 != fastest).fold(0u64, |all, core| all | core.1) & allowed as u64;
-        (slow != 0 && slow != allowed as u64).then_some(slow as usize)
+        let best = better()? & allowed as u64;
+        let other = (allowed as u64) & !best;
+        (other != 0 && best != 0).then_some(other as usize)
     })
 }
 
@@ -594,22 +604,35 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: in [`Mode::Fast`] not passed on even on
+/// uniform single-CCD hosts so Xbox single-core pinning masks cannot stack hot
+/// threads onto the same host core; in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
-        }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+    static PROCESS_ALLOWED: OnceLock<usize> = OnceLock::new();
+    if mode() == Mode::Fast {
+        let effective = bound_to().unwrap_or_else(|| {
+            *PROCESS_ALLOWED.get_or_init(|| {
+                let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+                let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+                let (mut allowed, mut system) = (0usize, 0usize);
+                if get(process, &mut allowed, &mut system) != 0 && allowed != 0 {
+                    allowed
+                } else {
+                    mask.max(1)
+                }
+            })
+        });
+        SAID.call_once(|| {
+            tracing::debug!(
+                asked = listed(mask as u64),
+                effective = listed(effective as u64),
+                "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on in fast mode"
+            )
+        });
+        effective
+    } else {
+        host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask)
     }
 }
 

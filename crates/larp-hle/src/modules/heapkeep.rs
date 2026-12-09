@@ -57,11 +57,11 @@ fn enabled() -> bool {
     *ON.get_or_init(|| {
         let v = std::env::var("LARP_HEAPL_KEEP").unwrap_or_default();
         match v.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" => false,
-            "1" | "on" => true,
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
             other => {
-                tracing::warn!(value = other, "LARP_HEAPL_KEEP: 0 or 1; anything else is off");
-                false
+                tracing::warn!(value = other, "LARP_HEAPL_KEEP: 0 or 1; defaulting to on");
+                true
             }
         }
     })

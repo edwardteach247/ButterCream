@@ -27,11 +27,12 @@ pub(crate) enum Mode {
     Live,
 }
 
-fn parse_mode(v: &str) -> Option<Mode> {
+fn parse_mode(v: &str, fg_active: bool) -> Option<Mode> {
     match v.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Some(Mode::Off),
+        "" | "auto" => Some(if fg_active { Mode::Live } else { Mode::Off }),
+        "0" | "off" | "false" => Some(Mode::Off),
         "verify" => Some(Mode::Verify),
-        "1" | "on" | "live" => Some(Mode::Live),
+        "1" | "on" | "live" | "true" => Some(Mode::Live),
         _ => None,
     }
 }
@@ -40,10 +41,11 @@ pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let v = std::env::var("LARP_PRESENT_QUEUE").unwrap_or_default();
-        let m = match parse_mode(&v) {
+        let fg_active = crate::slfg::ready() || crate::dlssfg::skodar_asked();
+        let m = match parse_mode(&v, fg_active) {
             Some(m) => m,
             None => {
-                tracing::warn!(value = %v, "LARP_PRESENT_QUEUE: 0, verify, or 1; anything else is off");
+                tracing::warn!(value = %v, "LARP_PRESENT_QUEUE: auto, 0, verify, or 1; anything else is off");
                 Mode::Off
             }
         };
@@ -568,11 +570,13 @@ mod tests {
 
     #[test]
     fn parses_mode_values() {
-        assert_eq!(parse_mode(""), Some(Mode::Off));
-        assert_eq!(parse_mode("0"), Some(Mode::Off));
-        assert_eq!(parse_mode("off"), Some(Mode::Off));
-        assert_eq!(parse_mode("verify"), Some(Mode::Verify));
-        assert_eq!(parse_mode("1"), Some(Mode::Live));
-        assert_eq!(parse_mode("bogus"), None);
+        assert_eq!(parse_mode("", false), Some(Mode::Off));
+        assert_eq!(parse_mode("", true), Some(Mode::Live));
+        assert_eq!(parse_mode("auto", true), Some(Mode::Live));
+        assert_eq!(parse_mode("0", true), Some(Mode::Off));
+        assert_eq!(parse_mode("off", true), Some(Mode::Off));
+        assert_eq!(parse_mode("verify", false), Some(Mode::Verify));
+        assert_eq!(parse_mode("1", false), Some(Mode::Live));
+        assert_eq!(parse_mode("bogus", false), None);
     }
 }

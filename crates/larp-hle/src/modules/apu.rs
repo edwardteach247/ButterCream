@@ -11,9 +11,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -130,7 +130,47 @@ pub struct ApuResult {
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
 
-pub struct Connection {
+// SAFETY: the raw pointers are title addresses inside `ConnectionInner::memory`,
+// valid until `XApuDisconnect` drains all in-flight jobs.
+unsafe impl Send for Process {}
+
+enum ApuCmd {
+    Activate { channels: u32, start_pitch: f32 },
+    Deactivate,
+    Reset { decoder_only: bool },
+    Notify,
+    Process(Process),
+}
+
+struct ApuJob {
+    seq: u64,
+    id: CommandId,
+    cmd: ApuCmd,
+}
+
+struct StreamSlot {
+    stream: Option<Stream>,
+    running: bool,
+    pending: VecDeque<ApuJob>,
+}
+
+struct ConnQueue {
+    /// Deactivated Opus decoders and scratch buffers pooled for reuse so
+    /// stream activation/deactivation avoids heap traffic on the audio thread.
+    spare: Vec<OpusDecoder>,
+    spare_pcm: Vec<Vec<f32>>,
+    /// Commands queued (in-flight + ready-not-dequeued), per stream.
+    queued: Vec<u32>,
+    results: VecDeque<ApuResult>,
+    completed_oob: BTreeMap<u64, (ApuResult, bool)>,
+    next_seq: u64,
+    next_publish: u64,
+    in_flight: usize,
+    commands: u32,
+    dequeued: u32,
+}
+
+struct ConnectionInner {
     memory: *mut u8,
     layout: Layout,
     event: HANDLE,
@@ -139,24 +179,187 @@ pub struct Connection {
     /// `XApuProcessType`, and the frames of each converted output.
     process: u32,
     chunk: usize,
-    state: Mutex<State>,
+    handle_addr: std::sync::atomic::AtomicUsize,
+    streams: Vec<Mutex<StreamSlot>>,
+    queue: Mutex<ConnQueue>,
+    idle_cv: Condvar,
 }
 
-struct State {
-    streams: Vec<Option<Stream>>,
-    /// Deactivated Opus decoders and scratch buffers pooled for reuse so
-    /// stream activation/deactivation avoids heap traffic on the audio thread.
-    spare: Vec<OpusDecoder>,
-    spare_pcm: Vec<Vec<f32>>,
-    /// Results not yet dequeued, per stream.
-    queued: Vec<u32>,
-    results: VecDeque<ApuResult>,
-    commands: u32,
-    dequeued: u32,
+// SAFETY: `memory` and `event` stay valid until `XApuDisconnect` waits for `in_flight == 0`.
+unsafe impl Send for ConnectionInner {}
+unsafe impl Sync for ConnectionInner {}
+
+pub struct Connection {
+    inner: Arc<ConnectionInner>,
 }
 
-fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
-    c.state.lock().unwrap_or_else(|e| e.into_inner())
+struct ApuPool {
+    ready: Mutex<VecDeque<(Arc<ConnectionInner>, usize)>>,
+    wake: Condvar,
+}
+
+fn apu_pool() -> &'static ApuPool {
+    static POOL: OnceLock<Arc<ApuPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(ApuPool {
+            ready: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        });
+        for i in 0..2usize {
+            let p = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-apu-{i}"))
+                .spawn(move || loop {
+                    let (conn, stream_idx) = {
+                        let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().unwrap()
+                    };
+                    conn.drain_stream(stream_idx);
+                });
+        }
+        pool
+    })
+}
+
+fn apu_async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_APU_ASYNC").map_or(true, |v| v.trim() != "0"))
+}
+
+impl ConnectionInner {
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, ConnQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn execute_job(&self, stream_idx: usize, slot: &mut Option<Stream>, job: &ApuJob) -> ApuResult {
+        let id = job.id;
+        let mut result = ApuResult {
+            id,
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error: S_OK,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        };
+        match &job.cmd {
+            ApuCmd::Activate { channels, start_pitch } => {
+                let (channels, start_pitch) = (*channels, *start_pitch);
+                tracing::debug!(stream = stream_idx, channels, process = self.process, "audio stream activated");
+                result.error = if slot.is_some() {
+                    ALREADY_ACTIVE
+                } else {
+                    let mut q = self.lock_queue();
+                    let ConnQueue { spare, spare_pcm, .. } = &mut *q;
+                    match Stream::new(self.process, channels, start_pitch, spare, spare_pcm) {
+                        Some(s) => {
+                            *slot = Some(s);
+                            S_OK
+                        }
+                        None => {
+                            tracing::warn!(stream = stream_idx, channels, process = self.process, "audio decoder: a stream of these channels is not taken");
+                            E_INVALIDARG
+                        }
+                    }
+                };
+            }
+            ApuCmd::Deactivate => {
+                if let Some(old) = slot.take() {
+                    let mut q = self.lock_queue();
+                    if let Some(d) = old.decoder
+                        && q.spare.len() < q.spare.capacity()
+                    {
+                        q.spare.push(d);
+                    }
+                    if !old.pcm.is_empty() && q.spare_pcm.len() < q.spare_pcm.capacity() {
+                        q.spare_pcm.push(old.pcm);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                opus_log(self.handle_addr.load(std::sync::atomic::Ordering::Relaxed) as *const Connection, stream_idx, None);
+            }
+            ApuCmd::Reset { decoder_only } => {
+                if let Some(s) = slot {
+                    s.reset(*decoder_only);
+                }
+            }
+            ApuCmd::Notify => {}
+            ApuCmd::Process(command) => {
+                match slot {
+                    Some(Stream { decoder: Some(d), converter: None, pcm }) => {
+                        process(d, pcm, self.options, command, &mut result);
+                    }
+                    Some(s) => s.convert(self, command, &mut result),
+                    None => result.error = INVALID_STREAM,
+                }
+                #[cfg(feature = "diagnostics")]
+                opus_log(self.handle_addr.load(std::sync::atomic::Ordering::Relaxed) as *const Connection, stream_idx, Some(result.frames));
+            }
+        }
+        report(&id, self.process, &result);
+        result
+    }
+
+    fn publish_result(&self, seq: u64, result: ApuResult, signal: bool) {
+        let mut should_signal = false;
+        let mut q = self.lock_queue();
+        if seq == q.next_publish {
+            q.results.push_back(result);
+            q.next_publish += 1;
+            should_signal |= signal;
+            loop {
+                let want = q.next_publish;
+                let Some((res, sig)) = q.completed_oob.remove(&want) else {
+                    break;
+                };
+                q.results.push_back(res);
+                q.next_publish += 1;
+                should_signal |= sig;
+            }
+        } else {
+            q.completed_oob.insert(seq, (result, signal));
+        }
+        q.in_flight -= 1;
+        let idle = q.in_flight == 0;
+        drop(q);
+        if should_signal && !self.event.is_null() {
+            // SAFETY: our event, alive until `XApuDisconnect` waits for `in_flight == 0`.
+            unsafe { SetEvent(self.event) };
+        }
+        if idle {
+            self.idle_cv.notify_all();
+        }
+    }
+
+    fn drain_stream(&self, stream_idx: usize) {
+        let mutex = &self.streams[stream_idx];
+        loop {
+            let mut slot = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(job) = slot.pending.pop_front() else {
+                slot.running = false;
+                return;
+            };
+            let seq = job.seq;
+            let signal = job.id.options & SIGNAL != 0;
+            let result = self.execute_job(stream_idx, &mut slot.stream, &job);
+            drop(slot);
+            self.publish_result(seq, result, signal);
+        }
+    }
+
+    fn wait_idle(&self) {
+        let mut q = self.lock_queue();
+        while q.in_flight > 0 {
+            q = self.idle_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 pub extern "system" fn XApuConnect(
@@ -212,7 +415,7 @@ pub extern "system" fn XApuConnect(
         options = input.options,
         "audio decoder connected"
     );
-    let connection = Box::new(Connection {
+    let inner = Arc::new(ConnectionInner {
         memory,
         layout,
         event,
@@ -220,23 +423,40 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         process: input.process,
         chunk: input.frames_per_output as usize,
-        state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
+        handle_addr: std::sync::atomic::AtomicUsize::new(0),
+        streams: (0..streams)
+            .map(|_| {
+                Mutex::new(StreamSlot {
+                    stream: None,
+                    running: false,
+                    pending: VecDeque::new(),
+                })
+            })
+            .collect(),
+        queue: Mutex::new(ConnQueue {
             spare: Vec::with_capacity(streams),
             spare_pcm: Vec::with_capacity(streams),
             queued: vec![0; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+            completed_oob: BTreeMap::new(),
+            next_seq: 0,
+            next_publish: 0,
+            in_flight: 0,
             commands: 0,
             dequeued: 0,
         }),
+        idle_cv: Condvar::new(),
     });
+    let connection = Box::new(Connection { inner: Arc::clone(&inner) });
+    let raw = Box::into_raw(connection);
+    inner.handle_addr.store(raw as usize, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
             memory: memory.cast(),
             result_event: event,
         });
-        handle.write(Box::into_raw(connection));
+        handle.write(raw);
     }
     S_OK
 }
@@ -247,12 +467,14 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
-    if !connection.event.is_null() {
+    // Drain all async APU jobs before releasing connection memory and event handle.
+    connection.inner.wait_idle();
+    if !connection.inner.event.is_null() {
         // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
+        unsafe { CloseHandle(connection.inner.event) };
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
+    unsafe { std::alloc::dealloc(connection.inner.memory, connection.inner.layout) };
     S_OK
 }
 
@@ -266,101 +488,69 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
-    let mut state = lock(connection);
+    let inner = &connection.inner;
     let stream = id.stream as usize;
-    if stream >= state.streams.len() {
+    if stream >= inner.streams.len() {
         return INVALID_STREAM;
     }
-    if state.queued[stream] >= connection.per_stream {
-        return QUEUE_FULL;
-    }
-    let mut result = ApuResult {
-        id,
-        state: 0,
-        state_data: 0,
-        usec: 0,
-        error: S_OK,
-        frames: 0,
-        output_length: 0,
-        output: std::ptr::null_mut(),
-        pitch: 1.0,
-        input_length: 0,
-        input: std::ptr::null(),
-    };
-    let State {
-        streams,
-        spare,
-        spare_pcm,
-        ..
-    } = &mut *state;
-    let slot = &mut streams[stream];
-    match id.kind {
+    let cmd = match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
-            let (channels, start_pitch) = (activate.channels, activate.start_pitch);
-            tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
-            result.error = if slot.is_some() {
-                ALREADY_ACTIVE
-            } else {
-                match Stream::new(connection.process, channels, start_pitch, spare, spare_pcm) {
-                    Some(s) => {
-                        *slot = Some(s);
-                        S_OK
-                    }
-                    None => {
-                        tracing::warn!(stream, channels, process = connection.process, "audio decoder: a stream of these channels is not taken");
-                        E_INVALIDARG
-                    }
-                }
-            };
-        }
-        DEACTIVATE => {
-            if let Some(old) = slot.take() {
-                if let Some(d) = old.decoder
-                    && spare.len() < spare.capacity()
-                {
-                    spare.push(d);
-                }
-                if !old.pcm.is_empty() && spare_pcm.len() < spare_pcm.capacity() {
-                    spare_pcm.push(old.pcm);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, None);
-        }
-        RESET => {
-            if let Some(s) = slot {
-                s.reset(id.options & RESET_DECODER != 0);
+            ApuCmd::Activate {
+                channels: activate.channels,
+                start_pitch: activate.start_pitch,
             }
         }
-        NOTIFY => {}
+        DEACTIVATE => ApuCmd::Deactivate,
+        RESET => ApuCmd::Reset {
+            decoder_only: id.options & RESET_DECODER != 0,
+        },
+        NOTIFY => ApuCmd::Notify,
         PROCESS => {
             // SAFETY: a process command is this struct.
-            let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match slot {
-                Some(Stream { decoder: Some(d), converter: None, pcm }) => {
-                    process(d, pcm, connection.options, &command, &mut result);
-                }
-                Some(s) => s.convert(connection, &command, &mut result),
-                None => result.error = INVALID_STREAM,
-            }
-            #[cfg(feature = "diagnostics")]
-            opus_log(handle, stream, Some(result.frames));
+            let process_cmd = unsafe { command.cast::<Process>().read_unaligned() };
+            ApuCmd::Process(process_cmd)
         }
         _ => return INVALID_COMMAND,
-    }
-    report(&id, connection.process, &result);
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    };
+    let (seq, cmds_total) = {
+        let mut q = inner.lock_queue();
+        if q.queued[stream] >= inner.per_stream {
+            return QUEUE_FULL;
+        }
+        let seq = q.next_seq;
+        q.next_seq += 1;
+        q.queued[stream] += 1;
+        q.commands = q.commands.wrapping_add(1);
+        q.in_flight += 1;
+        (seq, q.commands)
+    };
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        unsafe { total.write(cmds_total) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+    let job = ApuJob { seq, id, cmd };
+    if apu_async_enabled() {
+        let mut slot = inner.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        slot.pending.push_back(job);
+        let wake = !slot.running;
+        if wake {
+            slot.running = true;
+        }
+        drop(slot);
+        if wake {
+            let pool = apu_pool();
+            let mut ready = pool.ready.lock().unwrap_or_else(|e| e.into_inner());
+            ready.push_back((Arc::clone(inner), stream));
+            pool.wake.notify_one();
+        }
+    } else {
+        let mut slot = inner.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
+        let signal = job.id.options & SIGNAL != 0;
+        let result = inner.execute_job(stream, &mut slot.stream, &job);
+        drop(slot);
+        inner.publish_result(seq, result, signal);
     }
     S_OK
 }
@@ -467,7 +657,7 @@ impl Stream {
     /// from `first_frame` on and at most `frame_count`, or the title's float
     /// PCM) go into the converter, and a whole output of converted frames
     /// comes out once there is one (all there is, with `Flush`).
-    fn convert(&mut self, connection: &Connection, command: &Process, result: &mut ApuResult) {
+    fn convert(&mut self, connection: &ConnectionInner, command: &Process, result: &mut ApuResult) {
         let Some(converter) = &mut self.converter else {
             result.error = INVALID_STREAM;
             return;
@@ -646,6 +836,134 @@ fn sinc_lut() -> &'static [[f32; 8]; 65] {
     &LUT
 }
 
+/// 2D precomputed polyphase windowed-sinc LUT for downsampling (`pitch in (1.0, 8.0]`),
+/// replacing 96 `f64::sin`/`cos` calls per sample with an L2-resident table lookup.
+/// 32 log-spaced pitch bands × 65 phases × 32 `f32` taps (~266 KiB).
+const DOWN_BANDS: usize = 32;
+
+struct DownBand {
+    half: usize,
+    rows: [[f32; 32]; 65],
+}
+
+fn sinc_down_lut() -> &'static [DownBand; DOWN_BANDS] {
+    static LUT: std::sync::LazyLock<Box<[DownBand; DOWN_BANDS]>> = std::sync::LazyLock::new(|| {
+        let mut bands = Vec::with_capacity(DOWN_BANDS);
+        for b in 0..DOWN_BANDS {
+            let pitch_hi = 8.0_f64.powf((b + 1) as f64 / DOWN_BANDS as f64);
+            let fc = (0.95 / pitch_hi).min(1.0);
+            let half = (4.0 * pitch_hi).ceil().min(16.0) as isize;
+            let inv_half = 1.0 / half as f64;
+            let mut rows = [[0.0f32; 32]; 65];
+            for (p, row) in rows.iter_mut().enumerate() {
+                let t = p as f64 / 64.0;
+                let mut weights = [0.0f64; 32];
+                let mut w_sum = 0.0f64;
+                for m in -(half - 1)..=half {
+                    let x = m as f64 - t;
+                    let a = std::f64::consts::PI * x * inv_half;
+                    let win = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
+                    let tap = sinc(fc * x) * win;
+                    weights[(m + 15) as usize] = tap;
+                    w_sum += tap;
+                }
+                let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
+                for k in 0..32 {
+                    row[k] = (weights[k] * inv) as f32;
+                }
+            }
+            bands.push(DownBand { half: half as usize, rows });
+        }
+        bands.into_boxed_slice().try_into().ok().unwrap()
+    });
+    &LUT
+}
+
+#[inline]
+fn down_band_index(pitch: f32) -> usize {
+    // Log2(pitch) / Log2(8.0) * DOWN_BANDS; clamp safely into 0..DOWN_BANDS.
+    let norm = pitch.log2() * (DOWN_BANDS as f32 / 3.0);
+    (norm.floor().max(0.0) as usize).min(DOWN_BANDS - 1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+}
+
+/// 8-tap AVX2+FMA interpolated FIR on contiguous mono slice `samples` (`len >= 8`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fir8_mono_avx2(samples: *const f32, r0: *const f32, r1: *const f32, frac: f32) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let vf = _mm256_set1_ps(frac);
+        let w0 = _mm256_loadu_ps(r0);
+        let w1 = _mm256_loadu_ps(r1);
+        let w = _mm256_fmadd_ps(_mm256_sub_ps(w1, w0), vf, w0);
+        let s = _mm256_loadu_ps(samples);
+        hsum256_ps(_mm256_mul_ps(s, w))
+    }
+}
+
+/// N-tap (multiple of 8) AVX2+FMA interpolated FIR on contiguous mono slice.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fir_mono_avx2(samples: *const f32, r0: *const f32, r1: *const f32, frac: f32, taps: usize) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let vf = _mm256_set1_ps(frac);
+        let mut acc = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < taps {
+            let w0 = _mm256_loadu_ps(r0.add(k));
+            let w1 = _mm256_loadu_ps(r1.add(k));
+            let w = _mm256_fmadd_ps(_mm256_sub_ps(w1, w0), vf, w0);
+            let s = _mm256_loadu_ps(samples.add(k));
+            acc = _mm256_fmadd_ps(s, w, acc);
+            k += 8;
+        }
+        hsum256_ps(acc)
+    }
+}
+
+/// N-tap (multiple of 8) AVX2+FMA interpolated FIR on contiguous interleaved stereo slice (`2*taps` f32s).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fir_stereo_avx2(samples: *const f32, r0: *const f32, r1: *const f32, frac: f32, taps: usize) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let vf = _mm256_set1_ps(frac);
+        let mut acc_l = _mm256_setzero_ps();
+        let mut acc_r = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < taps {
+            let w0 = _mm256_loadu_ps(r0.add(k));
+            let w1 = _mm256_loadu_ps(r1.add(k));
+            let w = _mm256_fmadd_ps(_mm256_sub_ps(w1, w0), vf, w0);
+            let s0 = _mm256_loadu_ps(samples.add(2 * k));
+            let s1 = _mm256_loadu_ps(samples.add(2 * k + 8));
+            let l_shuf = _mm256_shuffle_ps(s0, s1, 0x88);
+            let r_shuf = _mm256_shuffle_ps(s0, s1, 0xDD);
+            let sl = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(l_shuf), 0xD8));
+            let sr = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(r_shuf), 0xD8));
+            acc_l = _mm256_fmadd_ps(sl, w, acc_l);
+            acc_r = _mm256_fmadd_ps(sr, w, acc_r);
+            k += 8;
+        }
+        (hsum256_ps(acc_l), hsum256_ps(acc_r))
+    }
+}
+
 /// Cross-packet history depth in frames (16 frames covers `half <= 16` up to 8× downsampling).
 const HISTORY_FRAMES: usize = 16;
 
@@ -742,6 +1060,10 @@ impl Converter {
             }
         } else {
             let lut = sinc_lut();
+            let down_lut = sinc_down_lut();
+            #[cfg(target_arch = "x86_64")]
+            let has_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
 
             loop {
                 let lookahead = match mode {
@@ -751,7 +1073,7 @@ impl Converter {
                         if self.pitch <= 1.0 {
                             4usize
                         } else {
-                            (4.0 * f64::from(self.pitch)).ceil().min(16.0) as usize
+                            down_lut[down_band_index(self.pitch)].half
                         }
                     }
                 };
@@ -793,37 +1115,118 @@ impl Converter {
                         let frac = (scaled - phase as f64) as f32;
                         let r0 = &lut[phase];
                         let r1 = &lut[phase + 1];
-                        let mut w = [0.0f32; 8];
-                        for k in 0..8 {
-                            w[k] = r0[k] + (r1[k] - r0[k]) * frac;
-                        }
-                        for c in 0..channels {
-                            let mut acc = 0.0f32;
-                            for (k, &wk) in w.iter().enumerate() {
-                                acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 && i >= 3 && i + 4 < frames {
+                            let start = (i - 3) * channels;
+                            if channels == 1 {
+                                // SAFETY: `has_avx2` verified; `i - 3 + 8 <= frames`.
+                                let y = unsafe {
+                                    fir8_mono_avx2(self.input.as_ptr().add(start), r0.as_ptr(), r1.as_ptr(), frac)
+                                };
+                                self.output.push_back(y);
+                            } else {
+                                // SAFETY: `has_avx2` verified; `i - 3 + 8 <= frames` stereo pairs.
+                                let (yl, yr) = unsafe {
+                                    fir_stereo_avx2(self.input.as_ptr().add(start), r0.as_ptr(), r1.as_ptr(), frac, 8)
+                                };
+                                self.output.push_back(yl);
+                                self.output.push_back(yr);
                             }
-                            self.output.push_back(acc);
+                        } else {
+                            let mut w = [0.0f32; 8];
+                            for k in 0..8 {
+                                w[k] = r0[k] + (r1[k] - r0[k]) * frac;
+                            }
+                            for c in 0..channels {
+                                let mut acc = 0.0f32;
+                                for (k, &wk) in w.iter().enumerate() {
+                                    acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
+                                }
+                                self.output.push_back(acc);
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let mut w = [0.0f32; 8];
+                            for k in 0..8 {
+                                w[k] = r0[k] + (r1[k] - r0[k]) * frac;
+                            }
+                            for c in 0..channels {
+                                let mut acc = 0.0f32;
+                                for (k, &wk) in w.iter().enumerate() {
+                                    acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
+                                }
+                                self.output.push_back(acc);
+                            }
                         }
                     }
                     SrcMode::Sinc => {
-                        let fc = (0.95 / f64::from(self.pitch)).min(1.0);
-                        let half = (4.0 * f64::from(self.pitch)).ceil().min(16.0) as isize;
-                        let inv_half = 1.0 / half as f64;
-                        let mut acc = [0.0f64; 2];
-                        let mut w_sum = 0.0f64;
-                        for m in -(half - 1)..=half {
-                            let x = m as f64 - t;
-                            let a = std::f64::consts::PI * x * inv_half;
-                            let win = 0.42 + 0.5 * a.cos() + 0.08 * (2.0 * a).cos();
-                            let tap = sinc(fc * x) * win;
-                            w_sum += tap;
-                            for (c, slot) in acc.iter_mut().enumerate().take(channels) {
-                                *slot += f64::from(self.sample_at(base + m, c, frames)) * tap;
+                        let band = &down_lut[down_band_index(self.pitch)];
+                        let scaled = t * 64.0;
+                        let phase = (scaled as usize).min(63);
+                        let frac = (scaled - phase as f64) as f32;
+                        let r0 = &band.rows[phase];
+                        let r1 = &band.rows[phase + 1];
+                        let half = band.half;
+                        // Taps occupy `m in -(half-1)..=half`, stored at slot `m + 15`.
+                        // When `half <= 8`, all active taps fit in the center 16 slots `8..24`.
+                        let (slot_off, taps) = if half <= 8 { (8usize, 16usize) } else { (0usize, 32usize) };
+                        let m_first = slot_off as isize - 15;
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 && base + m_first >= 0 && (base + m_first) as usize + taps <= frames {
+                            let start = (base + m_first) as usize * channels;
+                            if channels == 1 {
+                                // SAFETY: `has_avx2` verified and `[start..start+taps]` is in bounds.
+                                let y = unsafe {
+                                    fir_mono_avx2(
+                                        self.input.as_ptr().add(start),
+                                        r0.as_ptr().add(slot_off),
+                                        r1.as_ptr().add(slot_off),
+                                        frac,
+                                        taps,
+                                    )
+                                };
+                                self.output.push_back(y);
+                            } else {
+                                // SAFETY: `has_avx2` verified and stereo range is in bounds.
+                                let (yl, yr) = unsafe {
+                                    fir_stereo_avx2(
+                                        self.input.as_ptr().add(start),
+                                        r0.as_ptr().add(slot_off),
+                                        r1.as_ptr().add(slot_off),
+                                        frac,
+                                        taps,
+                                    )
+                                };
+                                self.output.push_back(yl);
+                                self.output.push_back(yr);
+                            }
+                        } else {
+                            let mut acc = [0.0f32; 2];
+                            for k in slot_off..slot_off + taps {
+                                let wk = r0[k] + (r1[k] - r0[k]) * frac;
+                                let m = k as isize - 15;
+                                for (c, slot) in acc.iter_mut().enumerate().take(channels) {
+                                    *slot += self.sample_at(base + m, c, frames) * wk;
+                                }
+                            }
+                            for &val in acc.iter().take(channels) {
+                                self.output.push_back(val);
                             }
                         }
-                        let inv = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
-                        for slot in acc.iter().take(channels) {
-                            self.output.push_back((*slot * inv) as f32);
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let mut acc = [0.0f32; 2];
+                            for k in slot_off..slot_off + taps {
+                                let wk = r0[k] + (r1[k] - r0[k]) * frac;
+                                let m = k as isize - 15;
+                                for (c, slot) in acc.iter_mut().enumerate().take(channels) {
+                                    *slot += self.sample_at(base + m, c, frames) * wk;
+                                }
+                            }
+                            for &val in acc.iter().take(channels) {
+                                self.output.push_back(val);
+                            }
                         }
                     }
                 }
@@ -956,7 +1359,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let mut state = unsafe { &*handle }.inner.lock_queue();
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
@@ -973,7 +1376,7 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let state = unsafe { &*handle }.inner.lock_queue();
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
@@ -1122,12 +1525,22 @@ mod tests {
         (handle, output.memory.cast())
     }
 
+    fn dequeue_wait(handle: *mut Connection) -> ApuResult {
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        loop {
+            let hr = XApuDequeueResult(handle, result.as_mut_ptr());
+            if hr == S_OK {
+                // SAFETY: written above.
+                return unsafe { result.assume_init() };
+            }
+            assert_eq!(hr, PENDING_RESULTS);
+            std::thread::yield_now();
+        }
+    }
+
     fn run(handle: *mut Connection, command: *const CommandId) -> ApuResult {
         assert_eq!(XApuEnqueueCommand(handle, command, std::ptr::null_mut()), S_OK);
-        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        unsafe { result.assume_init() }
+        dequeue_wait(handle)
     }
 
     fn activate(stream: u32, channels: u32, pitch: f32) -> Activate {
@@ -1297,17 +1710,15 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const process).cast(), &mut total),
             QUEUE_FULL
         );
+        while XApuGetResultCount(handle, std::ptr::null_mut()) < 2 {
+            std::thread::yield_now();
+        }
         assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 2);
 
-        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let first = unsafe { result.assume_init() };
+        let first = dequeue_wait(handle);
         let (kind, error, context) = (first.id.kind, first.error, first.id.context);
         assert_eq!((kind, error, context), (ACTIVATE, S_OK, 0x1234));
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let decoded = unsafe { result.assume_init() };
+        let decoded = dequeue_wait(handle);
         let (kind, error, frames, length) = (
             decoded.id.kind,
             decoded.error,
@@ -1320,6 +1731,7 @@ mod tests {
             unsafe { std::slice::from_raw_parts(base.wrapping_add(0x14000).cast::<f32>(), 1920) };
         let energy: f32 = pcm.iter().map(|s| s * s).sum::<f32>() / 1920.0;
         assert!(energy > 0.01, "decoded a tone, energy {energy}");
+        let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
         assert_eq!(
             XApuDequeueResult(handle, result.as_mut_ptr()),
             PENDING_RESULTS
@@ -1335,9 +1747,7 @@ mod tests {
             XApuEnqueueCommand(handle, (&raw const stray).cast(), &mut total),
             S_OK
         );
-        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
-        // SAFETY: written above.
-        let error = unsafe { result.assume_init() }.error;
+        let error = dequeue_wait(handle).error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
@@ -1390,10 +1800,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const bad).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let err = unsafe { res.assume_init() }.error;
+                let err = dequeue_wait(handle).error;
                 assert_eq!(err, E_INVALIDARG, "channels={bad_channels}");
             }
 
@@ -1412,10 +1819,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let err = unsafe { res.assume_init() }.error;
+                let err = dequeue_wait(handle).error;
                 assert_eq!(err, S_OK);
             }
 
@@ -1444,10 +1848,7 @@ mod tests {
                     XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
                     S_OK
                 );
-                let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
-                assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
-                // SAFETY: written by `XApuDequeueResult`.
-                let decoded = unsafe { res.assume_init() };
+                let decoded = dequeue_wait(handle);
                 let (err, frames, len) = (decoded.error, decoded.frames, decoded.output_length);
                 assert_eq!((err, frames, len), (S_OK, frame_count, frame_count * 8));
             }

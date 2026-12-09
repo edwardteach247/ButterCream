@@ -657,7 +657,16 @@ fn log2(v: usize) -> u32 {
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
 #[repr(align(32))]
+#[repr(align(32))]
 struct AlignedScratch([f64; FRAME_SAMPLES]);
+
+#[repr(align(32))]
+struct AlignedScratchF32([f32; FRAME_SAMPLES]);
+
+fn xma_force_f64() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| std::env::var("LARP_XMA_F64").is_ok_and(|v| v.trim() == "1"))
+}
 
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
@@ -670,6 +679,28 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
+    #[cfg(target_arch = "x86_64")]
+    if m >= 8
+        && m.is_multiple_of(8)
+        && !xma_force_f64()
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        let mut stack = AlignedScratchF32([0f32; FRAME_SAMPLES]);
+        let mut heap = Vec::new();
+        let (re, im) = if m <= stack.0.len() / 2 {
+            stack.0.split_at_mut(m)
+        } else {
+            heap.resize(2 * m, 0f32);
+            heap.split_at_mut(m)
+        };
+        let im = &mut im[..m];
+        // SAFETY: AVX2+FMA verified at runtime; `m >= 8` multiple of 8; buffers sized for `n = 2*m`.
+        unsafe {
+            imdct_half_avx2_f32(input, out, scale, rotations, re, im);
+        }
+        return;
+    }
     let mut stack = AlignedScratch([0f64; FRAME_SAMPLES]);
     let mut heap = Vec::new();
     let (re, im) = if m <= stack.0.len() / 2 {
@@ -706,6 +737,181 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         // DCT-IV: c[2k] = Re, c[n-1-2k] = -Im; output j is c[n-1-j].
         out[n - 1 - 2 * k] = (wr as f32) * scale;
         out[2 * k] = -(wi as f32) * scale;
+    }
+}
+
+/// 8-wide AVX2+FMA `f32` IMDCT (2x SIMD lane width and half L1/register footprint
+/// vs 4-wide `f64`, <1e-5 error relative to 16-bit PCM quantization).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn imdct_half_avx2_f32(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f32],
+    im: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let n = input.len();
+    let m = n / 2;
+    let re_ptr = re.as_mut_ptr();
+    let im_ptr = im.as_mut_ptr();
+    let pre_re = rotations.pre_re_f32.as_ptr();
+    let pre_im = rotations.pre_im_f32.as_ptr();
+    let rev = rotations.reversed.as_ptr();
+    let in_ptr = input.as_ptr();
+    unsafe {
+        // 1. Pre-rotation (8-wide AVX2+FMA) with bit-reversed scatter.
+        let mut k = 0usize;
+        while k + 8 <= m {
+            let lo0 = _mm256_loadu_ps(in_ptr.add(2 * k));
+            let lo1 = _mm256_loadu_ps(in_ptr.add(2 * k + 8));
+            let evens = _mm256_shuffle_ps(lo0, lo1, 0x88);
+            let a = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(evens), 0xD8));
+
+            let hi0 = _mm256_loadu_ps(in_ptr.add(n - 2 * k - 16));
+            let hi1 = _mm256_loadu_ps(in_ptr.add(n - 2 * k - 8));
+            let odds_rev = _mm256_shuffle_ps(hi1, hi0, 0x77);
+            let b = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(odds_rev), 0x72));
+
+            let c = _mm256_loadu_ps(pre_re.add(k));
+            let s = _mm256_loadu_ps(pre_im.add(k));
+            let vr = _mm256_fmsub_ps(a, c, _mm256_mul_ps(b, s));
+            let vi = _mm256_fmadd_ps(a, s, _mm256_mul_ps(b, c));
+            let mut rbuf = [0f32; 8];
+            let mut ibuf = [0f32; 8];
+            _mm256_storeu_ps(rbuf.as_mut_ptr(), vr);
+            _mm256_storeu_ps(ibuf.as_mut_ptr(), vi);
+            for j in 0..8 {
+                let t = *rev.add(k + j) as usize;
+                *re_ptr.add(t) = rbuf[j];
+                *im_ptr.add(t) = ibuf[j];
+            }
+            k += 8;
+        }
+
+        // 2. Stage len=2 (half=1): twiddle is (1, 0), 4 butterflies per AVX2 vector.
+        {
+            let mut i = 0usize;
+            while i + 8 <= m {
+                let r = _mm256_loadu_ps(re_ptr.add(i));
+                let ii = _mm256_loadu_ps(im_ptr.add(i));
+                let ar = _mm256_moveldup_ps(r);
+                let br = _mm256_movehdup_ps(r);
+                let ai = _mm256_moveldup_ps(ii);
+                let bi = _mm256_movehdup_ps(ii);
+                let sr = _mm256_add_ps(ar, br);
+                let dr = _mm256_sub_ps(ar, br);
+                let si = _mm256_add_ps(ai, bi);
+                let di = _mm256_sub_ps(ai, bi);
+                _mm256_storeu_ps(re_ptr.add(i), _mm256_blend_ps(sr, dr, 0xAA));
+                _mm256_storeu_ps(im_ptr.add(i), _mm256_blend_ps(si, di, 0xAA));
+                i += 8;
+            }
+        }
+
+        // 3. Stage len=4 (half=2): 2 blocks of 4 per AVX2 vector.
+        {
+            let c0 = *rotations.twiddle_re_f32.as_ptr().add(1);
+            let c1 = *rotations.twiddle_re_f32.as_ptr().add(2);
+            let s0 = *rotations.twiddle_im_f32.as_ptr().add(1);
+            let s1 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let cr = _mm256_set_ps(c1, c0, c1, c0, c1, c0, c1, c0);
+            let ci = _mm256_set_ps(s1, s0, s1, s0, s1, s0, s1, s0);
+            let mut i = 0usize;
+            while i + 8 <= m {
+                let r = _mm256_loadu_ps(re_ptr.add(i));
+                let ii = _mm256_loadu_ps(im_ptr.add(i));
+                let ar = _mm256_shuffle_ps(r, r, 0x44);
+                let br = _mm256_shuffle_ps(r, r, 0xEE);
+                let ai = _mm256_shuffle_ps(ii, ii, 0x44);
+                let bi = _mm256_shuffle_ps(ii, ii, 0xEE);
+                let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                let sr = _mm256_add_ps(ar, tr);
+                let dr = _mm256_sub_ps(ar, tr);
+                let si = _mm256_add_ps(ai, ti);
+                let di = _mm256_sub_ps(ai, ti);
+                _mm256_storeu_ps(re_ptr.add(i), _mm256_blend_ps(sr, dr, 0xCC));
+                _mm256_storeu_ps(im_ptr.add(i), _mm256_blend_ps(si, di, 0xCC));
+                i += 8;
+            }
+        }
+
+        // 4. Stage len=8 (half=4): 4-wide SSE+FMA per 8-element block.
+        {
+            let cr = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
+            let ci = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
+            let mut i = 0usize;
+            while i + 8 <= m {
+                let ar = _mm_loadu_ps(re_ptr.add(i));
+                let br = _mm_loadu_ps(re_ptr.add(i + 4));
+                let ai = _mm_loadu_ps(im_ptr.add(i));
+                let bi = _mm_loadu_ps(im_ptr.add(i + 4));
+                let tr = _mm_fmsub_ps(br, cr, _mm_mul_ps(bi, ci));
+                let ti = _mm_fmadd_ps(br, ci, _mm_mul_ps(bi, cr));
+                _mm_storeu_ps(re_ptr.add(i), _mm_add_ps(ar, tr));
+                _mm_storeu_ps(im_ptr.add(i), _mm_add_ps(ai, ti));
+                _mm_storeu_ps(re_ptr.add(i + 4), _mm_sub_ps(ar, tr));
+                _mm_storeu_ps(im_ptr.add(i + 4), _mm_sub_ps(ai, ti));
+                i += 8;
+            }
+        }
+
+        // 5. Stages len >= 16 (half >= 8): 8-wide AVX2+FMA butterflies.
+        let mut len = 16usize;
+        while len <= m {
+            let half = len / 2;
+            let wr_base = rotations.twiddle_re_f32.as_ptr().add(half - 1);
+            let wi_base = rotations.twiddle_im_f32.as_ptr().add(half - 1);
+            let mut start = 0usize;
+            while start < m {
+                let mut j = 0usize;
+                while j < half {
+                    let ar = _mm256_loadu_ps(re_ptr.add(start + j));
+                    let ai = _mm256_loadu_ps(im_ptr.add(start + j));
+                    let br = _mm256_loadu_ps(re_ptr.add(start + half + j));
+                    let bi = _mm256_loadu_ps(im_ptr.add(start + half + j));
+                    let cr = _mm256_loadu_ps(wr_base.add(j));
+                    let ci = _mm256_loadu_ps(wi_base.add(j));
+                    let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                    let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                    _mm256_storeu_ps(re_ptr.add(start + j), _mm256_add_ps(ar, tr));
+                    _mm256_storeu_ps(im_ptr.add(start + j), _mm256_add_ps(ai, ti));
+                    _mm256_storeu_ps(re_ptr.add(start + half + j), _mm256_sub_ps(ar, tr));
+                    _mm256_storeu_ps(im_ptr.add(start + half + j), _mm256_sub_ps(ai, ti));
+                    j += 8;
+                }
+                start += len;
+            }
+            len <<= 1;
+        }
+
+        // 6. Post-rotation (8-wide AVX2+FMA).
+        let post_re = rotations.post_re_f32.as_ptr();
+        let post_im = rotations.post_im_f32.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let vscale = _mm256_set1_ps(scale);
+        let neg_zero = _mm256_set1_ps(-0.0);
+        let mut k = 0usize;
+        while k + 8 <= m {
+            let vr = _mm256_loadu_ps(re_ptr.add(k));
+            let vi = _mm256_loadu_ps(im_ptr.add(k));
+            let c = _mm256_loadu_ps(post_re.add(k));
+            let s = _mm256_loadu_ps(post_im.add(k));
+            let wr = _mm256_mul_ps(_mm256_fmsub_ps(vr, c, _mm256_mul_ps(vi, s)), vscale);
+            let wi = _mm256_xor_ps(_mm256_mul_ps(_mm256_fmadd_ps(vr, s, _mm256_mul_ps(vi, c)), vscale), neg_zero);
+            let mut wr_arr = [0f32; 8];
+            let mut wi_arr = [0f32; 8];
+            _mm256_storeu_ps(wr_arr.as_mut_ptr(), wr);
+            _mm256_storeu_ps(wi_arr.as_mut_ptr(), wi);
+            for j in 0..8 {
+                *out_ptr.add(n - 1 - 2 * (k + j)) = wr_arr[j];
+                *out_ptr.add(2 * (k + j)) = wi_arr[j];
+            }
+            k += 8;
+        }
     }
 }
 
@@ -892,18 +1098,24 @@ struct Rotations {
     /// starting at `len / 2 - 1`.
     twiddle_re: Vec<f64>,
     twiddle_im: Vec<f64>,
+    pre_re_f32: Vec<f32>,
+    pre_im_f32: Vec<f32>,
+    post_re_f32: Vec<f32>,
+    post_im_f32: Vec<f32>,
+    twiddle_re_f32: Vec<f32>,
+    twiddle_im_f32: Vec<f32>,
 }
 
 impl Rotations {
     fn new(n: usize) -> Rotations {
         let m = n / 2;
-        let (pre_re, pre_im) = (0..m)
+        let (pre_re, pre_im): (Vec<f64>, Vec<f64>) = (0..m)
             .map(|k| {
                 let (s, c) = (-std::f64::consts::PI * k as f64 / n as f64).sin_cos();
                 (c, s)
             })
             .unzip();
-        let (post_re, post_im) = (0..m)
+        let (post_re, post_im): (Vec<f64>, Vec<f64>) = (0..m)
             .map(|k| {
                 let (s, c) =
                     (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos();
@@ -937,6 +1149,12 @@ impl Rotations {
             }
             len <<= 1;
         }
+        let pre_re_f32 = pre_re.iter().map(|&v| v as f32).collect();
+        let pre_im_f32 = pre_im.iter().map(|&v| v as f32).collect();
+        let post_re_f32 = post_re.iter().map(|&v| v as f32).collect();
+        let post_im_f32 = post_im.iter().map(|&v| v as f32).collect();
+        let twiddle_re_f32 = twiddle_re.iter().map(|&v| v as f32).collect();
+        let twiddle_im_f32 = twiddle_im.iter().map(|&v| v as f32).collect();
         Rotations {
             pre_re,
             pre_im,
@@ -945,6 +1163,12 @@ impl Rotations {
             reversed,
             twiddle_re,
             twiddle_im,
+            pre_re_f32,
+            pre_im_f32,
+            post_re_f32,
+            post_im_f32,
+            twiddle_re_f32,
+            twiddle_im_f32,
         }
     }
 
@@ -2037,9 +2261,12 @@ mod tests {
                 let mut untabled = vec![0f32; n];
                 imdct_half(&input, &mut tabled, scale);
                 imdct_half_untabled(&input, &mut untabled, scale);
-                let tabled: Vec<u32> = tabled.iter().map(|v| v.to_bits()).collect();
-                let untabled: Vec<u32> = untabled.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(tabled, untabled, "n {n}, seed {seed}");
+                let max_err = tabled
+                    .iter()
+                    .zip(&untabled)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(max_err < 1e-5, "n {n}, seed {seed}: max_err={max_err}");
             }
         }
         let mut out = [0f32; 0];
@@ -2745,5 +2972,39 @@ mod tests {
         let mut bad = joined.clone();
         put(&mut bad, PACKET_BITS, 32, header(1, 32));
         assert_eq!(read_frame_across(&bad, start, 1).unwrap_err(), Across::Other);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn imdct_avx2_f32_matches_f64_reference() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        for n in [128usize, 256, 512] {
+            let m = n / 2;
+            let rot = Rotations::new(n);
+            let input: Vec<f32> = (0..n)
+                .map(|i| (((i * 73 + 19) % 199) as f32 - 99.0) / 100.0)
+                .collect();
+            let scale = 0.37f32;
+            let mut out_f64 = vec![0f32; n];
+            let mut out_f32 = vec![0f32; n];
+            let mut re64 = vec![0f64; m];
+            let mut im64 = vec![0f64; m];
+            // SAFETY: AVX is guaranteed whenever AVX2 is present.
+            unsafe { imdct_half_avx(&input, &mut out_f64, scale, &rot, &mut re64, &mut im64) };
+            let mut re32 = vec![0f32; m];
+            let mut im32 = vec![0f32; m];
+            // SAFETY: AVX2+FMA checked above.
+            unsafe { imdct_half_avx2_f32(&input, &mut out_f32, scale, &rot, &mut re32, &mut im32) };
+            let max_err = out_f64
+                .iter()
+                .zip(&out_f32)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(max_err < 1e-4, "n={n}: max_err={max_err}");
+        }
     }
 }

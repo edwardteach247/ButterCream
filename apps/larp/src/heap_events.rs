@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -867,20 +867,31 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// (`gbuf_material_copy_param_q`, which takes texture slot references
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
-/// Striped lock-free active-setter counts per material address hash, paired
-/// with a waiter count so material setters never acquire a mutex or call
-/// `notify_all` on the common uncontended path.
+/// Striped cache-line-padded lock-free active-setter counts + epochs per
+/// material address hash, paired with a waiter count so material setters
+/// never acquire a mutex or call `notify_all` on the common uncontended path,
+/// and binders avoid `MFENCE` and global cache-line traffic on the fast path.
+///
+/// Layout per stripe `AtomicU64`:
+/// - low 32 bits: `active` setters in flight for this stripe (max ~threads,
+///   never overflows into high 32 bits)
+/// - high 32 bits: monotonic `epoch` incremented by every `Setting::new`
+///   (`fetch_add(EPOCH_ONE | 1, SeqCst)`), wrapping cleanly at bit 64.
 const SETTER_STRIPES: usize = 128;
+const EPOCH_ONE: u64 = 1u64 << 32;
+
+#[repr(align(64))]
+struct SetterStripe(AtomicU64);
 
 struct Setters {
-    stripes: [AtomicU32; SETTER_STRIPES],
+    stripes: [SetterStripe; SETTER_STRIPES],
     waiters: AtomicUsize,
     wait_lock: Mutex<()>,
     done: Condvar,
 }
 
 static SETTERS: Setters = Setters {
-    stripes: [const { AtomicU32::new(0) }; SETTER_STRIPES],
+    stripes: [const { SetterStripe(AtomicU64::new(0)) }; SETTER_STRIPES],
     waiters: AtomicUsize::new(0),
     wait_lock: Mutex::new(()),
     done: Condvar::new(),
@@ -891,50 +902,49 @@ fn setter_stripe(material: usize) -> usize {
     ((material >> 4) ^ (material >> 11)) & (SETTER_STRIPES - 1)
 }
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
-
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
 
 impl Setting {
-    /// Entered before the title's function: the count's increment is a
-    /// locked instruction, so it is visible before any store or load of
-    /// the function (the handle's store, the stamp's test).
+    /// Entered before the title's function: the increment is a locked
+    /// instruction (`SeqCst`), bumping both `epoch` (high 32) and `active`
+    /// (low 32), so it is visible before any store or load of the function
+    /// (the handle's store, the stamp's test).
+    #[inline]
     fn new(material: usize) -> Self {
         let stripe = setter_stripe(material);
-        SETTERS.stripes[stripe].fetch_add(1, Ordering::SeqCst);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        SETTERS.stripes[stripe].0.fetch_add(EPOCH_ONE | 1, Ordering::SeqCst);
         Setting(stripe)
     }
 }
 
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
+    #[inline]
     fn drop(&mut self) {
-        let prev = SETTERS.stripes[self.0].fetch_sub(1, Ordering::SeqCst);
-        SETTING.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && SETTERS.waiters.load(Ordering::SeqCst) > 0 {
+        let prev = SETTERS.stripes[self.0].0.fetch_sub(1, Ordering::SeqCst);
+        if (prev as u32) == 1 && SETTERS.waiters.load(Ordering::SeqCst) > 0 {
             let _g = SETTERS.wait_lock.lock().unwrap_or_else(PoisonError::into_inner);
             SETTERS.done.notify_all();
         }
     }
 }
 
-/// At the end of a bind of `material`, with a setter in flight somewhere:
-/// waits until no setter of `material`'s stripe is (its announcement is queued).
-fn setters_done(material: usize) {
+/// At the end of a bind of `material`'s stripe when a setter may overlap:
+/// waits until no setter of that stripe is in flight (its announcement is queued).
+#[cold]
+#[inline(never)]
+fn setters_done(stripe_idx: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let stripe = &SETTERS.stripes[setter_stripe(material)];
-    if stripe.load(Ordering::SeqCst) == 0 {
+    let stripe = &SETTERS.stripes[stripe_idx].0;
+    if (stripe.load(Ordering::SeqCst) as u32) == 0 {
         return;
     }
     seen(BIND_WAITED, 1);
     SETTERS.waiters.fetch_add(1, Ordering::SeqCst);
     let mut g = SETTERS.wait_lock.lock().unwrap_or_else(PoisonError::into_inner);
-    while stripe.load(Ordering::SeqCst) != 0 {
+    while (stripe.load(Ordering::SeqCst) as u32) != 0 {
         g = SETTERS.done.wait(g).unwrap_or_else(PoisonError::into_inner);
     }
     drop(g);
@@ -1081,21 +1091,28 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// each handle the descriptor names whose stamp is 0 (bound for the first
 /// time since it was written; a later writer of a stamped handle replaces
 /// it) is final; then the function, which reads the handles again, binds
-/// and stamps them all; then, while a setter of the material is in flight,
-/// the wait for its announcement ([`setters_done`]). The function's stamps
-/// and the load of [`SETTING`] are kept in order by a full fence: a setter
-/// that the load does not see had not entered when the stamps were stored,
-/// so its stamp test finds them and it writes a new instance this bind did
-/// not name; one that published a handle this bind read had entered before
-/// (the title's stores and loads keep their order on x86-64, and the entry
-/// is a locked instruction). Once per draw: a load per named handle when
-/// there is nothing to copy, the fence, and a load of the count.
+/// and stamps them all; then, if a setter of the material's stripe could
+/// overlap, we fence and wait for its announcement ([`setters_done`]).
+///
+/// Fast path (zero `MFENCE`, zero global cache-line bounce):
+/// When every named handle was already stamped (`saw_zero == false`) before
+/// `original()`, no setter can mutate those already-stamped instances in
+/// place. Any setter that published a *fresh* handle `original()` loaded
+/// executed `Setting::new` (`LOCK XADD` bumping `epoch`) *before* storing
+/// the handle; under x86-64 TSO Load->Load ordering, `after = stripe.load(Acquire)`
+/// after `original()` is guaranteed to observe `after != before` (or `active != 0`).
+/// Only when `saw_zero` or `after != before` or `(after as u32) != 0` do we
+/// execute `fence(SeqCst)` and synchronize with active setters.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
+    let stripe_idx = setter_stripe(material);
+    let stripe = &SETTERS.stripes[stripe_idx].0;
+    let before = stripe.load(Ordering::Relaxed);
+    let mut saw_zero = true;
     if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
         // SAFETY: the material and the descriptor the title passed, alive
@@ -1103,12 +1120,14 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         // the handles it names (which the function stamps).
         unsafe {
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
+                saw_zero = false;
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
                     #[cfg(feature = "diagnostics")]
                     table_looked(larp_hle::tableslots::BIND, material, &of);
                     if stamp(t, &of, of.blocks) == 0 {
+                        saw_zero = true;
                         table_written(t, &of);
                     }
                 }
@@ -1118,6 +1137,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                 for j in 0..named {
                     let k = usize::from(load::<u8>(blocks_at + 1 + j));
                     if k < of.blocks && stamp(t, &of, k) == 0 {
+                        saw_zero = true;
                         block_written(t, &of, k);
                     }
                 }
@@ -1125,9 +1145,15 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
+    if !saw_zero {
+        let after = stripe.load(Ordering::Acquire);
+        if after == before && (after as u32) == 0 {
+            return result;
+        }
+    }
     fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
-        setters_done(material);
+    if (stripe.load(Ordering::Relaxed) as u32) != 0 {
+        setters_done(stripe_idx);
     }
     result
 }

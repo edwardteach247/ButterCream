@@ -28,7 +28,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -1123,18 +1123,43 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Ok(Served::Stored);
         }
     }
+    // Hot zlib-only file chunk RAM cache (avoids repeated disk read + inflate on
+    // streamed world/geometry chunks that the BCPack disk store does not cache).
+    let zlib_only_key = if bc == 0 && (options & ZLIB != 0) && (options & MEMORY_SOURCE == 0) {
+        file_id(request).map(|fid| store::Key::of(fid, request))
+    } else {
+        None
+    };
+    if let Some(key) = zlib_only_key
+        && let Some(cached) = zlib_ram_cache().get(&key)
+    {
+        let n = cached.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&cached[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
     let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
     let mut kept = None;
+    let mut cache_bytes: Option<Arc<[u8]>> = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out, records)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
+                cache_bytes = Some(Arc::from(&out[..n]));
             }
             Ok(n)
         })
     })?;
+    if let (Some(key), Some(bytes)) = (zlib_only_key, cache_bytes) {
+        zlib_ram_cache().insert(key, bytes);
+    }
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
     }
@@ -1249,54 +1274,170 @@ fn below_normal() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
+/// Bounded 16-shard in-memory LRU/FIFO cache for hot zlib-only file chunks
+/// (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `256` MiB, `0` disables).
+const ZLIB_CACHE_SHARDS: usize = 16;
+const ZLIB_CACHE_MAX_ENTRY: usize = 2 << 20;
+
+struct ZlibShard {
+    map: std::collections::HashMap<store::Key, Arc<[u8]>>,
+    order: std::collections::VecDeque<store::Key>,
+    bytes: usize,
+}
+
+struct ZlibRamCache {
+    shard_budget: usize,
+    shards: [Mutex<ZlibShard>; ZLIB_CACHE_SHARDS],
+}
+
+impl ZlibRamCache {
+    fn new(total_bytes: usize) -> Self {
+        let shard_budget = total_bytes / ZLIB_CACHE_SHARDS;
+        Self {
+            shard_budget,
+            shards: std::array::from_fn(|_| {
+                Mutex::new(ZlibShard {
+                    map: std::collections::HashMap::new(),
+                    order: std::collections::VecDeque::new(),
+                    bytes: 0,
+                })
+            }),
+        }
+    }
+
+    #[inline]
+    fn accepts(&self, len: usize) -> bool {
+        self.shard_budget > 0 && len > 0 && len <= ZLIB_CACHE_MAX_ENTRY && len <= self.shard_budget
+    }
+
+    #[inline]
+    fn shard_of(key: &store::Key) -> usize {
+        key.shard_index() & (ZLIB_CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, key: &store::Key) -> Option<Arc<[u8]>> {
+        if self.shard_budget == 0 {
+            return None;
+        }
+        let shard = self.shards[Self::shard_of(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.map.get(key).cloned()
+    }
+
+    fn insert(&self, key: store::Key, bytes: Arc<[u8]>) {
+        let len = bytes.len();
+        if !self.accepts(len) {
+            return;
+        }
+        let mut shard = self.shards[Self::shard_of(&key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.map.contains_key(&key) {
+            return;
+        }
+        while shard.bytes + len > self.shard_budget {
+            let Some(old_key) = shard.order.pop_front() else {
+                break;
+            };
+            if let Some(old_val) = shard.map.remove(&old_key) {
+                shard.bytes = shard.bytes.saturating_sub(old_val.len());
+            }
+        }
+        shard.bytes += len;
+        shard.map.insert(key, bytes);
+        shard.order.push_back(key);
+    }
+}
+
+fn zlib_ram_cache() -> &'static ZlibRamCache {
+    static CACHE: OnceLock<ZlibRamCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mb = std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .min(2048);
+        tracing::info!(
+            mb,
+            "dstorage: in-memory zlib chunk cache (LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables)"
+        );
+        ZlibRamCache::new(mb << 20)
+    })
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
+///
+/// Fast path: standard non-dictionary RFC 1950 zlib streams (`CMF/FLG` header
+/// valid, `FDICT == 0`) are inflated directly as raw RFC 1951 deflate, skipping
+/// the per-byte Adler-32 checksum. Any framing mismatch or error falls back
+/// cleanly to full zlib inflate.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+fn inflate_run(state: &mut zlib_rs::Inflate, zlib_header: bool, source: &[u8], out: &mut [u8]) -> Result<usize, zlib_rs::Status> {
+    state.reset(zlib_header);
+    let out_len = out.len();
+    let mut scratch = [0u8; 1];
+    let dest = if out_len == 0 { &mut scratch[..] } else { out };
+    let (mut in_pos, mut out_pos) = (0usize, 0usize);
+    let status = loop {
+        match state.decompress(
+            &source[in_pos..],
+            &mut dest[out_pos..],
+            zlib_rs::InflateFlush::NoFlush,
+        ) {
+            Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+            Ok(zlib_rs::Status::Ok) => {
+                let next_in = state.total_in() as usize;
+                let next_out = state.total_out() as usize;
+                if next_in == in_pos && next_out == out_pos {
+                    break Ok(zlib_rs::Status::BufError);
+                }
+                in_pos = next_in;
+                out_pos = next_out;
+            }
+            other => break other,
+        }
+    };
+    let written = state.total_out() as usize;
+    match status {
+        Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+        Ok(other) => Err(other),
+        Err(_) => Err(zlib_rs::Status::BufError),
+    }
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
+        static RAW_INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+            std::cell::RefCell::new(zlib_rs::Inflate::new(false, 15));
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
+    if source.len() >= 6 {
+        let cmf = source[0];
+        let flg = source[1];
+        let valid_hdr = (cmf & 0x0f) == 8
+            && (cmf >> 4) <= 7
+            && (flg & 0x20) == 0
+            && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0;
+        if valid_hdr
+            && let Ok(written) = RAW_INFLATE
+                .with_borrow_mut(|state| inflate_run(state, false, &source[2..source.len() - 4], out))
+        {
+            return Ok(written);
+        }
+    }
+    INFLATE.with_borrow_mut(|state| match inflate_run(state, true, source, out) {
+        Ok(written) => Ok(written),
+        Err(other) => {
+            tracing::debug!(?other, "dstorage: zlib stream");
+            Err(INVALID_DATA)
         }
     })
 }

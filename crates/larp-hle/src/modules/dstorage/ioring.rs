@@ -143,12 +143,18 @@ pub(super) fn on_file_closed() {
     FILE_CLOSE_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// `LARP_DSTORAGE_IORING_REG=1`: pre-register frequently read archive file handles
+/// `LARP_DSTORAGE_IORING_REG`: pre-register frequently read archive file handles
 /// per worker `HIORING` via `BuildIoRingRegisterFileHandles` (`IORING_REF_REGISTERED`),
-/// avoiding per-SQE kernel handle table lookups. Opt-in, fail-closed to `IORING_REF_RAW`.
+/// avoiding per-SQE kernel handle table lookups. Enabled by default (`=0`/`off` disables),
+/// fail-closed to `IORING_REF_RAW`.
 fn register_handles_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_DSTORAGE_IORING_REG").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DSTORAGE_IORING_REG").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        )
+    })
 }
 
 fn api() -> Option<&'static Api> {

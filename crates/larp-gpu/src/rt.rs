@@ -574,6 +574,65 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+/// Bounded free-list of recycled `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`
+/// transient buffers (used for RT build scratch, which never leaves UAV state)
+/// so repeated BVH builds reuse existing `ID3D12Resource`s instead of calling
+/// `CreatePlacedResource` every frame.
+struct RecycledUav {
+    resource: Option<ID3D12Resource>,
+    cap: u64,
+}
+// SAFETY: `ID3D12Resource` is free-threaded.
+unsafe impl Send for RecycledUav {}
+
+struct TransientUavPool {
+    items: Vec<(u64, ID3D12Resource)>,
+    total_bytes: u64,
+}
+
+const TRANSIENT_UAV_MAX_ITEMS: usize = 16;
+const TRANSIENT_UAV_MAX_BYTES: u64 = 64 << 20;
+
+static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool {
+    items: Vec::new(),
+    total_bytes: 0,
+});
+
+impl Drop for RecycledUav {
+    fn drop(&mut self) {
+        let Some(res) = self.resource.take() else { return };
+        let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.items.len() < TRANSIENT_UAV_MAX_ITEMS
+            && pool.total_bytes.saturating_add(self.cap) <= TRANSIENT_UAV_MAX_BYTES
+        {
+            pool.total_bytes += self.cap;
+            pool.items.push((self.cap, res));
+        }
+    }
+}
+
+fn take_transient_uav(size: u64, what: &'static str) -> Option<(ID3D12Resource, RecycledUav)> {
+    let need = size.max(256).next_multiple_of(256);
+    {
+        let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let best = pool
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (cap, _))| *cap >= need && *cap <= need.saturating_mul(2).max(256 << 10))
+            .min_by_key(|(_, (cap, _))| *cap)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best {
+            let (cap, res) = pool.items.swap_remove(idx);
+            pool.total_bytes = pool.total_bytes.saturating_sub(cap);
+            return Some((res.clone(), RecycledUav { resource: Some(res), cap }));
+        }
+    }
+    let cap = need.next_power_of_two().max(64 << 10);
+    let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
+    Some((res.clone(), RecycledUav { resource: Some(res), cap }))
+}
+
 /// A device-local transient buffer that shaders may write, starting in `state`; `what` it is for,
 /// as `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -3555,6 +3614,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // Unique destination resources built by this batch (for targeted post-build UAV barriers
+    // instead of a global NULL UAV stall).
+    let mut built_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut built_ptrs: Vec<*mut core::ffi::c_void> = Vec::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables.iter().find(|t| t.0 == k);
@@ -3704,6 +3767,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
+            let raw_ptr = resource.as_raw();
+            if !built_ptrs.contains(&raw_ptr) {
+                built_ptrs.push(raw_ptr);
+                built_resources.push(resource.clone());
+            }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
@@ -3790,12 +3858,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for a rehydrate call's builds (recycled across frames).
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = take_transient_uav(scratch_len, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3806,16 +3874,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         Some(scratch)
     };
     // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
+    // Before builds and position copies: on non-rehydrate graphics lists, earlier
+    // compute shaders on this list may have written skinned vertices; on static
+    // rehydrate or dedicated-compute RT builds, only the positions pool (if written)
+    // and post-build transition need ordering.
+    let mut before: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
+    if !rehydrate && !compute {
+        before.push(uav_barrier());
+    } else if !writes.is_empty() {
+        before.push(uav_barrier_for(&ready.copies._pool));
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));
     // The copies of the positions, from what the builds read.
@@ -3840,14 +3916,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Targeted UAV barriers on only the built acceleration structures (+ positions pool
+        // if written), avoiding a full-GPU NULL UAV pipeline stall.
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> =
+            Vec::with_capacity(built_resources.len() + usize::from(!writes.is_empty()));
+        for res in &built_resources {
+            after.push(uav_barrier_for(res));
+        }
+        if !writes.is_empty() {
+            after.push(uav_barrier_for(&ready.copies._pool));
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some((scratch_res, recycle)) = scratch {
+        l.keep(&scratch_res);
+        l.hold(Box::new(recycle));
     }
     drop(jobs);
     passes
