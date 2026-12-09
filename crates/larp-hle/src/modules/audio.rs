@@ -645,6 +645,8 @@ struct Voice {
     frame: Vec<i16>,
     /// Reusable per-frame raw XMA bitstream buffer (avoids per-frame heap alloc in `read_frame`).
     raw: Vec<u8>,
+    /// Within-packet frame index for O(1) sequential XMA reads (LarpCity `#3828`).
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -898,6 +900,7 @@ impl Xma {
             pcm,
             frame,
             raw,
+            frame_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             dry_since: None,
@@ -1168,6 +1171,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
+            voice.frame_cursor = xma::PacketCursor::default();
             voice.head = None;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -1175,6 +1179,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -1184,6 +1189,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     };
     let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1193,14 +1199,17 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         && at < 32
         && decode_across(context, voice, current, data, head)
     {
+        voice.frame_cursor = xma::PacketCursor::default();
         return true;
     }
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     let mut raw = std::mem::take(&mut voice.raw);
-    let Some(frame) = xma::read_frame_into(data, at, &mut raw) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut raw, &mut voice.frame_cursor) else {
         voice.raw = raw;
+        voice.frame_cursor = xma::PacketCursor::default();
         // This input is used up.
         if carry_split_frames() && context.field(0, 12, 8) == 0 && xma::crosses_end(data, at) {
             let packet = at / (xma::PACKET_BYTES * 8);
@@ -1254,6 +1263,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
@@ -2104,6 +2114,7 @@ mod tests {
             pcm: VecDeque::new(),
             frame: Vec::new(),
             raw: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2178,6 +2189,7 @@ mod tests {
             pcm: VecDeque::new(),
             frame: Vec::new(),
             raw: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,
@@ -2314,6 +2326,7 @@ mod tests {
             pcm: (1..=samples as i16).collect(),
             frame: Vec::new(),
             raw: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             dry_since: None,

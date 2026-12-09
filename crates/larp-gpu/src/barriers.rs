@@ -195,8 +195,23 @@ const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
 const _: () = assert!(size_of::<TextureRecord>() == 64);
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+
+/// A buffer barrier on a host buffer (`D3D12_BUFFER_BARRIER`'s layout):
+/// sync and access before and after, the buffer (borrowed: whoever records
+/// the barrier holds it), offset `0`, and size `u64::MAX` (whole resource, as
+/// D3D12 Enhanced Barriers requires for buffer barriers).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Buffer {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
@@ -216,6 +231,39 @@ pub(crate) struct Texture {
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+
+const BARRIER_FLAG_DISCARD: u32 = 1;
+
+impl Texture {
+    fn discards_contents(&self) -> bool {
+        self.flags & BARRIER_FLAG_DISCARD != 0 || self.layout.contains(&LAYOUT_UNDEFINED)
+    }
+}
+
+/// One title barrier call, in its original order and group boundaries.
+#[derive(Clone)]
+pub(crate) struct Batch {
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
+}
+
+// SAFETY: texture pointers reference free-threaded D3D12 resources. The
+// originating host list's layout entries hold them until the batch runs.
+unsafe impl Send for Batch {}
+
+impl Batch {
+    pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
+        Self { globals: globals.to_vec(), textures: textures.to_vec() }
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.textures.is_empty() && self.globals == [FULL]
+    }
+
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        record(list, &self.globals, &self.textures);
+    }
+}
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
@@ -998,9 +1046,6 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// After the clamp's dispatch, before the executions read its scratch
-    /// (`crate::indirect`).
-    ClampAfter,
     /// Before a buffer-only copy on the card (`crate::list` `copy_owned` and
     /// `owned_footprint_source`): may use a scoped barrier when `LARP_SCOPED_COPY_BARRIER=1`.
     BufferCopyBefore,
@@ -1064,10 +1109,6 @@ impl Wait {
             access
         };
         match self {
-            Wait::ClampAfter => Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-            },
             Wait::BufferCopyBefore if scoped => Global {
                 sync: [buffer_sync(), SYNC_COPY],
                 access: [buffer_access(), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
@@ -1098,7 +1139,6 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
-            Wait::ClampAfter => "after a clamp",
             Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::BufferCopyAfter => "after a buffer copy on the card",
@@ -1111,13 +1151,46 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::BufferCopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// Records the wait after an indirect-argument clamp on `list`'s scratch
+/// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
+/// so unrelated GPU work is not stalled.
+pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        list.note_op(|| format!("wait (ours, after a clamp): buffer {}", global.text()));
+        recorded(list, stats::SITE_CLAMP_AFTER);
+        crate::passes::by(stats::SITE_CLAMP_AFTER);
+    }
+    list.mark_gpu_barrier_work();
+    let barrier = Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        resource: dst.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: (&barrier as *const Buffer).cast(),
+        },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // `barrier` outlives the call, and `dst` is borrowed from the caller.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1136,7 +1209,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.mark_gpu_work();
+    list.mark_gpu_barrier_work();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1286,6 +1359,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         list.stated_batch(&read.copies, &read.textures, &read.says);
+        let invalidates_twin = read.textures.iter().any(Texture::discards_contents);
+        if invalidates_twin {
+            list.invalidate_twin_contents();
+        }
         let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
         let mut post_clear_barriers: Vec<Texture> = Vec::new();
         if do_clears {
@@ -1319,10 +1396,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            list.mark_gpu_work();
+            if read.twins.is_empty() && !do_clears && read.twin_aliases.is_empty() {
+                list.note_barriers(&read.kept, &read.textures);
+            } else {
+                list.mark_gpu_barrier_work();
+            }
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        if invalidates_twin {
+            list.invalidate_twin_contents();
         }
         if do_clears {
             for &(_, at, sub) in &read.aliased_clears {
@@ -1540,19 +1624,15 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    list.mark_gpu_work();
+    list.note_barriers(&[FULL], &[]);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
-/// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
-    Ok(())
+/// The title's wait for earlier work as [`sync_wait`] records it.
+pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
+    record(list, &[FULL], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls

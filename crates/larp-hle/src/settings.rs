@@ -910,10 +910,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 }
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
-                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
+                // When rendering below 4K (e.g. 2560x1440 or 1920x1080), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
+                // At 4K explicitly turn the separate UI plane off so Series S at 4K matches the
+                // 64 MiB two-buffer pool instead of asserting at +0x247AF2D.
+                if (w, h) == (3840, 2160) {
+                    write(block, 0x638, Kind::Bool, 0.0);
+                } else {
                     write(block, 0x638, Kind::Bool, 1.0);
                     let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
                         larp_gpu::hud_layout::active_virtual_size()

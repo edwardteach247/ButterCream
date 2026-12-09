@@ -62,6 +62,50 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// For each block of `[at, at + len)` (block starts, from the one `at`
+/// lies in): the other addresses that show its bytes, as
+/// [`aliases_of_block`] gives them, where they are fewer than `fewer_than`
+/// (else none). One look at the views for the whole range: a view's blocks
+/// follow one another, so the view a block lies in is looked up again only
+/// past the end of the last one.
+pub(crate) fn aliases_of_range(
+    at: usize,
+    len: usize,
+    fewer_than: usize,
+    mut each: impl FnMut(usize),
+) {
+    if len == 0 {
+        return;
+    }
+    let v = views();
+    let first = at / ALIAS_BLOCK;
+    let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
+    // The view the last block lay in: its base and (bytes, section, offset).
+    let mut view: Option<(usize, (usize, usize, u64))> = None;
+    for block in (first..end).map(|b| b * ALIAS_BLOCK) {
+        if !view.is_some_and(|(base, w)| base <= block && base + w.0 > block) {
+            view = v
+                .views
+                .range(..=block)
+                .next_back()
+                .filter(|(b, w)| **b + w.0 > block)
+                .map(|(&b, &w)| (b, w));
+        }
+        let Some((base, (_, section, offset))) = view else {
+            continue;
+        };
+        let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
+            continue;
+        };
+        if set.len() - usize::from(set.contains(&block)) < fewer_than {
+            set.iter()
+                .copied()
+                .filter(|&a| a != block)
+                .for_each(&mut each);
+        }
+    }
+}
+
 fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
 }

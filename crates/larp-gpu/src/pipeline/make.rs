@@ -2585,6 +2585,30 @@ fn workers() -> bool {
     })
 }
 
+/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
+/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
+fn disable_worker_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
 fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
     let fp = fast_play();
     let priority_only = fp.enabled && pool_idx >= fp.bg_cores;
@@ -2600,15 +2624,19 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
-        // Start at BELOW_NORMAL (strictly below NORMAL title/dstorage boot threads).
+        disable_worker_power_throttling();
+        // Run at NORMAL during bulk startup/loading compilation so Alt-Tabbing
+        // does not EcoQoS-starve shader compiles; drop to LOWEST during gameplay.
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
         let mut boot_prio = true;
         loop {
-            let holding = holding_input() || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+            let holding = holding_input()
+                || AT_PHASES.load(Ordering::Relaxed)
+                || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
             if !fp.enabled && pool_idx >= in_play && !holding {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -2618,9 +2646,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
-                    let prio = if boot_prio {
-                        THREAD_PRIORITY_BELOW_NORMAL
-                    } else if priority_only {
+                    let prio = if boot_prio || priority_only {
                         THREAD_PRIORITY_NORMAL
                     } else {
                         THREAD_PRIORITY_LOWEST
@@ -2652,9 +2678,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let base = if boot_prio {
-                    THREAD_PRIORITY_BELOW_NORMAL
-                } else if priority_only {
+                let base = if boot_prio || priority_only {
                     THREAD_PRIORITY_NORMAL
                 } else {
                     THREAD_PRIORITY_LOWEST
@@ -2683,6 +2707,7 @@ fn spawn_urgent_blob_worker(idx: usize) {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
+        disable_worker_power_throttling();
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;

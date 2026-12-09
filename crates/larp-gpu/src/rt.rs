@@ -1128,6 +1128,55 @@ struct LiveEntry {
     range: Option<Arc<Range>>,
 }
 
+/// Byte layout of the packed GPU buffer holding a [`Live`] snapshot's `(table, offsets)`
+/// arrays: `(offsets_byte_offset, total_buffer_bytes)` (`#1444`).
+fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
+    let table_bytes = (table_words as u64 * 8).max(16);
+    let offsets_at = table_bytes.next_multiple_of(256);
+    let offsets_bytes = (offset_words as u64 * 4).max(16);
+    let total = (offsets_at + offsets_bytes).next_multiple_of(256);
+    (offsets_at, total)
+}
+
+/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
+const LIVE_SLAB_MIN: u64 = 2 << 20;
+
+/// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (`#1444`).
+/// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
+/// binary-searches `table` in VRAM instead of across PCIe, with upload-buffer fallback.
+struct LiveSlab {
+    resource: Option<ID3D12Resource>,
+    data: *mut u8,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: D3D12 resources are free-threaded; each caller writes only its own disjoint slice.
+unsafe impl Send for LiveSlab {}
+// SAFETY: as above.
+unsafe impl Sync for LiveSlab {}
+
+impl Drop for LiveSlab {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            crate::host::retire(resource);
+        }
+    }
+}
+
+struct LiveSlabCursor {
+    slab: Arc<LiveSlab>,
+    used: u64,
+}
+
+static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+
+/// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
+struct LiveGpu {
+    slab: Arc<LiveSlab>,
+    table_gpu: u64,
+    offsets_gpu: u64,
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
@@ -1137,11 +1186,10 @@ struct LiveEntry {
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
-    /// Pre-uploaded immutable GPU upload buffer packing `table` at offset 0 and
-    /// `offsets` at `offsets_off`: `(resource, table_gpu, offsets_gpu)`. Reused
-    /// across all TLAS builds while `BOTTOMS` is unchanged, eliminating per-TLAS
-    /// `l.scratch()` allocations and 100–200 KB `memcpy`s.
-    gpu_upload: Option<(ID3D12Resource, u64, u64)>,
+    /// Pre-uploaded immutable slice in a 2 MiB VRAM [`LiveSlab`], reused across
+    /// all TLAS builds while `BOTTOMS` is unchanged without per-snapshot buffer
+    /// creation or PCIe binary-search reads.
+    gpu: Option<LiveGpu>,
     entries: Vec<LiveEntry>,
     full: OnceLock<(Arc<Holds>, Arc<Vec<Arc<Range>>>)>,
 }
@@ -1249,62 +1297,79 @@ impl Live {
     }
 }
 
-/// Packs `table` and `offsets` into a single upload buffer (`heaps::Kind::Upload`)
-/// so every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
-fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<(ID3D12Resource, u64, u64)> {
-    let host = host()?;
-    let table_bytes = (table.len() as u64 * 8).max(16);
-    let offsets_off = table_bytes.next_multiple_of(256);
-    let offsets_bytes = (offsets.len() as u64 * 4).max(16);
-    let total = offsets_off.checked_add(offsets_bytes)?;
-    let buf = crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Upload,
-        crate::hostmem::Pool::RayTracing,
-        total,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        D3D12_RESOURCE_FLAG_NONE,
-    )?;
-    let mut mapped = std::ptr::null_mut();
-    // SAFETY: upload-heap buffer of `total` bytes; write before GPU reads and unmap.
+/// Sub-allocates `table` and `offsets` inside a persistent 2 MiB CPU-visible
+/// VRAM [`LiveSlab`] (`card_mapped_buffer` with `upload_buffer` fallback) so
+/// every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
+fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+    let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+    let existing = {
+        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+        cur.as_mut().and_then(|c| {
+            let end = c.used.checked_add(total)?;
+            if end <= c.slab.cap {
+                let at = c.used;
+                c.used = end;
+                Some((c.slab.clone(), at))
+            } else {
+                None
+            }
+        })
+    };
+    let (slab, slice_at) = match existing {
+        Some(pair) => pair,
+        None => {
+            let host = host()?;
+            let cap = total.max(LIVE_SLAB_MIN);
+            let (resource, data) = host
+                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+            crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+            let old = {
+                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+            };
+            drop(old);
+            (slab, 0)
+        }
+    };
+    // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
     unsafe {
-        if buf.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
-            return None;
-        }
-        let dst = mapped.cast::<u8>();
+        let base_ptr = slab.data.add(slice_at as usize);
         if table.is_empty() {
-            std::ptr::write_bytes(dst, 0, 16);
+            std::ptr::write_bytes(base_ptr, 0, 16);
         } else {
-            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), dst, table.len() * 8);
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base_ptr, table.len() * 8);
         }
-        let off_dst = dst.add(offsets_off as usize);
+        let offsets_ptr = base_ptr.add(offsets_at as usize);
         if offsets.is_empty() {
-            std::ptr::write_bytes(off_dst, 0, 16);
+            std::ptr::write_bytes(offsets_ptr, 0, 16);
         } else {
-            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), off_dst, offsets.len() * 4);
+            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
         }
-        buf.Unmap(0, None);
-        let base_gpu = buf.GetGPUVirtualAddress();
-        Some((buf, base_gpu, base_gpu + offsets_off))
     }
+    let base_gpu = slab.gpu + slice_at;
+    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
 }
 
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let fast_at = BOTTOMS.load(Ordering::Acquire);
-    if let Some((made_at, live)) = kept.as_ref()
+    if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *made_at == fast_at
     {
         return live.clone();
     }
+    let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, entries) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
@@ -1335,11 +1400,11 @@ fn live() -> Arc<Live> {
         (at, table, offsets, entries)
     };
     // (in the order of the title addresses: the map's)
-    let gpu_upload = upload_live_tables(&table, &offsets);
+    let gpu = upload_live_tables(&table, &offsets);
     let live = Arc::new(Live {
         table,
         offsets,
-        gpu_upload,
+        gpu,
         entries,
         full: OnceLock::new(),
     });
@@ -3534,9 +3599,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         let live = live();
         let (table, offsets) = (&live.table, &live.offsets);
         let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
-        let (table_gpu, offsets_gpu) = if let Some((buf, tg, og)) = &live.gpu_upload {
+        let (table_gpu, offsets_gpu) = if let Some(gpu) = &live.gpu
+            && let Some(buf) = &gpu.slab.resource
+        {
             l.keep(buf);
-            (*tg, *og)
+            (gpu.table_gpu, gpu.offsets_gpu)
         } else {
             let bytes = (table.len() as u64 * 8).max(16);
             let Some((tg, data)) = l.scratch(bytes) else { continue };
@@ -4451,12 +4518,14 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
+        uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+            uint4 entry = table.Load4(16u * lo);
+            found = entry.x == blas.x && entry.y == blas.y;
+            found_gpu = entry.zw;
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
+            d3.zw = found_gpu;
             copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;

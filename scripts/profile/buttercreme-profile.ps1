@@ -733,7 +733,7 @@ try {
                     $key = [Console]::ReadKey($true)
                     if ($key.Key -eq [ConsoleKey]::Enter) {
                         Write-Host "[buttercreme-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s — keep playing!" -ForegroundColor Cyan
-                        & $inv.Tools.wpr -start CPU -start GPU -filemode
+                        & $inv.Tools.wpr -start CPU -filemode
                         if ($LASTEXITCODE -eq 0) {
                             $wprActive = $true
                             for ($sec = $DurationSeconds; $sec -gt 0 -and -not $proc.HasExited; $sec--) {
@@ -898,7 +898,7 @@ public static class LarpWinShowBg {
         } else {
             Start-Sleep -Seconds 5
         }
-        & $inv.Tools.wpr -start CPU -start GPU -filemode
+        & $inv.Tools.wpr -start CPU -filemode
         if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
         $wprActive = $true
         Write-Host "[buttercreme-profile] Recording ETW in-world for ${DurationSeconds}s..."
