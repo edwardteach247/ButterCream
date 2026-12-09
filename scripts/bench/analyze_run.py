@@ -412,6 +412,42 @@ def analyze_tour_v1(
             d_01 = cur["true_01pct_low_fps"] - base.get("true_01pct_low_fps", 0.0)
             lines.append(f"- **{label}:** Avg `{d_avg:+.1f} FPS` | 1% Low `{d_1p:+.1f} FPS` | 0.1% Low `{d_01:+.1f} FPS`")
 
+    hc = summary["hitches_combined"]
+    if hc["total_hitches"] > 0:
+        lines += [
+            "",
+            f"## Hitch Attribution ({hc['total_hitches']} hitches in tour)",
+            "",
+            "| Culprit | Count | Total ms | Max ms |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for row in hc["by_culprit"][:12]:
+            lines.append(f"| `{row['culprit']}` | {row['count']} | {row['total_ms']:.1f} | {row['max_ms']:.1f} |")
+        if hc["worst_15"]:
+            lines += [
+                "",
+                "### Worst 10 Hitches",
+                "",
+                "| Frame | dt ms | Draws | Submit ms | Present ms | Gap ms | Settle ms | Culprit |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+            for w in hc["worst_15"][:10]:
+                lines.append(
+                    f"| {w['frame']} | **{w['dt_ms']:.1f}** | {w['draws']} | {w['submit_ms']:.1f} | "
+                    f"{w['present_ms']:.1f} | {w['gap_ms']:.1f} | {w['settle_ms']:.1f} ({w['settle_why']}) | `{w['culprit']}` |"
+                )
+
+    if slow_ranked:
+        lines += [
+            "",
+            "## Top Slow Calls (`slow_call`)",
+            "",
+            "| Call | Count | Total ms | Max ms |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for sc in slow_ranked[:12]:
+            lines.append(f"| `{sc['what']}` | {sc['count']} | {sc['total_ms']:.1f} | {sc['max_ms']:.1f} |")
+
     (run_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # Update persistent cycle ledger cleanly

@@ -35,6 +35,7 @@ param(
     [ValidateSet("release", "diag", "tracy")]
     [string]$Profile = "release",
     [string]$Label = "profile",
+    [string]$Tour = "",
     [int]$DelaySeconds = 55,
     [int]$DurationSeconds = 20,
     [int]$HitchMs = 40,
@@ -447,6 +448,20 @@ $dlssPath = if (Test-Path -LiteralPath (Join-Path $binDir "dlss") -PathType Cont
 }
 
 # Build child env
+$phasesJson = Join-Path $runDir "phases.json"
+$tourMode = -not [string]::IsNullOrWhiteSpace($Tour)
+$tourPath = ""
+if ($tourMode) {
+    if (Test-Path -LiteralPath $Tour) {
+        $tourPath = (Resolve-Path -LiteralPath $Tour).Path
+    } else {
+        $named = if ($Tour.EndsWith(".txt")) { $Tour } else { "$Tour.txt" }
+        $cand = Join-Path $repoRoot "scripts\bench\tours\$named"
+        if (-not (Test-Path -LiteralPath $cand)) { throw "Missing tour file: $Tour (checked $cand)" }
+        $tourPath = (Resolve-Path -LiteralPath $cand).Path
+    }
+}
+
 $envMap = @{
     "LARP_SHADER_REPLACE"   = (Join-Path $binDir "shader-replace")
     "LARP_FSR_PATH"         = (Join-Path $binDir "fsr")
@@ -497,6 +512,13 @@ if ($effectiveProfile -eq "tracy") {
     }
     if ($TracyFine) { $envMap["LARP_TRACY_FINE"] = "1" }
 }
+if ($tourMode) {
+    $envMap["LARP_BENCH"] = $tourPath
+    $envMap["LARP_BENCH_PHASES_OUT"] = $phasesJson
+    $envMap["LARP_BENCH_AUTO_EXIT"] = "0"
+    $envMap["LARP_SKIP_INTRO"] = "1"
+    $envMap["LARP_SKIP_BINK"] = "1"
+}
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
 }
@@ -525,9 +547,9 @@ function Invoke-Analyzer {
 }
 
 function Start-PadFeederJob {
-    param([string]$PadPath, [int]$TotalSeconds)
+    param([string]$PadPath, [int]$TotalSeconds, [bool]$MenuOnly = $false)
     return Start-Job -ScriptBlock {
-        param($p, $tot)
+        param($p, $tot, $menuOnly)
         function Add-Line($path, $text) {
             $utf8 = New-Object System.Text.UTF8Encoding($false)
             for ($r = 0; $r -lt 5; $r++) {
@@ -540,18 +562,19 @@ function Start-PadFeederJob {
                 } catch { Start-Sleep -Milliseconds 15 }
             }
         }
-        Start-Sleep -Seconds 15
+        Start-Sleep -Seconds 8
         for ($i = 0; $i -lt 16; $i++) {
             Add-Line $p "A 0.25"
-            Start-Sleep -Seconds 3.5
+            Start-Sleep -Seconds 3.0
         }
-        $elapsed = 71
+        if ($menuOnly) { return }
+        $elapsed = 56
         while ($elapsed -lt ($tot + 30)) {
             Add-Line $p "rx=0.65 2.0"
             Start-Sleep -Seconds 2
             $elapsed += 2
         }
-    } -ArgumentList $PadPath, $TotalSeconds
+    } -ArgumentList $PadPath, $TotalSeconds, $MenuOnly
 }
 
 $script:hostRegex = [regex]'larp_gpu::host:\s+([\d.]+)\s+fps,.*?(\d+)\s+draws/frame;.*?\((\d+)\s+being made\)'
@@ -787,7 +810,7 @@ try {
         Write-Host "[buttercreme-profile] Elevated injection-free nsys: CPU call-stacks (PDB resolved) + context switches + WDDM + 1kHz GPU metrics."
         Write-Host "[buttercreme-profile] NOTE: Automated capture will wait ${DelaySeconds}s for boot, record for ${DurationSeconds}s, then INTENTIONALLY close larp.exe and finalize trace.nsys-rep (not a crash!)." -ForegroundColor Cyan
 
-        $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds)
+        $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds) -MenuOnly:$tourMode
         $visJob = Start-Job -ScriptBlock {
             Add-Type @"
 using System;
@@ -869,12 +892,19 @@ public static class LarpWinShowBg {
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             throw "larp.exe did not enter world before ETW trace window."
         }
-        Start-Sleep -Seconds 5
+        if ($tourMode) {
+            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before starting ETW..."
+            Start-Sleep -Seconds 8
+        } else {
+            Start-Sleep -Seconds 5
+        }
         & $inv.Tools.wpr -start CPU -start GPU -filemode
         if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
         $wprActive = $true
         Write-Host "[buttercreme-profile] Recording ETW in-world for ${DurationSeconds}s..."
-        Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+        if (-not $tourMode) {
+            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+        }
         Start-Sleep -Seconds $DurationSeconds
         & $inv.Tools.wpr -stop $etlFile
         $wprActive = $false
@@ -897,8 +927,14 @@ public static class LarpWinShowBg {
         if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
             Write-Warning "Timed out waiting for world entry; analyzing partial log anyway."
         } else {
+            if ($tourMode) {
+                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial city teleport..."
+                Start-Sleep -Seconds 6
+            }
             Write-Host "[buttercreme-profile] Capturing in-world CardTimes & lock stats for ${DurationSeconds}s (game will close automatically when capture finishes)..." -ForegroundColor Cyan
-            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+            if (-not $tourMode) {
+                Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+            }
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds -and -not $proc.HasExited) {
                 $rem = [Math]::Max(0, [int][Math]::Ceiling($DurationSeconds - $sw.Elapsed.TotalSeconds))
@@ -921,9 +957,16 @@ public static class LarpWinShowBg {
             if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
                 throw "larp.exe did not enter world before Tracy capture window."
             }
-            Start-Sleep -Seconds 3
+            if ($tourMode) {
+                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport before attaching Tracy..."
+                Start-Sleep -Seconds 8
+            } else {
+                Start-Sleep -Seconds 3
+            }
             Write-Host "[buttercreme-profile] World active — attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
-            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 4))
+            if (-not $tourMode) {
+                Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 4))
+            }
             $tracyProc = Start-Process -FilePath $inv.Tools.tracy_cap -ArgumentList "-a 127.0.0.1 -f -s $DurationSeconds -o `"$tracyOut`"" -NoNewWindow -PassThru
             $tracyProc.WaitForExit()
             try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}

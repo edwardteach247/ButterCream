@@ -30,14 +30,16 @@ fn set_entity_coords(g: &Game<'_>, e: &zrox::Entity<'_>, to: Vec3) -> bool {
     unsafe { g.call_by_hash(ENTITY_COORDS_HASH, &a, 0) }.is_some()
 }
 
-fn wrap_deg_180(mut deg: f32) -> f32 {
-    while deg > 180.0 {
-        deg -= 360.0;
+fn deg_to_rad_wrapped(deg: f32) -> f32 {
+    use core::f32::consts::{PI, TAU};
+    let mut r = deg * (PI / 180.0);
+    r = libm::fmodf(r, TAU);
+    if r <= -PI {
+        r += TAU;
+    } else if r > PI {
+        r -= TAU;
     }
-    while deg < -180.0 {
-        deg += 360.0;
-    }
-    deg
+    r
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub struct Director {
     target_pos: Vec3,
     phase_start_ms: u64,
     last_pin_ms: u64,
+    last_glide_sync_ms: u64,
+    glide_ground_z: f32,
     tp_tries: u32,
     tp_scripted: bool,
     cam: Option<Camera>,
@@ -79,6 +83,8 @@ impl Director {
             target_pos: Vec3::ZERO,
             phase_start_ms: 0,
             last_pin_ms: 0,
+            last_glide_sync_ms: 0,
+            glide_ground_z: 0.0,
             tp_tries: 0,
             tp_scripted: false,
             cam: None,
@@ -159,7 +165,15 @@ impl Director {
     fn start_camera(&mut self, g: &Game<'_>, scene: &SceneSpec) {
         self.destroy_camera(g);
         let cam_pos = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
-        let rot = Rotation { pitch: 0.0, roll: 0.0, yaw: wrap_deg_180(scene.heading_deg) };
+        let rot = match scene.cam_mode {
+            CamMode::Glide(delta) if delta.length() > 1.0 => {
+                let len = delta.length();
+                let ahead = cam_pos + delta * (60.0 / len) + Vec3::new(0.0, 0.0, -5.0);
+                zrox::camera::look_at(cam_pos, ahead)
+            }
+            _ => Rotation { pitch: 0.0, roll: 0.0, yaw: deg_to_rad_wrapped(scene.heading_deg) },
+        };
+        self.glide_ground_z = self.target_pos.z;
         match g.create_camera(cam_pos, rot, scene.cam_fov) {
             Ok(cam) => {
                 let _ = g.render_cameras(&cam, 0);
@@ -341,15 +355,25 @@ impl Director {
 
                 let ground_hit = g
                     .raycast(
-                        self.target_pos + Vec3::new(0.0, 0.0, 2.0),
-                        self.target_pos - Vec3::new(0.0, 0.0, 6.0),
+                        self.target_pos + Vec3::new(0.0, 0.0, 25.0),
+                        self.target_pos - Vec3::new(0.0, 0.0, 25.0),
                         Hits::MAP,
                         None,
                     )
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        g.raycast(
+                            Vec3::new(self.target_pos.x, self.target_pos.y, 260.0),
+                            Vec3::new(self.target_pos.x, self.target_pos.y, -20.0),
+                            Hits::MAP,
+                            None,
+                        )
+                        .ok()
+                        .flatten()
+                    });
                 let ground_ok = ground_hit.is_some();
-                if (ground_ok && elapsed >= 2000 && away < 5.0) || elapsed >= 10_000 {
+                if (ground_ok && elapsed >= 2000 && away < 15.0) || elapsed >= 10_000 {
                     if let Some(hit) = ground_hit {
                         // Snap camera base to verified map ground height when available.
                         self.target_pos.z = hit.position.z;
@@ -358,6 +382,15 @@ impl Director {
                             let _ = me.entity().set_velocity(Vec3::ZERO);
                         }
                     }
+                    zrox::log!(
+                        "zrox_bench: landed {} at ({:.2}, {:.2}, {:.2}) ground_ok={} elapsed_ms={}",
+                        scene.id,
+                        self.target_pos.x,
+                        self.target_pos.y,
+                        self.target_pos.z,
+                        ground_ok,
+                        elapsed
+                    );
                     let _ = g.set_streaming_focus(None, 0);
                     self.start_camera(g, &scene);
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
@@ -407,6 +440,8 @@ impl Director {
                         self.state = State::SetupEnv;
                     } else {
                         self.phase_start_ms = now;
+                        self.last_glide_sync_ms = 0;
+                        self.glide_ground_z = self.target_pos.z;
                         let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
                         ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::CameraPan, flags);
                         self.state = State::CameraPan;
@@ -420,11 +455,33 @@ impl Director {
                 let elapsed = now.saturating_sub(self.phase_start_ms);
                 let dur_ms = (u64::from(scene.pan_s) * 1000).max(1);
                 let frac = (elapsed as f32 / dur_ms as f32).min(1.0);
-                if let Some(cam) = self.cam {
-                    let yaw = wrap_deg_180(scene.heading_deg + frac * 360.0);
-                    let _ = cam.set_rotation(Rotation { pitch: 0.0, roll: 0.0, yaw });
+                match scene.cam_mode {
+                    CamMode::Glide(delta) => {
+                        let base = self.target_pos + delta * frac;
+                        let cam_pos = Vec3::new(base.x, base.y, self.target_pos.z + scene.cam_dz);
+                        if now.saturating_sub(self.last_glide_sync_ms) >= 1000 {
+                            self.last_glide_sync_ms = now;
+                            let _ = g.set_streaming_focus(Some(cam_pos), 2500);
+                        }
+                        if let Some(cam) = self.cam {
+                            let len = delta.length().max(1.0);
+                            let fwd = delta * (60.0 / len);
+                            let sway = libm::sinf(frac * core::f32::consts::TAU) * 0.25;
+                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -7.5));
+                            rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
+                            let _ = cam.set_position(cam_pos);
+                            let _ = cam.set_rotation(rot);
+                        }
+                    }
+                    _ => {
+                        if let Some(cam) = self.cam {
+                            let yaw = deg_to_rad_wrapped(scene.heading_deg + frac * 360.0);
+                            let _ = cam.set_rotation(Rotation { pitch: 0.0, roll: 0.0, yaw });
+                        }
+                    }
                 }
                 if elapsed >= dur_ms {
+                    let _ = g.set_streaming_focus(None, 0);
                     self.destroy_camera(g);
                     self.scene_idx += 1;
                     self.state = State::SetupEnv;
