@@ -67,6 +67,13 @@ const HEAP_SMALL: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Idle hysteresis before releasing empty heaps above `spare_cap` (ms).
+/// Absorbs per-frame upload/scratch release waves so `put_back` does not destroy
+/// a 64 MiB heap 16 ms before the next frame's burst forces a 45 ms `CreateHeap`.
+const IDLE_MS: u64 = 15_000;
+/// Hard burst headroom above `spare_cap` before `put_back` immediately sheds
+/// excess empty heaps even within the idle hysteresis window.
+const BURST_SLACK: usize = 4;
 
 const KINDS: usize = 7;
 
@@ -143,6 +150,10 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Monotonic `host::moment()` (ms) when this heap became completely empty,
+    /// or `None` while any piece is live. Used by [`trim_idle`] so burst waves
+    /// do not thrash `DestroyHeap`/`CreateHeap` every few frames.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -398,7 +409,7 @@ fn start_warmer() {
                         crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
                         let mut free = BTreeMap::new();
                         free.insert(0, hs);
-                        let entry = Heap { heap, free, free_bytes: hs };
+                        let entry = Heap { heap, free, free_bytes: hs, empty_since: Some(crate::host::moment()) };
                         let mut pool = pool(idx);
                         match pool.heaps.iter().position(Option::is_none) {
                             Some(i) => pool.heaps[i] = Some(entry),
@@ -475,6 +486,9 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
             h.free.insert(at + len, n - len);
         }
         h.free_bytes -= len;
+        if was_empty && len > 0 {
+            h.empty_since = None;
+        }
         let heap = h.heap.clone();
         pool.total_free -= len;
         if was_empty && len > 0 {
@@ -541,7 +555,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         free.insert(len, free_bytes);
     }
     let is_empty = free_bytes == hs;
-    let made = Heap { heap: heap.clone(), free, free_bytes };
+    let made = Heap { heap: heap.clone(), free, free_bytes, empty_since: is_empty.then(crate::host::moment) };
     let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -573,9 +587,30 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+#[inline]
+const fn should_release_immediately(empty_count: usize, spare_cap: usize, card_pressure: bool) -> bool {
+    if card_pressure {
+        empty_count > spare_cap
+    } else {
+        empty_count > spare_cap + BURST_SLACK
+    }
+}
+
+#[inline]
+const fn idle_expired(empty_since: Option<u64>, now: u64, card_pressure: bool) -> bool {
+    if card_pressure {
+        return true;
+    }
+    match empty_since {
+        Some(t) => now.saturating_sub(t) >= IDLE_MS,
+        None => true,
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// leaves empty is released immediately under VRAM pressure or above the burst
+/// slack ceiling; otherwise it rests warm until [`trim_idle`] retires it after
+/// [`IDLE_MS`] so frame-to-frame release waves never thrash `CreateHeap`.
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let hs = heap_size_idx(kind);
     let released = {
@@ -597,15 +632,20 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let now_empty = h.empty(hs);
+        if !was_empty && now_empty {
+            h.empty_since = Some(crate::host::moment());
+        }
         pool.total_free += added;
         if !was_empty && now_empty {
             pool.empty_count += 1;
         }
-        // Keep 0 spares for slowly-allocated uniform/pinned VRAM pools, 0 spares
-        // for bursty VRAM pools under budget pressure, and 1 spare otherwise.
+        // Under VRAM budget pressure drop empty card spares immediately;
+        // otherwise keep up to `spare_cap + BURST_SLACK` warm for `IDLE_MS`
+        // so burst release waves reuse heaps instead of triggering 45 ms
+        // `CreateHeap` driver locks on the next frame.
         let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
         let spare_cap = spare_cap_for(kind, card_pressure);
-        if now_empty && pool.empty_count > spare_cap {
+        if now_empty && should_release_immediately(pool.empty_count, spare_cap, card_pressure) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -617,6 +657,38 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Host::retire or HostList::reset.
     if let Some(h) = released {
         retire_heap(h.heap, place_idx(kind), hs);
+    }
+}
+
+/// Periodic sweep (called every ~1 s from `Host::sweep`): retires empty heaps
+/// above `spare_cap` that have sat idle for at least [`IDLE_MS`] (or immediately
+/// for card heaps under VRAM pressure), offloaded to `larp-heap-warm`.
+pub(crate) fn trim_idle(now: u64) {
+    let mut to_retire: Vec<(ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    for kind in 0..KINDS {
+        let hs = heap_size_idx(kind);
+        let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+        let spare_cap = spare_cap_for(kind, card_pressure);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count <= spare_cap {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if p.empty_count <= spare_cap {
+                break;
+            }
+            if slot.as_ref().is_some_and(|h| h.empty(hs) && idle_expired(h.empty_since, now, card_pressure))
+                && let Some(h) = slot.take()
+            {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                to_retire.push((h.heap, place_idx(kind), hs));
+            }
+        }
+    }
+    for (heap, place, hs) in to_retire {
+        retire_heap(heap, place, hs);
     }
 }
 
@@ -948,5 +1020,24 @@ mod tests {
         }
         // RETIRE_BIT must not collide with any kind bit.
         assert_eq!(RETIRE_BIT & ((1u8 << KINDS) - 1), 0);
+    }
+
+    #[test]
+    fn idle_hysteresis_retains_burst_slack_and_respects_vram_pressure() {
+        // Without pressure, Upload (spare_cap=2) absorbs up to 2 + BURST_SLACK empties
+        // without immediate DestroyHeap thrash, and sheds immediately once above ceiling.
+        assert!(!should_release_immediately(2, 2, false));
+        assert!(!should_release_immediately(3, 2, false));
+        assert!(!should_release_immediately(2 + BURST_SLACK, 2, false));
+        assert!(should_release_immediately(2 + BURST_SLACK + 1, 2, false));
+
+        // Under VRAM pressure, card pools shed immediately whenever empty_count > spare_cap (0).
+        assert!(!should_release_immediately(0, 0, true));
+        assert!(should_release_immediately(1, 0, true));
+
+        // Idle expiration holds for IDLE_MS unless under card pressure.
+        assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS - 1, false));
+        assert!(idle_expired(Some(10_000), 10_000 + IDLE_MS, false));
+        assert!(idle_expired(Some(10_000), 10_001, true));
     }
 }
