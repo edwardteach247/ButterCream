@@ -558,7 +558,9 @@ fn twin_texture(
     if !stencil && at != 0 {
         // SAFETY: `d` matches `D3D12_RESOURCE_DESC` layout (as in `one_plane_twin_desc`).
         let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
-        if let Some((twin_heap, offset)) = crate::poolheap::twin(at, &plain) {
+        if let Some((twin_heap, offset)) = crate::poolheap::twin(at, &plain)
+            .or_else(|| crate::poolheap::shared_depth::twin(at, &plain))
+        {
             let mut placed: Option<ID3D12Resource> = None;
             // SAFETY: live heap and validated offset from `poolheap::lay_out`.
             let made = unsafe {
@@ -1879,6 +1881,8 @@ pub(crate) fn census() -> Census {
     // held with it.
     let pool = crate::regions::pool_ranges();
     let mut sizes: Vec<(u64, usize)> = Vec::new();
+    let mut non_pool_by_addr: std::collections::HashMap<usize, Vec<(u64, u32, (u64, u32, u32, u32, u32))>> =
+        std::collections::HashMap::new();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -1887,6 +1891,14 @@ pub(crate) fn census() -> Census {
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
         let made = r.host.made.get();
+        if place == 1
+            && matches!(r.backing, Backing::Address(_))
+            && !r.host.placed.load(Relaxed)
+            && !fills(&r.desc)
+            && let Some((host, _)) = made
+        {
+            non_pool_by_addr.entry(start).or_default().push((host.bytes, r.desc.flags, r.desc.brief()));
+        }
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -2009,6 +2021,34 @@ pub(crate) fn census() -> Census {
             ),
         ));
     }
+    let (mut other_addrs, mut other_tex, mut other_own, mut other_min) = (0u64, 0u64, 0u64, 0u64);
+    let mut other_sample: Vec<String> = Vec::new();
+    for (addr, items) in non_pool_by_addr {
+        if items.len() < 2 || items.iter().all(|&(_, f, _)| f & 6 == 6) {
+            continue;
+        }
+        other_addrs += 1;
+        other_tex += items.len() as u64;
+        other_own += items.iter().map(|&(b, _, _)| b).sum::<u64>();
+        other_min += items.iter().map(|&(b, _, _)| b).max().unwrap_or(0);
+        if other_sample.len() < 8 {
+            let desc_s: Vec<String> = items
+                .iter()
+                .map(|&(b, f, (w, h, s, m, fmt))| format!("{w}x{h}x{s} m{m} f{fmt} fl{f:#x} ({}K)", b >> 10))
+                .collect();
+            other_sample.push(format!("{addr:#x}: [{}]", desc_s.join(", ")));
+        }
+    }
+    if other_addrs > 0 {
+        tracing::debug!(
+            "outside-pool shared-address non-depth+UAV host-written textures: {other_addrs} addrs ({other_tex} tex), \
+             {:.1} MiB own -> {:.1} MiB aliased (potential save {:.1} MiB); sample: {}",
+            other_own as f64 / MIB as f64,
+            other_min as f64 / MIB as f64,
+            (other_own.saturating_sub(other_min)) as f64 / MIB as f64,
+            other_sample.join("; "),
+        );
+    }
     c
 }
 
@@ -2050,6 +2090,14 @@ impl HostTexture {
             aliased: false,
             rest: None,
         }
+    }
+
+    /// Whether this host texture is a depth texture placed in an aliased heap
+    /// (`crate::poolheap` or `crate::poolheap::shared_depth`).
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    pub(crate) fn aliased_depth(&self) -> bool {
+        self.aliased && (self.flags & 2) != 0
     }
 
     /// Whether this host texture is a render target placed in the shared
@@ -2462,7 +2510,12 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let aliased_pool = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let in_pool = if at != 0 {
+        crate::poolheap::texture(at, &plain)
+            .or_else(|| crate::poolheap::shared_depth::texture(at, &plain))
+    } else {
+        None
+    };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2758,7 +2811,9 @@ impl Drop for Resource {
             }
         }
         if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
+            let obj = std::ptr::from_ref::<Resource>(self) as usize;
+            crate::poolheap::gone(obj, at as usize);
+            crate::poolheap::shared_depth::gone(obj, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -2966,13 +3021,18 @@ pub(crate) extern "system" fn create_at_address(
             } else {
                 Vec::new()
             };
+            let casts_box = casts.into_boxed_slice();
+            let twin_desc = one_plane_twin_desc(&desc);
+            if let Some(td) = twin_desc {
+                crate::poolheap::shared_depth::member(object, address as usize, plain, casts_box.clone(), td);
+            }
             crate::poolheap::member(
                 object,
                 address as usize,
                 (address + title.size) as usize,
                 plain,
-                casts.into_boxed_slice(),
-                one_plane_twin_desc(&desc),
+                casts_box,
+                twin_desc,
             );
         }
     }

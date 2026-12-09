@@ -1172,6 +1172,7 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
+    layout_hdr: u64,
     records: Vec<[u64; 4]>,
     /// The bytes' slots of the list before, while a carry build reads them (kept for their room).
     before_bytes: Vec<TableSlot>,
@@ -5147,7 +5148,7 @@ impl State {
         let pass_us = started.elapsed().as_micros() as u64;
         HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
         crate::hitch::record_extra(crate::hitch::Extra::HeapPass, pass_us, spans.all.len() as u64);
-        if pass_us >= 15_000 && crate::hitch::enabled() {
+        if pass_us >= 5_000 && crate::hitch::enabled() {
             let collect_ms = t_collect.as_secs_f64() * 1000.0;
             let mirror_ms = (t_mirror.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
             let refresh_ms = (started.elapsed().saturating_sub(t_mirror)).as_secs_f64() * 1000.0;
@@ -6797,7 +6798,7 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved
-                && tablefill::matches_transient(layout, built.count, &built.entries);
+                && tablefill::matches_transient_fast(layout, built.layout_hdr, built.count, &built.entries);
             built.made = false;
             built.found.clear();
             if from_before {
@@ -6957,7 +6958,8 @@ impl State {
                 }
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                    (now, count, layout, tablefill::layout_header(layout), true);
                 tablefill::add(N::BuiltTransient, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7043,7 +7045,8 @@ impl State {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                    (now, count, layout, tablefill::layout_header(layout), true);
                 tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
