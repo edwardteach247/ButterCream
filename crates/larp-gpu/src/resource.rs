@@ -1210,6 +1210,17 @@ enum Backing {
     Handle(u64),
 }
 
+impl Backing {
+    fn label(&self) -> String {
+        match *self {
+            Backing::Committed(ref m) => format!("Committed({:#x})", m.address()),
+            Backing::Placed { heap, offset } => format!("Placed(heap={heap:p}, off={offset:#x})"),
+            Backing::Address(at) => format!("Address({at:p})"),
+            Backing::Handle(h) => format!("Handle({h:#x})"),
+        }
+    }
+}
+
 impl Drop for Backing {
     fn drop(&mut self) {
         if let Backing::Placed { heap, .. } = *self {
@@ -1725,6 +1736,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
             resource = ?this,
             desc = ?r.desc,
             twin = twin.is_some(),
+            backing = %r.backing.label(),
             "depth textures: one with unordered access made"
         );
     }

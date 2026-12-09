@@ -653,6 +653,13 @@ impl Memo {
             }
             return Some(fed);
         }
+        // Lock-free permanent 256 MiB piece buffer: avoids `SHADOWS.read()`,
+        // `Arc::clone`/`Arc::drop`, and evicting real buffers out of `Memo`.
+        if let Some(piece) = crate::pieces::answer_static(address) {
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(drawstat::RESOLVED_MEMO, 1);
+            return Some(piece);
+        }
         let seq = crate::descriptor::stage::seq();
         let opened = crate::shadow::opened();
         let frame = crate::frame::current();

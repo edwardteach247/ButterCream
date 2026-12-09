@@ -3579,7 +3579,7 @@ fn feed_made(
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
-    let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
+    let detile_jobs = |tiled: &[u8]| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
@@ -3614,7 +3614,29 @@ fn feed_made(
             with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
             fed.push((resource, host));
         }
-    });
+    };
+    // Zero-copy detile fast path for synchronous Bink `video_written` planes:
+    // Bink just wrote every byte of `[address, address + size)` on this exact
+    // thread and holds the player's plane buffers alive across `video_written`.
+    // When every page is verified committed, detile directly from title memory
+    // into upload memory without copying ~3.3 MB/frame into thread-local `READ`.
+    let zero_copy_video = matches!(fill, Fill::Video { .. })
+        && !check_on()
+        && size > 0
+        && runs.len() == 1
+        && runs[0] == (0, size as u64)
+        && (crate::regions::in_committed_heap(address as usize, size)
+            || crate::pager::is_committed(address as usize, size));
+    let _missing = if zero_copy_video {
+        // SAFETY: Bink synchronously wrote `[address, address + size)` on this
+        // thread and keeps the plane buffers alive for the duration of
+        // `video_written`; every page was verified committed immediately above.
+        let tiled = unsafe { std::slice::from_raw_parts(address as *const u8, size) };
+        detile_jobs(tiled);
+        0
+    } else {
+        with_runs(address, size, &runs, Reader::Object, detile_jobs).1
+    };
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);

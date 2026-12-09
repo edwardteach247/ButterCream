@@ -155,6 +155,23 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
+/// Whether every byte of `[at, at + len)` currently lies inside a live committed
+/// block or small page of the streaming arena (`crate::texevents` zero-copy video
+/// plane detiling).
+pub(crate) fn is_committed(at: usize, len: usize) -> bool {
+    if len == 0 || !in_arena(at, len) {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let g = state();
+    let Some(st) = g.as_ref() else {
+        return false;
+    };
+    st.range_committed(at, end)
+}
+
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
@@ -495,6 +512,28 @@ impl State {
         let off = address.checked_sub(self.base)?;
         let page = (off / PAGE) as u32;
         (page < self.pages).then_some(page)
+    }
+
+    /// Whether `[at, end)` lies entirely inside the committed pages of a live
+    /// block or small page.
+    fn range_committed(&self, at: usize, end: usize) -> bool {
+        if end <= at {
+            return false;
+        }
+        let Some(first_page) = self.page_of(at) else {
+            return false;
+        };
+        let Some(last_page) = self.page_of(end - 1) else {
+            return false;
+        };
+        if first_page == last_page && self.small.contains_key(&first_page) {
+            return true;
+        }
+        if let Some((&block_page, b)) = self.blocks.range(..=first_page).next_back() {
+            let block_end = block_page.saturating_add(b.committed);
+            return last_page < block_end;
+        }
+        false
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at
@@ -1100,5 +1139,29 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn range_committed_tracks_live_blocks_and_small_pages() {
+        let base = 0x1000_0000usize;
+        let mut st = State::new(base, 64);
+        // Live 4-page block at page 8 with only first 3 pages committed (192 KiB).
+        st.blocks.insert(8, Block { order: 2, kind: Kind::Gpu, committed: 3 });
+        // Live small page at page 20 (64 KiB).
+        st.small.insert(20, Small { gpu: true, used: 0x000F });
+
+        let p = |page: usize| base + page * PAGE;
+        // Inside committed portion of block.
+        assert!(st.range_committed(p(8), p(8) + 3 * PAGE));
+        assert!(st.range_committed(p(9) + 4096, p(11)));
+        // Past committed tail (page 11 is uncommitted inside the 4-page buddy block).
+        assert!(!st.range_committed(p(8), p(12)));
+        assert!(!st.range_committed(p(11), p(11) + 4096));
+        // Inside live small page vs crossing into next uncommitted page.
+        assert!(st.range_committed(p(20), p(20) + PAGE));
+        assert!(st.range_committed(p(20) + 4096, p(20) + 16384));
+        assert!(!st.range_committed(p(20), p(21) + 4096));
+        // Unallocated page.
+        assert!(!st.range_committed(p(0), p(0) + 4096));
     }
 }

@@ -305,28 +305,27 @@ fn view_kind(view: &View) -> u32 {
 
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
+#[inline]
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
-    let (words, unordered): (&[u32; 10], bool) = match view {
-        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
-        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
-        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
-            (d[..10].try_into().ok()?, *unordered)
-        }
+    let (words, unordered): (&[u32], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d.as_slice(), false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d.as_slice(), true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => (&d[..10], *unordered),
         _ => return None,
     };
-    // SAFETY: buffer views' union members.
-    Some(unsafe {
-        if unordered {
-            let d = uav_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
-        } else {
-            let d = srv_desc(words);
-            let b = d.Anonymous.Buffer;
-            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
-        }
-    })
+    let format = crate::resource::pc_format(words[0]);
+    if unordered {
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC::Anonymous.Buffer layout:
+        // [0]=Format, [1]=ViewDimension, [2..4]=FirstElement, [4]=NumElements,
+        // [5]=StructureByteStride, [6..8]=CounterOffsetInBytes, [8]=Flags.
+        Some((words[5], (words[8] as i32) & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, format))
+    } else {
+        // D3D12_SHADER_RESOURCE_VIEW_DESC::Anonymous.Buffer layout:
+        // [0]=Format, [1]=ViewDimension, [2]=Shader4ComponentMapping, [3]=pad,
+        // [4..6]=FirstElement, [6]=NumElements, [7]=StructureByteStride, [8]=Flags.
+        Some((words[7], (words[8] as i32) & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, format))
+    }
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -1413,14 +1412,19 @@ impl HostHeap {
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
-        FREED_SLOTS[0].fetch_add(1, Relaxed);
+        let debug_counts = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
+        if debug_counts {
+            FREED_SLOTS[0].fetch_add(1, Relaxed);
+        }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if self.is_buffer.get(word).is_none_or(|w| w.load(Relaxed) & bit == 0) {
             return;
         }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
-            FREED_SLOTS[1].fetch_add(1, Relaxed);
+            if debug_counts {
+                FREED_SLOTS[1].fetch_add(1, Relaxed);
+            }
             self.changed.mark(index);
         }
     }
@@ -1433,15 +1437,17 @@ impl HostHeap {
             return;
         }
         // Counted: slots written with a placed texture view, and with a
-        // view of a texture object.
-        match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // view of a texture object (only logged under `DEBUG` / `diagnostics`).
+        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+            match view {
+                Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+                    PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+                    OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
             }
-            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            _ => {}
         }
         let opt = crate::perf_flags::opt_view_mirror();
         let stride_and_kind = view.and_then(view_stride_and_kind);
@@ -3086,22 +3092,26 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
+#[inline]
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
-    let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-    let desc_host = srv_desc(words);
-    // SAFETY: a buffer view's union member.
-    let b = unsafe { desc_host.Anonymous.Buffer };
+    // D3D12_SHADER_RESOURCE_VIEW_DESC::Anonymous.Buffer layout:
+    // [0]=Format, [4..6]=FirstElement, [6]=NumElements, [7]=StructureByteStride, [8]=Flags.
+    let format = crate::resource::pc_format(desc[0]);
+    let stride = desc[7];
+    let flags = desc[8] as i32;
     // As `buffer_srv_on` tells the untyped views it makes raw (`raw_window`).
-    let raw = desc_host.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let structured = desc_host.Format == DXGI_FORMAT_UNKNOWN && b.StructureByteStride > 0;
+    let raw = format == DXGI_FORMAT_R32_TYPELESS.0 as u32 && (flags & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0);
+    let structured = format == DXGI_FORMAT_UNKNOWN.0 as u32 && stride > 0;
     if !raw && !structured {
         return Err(NotFed::Typed);
     }
-    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-    let element = if b.StructureByteStride > 0 { u64::from(b.StructureByteStride) } else { 4 };
-    let read = base.checked_add(b.FirstElement.saturating_mul(element)).unwrap_or(u64::MAX);
-    let bytes = u64::from(b.NumElements) * element;
+    let first_element = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let num_elements = desc[6];
+    let base = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    let width = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+    let element = if stride > 0 { u64::from(stride) } else { 4 };
+    let read = base.checked_add(first_element.saturating_mul(element)).unwrap_or(u64::MAX);
+    let bytes = u64::from(num_elements) * element;
     if let Ok(len) = u32::try_from(bytes)
         && len > 0
         && let Some((start, end)) = crate::heapfeed::range()
@@ -4487,5 +4497,59 @@ mod tests {
         assert!(!changed.contains(64));
         changed.mark(64);
         assert_eq!(changed.drain(), vec![64]);
+    }
+
+    #[test]
+    fn direct_buffer_word_parsing_matches_d3d12_desc_structs() {
+        let srv_words: [u32; 10] = [
+            DXGI_FORMAT_R32_TYPELESS.0 as u32,
+            1,
+            0x1688,
+            0,
+            0x1234_5678,
+            0x0000_0001,
+            256,
+            64,
+            D3D12_BUFFER_SRV_FLAG_RAW.0 as u32,
+            0,
+        ];
+        let d_srv = srv_desc(&srv_words);
+        let b_srv = unsafe { d_srv.Anonymous.Buffer };
+        assert_eq!(b_srv.FirstElement, 0x0000_0001_1234_5678);
+        assert_eq!(b_srv.NumElements, 256);
+        assert_eq!(b_srv.StructureByteStride, 64);
+        assert_eq!(b_srv.Flags.0, D3D12_BUFFER_SRV_FLAG_RAW.0);
+        let mut placed_res = [0u32; 14];
+        placed_res[0] = 1;
+        let mut placed_desc = [0u32; 16];
+        placed_desc[..10].copy_from_slice(&srv_words);
+        assert_eq!(
+            view_elements(&View::Placed(false, placed_res, placed_desc)),
+            Some((64, true, DXGI_FORMAT_R32_TYPELESS.0 as u32))
+        );
+
+        let uav_words: [u32; 10] = [
+            DXGI_FORMAT_R32_TYPELESS.0 as u32,
+            1,
+            0xABCD_EF01,
+            0x0000_0002,
+            512,
+            32,
+            0x0000_1000,
+            0,
+            D3D12_BUFFER_UAV_FLAG_RAW.0 as u32,
+            0,
+        ];
+        let d_uav = uav_desc(&uav_words);
+        let b_uav = unsafe { d_uav.Anonymous.Buffer };
+        assert_eq!(b_uav.FirstElement, 0x0000_0002_ABCD_EF01);
+        assert_eq!(b_uav.NumElements, 512);
+        assert_eq!(b_uav.StructureByteStride, 32);
+        assert_eq!(b_uav.CounterOffsetInBytes, 0x1000);
+        assert_eq!(b_uav.Flags.0, D3D12_BUFFER_UAV_FLAG_RAW.0);
+        assert_eq!(
+            view_elements(&View::Unordered(0, 0, Some(uav_words))),
+            Some((32, true, DXGI_FORMAT_R32_TYPELESS.0 as u32))
+        );
     }
 }

@@ -368,7 +368,27 @@ thread_local! {
 }
 
 #[inline]
+fn sfence_each() -> bool {
+    static EACH: OnceLock<bool> = OnceLock::new();
+    *EACH.get_or_init(|| std::env::var_os("LARP_HEAPFEED_SFENCE_EACH").is_some_and(|v| v == "1"))
+}
+
+/// Flushes CPU write-combining buffers for direct `GPU_UPLOAD` ReBAR writes on
+/// submission and frame-flip boundaries (replacing per-write `_mm_sfence()`).
+#[inline]
+pub(crate) fn flush_wc() {
+    #[cfg(target_arch = "x86_64")]
+    if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+        // SAFETY: drains write-combining buffers before GPU submission.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+}
+
+#[inline]
 fn count(at: usize, n: u64) {
+    if !(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG)) {
+        return;
+    }
     LOCAL_COUNTS.with(|l| {
         l.vals[at].set(l.vals[at].get() + n);
         let ops = l.ops.get() + 1;
@@ -639,8 +659,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                     let dst = (direct + (from - start)) as *mut u8;
                     take(from, dst, to - from);
                     #[cfg(target_arch = "x86_64")]
-                    // SAFETY: flush WC store buffers before subsequent GPU reads.
-                    unsafe { std::arch::x86_64::_mm_sfence() };
+                    if sfence_each() {
+                        // SAFETY: optional per-write WC flush (`LARP_HEAPFEED_SFENCE_EACH=1`).
+                        unsafe { std::arch::x86_64::_mm_sfence() };
+                    }
                     count(2 * event as usize, 1);
                     count(2 * event as usize + 1, (to - from) as u64);
                 } else {
@@ -654,8 +676,8 @@ pub fn written(address: usize, len: usize, event: Event) {
                         count(2 * event as usize + 1, (b - a) as u64);
                     }
                     #[cfg(target_arch = "x86_64")]
-                    if kept > 0 {
-                        // SAFETY: flush WC store buffers before subsequent GPU reads.
+                    if kept > 0 && sfence_each() {
+                        // SAFETY: optional per-write WC flush (`LARP_HEAPFEED_SFENCE_EACH=1`).
                         unsafe { std::arch::x86_64::_mm_sfence() };
                     }
                     let passed = to - from;
@@ -825,6 +847,7 @@ pub fn regions(named: &[Region]) {
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    flush_wc();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
