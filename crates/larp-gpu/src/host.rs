@@ -8057,6 +8057,7 @@ impl Host {
                             emit_run(&list, run, &mut local);
                         }
                         list.Close()?;
+                        crate::heapfeed::flush_wc();
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -8088,6 +8089,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, run, &mut local);
                     list.Close()?;
+                    crate::heapfeed::flush_wc();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -10257,6 +10259,7 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<()> {
         use crate::queues::{COMPUTE, GRAPHICS};
+        crate::heapfeed::flush_wc();
         if queue != COMPUTE || !crate::queues::compute_queue() {
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };

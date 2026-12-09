@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -330,6 +330,13 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Lock-free permanent mirror of `SHADOWS` for `large` (256 MiB) piece buffers,
+/// which are created once per slot and never removed for the run. Eliminates
+/// cross-core `SHADOWS.read()` `SRWLOCK` bouncing and `Arc<Shadow>` refcount
+/// traffic on ~8.8k piece lookups/frame.
+const LARGE_SLOTS: usize = 128;
+static LARGE_SHADOWS: [OnceLock<Arc<Shadow>>; LARGE_SLOTS] = [const { OnceLock::new() }; LARGE_SLOTS];
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -460,6 +467,9 @@ impl State {
                 if let Some(e) = shadows.get_mut(s as usize) {
                     *e = Some(shadow.clone());
                 }
+            }
+            if large && slots == 1 && (slot as usize) < LARGE_SLOTS {
+                let _ = LARGE_SHADOWS[slot as usize].set(shadow.clone());
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
@@ -965,6 +975,34 @@ pub(crate) fn released(system: usize, len: usize) {
     }
 }
 
+/// Records diagnostic attribution when a piece address is answered.
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn note_answered(address: u64, caller: &'static std::panic::Location<'static>) {
+    ANSWERED.note(caller, 1);
+    if let Some(s) = state().as_mut()
+        && let Some(address) = s.at(address).map(|(a, _)| *a)
+        && let Some(p) = s.pieces.get_mut(&address)
+    {
+        p.bound = true;
+    }
+}
+
+/// Lock-free borrowed host copy for permanent `large` (256 MiB) piece buffers,
+/// avoiding both `SHADOWS.read()` and `Arc<Shadow>` refcount contention.
+/// Returns `None` outside the piece range or for rare removable `Own` buffers.
+#[inline]
+#[track_caller]
+pub(crate) fn answer_static(address: u64) -> Option<&'static Arc<Shadow>> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let shadow = LARGE_SHADOWS.get(slot_of(address) as usize)?.get()?;
+    #[cfg(feature = "diagnostics")]
+    note_answered(address, std::panic::Location::caller());
+    Some(shadow)
+}
+
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
@@ -973,17 +1011,14 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address) as usize;
+    let shadow = if let Some(s) = LARGE_SHADOWS.get(slot).and_then(|c| c.get()) {
+        Some(Arc::clone(s))
+    } else {
+        SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot)?.clone()
+    };
     #[cfg(feature = "diagnostics")]
-    {
-        ANSWERED.note(std::panic::Location::caller(), 1);
-        if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
-        {
-            p.bound = true;
-        }
-    }
+    note_answered(address, std::panic::Location::caller());
     shadow
 }
 
