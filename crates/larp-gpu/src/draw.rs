@@ -4457,8 +4457,7 @@ impl State {
             if let Some((param, dwords)) = stage.user_data {
                 let dwords_usize = dwords as usize;
                 let made_slice: &[(u8, u32)] = made.as_deref().unwrap_or(&[]);
-                let mut stack_small = [0u32; 16];
-                let mut stack_med = [0u32; 64];
+                let idx = usize::from(compute);
                 let mut spill = if dwords_usize > 64 {
                     let mut v = std::mem::take(&mut self.scratch.values);
                     v.clear();
@@ -4468,50 +4467,53 @@ impl State {
                     None
                 };
                 {
-                    let values: &mut [u32] = if let Some(v) = spill.as_mut() {
-                        v.as_mut_slice()
-                    } else if dwords_usize <= 16 {
-                        &mut stack_small[..dwords_usize]
-                    } else {
-                        &mut stack_med[..dwords_usize]
-                    };
-                    let idx = usize::from(compute);
-                    for u in &t.host.user_data {
-                        values[u.index as usize] = match u.root {
-                            RootType::Constants => {
-                                let roots = if compute { &self.compute } else { &self.graphics };
-                                match roots.get(usize::from(u.slot)) {
-                                    Some(Root::Constants) => self.root_constants[idx]
-                                        .get(usize::from(u.slot))
-                                        .and_then(|c| c.get(u.dword as usize))
-                                        .copied()
-                                        .unwrap_or(0),
-                                    _ => {
-                                        once!(
-                                            u.slot,
-                                            root = ?u.root,
-                                            "root argument: a shader reads one the title did not set, it reads 0"
-                                        );
-                                        0
+                    let mut fill_and_send = |values: &mut [u32]| {
+                        for u in &t.host.user_data {
+                            values[u.index as usize] = match u.root {
+                                RootType::Constants => {
+                                    let roots = if compute { &self.compute } else { &self.graphics };
+                                    match roots.get(usize::from(u.slot)) {
+                                        Some(Root::Constants) => self.root_constants[idx]
+                                            .get(usize::from(u.slot))
+                                            .and_then(|c| c.get(u.dword as usize))
+                                            .copied()
+                                            .unwrap_or(0),
+                                        _ => {
+                                            once!(
+                                                u.slot,
+                                                root = ?u.root,
+                                                "root argument: a shader reads one the title did not set, it reads 0"
+                                            );
+                                            0
+                                        }
                                     }
                                 }
-                            }
-                            RootType::Table => match made_slice.iter().find(|m| m.0 == u.slot) {
-                                Some(&(_, offset)) => offset,
-                                None => self.user_value(compute, u.slot, RootType::Table, u.dword),
-                            },
-                            RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
-                                let roots = if compute { &self.compute } else { &self.graphics };
-                                view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo)
-                            }
-                            RootType::Other(kind) => {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            }
-                            _ => self.user_value(compute, u.slot, u.root, u.dword),
-                        };
+                                RootType::Table => match made_slice.iter().find(|m| m.0 == u.slot) {
+                                    Some(&(_, offset)) => offset,
+                                    None => self.user_value(compute, u.slot, RootType::Table, u.dword),
+                                },
+                                RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
+                                    let roots = if compute { &self.compute } else { &self.graphics };
+                                    view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo)
+                                }
+                                RootType::Other(kind) => {
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                                }
+                                _ => self.user_value(compute, u.slot, u.root, u.dword),
+                            };
+                        }
+                        // SAFETY: an open list; `values` covers the parameter.
+                        unsafe { self.sent.constants(list, compute, param, values) };
+                    };
+                    if let Some(v) = spill.as_mut() {
+                        fill_and_send(v.as_mut_slice());
+                    } else if dwords_usize <= 16 {
+                        let mut stack_small = [0u32; 16];
+                        fill_and_send(&mut stack_small[..dwords_usize]);
+                    } else {
+                        let mut stack_med = [0u32; 64];
+                        fill_and_send(&mut stack_med[..dwords_usize]);
                     }
-                    // SAFETY: an open list; `values` covers the parameter.
-                    unsafe { self.sent.constants(list, compute, param, values) };
                 }
                 if let Some(v) = spill {
                     self.scratch.values = v;
@@ -4522,9 +4524,34 @@ impl State {
             }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    if srv && slot == larp_shader::emit::SLOT_MEMORY {
+            for &(slot, param) in &stage.root_cbvs {
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    continue;
+                };
+                // A constant buffer view inside a block the list handed
+                // out: the block's bytes (on 256 bytes of it only).
+                let block = self
+                    .upload_view(list, address)
+                    .map(|(_, _, gpu, _)| gpu)
+                    .filter(|gpu| gpu % 256 == 0);
+                let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    continue;
+                };
+                // SAFETY: an open list; the address is in live memory.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+            }
+            const SPECIAL_SRV_MIN: u8 = larp_shader::emit::sites::SLOT_RTAS;
+            const _: () = assert!(
+                larp_shader::emit::SLOT_MEMORY >= SPECIAL_SRV_MIN
+                    && larp_shader::emit::SLOT_TABLES >= SPECIAL_SRV_MIN
+                    && larp_shader::emit::SLOT_STRIDES >= SPECIAL_SRV_MIN
+                    && larp_shader::emit::SLOT_SHIFTS >= SPECIAL_SRV_MIN
+            );
+            for &(slot, param) in &stage.root_srvs {
+                if slot >= SPECIAL_SRV_MIN {
+                    if slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
@@ -4533,7 +4560,7 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
+                    if larp_shader::emit::sites::is_rtas_slot(slot) {
                         // Ours: the host top level of the structure view the shader's
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
@@ -4548,7 +4575,7 @@ impl State {
                         unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
                     }
-                    if srv && slot == larp_shader::emit::SLOT_TABLES {
+                    if slot == larp_shader::emit::SLOT_TABLES {
                         // Ours: the stage's table lists, a one-view table of
                         // the scratch chunk that holds them.
                         if let Some(handle) = list_view {
@@ -4558,7 +4585,7 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                    if slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -4569,7 +4596,7 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == larp_shader::emit::SLOT_SHIFTS {
+                    if slot == larp_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
@@ -4580,39 +4607,25 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
-                        }
-                        continue;
-                    };
-                    if srv {
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::clear();
-                        // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
-                        continue;
-                    }
-                    // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    once!(slot, "root view: a shader reads one the title did not set");
+                    // A root view left unset is undefined: zeros.
+                    if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        return false;
+                    }
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::clear();
+                // The shader adds the bytes a raw view begins early by.
+                let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                    return false;
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -6788,6 +6801,12 @@ impl State {
                 // draws recorded before read that list where it lies).
                 let mut changed = false;
                 let (mut carried, mut next_bytes) = (0u64, 0usize);
+                let mut next_bytes_slot: u32 = built
+                    .before_bytes
+                    .first()
+                    .map_or(u32::MAX, |&s| u32::from(s));
+                let all_in_heap = count <= in_heap;
+                let counts_clean = !emptied && !opened;
                 let owing_words = built.words.len().div_ceil(64);
                 if built.owing.len() != owing_words {
                     built.owing.clear();
@@ -6798,22 +6817,30 @@ impl State {
                 built.owed = 0;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
-                for i in 0..built.entries.len() {
+                let n_entries = built.entries.len();
+                debug_assert_eq!(built.records.len(), n_entries);
+                for i in 0..n_entries {
                     let old = built.entries[i];
                     let k = old & tablefill::INDEX;
                     let slot = k as TableSlot;
-                    let in_range = title(k);
-                    let record = match in_range {
-                        None => NO_RECORD,
-                        Some(_) => {
-                            // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-                            unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
-                        }
+                    let in_range = if all_in_heap { Some(first + k) } else { title(k) };
+                    let record = if all_in_heap || in_range.is_some() {
+                        // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
+                        unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
+                    } else {
+                        NO_RECORD
                     };
-                    let was_bytes = built.before_bytes.get(next_bytes) == Some(&slot);
-                    next_bytes += usize::from(was_bytes);
-                    let same_record = in_range.is_some() && built.records[i] == record;
-                    let carries = match Own::of(old) {
+                    let was_bytes = k == next_bytes_slot;
+                    if was_bytes {
+                        next_bytes += 1;
+                        next_bytes_slot = built
+                            .before_bytes
+                            .get(next_bytes)
+                            .map_or(u32::MAX, |&s| u32::from(s));
+                    }
+                    let same_record = (all_in_heap || in_range.is_some()) && built.records[i] == record;
+                    let own = Own::of(old);
+                    let carries = match own {
                         Own::None => true,
                         Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
                         Own::View | Own::Refused => false,
@@ -6823,10 +6850,18 @@ impl State {
                         if crate::perf_flags::diag_checks() {
                             self.carry_checked(list, in_range, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
                         }
-                        let next_e = match Lasts::of(old) {
-                            Lasts::Counts if emptied => old | OWED,
-                            Lasts::Opening if opened => old | OWED,
-                            _ => old,
+                        if counts_clean && (old & OWED) == 0 && !was_bytes {
+                            carried += 1;
+                            continue;
+                        }
+                        let next_e = if counts_clean {
+                            old
+                        } else {
+                            match Lasts::of(old) {
+                                Lasts::Counts if emptied => old | OWED,
+                                Lasts::Opening if opened => old | OWED,
+                                _ => old,
+                            }
                         };
                         if next_e != old {
                             built.entries[i] = next_e;
@@ -6844,8 +6879,8 @@ impl State {
                         carried += 1;
                         continue;
                     }
-                    let kept = (same_record && Own::of(old) != Own::Place)
-                        .then(|| (Own::of(old), built.words[k as usize]));
+                    let kept = (same_record && own != Own::Place)
+                        .then(|| (own, built.words[k as usize]));
                     let parsed = if in_range.is_some() {
                         crate::descriptor::parse_raw_record(record)
                     } else {

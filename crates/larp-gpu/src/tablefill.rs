@@ -188,20 +188,20 @@ pub(crate) fn matches_transient(layout: u64, expected_count: u32, existing: &[u3
         return false;
     }
     let mut at = (layout + 24) as *const u32;
-    let mut iter = existing.iter();
+    let existing = &existing[..total];
+    let mut idx = 0usize;
     for (class_bits, n) in runs {
-        for _ in 0..n {
-            // SAFETY: as above, the layout's words.
+        let end = idx + n as usize;
+        for &e in &existing[idx..end] {
+            // SAFETY: as above, the layout's words (`runs` sums to `total`).
             let word = unsafe { at.read_unaligned() };
             at = unsafe { at.add(1) };
             let k = (word >> 16) & 0x3FF;
-            let Some(&e) = iter.next() else {
-                return false;
-            };
             if k >= count || ((e ^ (k | class_bits)) & SHAPE) != 0 {
                 return false;
             }
         }
+        idx = end;
     }
     true
 }

@@ -103,37 +103,143 @@ impl Live {
     }
 }
 
+/// Fast multiply-mix hasher for pointer/tuple keys in `TRACK` and `SHADOW_VIEWS`
+/// (replaces SipHash `RandomState` which showed 0.43% CPU in ETW under `track_cell`).
+#[derive(Default)]
+struct SubrenderHasher(u64);
+
+impl std::hash::Hasher for SubrenderHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+}
+
+type FastSubMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<SubrenderHasher>>;
+
+#[repr(align(64))]
+struct PaddedShard<T>(std::sync::RwLock<Option<T>>);
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
-/// by the record's address. Sharded 32 ways so concurrent subrender recording
-/// threads never contend on a single `RwLock` cache line.
+/// by the record's address. Sharded 32 ways with cache-line padding so
+/// concurrent subrender recording threads never contend on a shared `RwLock`.
 const SUBRENDER_SHARDS: usize = 32;
-type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
-static TRACK: [std::sync::RwLock<Option<TrackMap>>; SUBRENDER_SHARDS] =
-    [const { std::sync::RwLock::new(None) }; SUBRENDER_SHARDS];
+type TrackMap = FastSubMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
+static TRACK: [PaddedShard<TrackMap>; SUBRENDER_SHARDS] =
+    [const { PaddedShard(std::sync::RwLock::new(None)) }; SUBRENDER_SHARDS];
+
+/// Direct-mapped per-thread cache for `track_cell` / `track_made` (64 KiB/thread
+/// across the 3 added subrender threads = 192 KiB total). Safe without invalidation
+/// because every `entry -> &'static [AtomicU64; 6]` mapping in `TRACK` is `Box::leak`'d
+/// eternally (`track_made` only zeroes the 6 atomics in-place).
+const TRACK_TLS_SIZE: usize = 4096;
+const SHADOW_TLS_SIZE: usize = 128;
+
+thread_local! {
+    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SIZE]> =
+        const { std::cell::UnsafeCell::new([(0, std::ptr::null()); TRACK_TLS_SIZE]) };
+    static SHADOW_TLS: std::cell::UnsafeCell<[((usize, usize, usize), usize); SHADOW_TLS_SIZE]> =
+        const { std::cell::UnsafeCell::new([((0, 0, 0), 0); SHADOW_TLS_SIZE]) };
+}
 
 #[inline]
 fn track_shard(entry: usize) -> &'static std::sync::RwLock<Option<TrackMap>> {
-    &TRACK[((entry >> 4) ^ (entry >> 11)) & (SUBRENDER_SHARDS - 1)]
+    &TRACK[((entry >> 4) ^ (entry >> 11)) & (SUBRENDER_SHARDS - 1)].0
+}
+
+#[inline]
+fn track_tls_slot(entry: usize) -> usize {
+    ((entry >> 4) ^ (entry >> 14)) & (TRACK_TLS_SIZE - 1)
+}
+
+#[cold]
+#[inline(never)]
+fn track_cells_slow(entry: usize) -> *const [std::sync::atomic::AtomicU64; 6] {
+    let shard = track_shard(entry);
+    let cells: &'static [std::sync::atomic::AtomicU64; 6] =
+        if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+            cells
+        } else {
+            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default)
+                .entry(entry)
+                .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+        };
+    let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+    if entry != 0 {
+        let idx = track_tls_slot(entry);
+        TRACK_TLS.with(|tls| {
+            // SAFETY: thread-local cache accessed only synchronously on this thread, never re-entered.
+            unsafe { (*tls.get())[idx] = (entry, ptr) };
+        });
+    }
+    ptr
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    let shard = track_shard(entry);
-    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
+    if entry != 0 {
+        let idx = track_tls_slot(entry);
+        let hit = TRACK_TLS.with(|tls| {
+            // SAFETY: thread-local cache accessed only synchronously on this thread.
+            let (k, ptr) = unsafe { (*tls.get())[idx] };
+            (k == entry).then_some(ptr)
+        });
+        if let Some(ptr) = hit {
+            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+            return unsafe { &(*ptr)[at] };
+        }
     }
-    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    let ptr = track_cells_slow(entry);
+    // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+    unsafe { &(*ptr)[at] }
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
+    if entry != 0 {
+        let idx = track_tls_slot(entry);
+        let hit = TRACK_TLS.with(|tls| {
+            // SAFETY: thread-local cache accessed only synchronously on this thread.
+            let (k, ptr) = unsafe { (*tls.get())[idx] };
+            (k == entry).then_some(ptr)
+        });
+        if let Some(ptr) = hit {
+            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+            for cell in unsafe { &*ptr }.iter() {
+                cell.store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
     let shard = track_shard(entry);
-    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        if entry != 0 {
+            let idx = track_tls_slot(entry);
+            let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+            TRACK_TLS.with(|tls| {
+                // SAFETY: thread-local cache accessed only synchronously on this thread.
+                unsafe { (*tls.get())[idx] = (entry, ptr) };
+            });
+        }
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -146,10 +252,10 @@ fn track_made(entry: usize, _: usize) {
 struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
-/// the thread and the target (sharded 32 ways).
-type ShadowViewMap = std::collections::HashMap<(usize, usize, usize), usize>;
-static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowViewMap>>; SUBRENDER_SHARDS] =
-    [const { std::sync::RwLock::new(None) }; SUBRENDER_SHARDS];
+/// the thread and the target (sharded 32 ways with cache-line padding).
+type ShadowViewMap = FastSubMap<(usize, usize, usize), usize>;
+static SHADOW_VIEWS: [PaddedShard<ShadowViewMap>; SUBRENDER_SHARDS] =
+    [const { PaddedShard(std::sync::RwLock::new(None)) }; SUBRENDER_SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -159,12 +265,28 @@ static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowViewMap>>; SUBRENDER_SHARDS
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let shard = &SHADOW_VIEWS[((row >> 4) ^ (scaled >> 4) ^ index) & (SUBRENDER_SHARDS - 1)];
-    let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let tls_idx = ((row >> 4) ^ (scaled >> 4) ^ index.wrapping_mul(31)) & (SHADOW_TLS_SIZE - 1);
+    let view = SHADOW_TLS
+        .with(|tls| {
+            // SAFETY: thread-local cache accessed only synchronously on this thread.
+            let (k, v) = unsafe { (*tls.get())[tls_idx] };
+            (v != 0 && k == key).then_some(v)
+        })
+        .unwrap_or_else(|| {
+            let shard = &SHADOW_VIEWS[((row >> 4) ^ (scaled >> 4) ^ index) & (SUBRENDER_SHARDS - 1)].0;
+            let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+            let v = known.unwrap_or_else(|| {
+                let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+                *map.get_or_insert_with(Default::default)
+                    .entry(key)
+                    .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+            });
+            SHADOW_TLS.with(|tls| {
+                // SAFETY: thread-local cache accessed only synchronously on this thread.
+                unsafe { (*tls.get())[tls_idx] = (key, v) };
+            });
+            v
+        });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -808,4 +930,32 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_cell_tls_and_track_made_share_static_cells() {
+        let entry = 0x7FFF_1234_5670usize;
+        let c0 = track_cell(entry, 5, 0);
+        let c0_hit = track_cell(entry, 5, 0);
+        let c5 = track_cell(entry, 7, 1);
+        assert_eq!(c0, c0_hit);
+        assert_ne!(c0, c5);
+        unsafe {
+            (*c0).store(0xDEAD_BEEF, Ordering::Relaxed);
+            (*c5).store(0xCAFE_BABE, Ordering::Relaxed);
+        }
+        // Cross-thread lookup must resolve the exact same leaked cells.
+        let other_c0 = std::thread::spawn(move || track_cell(entry, 5, 0) as usize).join().unwrap();
+        assert_eq!(other_c0, c0 as usize);
+        // `track_made` zeroes all 6 cells in place (visible via both TLS and shard).
+        track_made(entry, 0);
+        unsafe {
+            assert_eq!((*c0).load(Ordering::Relaxed), 0);
+            assert_eq!((*c5).load(Ordering::Relaxed), 0);
+        }
+    }
 }

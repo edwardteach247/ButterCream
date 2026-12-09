@@ -995,12 +995,12 @@ fn cached_shape_number(kept: &[(u32, u32)], at: usize, h: u64, shape: &Shape) ->
 }
 
 /// Remember a positive or negative shape-number lookup in the thread-local cache.
-fn remember_shape_number(shape: Shape, h: u64, at: usize, number: u32) {
+fn remember_shape_number(shape: &Shape, h: u64, at: usize, number: u32) {
     let tag = (h >> 32) as u32;
     let stored = if number == SHAPE_REFUSED {
         REFUSED_SHAPES.with_borrow_mut(|r| {
-            if r.len() < 64 && !r.contains(&shape) {
-                r.push(shape);
+            if r.len() < 64 && !r.contains(shape) {
+                r.push(*shape);
             }
         });
         SHAPE_REFUSED
@@ -1017,11 +1017,11 @@ fn remember_shape_number(shape: Shape, h: u64, at: usize, number: u32) {
 
 /// The number of `shape` (with precomputed hash `h`) from the thread's cache,
 /// [`SHAPE_INDEX`], or under [`VIEWS`]' lock only for a new shape.
-fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
+fn shape_number_hashed(shape: &Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
-    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, &shape)) {
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
         Some(Some(number)) => {
             #[cfg(feature = "diagnostics")]
             had(0);
@@ -1030,7 +1030,7 @@ fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
         Some(None) => return None,
         None => {}
     }
-    let n = match shape_indexed(&shape, h) {
+    let n = match shape_indexed(shape, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
             had(1);
@@ -1042,7 +1042,7 @@ fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
             match VIEWS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .shape(shape, h)
+                .shape(*shape, h)
             {
                 Some(n) => n,
                 None => {
@@ -1059,21 +1059,21 @@ fn shape_number_hashed(shape: Shape, h: u64) -> Option<u32> {
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
-    let h = shape_hash(&shape);
+fn shape_number(shape: &Shape) -> Option<u32> {
+    let h = shape_hash(shape);
     shape_number_hashed(shape, h)
 }
 
 /// Inserts a shape whose hash `h` already missed both TLS and [`SHAPE_INDEX`]
 /// (from [`shape_known`]) under [`VIEWS`]' lock without re-hashing or re-probing.
-fn shape_insert_missed(shape: Shape, h: u64) -> Option<u32> {
+fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     match VIEWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .shape(shape, h)
+        .shape(*shape, h)
     {
         Some(n) => {
             remember_shape_number(shape, h, at, n);
@@ -1101,7 +1101,7 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
     if let Ok(n) = shape_indexed(shape, h) {
         #[cfg(feature = "diagnostics")]
         had(1);
-        remember_shape_number(*shape, h, at, n);
+        remember_shape_number(shape, h, at, n);
         return Some(Some(n));
     }
     None
@@ -1109,9 +1109,9 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
 
 /// (`LARP_VIEW_SHAPES`) Names a placed buffer view of per-frame memory using an
 /// epoch-guarded ring slot until its shape recurs across multiple frames.
-fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
-    let h = shape_hash(&shape);
-    match shape_known(&shape, h) {
+fn named_words(view: &View, shape: &Shape, address: u64) -> Option<[u32; 2]> {
+    let h = shape_hash(shape);
+    match shape_known(shape, h) {
         Some(Some(n)) => return Some(placed_words(n, address)),
         Some(None) => return None,
         None => {}
@@ -1556,21 +1556,21 @@ fn words_for_placed(view: &View, unordered: bool, resource: &[u32; 14], desc: &[
     let (shape, address) = shape_of_normalized(unordered, resource, desc);
     if resource[0] != 1
         && crate::mips::is_handle(address)
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number(&shape)
     {
         return mip_words(shape, address);
     }
     if setnames::on()
         && address >> PLACED_ADDRESS_BITS == 0
         && resource[0] == 1
-        && let Some(words) = named_words(view, shape, address)
+        && let Some(words) = named_words(view, &shape, address)
     {
         #[cfg(feature = "diagnostics")]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return words;
     }
     if address >> PLACED_ADDRESS_BITS == 0
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number(&shape)
     {
         #[cfg(feature = "diagnostics")]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1593,21 +1593,21 @@ fn words_for(view: &View) -> [u32; 2] {
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 return mip_words(shape, address);
             }
             if setnames::on()
                 && address >> PLACED_ADDRESS_BITS == 0
                 && resource[0] == 1
-                && let Some(words) = named_words(view, shape, address)
+                && let Some(words) = named_words(view, &shape, address)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
             if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2337,7 +2337,8 @@ pub(crate) extern "system" fn create_placed_srv(
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
         if resource[0] == 1 {
-            placed_record(handle, View::Placed(false, resource, desc));
+            let view = View::Placed(false, resource, desc);
+            placed_record(handle, &view);
             return;
         }
         // A mip handle where the address was: the view of the handle's
@@ -2357,7 +2358,7 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
-        placed_record(handle, view);
+        placed_record(handle, &view);
     }
 }
 
@@ -2432,7 +2433,8 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
-        placed_record(handle, View::Placed(true, resource, desc));
+        let view = View::Placed(true, resource, desc);
+        placed_record(handle, &view);
     }
 }
 
@@ -2441,15 +2443,15 @@ pub(crate) extern "system" fn create_placed_uav(
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`). `resource` and `desc` inside
 /// `view` must already be normalized (`placed_desc_key` + `normalize_placed_desc`).
-fn placed_record(handle: u64, view: View) {
+fn placed_record(handle: u64, view: &View) {
     if handle == 0 {
         return;
     }
-    let [i, generation] = match &view {
-        View::Placed(unordered, resource, desc) => words_for_placed(&view, *unordered, resource, desc),
-        _ => words_for(&view),
+    let [i, generation] = match view {
+        View::Placed(unordered, resource, desc) => words_for_placed(view, *unordered, resource, desc),
+        _ => words_for(view),
     };
-    let carried = stage::carry(&view, i, generation);
+    let carried = stage::carry(view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With padding normalized (`normalize_placed_desc`), a new texture placed
     // where a released texture of the same shape stood gets identical record words.
@@ -2466,7 +2468,7 @@ fn placed_record(handle: u64, view: View) {
                 handle,
                 i,
                 generation,
-                &view,
+                view,
                 false,
                 stage::is_carried_bytes(&carried),
             );
