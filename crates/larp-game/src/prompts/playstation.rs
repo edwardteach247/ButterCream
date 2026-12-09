@@ -20,7 +20,9 @@ use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use larp_core::pad::PadControl;
 use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 
-use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
+#[cfg(test)]
+use super::{Icons, read_icons};
+use super::{CELL_TWIPS, EmPoint, Glyph, Refusal, controls};
 
 /// A point in twips, y down, before it is rounded.
 type Twips = [f64; 2];
@@ -725,17 +727,16 @@ fn redrawn(
     })
 }
 
-/// `movie` with PlayStation symbols in the known icons, the lettering of
-/// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
+/// Replacement `DefineShape3` bodies for PlayStation symbols inside `movie`.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
 )]
-pub(crate) fn playstation(
-    movie: &[u8],
+pub(crate) fn bodies(
+    movie: &Movie,
+    icons: &[(u32, Vec<u16>)],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
+) -> Result<Vec<ShapeBody>, Refusal> {
     let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
@@ -749,7 +750,7 @@ pub(crate) fn playstation(
                 controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
             })
         })
-        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
+        .and_then(|(_, shapes)| look(movie, *shapes.first()?))
         .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
     let bodies: Vec<ShapeBody> = icons
         .iter()
@@ -757,8 +758,8 @@ pub(crate) fn playstation(
             let redraw = redraw(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::info!(
+            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(movie, shape)).map(|(_, rgba)| rgba);
+            tracing::debug!(
                 icon = number,
                 ?redraw,
                 shapes = shapes.len(),
@@ -766,13 +767,25 @@ pub(crate) fn playstation(
                 front = ?colour(shapes.last()),
                 "prompts: PlayStation icon"
             );
-            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
+            redrawn(movie, redraw, shapes, &glyphs, stick_disc)
         })
         .flatten()
         .collect();
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
+    Ok(bodies)
+}
+
+/// `movie` with PlayStation symbols in the known icons, the lettering of
+/// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
+#[cfg(test)]
+pub(crate) fn playstation(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    let bodies = bodies(&movie, &icons, glyph)?;
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 

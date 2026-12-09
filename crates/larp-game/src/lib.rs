@@ -27,6 +27,30 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        live: Some(prompts::LiveSwapOffsets {
+            define_shape_3_loader: prompts::PointerOffset(0x6d3_2c00),
+            swf_shape_get_bounds_local: prompts::PointerOffset(0x663_6fb8),
+            tree_shape_update_cache: prompts::PointerOffset(0x663_fb88),
+            renderer_entry_changes: [
+                prompts::PointerOffset(0x656_9198),
+                prompts::PointerOffset(0x659_03b8),
+                prompts::PointerOffset(0x663_1908),
+            ],
+            renderer_get_context_notify: [
+                prompts::PointerOffset(0x656_8e88),
+                prompts::PointerOffset(0x659_00a8),
+                prompts::PointerOffset(0x663_1658),
+            ],
+            tree_node_get_read_only_data: prompts::CodeOffset(0x503_e0d0),
+            entry_destroy: prompts::CodeOffset(0x18_0fb0),
+            tree_cache_root_add_to_update: prompts::CodeOffset(0x503_d720),
+            tree_cache_root_sort_updates: prompts::CodeOffset(0x503_d750),
+            tree_cache_root_update_tree_data: prompts::CodeOffset(0x503_d800),
+            vtable_tree_cache_container: 0x663_2810,
+            vtable_tree_cache_root: 0x663_3e00,
+            vtable_tree_cache_shape_layer: 0x663_2a00,
+            vtable_tree_cache_shape: 0x663_2990,
+        }),
     },
 }];
 

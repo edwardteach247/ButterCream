@@ -140,43 +140,46 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad),
+    // stock Xbox prompts, and PC Keyboard key-cap prompts:
+    //   LARP_PROMPTS=auto (default), switches live mid-game as controllers connect or disconnect:
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //     LARP_CONTROLS=pad, or an XInput pad    -> Xbox prompts
     //     no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox: keep stock Xbox prompts (no prompt hook placed)
     {
+        use larp_game::prompts::{PromptMode, Style};
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
+        let plan = match env_lc.as_deref() {
             Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+            Some("playstation" | "ps" | "dualsense") => {
+                Some((PromptMode::Fixed(Style::PlayStation), Style::PlayStation))
+            }
+            Some("keys" | "keycaps" | "keyboard" | "kb") => {
+                Some((PromptMode::Fixed(Style::KeyCaps), Style::KeyCaps))
+            }
+            _ => Some((PromptMode::Auto, auto_prompt_style())),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
+        if let Some((mode, initial)) = plan {
+            // Always register MnK controls.ini bindings when MnK is enabled so
+            // disconnecting a controller mid-game displays the player's real keybinds.
+            if larp_hle::modules::gameinput::mouse::mnk_enabled() {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+            let mode_tag = match mode {
+                PromptMode::Auto => " (auto live-switching)",
+                PromptMode::Fixed(_) => "",
+            };
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, mode, initial) } {
+                    Ok(()) => println!("prompts        {}{mode_tag}: hook placed", initial.label()),
+                    Err(refused) => println!("prompts        {}{mode_tag}: {refused}", initial.label()),
                 }
             }
         }
@@ -553,11 +556,11 @@ impl LoaderLock {
     }
 }
 
-/// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
+/// The initial prompt style `LARP_PROMPTS=auto` picks at start: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
-fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
+/// connected, PlayStation symbols for a DualSense/DS4, else Xbox prompts.
+/// Switches live mid-game via `gameinput` as controllers connect or disconnect.
+fn auto_prompt_style() -> larp_game::prompts::Style {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
     let style = pick_prompt_style(
@@ -571,12 +574,8 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
         },
-        style = match style {
-            Some(larp_game::prompts::Style::KeyCaps) => "key caps",
-            Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
-        },
-        "prompts: LARP_PROMPTS=auto picked the button style"
+        style = style.label(),
+        "prompts: LARP_PROMPTS=auto picked the initial button style"
     );
     style
 }
@@ -587,17 +586,17 @@ fn pick_prompt_style(
     mode: larp_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
     xinput_pad: impl FnOnce() -> bool,
-) -> Option<larp_game::prompts::Style> {
+) -> larp_game::prompts::Style {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
+        Style::KeyCaps
     } else if playstation_pad() {
-        Some(Style::PlayStation)
+        Style::PlayStation
     } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
+        Style::Xbox
     } else {
-        Some(Style::KeyCaps)
+        Style::KeyCaps
     }
 }
 
@@ -609,24 +608,24 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Style::KeyCaps);
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Style::PlayStation);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Style::PlayStation);
     }
 
     #[test]
     fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), Style::Xbox);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), Style::Xbox);
     }
 
     #[test]
     fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Style::KeyCaps);
     }
 
     #[test]
@@ -636,7 +635,7 @@ mod prompt_style_tests {
             || panic!("PlayStation check asked"),
             || panic!("XInput check asked"),
         );
-        assert_eq!(style, Some(Style::KeyCaps));
+        assert_eq!(style, Style::KeyCaps);
     }
 }
 

@@ -1,23 +1,40 @@
-//! Hands the redrawn icon movie to the title.
+//! Hands the multi-style icon movie to the title and switches live on-screen
+//! button prompts when controllers connect or disconnect mid-game.
 //!
-//! The UI runtime asks one title function, through a pointer, for the address
-//! of every movie it loads. [`install`] puts [`movie_address`] in that
-//! pointer. The streaming store hands a movie over as an address in memory;
-//! when that movie is the icon movie, a redrawn copy is kept. A movie that
-//! later loads the icon movie by name is answered with the copy's address;
-//! one that asks while the copy is still being drawn gets the original.
-//! Nothing else about a request changes.
+//! 1. [`movie_address`] intercepts Scaleform's `URLBuilder::BuildURL` pointer.
+//!    When the streaming store hands over the icon movie, we synthesize a single
+//!    multi-style `.gfx` containing the initial style on the real shape ids plus
+//!    auxiliary `DefineShape3` tags (at unused high character ids) for the other
+//!    styles (`Xbox`, `KeyCaps`, `PlayStation`).
+//! 2. [`define_shape_3_hook`] (in `SWF_TagLoaderTable[32]`) and
+//!    [`swf_shape_get_bounds_hook`] (`SwfShapeCharacterDef` vtable `+0x38`) capture
+//!    each icon shape's `SwfShapeCharacterDef*` and all three immutable
+//!    `ShapeMeshProvider*`s natively parsed by Scaleform, pinning each provider
+//!    with an extra `AddRef` so it stays valid for the process lifetime.
+//! 3. When [`set_auto_style`], [`set_mode`], or [`set_icons`] changes the active
+//!    style, [`entry_changes_hook`] (`Renderer2DImpl::EntryChanges`, running on
+//!    Scaleform's render thread) atomically swaps every live `SwfShapeCharacterDef`
+//!    and every live `TreeShape::NodeData` in every active `TreeCacheRoot`, destroys
+//!    their old `TreeCacheShape`/`TreeCacheShapeLayer` nodes via `EntryDestroy`,
+//!    and asks each parent `TreeCacheContainer` to rebuild them cleanly at exact
+//!    Z-order. [`tree_shape_update_cache_hook`] catches previously hidden or
+//!    detached `TreeShape`s the first time they become visible.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{
+    HookOffsets, LiveTagSpec, PromptMode, Refusal, STYLE_COUNT, Style, build_multi_style,
+    font::Fonts,
+};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -36,6 +53,16 @@ const STRING_FLAG_MASK: usize = 3;
 /// (seen there too).
 const STRING_TEXT_OFFSET_BYTES: usize = 12;
 
+/// Scaleform `TreeCacheContainer::HandleChanges` flag for child list rebuild (`Change_Child`).
+const CHANGE_CHILD: u32 = 0x100;
+/// Scaleform `TreeCacheRoot::AddToUpdate` flag to rebuild parent render bundles.
+const UPDATE_BUNDLE_REBUILD: u32 = 0x0200_0000;
+/// Number of consecutive `EntryChanges` frames swept after a live style change
+/// so even animating/fading icons cloned mid-frame in the UI snapshot are caught.
+const LIVE_SWEEP_FRAMES: u8 = 3;
+/// Hard recursion cap when walking Scaleform's `TreeCacheNode` hierarchy.
+const MAX_TREE_DEPTH: usize = 128;
+
 /// A UI runtime string: a pointer to a block, with flags in its low bits.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +78,16 @@ struct Location {
 }
 
 const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
+
+/// Scaleform `GFx::TagInfo` passed to `SWF_TagLoaderTable` handlers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct TagInfo {
+    tag_type: u32,
+    tag_offset: i32,
+    tag_length: i32,
+    tag_data_offset: i32,
+}
 
 /// The requests the hook acts on, by the kind the record names (seen in the
 /// title's requests while its first screen loads, Series 1.0.2.1).
@@ -76,25 +113,166 @@ impl TryFrom<u32> for Request {
 
 type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
 type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
+type DefineShapeLoader = unsafe extern "system" fn(*mut c_void, *const TagInfo);
+type SwfShapeGetBounds = unsafe extern "system" fn(*mut c_void, *mut c_void, f32) -> *mut c_void;
+type TreeShapeUpdateCache = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    u16,
+) -> *mut c_void;
+type EntryChanges = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u8);
+type GetContextNotify = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+type GetReadOnlyData = unsafe extern "system" fn(*const c_void) -> *mut c_void;
+type EntryDestroy = unsafe extern "system" fn(*mut c_void, *mut c_void);
+type AddToUpdate = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+type SortUpdates = unsafe extern "system" fn(*mut c_void);
+type UpdateTreeData = unsafe extern "system" fn(*mut c_void, *mut c_void);
+type HandleChangesMethod = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+type MeshProviderRefFn = unsafe extern "system" fn(*mut c_void);
+type FileGetLength = unsafe extern "system" fn(*mut c_void) -> i32;
 
-/// The title's own functions, set once before the pointer is replaced.
+/// The title's movie-address functions, set once before the pointer is replaced.
 struct Title {
     build_address: BuildAddress,
     assign_string: AssignString,
 }
 
+/// The title's Scaleform live-swap functions and vtable addresses.
+struct LiveRuntime {
+    define_shape_3_loader: DefineShapeLoader,
+    swf_shape_get_bounds_local: SwfShapeGetBounds,
+    tree_shape_update_cache: TreeShapeUpdateCache,
+    renderer_entry_changes: EntryChanges,
+    renderer_get_context_notify: GetContextNotify,
+    tree_node_get_read_only_data: GetReadOnlyData,
+    entry_destroy: EntryDestroy,
+    tree_cache_root_add_to_update: AddToUpdate,
+    tree_cache_root_sort_updates: SortUpdates,
+    tree_cache_root_update_tree_data: UpdateTreeData,
+    vtable_tree_cache_container: usize,
+    vtable_tree_cache_root: usize,
+    vtable_tree_cache_shape_layer: usize,
+    vtable_tree_cache_shape: usize,
+}
+
 static TITLE: OnceLock<Title> = OnceLock::new();
+static LIVE_RUNTIME: OnceLock<LiveRuntime> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
-/// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
-
-/// Whether the redrawn icon movie is served (F10 > Keyboard icons); on until said otherwise.
+/// Encoded [`PromptMode`]: `0 = Auto`, `1 = Fixed(Xbox)`, `2 = Fixed(KeyCaps)`, `3 = Fixed(PlayStation)`.
+static MODE: AtomicU8 = AtomicU8::new(0);
+/// Latest controller-driven style used when [`MODE`] is `Auto`.
+static AUTO_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
+/// Whether custom button icons are enabled (`F10 > Keyboard icons`); `false` falls back to Xbox icons.
 static ICONS: AtomicBool = AtomicBool::new(true);
+/// Remaining render-thread `EntryChanges` sweeps needed after a style transition.
+static PENDING_SWEEPS: AtomicU8 = AtomicU8::new(0);
+/// Set once at least one live icon shape group has been captured from Scaleform.
+static LIVE_READY: AtomicBool = AtomicBool::new(false);
+/// OS thread id of Scaleform's render thread (recorded on first `EntryChanges`).
+static RENDER_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
+/// Reentrancy guard for `sweep_live_icons`.
+static SWEEPING: AtomicBool = AtomicBool::new(false);
+/// Monotonic epoch + last sweep timestamp (ms since epoch, `0` = sweep immediately)
+/// so `LIVE_SWEEP_FRAMES` spans distinct frames rather than multiple movies in one frame.
+static SWEEP_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Turns the key caps on or off for the movies the title loads from now on.
+fn sweep_clock_ms() -> u64 {
+    let origin = SWEEP_EPOCH.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+#[cfg(windows)]
+fn current_os_thread_id() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // SAFETY: always safe to query current thread id.
+    unsafe { GetCurrentThreadId() as usize }
+}
+
+#[cfg(not(windows))]
+fn current_os_thread_id() -> usize {
+    1
+}
+
+fn encode_mode(mode: PromptMode) -> u8 {
+    match mode {
+        PromptMode::Auto => 0,
+        PromptMode::Fixed(Style::Xbox) => 1,
+        PromptMode::Fixed(Style::KeyCaps) => 2,
+        PromptMode::Fixed(Style::PlayStation) => 3,
+    }
+}
+
+fn decode_mode(raw: u8) -> PromptMode {
+    match raw {
+        1 => PromptMode::Fixed(Style::Xbox),
+        2 => PromptMode::Fixed(Style::KeyCaps),
+        3 => PromptMode::Fixed(Style::PlayStation),
+        _ => PromptMode::Auto,
+    }
+}
+
+/// The currently effective button prompt style, accounting for [`PromptMode`],
+/// live controller state, and the `F10 > Keyboard icons` toggle.
+#[must_use]
+pub fn active_style() -> Style {
+    if !ICONS.load(Ordering::Relaxed) {
+        return Style::Xbox;
+    }
+    match decode_mode(MODE.load(Ordering::Acquire)) {
+        PromptMode::Auto => Style::from_u8(AUTO_STYLE.load(Ordering::Acquire)),
+        PromptMode::Fixed(style) => style,
+    }
+}
+
+/// Schedules a live Scaleform refresh when `before != after`.
+fn notify_if_changed(before: Style, after: Style, reason: &'static str) {
+    if before == after {
+        return;
+    }
+    LAST_SWEEP_MS.store(0, Ordering::Release);
+    PENDING_SWEEPS.store(LIVE_SWEEP_FRAMES, Ordering::Release);
+    tracing::info!(
+        from = before.label(),
+        to = after.label(),
+        reason,
+        "prompts: switching live button icons"
+    );
+}
+
+/// Updates the controller-driven automatic prompt style (from live controller
+/// connect/disconnect). Takes effect immediately on screen when [`PromptMode::Auto`]
+/// is active; ignored while a fixed `LARP_PROMPTS` override is active.
+pub fn set_auto_style(style: Style) {
+    let before = active_style();
+    AUTO_STYLE.store(style as u8, Ordering::Release);
+    let after = active_style();
+    notify_if_changed(before, after, "controller hotplug");
+}
+
+/// Switches the prompt mode (`Auto` or `Fixed(style)`) live at runtime.
+pub fn set_mode(mode: PromptMode) {
+    let before = active_style();
+    MODE.store(encode_mode(mode), Ordering::Release);
+    let after = active_style();
+    notify_if_changed(before, after, "mode change");
+}
+
+/// Turns custom button icons on or off (`F10 > Keyboard icons`), refreshing
+/// live on-screen icons immediately.
 pub fn set_icons(on: bool) {
+    let before = active_style();
     ICONS.store(on, Ordering::Relaxed);
+    let after = active_style();
+    notify_if_changed(before, after, "key_icons toggle");
 }
 
 /// Whether a movie has been answered with a copy yet, so that the first
@@ -121,13 +299,13 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over and our synthesized multi-style copy of it.
 struct Drawn {
     original: Box<[u8]>,
     redrawn: &'static [u8],
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+/// Where the store keeps a movie we have a synthesized copy of.
 struct Stored {
     tag: String,
     address: usize,
@@ -156,6 +334,55 @@ fn kept() -> MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Tag layout of one synthesized multi-style `.gfx` buffer in static memory.
+struct MovieTagMap {
+    len: usize,
+    initial_style: Style,
+    group_count: usize,
+    /// `(tag_offset, tag_length, tag_data_offset) -> LiveTagSpec`.
+    tags: HashMap<(i32, i32, i32), LiveTagSpec>,
+}
+
+/// One live icon shape and its three pinned immutable `ShapeMeshProvider*` variants.
+#[derive(Clone, Copy, Default)]
+struct ShapeGroup {
+    /// `SwfShapeCharacterDef*` for the live icon shape id (0 until captured).
+    shape_def: usize,
+    /// `ShapeMeshProvider*` indexed by `Style as usize` (`Xbox`, `KeyCaps`, `PlayStation`).
+    providers: [usize; STYLE_COUNT],
+}
+
+/// Runtime registry linking Scaleform's loaded icon shapes and providers.
+/// Never held across any call into title/Scaleform code.
+struct LiveRegistry {
+    movies: Vec<MovieTagMap>,
+    /// Active `LoadProcess*` -> base index inside `groups`.
+    active_loads: HashMap<usize, usize>,
+    groups: Vec<ShapeGroup>,
+    /// Any icon `ShapeMeshProvider*` -> index inside `groups`.
+    provider_to_group: HashMap<usize, usize>,
+}
+
+static LIVE_REGISTRY: LazyLock<Mutex<LiveRegistry>> = LazyLock::new(|| {
+    Mutex::new(LiveRegistry {
+        movies: Vec::new(),
+        active_loads: HashMap::new(),
+        groups: Vec::new(),
+        provider_to_group: HashMap::new(),
+    })
+});
+
+fn live_registry() -> MutexGuard<'static, LiveRegistry> {
+    LIVE_REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// Set to `Some(0)` while `define_shape_3_hook` calls into Scaleform's
+    /// `GFx_DefineShapeLoader` for a tracked icon tag; populated with the
+    /// created `SwfShapeCharacterDef*` by `swf_shape_get_bounds_hook`.
+    static CAPTURE_SHAPE_DEF: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 /// Why the hook was not placed.
 #[derive(Debug, thiserror::Error)]
 pub enum Refused {
@@ -167,9 +394,23 @@ pub enum Refused {
     Slot(#[from] SlotError),
 }
 
-/// Replaces the title's movie address pointer with [`movie_address`], which
-/// answers with the icon movie redrawn in `style`. The pointer is read and
-/// checked, and the title's functions kept, before it is written.
+fn validate_title_slot(image: &LoadedImage, slot: u32) -> Result<usize, Refused> {
+    // SAFETY: caller guarantees no title thread runs yet.
+    let ptr = unsafe { image.read_pointer(slot) }?;
+    let offset = ptr
+        .checked_sub(image.base())
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or(Refused::NotATitlePointer)?;
+    if image.code_address(offset).is_err() {
+        return Err(Refused::NotATitlePointer);
+    }
+    Ok(ptr)
+}
+
+/// Replaces the title's movie address pointer with [`movie_address`] and, when
+/// `offsets.live` is present, places the zero-detour Scaleform live-swap
+/// pointer hooks so button icons switch immediately on screen when controllers
+/// connect or disconnect mid-game.
 ///
 /// # Safety
 ///
@@ -178,22 +419,80 @@ pub enum Refused {
 pub unsafe fn install(
     image: &LoadedImage,
     offsets: HookOffsets,
-    style: Style,
+    mode: PromptMode,
+    initial: Style,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
-    // SAFETY: no title thread runs, per the caller.
-    let build_address = unsafe { image.read_pointer(slot) }?;
-    let builder_offset = build_address
-        .checked_sub(image.base())
-        .and_then(|offset| u32::try_from(offset).ok())
-        .ok_or(Refused::NotATitlePointer)?;
-    if image.code_address(builder_offset).is_err() {
-        return Err(Refused::NotATitlePointer);
-    }
-    // SAFETY: both addresses are code of the build the offsets belong to,
-    // checked to lie in its code sections, and the types are those
-    // functions' arguments.
+    let build_address = validate_title_slot(image, slot)?;
+
+    // Validate every live-swap offset BEFORE writing any pointer in the image.
+    let live_validated = if let Some(live) = offsets.live {
+        let define_shape_3_loader = validate_title_slot(image, live.define_shape_3_loader.0)?;
+        let swf_shape_get_bounds_local =
+            validate_title_slot(image, live.swf_shape_get_bounds_local.0)?;
+        let tree_shape_update_cache = validate_title_slot(image, live.tree_shape_update_cache.0)?;
+        let entry0 = validate_title_slot(image, live.renderer_entry_changes[0].0)?;
+        let entry1 = validate_title_slot(image, live.renderer_entry_changes[1].0)?;
+        let entry2 = validate_title_slot(image, live.renderer_entry_changes[2].0)?;
+        if entry0 != entry1 || entry0 != entry2 {
+            return Err(Refused::NotATitlePointer);
+        }
+        let gcn0 = validate_title_slot(image, live.renderer_get_context_notify[0].0)?;
+        let gcn1 = validate_title_slot(image, live.renderer_get_context_notify[1].0)?;
+        let gcn2 = validate_title_slot(image, live.renderer_get_context_notify[2].0)?;
+        if gcn0 != gcn1 || gcn0 != gcn2 {
+            return Err(Refused::NotATitlePointer);
+        }
+        let tree_node_get_read_only_data =
+            image.code_address(live.tree_node_get_read_only_data.0)?;
+        let entry_destroy = image.code_address(live.entry_destroy.0)?;
+        let tree_cache_root_add_to_update =
+            image.code_address(live.tree_cache_root_add_to_update.0)?;
+        let tree_cache_root_sort_updates =
+            image.code_address(live.tree_cache_root_sort_updates.0)?;
+        let tree_cache_root_update_tree_data =
+            image.code_address(live.tree_cache_root_update_tree_data.0)?;
+        let base = image.base();
+        // SAFETY: all addresses checked to lie inside the mapped build's code sections.
+        let runtime = unsafe {
+            LiveRuntime {
+                define_shape_3_loader: std::mem::transmute::<usize, DefineShapeLoader>(
+                    define_shape_3_loader,
+                ),
+                swf_shape_get_bounds_local: std::mem::transmute::<usize, SwfShapeGetBounds>(
+                    swf_shape_get_bounds_local,
+                ),
+                tree_shape_update_cache: std::mem::transmute::<usize, TreeShapeUpdateCache>(
+                    tree_shape_update_cache,
+                ),
+                renderer_entry_changes: std::mem::transmute::<usize, EntryChanges>(entry0),
+                renderer_get_context_notify: std::mem::transmute::<usize, GetContextNotify>(gcn0),
+                tree_node_get_read_only_data: std::mem::transmute::<usize, GetReadOnlyData>(
+                    tree_node_get_read_only_data,
+                ),
+                entry_destroy: std::mem::transmute::<usize, EntryDestroy>(entry_destroy),
+                tree_cache_root_add_to_update: std::mem::transmute::<usize, AddToUpdate>(
+                    tree_cache_root_add_to_update,
+                ),
+                tree_cache_root_sort_updates: std::mem::transmute::<usize, SortUpdates>(
+                    tree_cache_root_sort_updates,
+                ),
+                tree_cache_root_update_tree_data: std::mem::transmute::<usize, UpdateTreeData>(
+                    tree_cache_root_update_tree_data,
+                ),
+                vtable_tree_cache_container: base + live.vtable_tree_cache_container as usize,
+                vtable_tree_cache_root: base + live.vtable_tree_cache_root as usize,
+                vtable_tree_cache_shape_layer: base + live.vtable_tree_cache_shape_layer as usize,
+                vtable_tree_cache_shape: base + live.vtable_tree_cache_shape as usize,
+            }
+        };
+        Some((live, runtime))
+    } else {
+        None
+    };
+
+    // SAFETY: both addresses are code of the build the offsets belong to.
     let title = unsafe {
         Title {
             build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
@@ -201,7 +500,42 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
+    MODE.store(encode_mode(mode), Ordering::Release);
+    AUTO_STYLE.store(initial as u8, Ordering::Release);
+
+    if let Some((live, runtime)) = live_validated {
+        LIVE_RUNTIME
+            .set(runtime)
+            .map_err(|_| Refused::AlreadyPlaced)?;
+        // SAFETY: no title thread runs yet; every slot was validated above.
+        unsafe {
+            image.write_pointer(
+                live.define_shape_3_loader.0,
+                define_shape_3_hook as DefineShapeLoader as usize,
+            )?;
+            image.write_pointer(
+                live.swf_shape_get_bounds_local.0,
+                swf_shape_get_bounds_hook as SwfShapeGetBounds as usize,
+            )?;
+            image.write_pointer(
+                live.tree_shape_update_cache.0,
+                tree_shape_update_cache_hook as TreeShapeUpdateCache as usize,
+            )?;
+            for entry_slot in live.renderer_entry_changes {
+                image.write_pointer(
+                    entry_slot.0,
+                    entry_changes_hook as EntryChanges as usize,
+                )?;
+            }
+            for gcn_slot in live.renderer_get_context_notify {
+                image.write_pointer(
+                    gcn_slot.0,
+                    get_context_notify_hook as GetContextNotify as usize,
+                )?;
+            }
+        }
+    }
+
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -313,7 +647,7 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
+/// The multi-style copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
 fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
@@ -339,10 +673,10 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
-        Ok(drawn) => {
-            let drawn = drawn.into_boxed_slice();
+    let initial = active_style();
+    let warning = match build_multi_style(&original, initial, &glyph) {
+        Ok(multi) => {
+            let drawn = multi.bytes.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
@@ -350,16 +684,26 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            match style {
-                Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
-                Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: PlayStation symbols drawn into the icon movie"
-                ),
-            }
+
+            let tags: HashMap<(i32, i32, i32), LiveTagSpec> = multi
+                .tags
+                .into_iter()
+                .map(|spec| ((spec.tag_offset, spec.tag_length, spec.tag_data_offset), spec))
+                .collect();
+            let tag_count = tags.len();
+            live_registry().movies.push(MovieTagMap {
+                len: redrawn.len(),
+                initial_style: initial,
+                group_count: multi.group_count,
+                tags,
+            });
+            tracing::info!(
+                initial = initial.label(),
+                bytes = redrawn.len(),
+                groups = multi.group_count,
+                tags = tag_count,
+                "prompts: multi-style icon movie ready (Xbox / PlayStation / Keyboard)"
+            );
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -375,8 +719,8 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     None
 }
 
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
-/// and forgets what the store kept under its tag before.
+/// Keeps a synthesized multi-style copy of the movie at `memory` when it is
+/// the icon movie, and forgets what the store kept under its tag before.
 ///
 /// # Safety
 ///
@@ -400,7 +744,7 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
+/// The synthesized copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
     kept()
         .stored
@@ -426,19 +770,15 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
-            Style::KeyCaps => {
-                tracing::info!("prompts: the title loads the icon movie with key caps");
-            }
-            Style::PlayStation => {
-                tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
-            }
-        }
+        tracing::info!(
+            style = active_style().label(),
+            "prompts: the title loads the multi-style icon movie"
+        );
     }
 }
 
 /// The title's movie address function, with the icon movie's address
-/// replaced by our copy's.
+/// replaced by our multi-style copy's.
 ///
 /// The UI runtime calls it from any thread that loads a movie. It takes the
 /// [`KEPT`] lock to look up or change an entry, and redraws a movie the
@@ -469,12 +809,581 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
         Request::HandedOver => unsafe { keep(&memory) },
+        // Always serve the multi-style movie once live hooks are active (even
+        // if the initial style is Xbox or key_icons is currently off) so live
+        // switching works later without reloading the movie.
         Request::LoadedByAMovie => {
-            if ICONS.load(Ordering::Relaxed) {
+            if LIVE_RUNTIME.get().is_some() || ICONS.load(Ordering::Relaxed) {
                 serve(title, out, name, &memory);
             }
         }
     }
+}
+
+// =============================================================================
+// Live Scaleform Shape Capture & Render-Thread Icon Swapping
+// =============================================================================
+
+/// Calls `ShapeMeshProvider`'s `MeshProvider::AddRef` (`[provider + 0x10]->vtable[+0x08]`).
+///
+/// # Safety
+/// `provider` is a live Scaleform `ShapeMeshProvider*`.
+unsafe fn provider_add_ref(provider: usize) {
+    if provider == 0 {
+        return;
+    }
+    // SAFETY: `ShapeMeshProvider + 0x10` is its `MeshProvider` subobject; vtable slot +0x08 is `AddRef`.
+    unsafe {
+        let mp = (provider as *mut u8).add(0x10);
+        let vtable = *(mp as *const *const usize);
+        let add_ref: MeshProviderRefFn = std::mem::transmute(*vtable.add(1));
+        add_ref(mp.cast());
+    }
+}
+
+/// Calls `ShapeMeshProvider`'s `MeshProvider::Release` (`[provider + 0x10]->vtable[+0x10]`).
+///
+/// # Safety
+/// `provider` is a live Scaleform `ShapeMeshProvider*` with refcount >= 1.
+unsafe fn provider_release(provider: usize) {
+    if provider == 0 {
+        return;
+    }
+    // SAFETY: `ShapeMeshProvider + 0x10` is its `MeshProvider` subobject; vtable slot +0x10 is `Release`.
+    unsafe {
+        let mp = (provider as *mut u8).add(0x10);
+        let vtable = *(mp as *const *const usize);
+        let release: MeshProviderRefFn = std::mem::transmute(*vtable.add(2));
+        release(mp.cast());
+    }
+}
+
+/// Atomically swaps a `ShapeMeshProvider*` pointer slot (in `SwfShapeCharacterDef + 0x20`
+/// or `TreeShape::NodeData + 0x90`) from its current provider to `target_provider`.
+///
+/// All icon `ShapeMeshProvider*`s in our registry carry a permanent `+1` pin refcount,
+/// so concurrent UI-thread reads of `old` can never observe a freed object.
+///
+/// # Safety
+/// `slot_addr` points to a valid 8-byte aligned `ShapeMeshProvider*` field.
+unsafe fn swap_provider_slot(slot_addr: usize, target_provider: usize) -> bool {
+    if slot_addr == 0 || target_provider == 0 {
+        return false;
+    }
+    // SAFETY: valid aligned pointer field inside a live Scaleform object.
+    let slot = unsafe { &*(slot_addr as *const AtomicUsize) };
+    let current = slot.load(Ordering::Acquire);
+    if current == target_provider {
+        return false;
+    }
+    // SAFETY: `target_provider` is pinned alive in `LIVE_REGISTRY`.
+    unsafe { provider_add_ref(target_provider) };
+    let prev = slot.swap(target_provider, Ordering::AcqRel);
+    if prev != 0 {
+        // SAFETY: `prev` was held by the slot; releasing balances the slot's ownership.
+        unsafe { provider_release(prev) };
+    }
+    true
+}
+
+/// Reads `(file_len, optional peeked u16 shape_id)` from `LoadProcess`'s active `GFx::Stream`.
+///
+/// GTA VI's custom `SF::File` wrapper (`vtable 0x6568c90`) returns `"unavailable"`
+/// from `GetFilePath()`, so we identify our synthesized multi-style movie by
+/// exact `File::GetLength()` (vtable `+0x30`), exact `TagInfo` `(tag_offset,
+/// tag_length, tag_data_offset)`, and (when buffered) the peeked `u16` character id.
+///
+/// # Safety
+/// `lp` is a live `GFx::LoadProcess*` inside `GFx_DefineShapeLoader`.
+unsafe fn load_process_stream_info(lp: *mut c_void) -> Option<(usize, Option<u16>)> {
+    if lp.is_null() {
+        return None;
+    }
+    // SAFETY: verified in `GFx_DefineShapeLoader` (`0x45961FC`) & `GFx::Stream` (`0x7D6D05`):
+    // `stream = [lp + 0x418] ?? (lp + 0x50)`, `[stream + 0x20] = File* pInput`,
+    // `File::GetLength` is vtable slot `+0x30` (`*vtable.add(6)`),
+    // `[stream + 0x4C] = Pos`, `[stream + 0x50] = DataSize`, `[stream + 0x60] = Buffer`.
+    unsafe {
+        let lp_bytes = lp as *const u8;
+        let alt_stream = *(lp_bytes.add(0x418) as *const *const u8);
+        let stream = if alt_stream.is_null() {
+            lp_bytes.add(0x50)
+        } else {
+            alt_stream
+        };
+        let file = *(stream.add(0x20) as *const *mut c_void);
+        if file.is_null() {
+            return None;
+        }
+        let vtable = *(file as *const *const usize);
+        if vtable.is_null() {
+            return None;
+        }
+        let get_len: FileGetLength = std::mem::transmute(*vtable.add(6));
+        let raw_len = get_len(file);
+        if raw_len <= 0 {
+            return None;
+        }
+        let pos = *(stream.add(0x4C) as *const u32);
+        let data_size = *(stream.add(0x50) as *const u32);
+        let buf = *(stream.add(0x60) as *const *const u8);
+        let peek_id = if !buf.is_null() && data_size >= pos + 2 {
+            let lo = *buf.add(pos as usize);
+            let hi = *buf.add((pos + 1) as usize);
+            Some(u16::from_le_bytes([lo, hi]))
+        } else {
+            None
+        };
+        Some((raw_len as usize, peek_id))
+    }
+}
+
+/// RAII guard clearing the thread-local `CAPTURE_SHAPE_DEF` slot on exit.
+struct CaptureGuard;
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE_SHAPE_DEF.with(|cell| cell.set(None));
+    }
+}
+
+/// `SWF_TagLoaderTable[32]` (`DefineShape3`) wrapper: delegates to Scaleform's
+/// real loader, capturing the created `SwfShapeCharacterDef*` and its
+/// `ShapeMeshProvider*` for every tracked tag of our multi-style icon movie.
+extern "system" fn define_shape_3_hook(lp: *mut c_void, tag_info: *const TagInfo) {
+    let Some(rt) = LIVE_RUNTIME.get() else {
+        return;
+    };
+    let matched = if !tag_info.is_null() {
+        // SAFETY: `tag_info` is a live `GFx::TagInfo*` owned by Scaleform's tag loop.
+        let info = unsafe { tag_info.read_unaligned() };
+        // SAFETY: `lp` is a live `GFx::LoadProcess*`.
+        unsafe { load_process_stream_info(lp) }.and_then(|(file_len, peek_id)| {
+            let reg = live_registry();
+            reg.movies.iter().find_map(|mv| {
+                if mv.len != file_len {
+                    return None;
+                }
+                let spec = *mv
+                    .tags
+                    .get(&(info.tag_offset, info.tag_length, info.tag_data_offset))?;
+                if let Some(id) = peek_id
+                    && id != spec.shape_id
+                {
+                    return None;
+                }
+                Some((mv.group_count, mv.initial_style, spec))
+            })
+        })
+    } else {
+        None
+    };
+
+    let Some((group_count, initial_style, spec)) = matched else {
+        // SAFETY: passthrough to Scaleform's original `GFx_DefineShapeLoader`.
+        unsafe { (rt.define_shape_3_loader)(lp, tag_info) };
+        return;
+    };
+
+    CAPTURE_SHAPE_DEF.with(|cell| cell.set(Some(0)));
+    let _guard = CaptureGuard;
+    // SAFETY: calls Scaleform's original `GFx_DefineShapeLoader` on the same thread.
+    unsafe { (rt.define_shape_3_loader)(lp, tag_info) };
+    let captured = CAPTURE_SHAPE_DEF.with(|cell| cell.replace(None)).unwrap_or(0);
+    if captured == 0 {
+        return;
+    }
+
+    // SAFETY: `captured` is the freshly constructed `SwfShapeCharacterDef*`;
+    // `[+0x20]` holds its `ShapeMeshProvider*` (verified in ctor `0x7731f1`).
+    let provider = unsafe { *((captured as *const u8).add(0x20) as *const usize) };
+    if provider == 0 {
+        return;
+    }
+    // Pin this immutable `ShapeMeshProvider*` alive for the process lifetime so
+    // it can be swapped in/out of live `SwfShapeCharacterDef` and `TreeShape` nodes
+    // with zero risk of UAF.
+    // SAFETY: `provider` is a live `ShapeMeshProvider*`.
+    unsafe { provider_add_ref(provider) };
+
+    let mut swap_now: Option<(usize, usize)> = None;
+    let current_style = active_style();
+    {
+        let mut reg = live_registry();
+        let lp_key = lp as usize;
+        let base_idx = match reg.active_loads.get(&lp_key).copied() {
+            Some(base) => base,
+            None => {
+                let base = reg.groups.len();
+                reg.groups.resize(base + group_count, ShapeGroup::default());
+                reg.active_loads.insert(lp_key, base);
+                base
+            }
+        };
+        let group_idx = base_idx + usize::from(spec.group_idx);
+        if let Some(group) = reg.groups.get_mut(group_idx) {
+            if spec.is_live {
+                group.shape_def = captured;
+            }
+            for style in Style::ALL {
+                if spec.styles_mask & style.bit() != 0 {
+                    group.providers[style as usize] = provider;
+                }
+            }
+            let target = group.providers[current_style as usize];
+            if group.shape_def != 0 && target != 0 && current_style != initial_style {
+                swap_now = Some((group.shape_def + 0x20, target));
+            }
+        }
+        reg.provider_to_group.insert(provider, group_idx);
+    }
+    LIVE_READY.store(true, Ordering::Release);
+
+    if let Some((slot_addr, target_provider)) = swap_now {
+        // SAFETY: `shape_def + 0x20` is `SwfShapeCharacterDef::pShapeMeshProvider`.
+        unsafe { swap_provider_slot(slot_addr, target_provider) };
+        LAST_SWEEP_MS.store(0, Ordering::Release);
+        PENDING_SWEEPS.store(LIVE_SWEEP_FRAMES, Ordering::Release);
+    }
+}
+
+/// `SwfShapeCharacterDef` vtable `+0x38` (`GetBoundsLocal`) wrapper: records
+/// `this` during a tracked `define_shape_3_hook` call and forwards immediately.
+extern "system" fn swf_shape_get_bounds_hook(
+    this: *mut c_void,
+    out_rect: *mut c_void,
+    stroke_width: f32,
+) -> *mut c_void {
+    CAPTURE_SHAPE_DEF.with(|cell| {
+        if cell.get() == Some(0) {
+            cell.set(Some(this as usize));
+        }
+    });
+    let Some(rt) = LIVE_RUNTIME.get() else {
+        return out_rect;
+    };
+    // SAFETY: passthrough to original `SwfShapeCharacterDef::GetBoundsLocal`.
+    unsafe { (rt.swf_shape_get_bounds_local)(this, out_rect, stroke_width) }
+}
+
+/// Looks up the target `ShapeMeshProvider*` for `cur_provider` under `target` style.
+/// Returns `Some(target_provider)` only when `cur_provider` is a tracked icon provider
+/// that differs from `target_provider`.
+fn lookup_target_provider(cur_provider: usize, target: Style) -> Option<usize> {
+    if cur_provider == 0 {
+        return None;
+    }
+    let reg = live_registry();
+    let &group_idx = reg.provider_to_group.get(&cur_provider)?;
+    let target_provider = reg.groups.get(group_idx)?.providers[target as usize];
+    (target_provider != 0 && target_provider != cur_provider).then_some(target_provider)
+}
+
+/// `TreeShape::NodeData` vtable `+0x28` (`UpdateCache`) wrapper: ensures any
+/// hidden, detached, or newly instantiated icon `TreeShape` gets the active
+/// style's `ShapeMeshProvider*` before its `TreeCacheShape`/`TreeCacheShapeLayer`
+/// is built.
+extern "system" fn tree_shape_update_cache_hook(
+    node_data: *mut c_void,
+    hal: *mut c_void,
+    parent: *mut c_void,
+    transform_args: *mut c_void,
+    tree_shape: *mut c_void,
+    depth: u16,
+) -> *mut c_void {
+    let Some(rt) = LIVE_RUNTIME.get() else {
+        return std::ptr::null_mut();
+    };
+    if LIVE_READY.load(Ordering::Acquire) && !tree_shape.is_null() {
+        let target = active_style();
+        // SAFETY: `tree_shape` is a live `Render::TreeShape*`; `GetReadOnlyData`
+        // returns the exact `TreeShape::NodeData*` that `0x1829f6` reads `[+0x90]` from.
+        let ro_data = unsafe { (rt.tree_node_get_read_only_data)(tree_shape) };
+        if !ro_data.is_null() {
+            let slot_addr = (ro_data as usize) + 0x90;
+            // SAFETY: `[TreeShape::NodeData + 0x90]` is `ShapeMeshProvider*`.
+            let cur_provider = unsafe { (*(slot_addr as *const AtomicUsize)).load(Ordering::Acquire) };
+            if let Some(target_provider) = lookup_target_provider(cur_provider, target) {
+                // SAFETY: `slot_addr` is a live `TreeShape::NodeData + 0x90` slot.
+                unsafe { swap_provider_slot(slot_addr, target_provider) };
+                if !node_data.is_null() && node_data != ro_data {
+                    let alt_slot = (node_data as usize) + 0x90;
+                    // SAFETY: `node_data` is the caller-provided `TreeShape::NodeData*`.
+                    let alt_cur =
+                        unsafe { (*(alt_slot as *const AtomicUsize)).load(Ordering::Acquire) };
+                    if alt_cur == cur_provider {
+                        unsafe { swap_provider_slot(alt_slot, target_provider) };
+                    }
+                }
+                // If this `TreeShape` already had a cache node (`[tree_shape + 0x28] != null`),
+                // schedule an `EntryChanges` sweep to rebuild it cleanly.
+                // SAFETY: `[TreeNode + 0x28]` is `pRenderer` (`TreeCacheNode*`).
+                let existing_cache =
+                    unsafe { *((tree_shape as *const u8).add(0x28) as *const usize) };
+                if existing_cache != 0 {
+                    LAST_SWEEP_MS.store(0, Ordering::Release);
+                    PENDING_SWEEPS.store(LIVE_SWEEP_FRAMES, Ordering::Release);
+                }
+            }
+        }
+    }
+    // SAFETY: passthrough to original `TreeShape::NodeData::UpdateCache`.
+    unsafe { (rt.tree_shape_update_cache)(node_data, hal, parent, transform_args, tree_shape, depth) }
+}
+
+/// Recursively collects every live icon `(tree_shape, parent_container)` under
+/// `container` whose `ShapeMeshProvider*` does not yet match `target`.
+///
+/// # Safety
+/// Must run on Scaleform's render thread with `container` being a live
+/// `TreeCacheContainer*` or `TreeCacheRoot*`.
+unsafe fn collect_icon_shapes(
+    rt: &LiveRuntime,
+    container: *mut c_void,
+    groups: &[ShapeGroup],
+    provider_to_group: &HashMap<usize, usize>,
+    target: Style,
+    out: &mut Vec<(*mut c_void, *mut c_void, usize, usize)>,
+    depth: usize,
+) {
+    if container.is_null() || depth >= MAX_TREE_DEPTH {
+        return;
+    }
+    // SAFETY: `TreeCacheContainer`'s intrusive child list sentinel sits at `+0x60`
+    // (`pNext` at `+0x78`), and each `TreeCacheNode` links to its next sibling at `+0x18`
+    // (verified in `0x182501`, `0x18264b`, `0x185937`).
+    let sentinel = (container as usize) + 0x60;
+    let mut node = unsafe { *((container as *const u8).add(0x78) as *const usize) };
+    let mut visited = 0usize;
+    while node != 0 && node != sentinel && visited < 65_536 {
+        visited += 1;
+        // SAFETY: `node` is a live `TreeCacheNode*` in `container`'s child list.
+        let next = unsafe { *((node as *const u8).add(0x18) as *const usize) };
+        let vtable = unsafe { *(node as *const usize) };
+        if vtable == rt.vtable_tree_cache_container || vtable == rt.vtable_tree_cache_root {
+            // SAFETY: verified container vtable.
+            unsafe {
+                collect_icon_shapes(
+                    rt,
+                    node as *mut c_void,
+                    groups,
+                    provider_to_group,
+                    target,
+                    out,
+                    depth + 1,
+                );
+            }
+        } else if vtable == rt.vtable_tree_cache_shape_layer || vtable == rt.vtable_tree_cache_shape
+        {
+            // SAFETY: `[TreeCacheNode + 0x28]` is `pNode` (`TreeShape*`), `[+0x30]` is `pParent`.
+            let tree_shape = unsafe { *((node as *const u8).add(0x28) as *const *mut c_void) };
+            let parent = unsafe { *((node as *const u8).add(0x30) as *const *mut c_void) };
+            if !tree_shape.is_null() && !parent.is_null() {
+                // Skip mask nodes (`[parent + 0x40] == node`).
+                // SAFETY: `[TreeCacheNode + 0x40]` is `pMask`.
+                let parent_mask = unsafe { *((parent as *const u8).add(0x40) as *const usize) };
+                if parent_mask != node {
+                    // SAFETY: `tree_shape` is a live `TreeShape*`.
+                    let ro_data = unsafe { (rt.tree_node_get_read_only_data)(tree_shape) };
+                    if !ro_data.is_null() {
+                        let slot_addr = (ro_data as usize) + 0x90;
+                        // SAFETY: `[TreeShape::NodeData + 0x90]` is `ShapeMeshProvider*`.
+                        let cur_provider =
+                            unsafe { (*(slot_addr as *const AtomicUsize)).load(Ordering::Acquire) };
+                        if let Some(&group_idx) = provider_to_group.get(&cur_provider) {
+                            let target_provider = groups[group_idx].providers[target as usize];
+                            if target_provider != 0 && target_provider != cur_provider {
+                                out.push((tree_shape, parent, slot_addr, target_provider));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        node = next;
+    }
+}
+
+/// Sweeps all captured `SwfShapeCharacterDef`s and all live `TreeCacheRoot`s
+/// attached to `notify` (`Renderer2DImpl::RenderNotify`), swapping icon
+/// `ShapeMeshProvider*`s and rebuilding dirty `TreeCacheShape`/`TreeCacheShapeLayer`
+/// nodes in place on Scaleform's render thread.
+///
+/// # Safety
+/// Must run on Scaleform's render thread with `notify` being a live
+/// `Renderer2DImpl::RenderNotify*`.
+unsafe fn sweep_live_icons(rt: &LiveRuntime, notify: *mut c_void, from_frame_hook: bool) {
+    if PENDING_SWEEPS.load(Ordering::Acquire) == 0 || notify.is_null() {
+        return;
+    }
+    if !LIVE_READY.load(Ordering::Acquire) {
+        return;
+    }
+    if from_frame_hook {
+        let now_ms = sweep_clock_ms();
+        let prev_ms = LAST_SWEEP_MS.load(Ordering::Acquire);
+        if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 16 {
+            return;
+        }
+        LAST_SWEEP_MS.store(now_ms, Ordering::Release);
+    }
+    if SWEEPING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    struct SweepGuard;
+    impl Drop for SweepGuard {
+        fn drop(&mut self) {
+            SWEEPING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = SweepGuard;
+
+    let _ = PENDING_SWEEPS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n > 0).then_some(n - 1)
+    });
+
+    let target = active_style();
+    let (groups, provider_to_group) = {
+        let reg = live_registry();
+        if reg.groups.is_empty() {
+            return;
+        }
+        (reg.groups.clone(), reg.provider_to_group.clone())
+    };
+
+    // 1. Update every `SwfShapeCharacterDef + 0x20` so newly spawned prompts use `target`.
+    let mut defs_swapped = 0usize;
+    for group in &groups {
+        let target_provider = group.providers[target as usize];
+        if group.shape_def != 0 && target_provider != 0 {
+            // SAFETY: `shape_def + 0x20` is `SwfShapeCharacterDef::pShapeMeshProvider`.
+            if unsafe { swap_provider_slot(group.shape_def + 0x20, target_provider) } {
+                defs_swapped += 1;
+            }
+        }
+    }
+
+    // 2. Walk every live `TreeCacheRoot` attached to `Renderer2DImpl` and rebuild
+    //    every on-screen icon whose `ShapeMeshProvider` differs from `target`.
+    // SAFETY: verified in `0x503d4d6` / `0x503d62c`:
+    // `renderer = notify - 0x10`, root list sentinel = `notify + 0x120`,
+    // first root = `[notify + 0x138]`, next root = `[root + 0x18]`.
+    let renderer = (notify as usize).wrapping_sub(0x10) as *mut c_void;
+    let roots_sentinel = (notify as usize) + 0x120;
+    let mut root = unsafe { *((notify as *const u8).add(0x138) as *const usize) };
+    let mut total_swapped = 0usize;
+    let mut root_count = 0usize;
+    let mut to_rebuild: Vec<(*mut c_void, *mut c_void, usize, usize)> = Vec::new();
+    let mut touched_parents: Vec<*mut c_void> = Vec::new();
+    let mut seen_parents: HashSet<usize> = HashSet::new();
+
+    while root != 0 && root != roots_sentinel && root_count < 1024 {
+        root_count += 1;
+        // SAFETY: `root` is a live `TreeCacheRoot*`.
+        let next_root = unsafe { *((root as *const u8).add(0x18) as *const usize) };
+        let root_ptr = root as *mut c_void;
+
+        to_rebuild.clear();
+        // SAFETY: on Scaleform's render thread; `root_ptr` is a live `TreeCacheRoot*`.
+        unsafe {
+            collect_icon_shapes(
+                rt,
+                root_ptr,
+                &groups,
+                &provider_to_group,
+                target,
+                &mut to_rebuild,
+                0,
+            );
+        }
+
+        if !to_rebuild.is_empty() {
+            touched_parents.clear();
+            seen_parents.clear();
+            for &(tree_shape, parent, slot_addr, target_provider) in &to_rebuild {
+                // SAFETY: `slot_addr` is `[TreeShape::NodeData + 0x90]`; `target_provider` is pinned.
+                unsafe { swap_provider_slot(slot_addr, target_provider) };
+                // SAFETY: destroys the old `TreeCacheShape`/`TreeCacheShapeLayer`, unlinks it
+                // from `parent`, and clears `[tree_shape + 0x28] = null` (verified at `0x180fb0`).
+                unsafe { (rt.entry_destroy)(notify, tree_shape) };
+                if seen_parents.insert(parent as usize) {
+                    touched_parents.push(parent);
+                }
+            }
+            for &parent in &touched_parents {
+                // SAFETY: calls `parent->HandleChanges(renderer, CHANGE_CHILD=0x100)` via vtable `+0x08`
+                // (`TreeCacheContainer::HandleChanges` `0x182600` or `TreeCacheRoot::HandleChanges` `0x5a75a50`),
+                // recreating every missing child `TreeCacheShape`/`TreeCacheShapeLayer` at exact Z-order.
+                unsafe {
+                    let vtable = *(parent as *const *const usize);
+                    let handle_changes: HandleChangesMethod = std::mem::transmute(*vtable.add(1));
+                    handle_changes(parent, renderer, CHANGE_CHILD);
+                    (rt.tree_cache_root_add_to_update)(root_ptr, parent, UPDATE_BUNDLE_REBUILD);
+                }
+            }
+            // SAFETY: flushes the rebuilt nodes & bundles into `root_ptr` immediately for this frame.
+            unsafe {
+                (rt.tree_cache_root_sort_updates)(root_ptr);
+                (rt.tree_cache_root_update_tree_data)(root_ptr, renderer);
+            }
+            total_swapped += to_rebuild.len();
+        }
+
+        root = next_root;
+    }
+
+    if defs_swapped > 0 || total_swapped > 0 {
+        tracing::info!(
+            style = target.label(),
+            defs_swapped,
+            live_nodes_rebuilt = total_swapped,
+            root_count,
+            "prompts: refreshed live Scaleform button icons"
+        );
+    }
+}
+
+/// `Renderer2DImpl` vtable `+0x98` (`GetContextNotify`) wrapper.
+///
+/// Called every render frame on Scaleform's render thread right before
+/// `DisplayHandle::NextCapture` and `Renderer2DImpl::Display`, ensuring live
+/// button prompt swaps apply immediately even on completely static menus/HUDs
+/// where Scaleform emits no `EntryChanges`.
+extern "system" fn get_context_notify_hook(renderer: *mut c_void) -> *mut c_void {
+    let Some(rt) = LIVE_RUNTIME.get() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: passthrough to original `Renderer2DImpl::GetContextNotify` (`return renderer + 0x10`).
+    let notify = unsafe { (rt.renderer_get_context_notify)(renderer) };
+    if PENDING_SWEEPS.load(Ordering::Acquire) > 0 && LIVE_READY.load(Ordering::Acquire) {
+        let render_tid = RENDER_THREAD_ID.load(Ordering::Acquire);
+        if render_tid != 0 && current_os_thread_id() == render_tid {
+            // SAFETY: verified running on Scaleform's render thread with live `RenderNotify*`.
+            unsafe { sweep_live_icons(rt, notify, true) };
+        }
+    }
+    notify
+}
+
+/// `Renderer2DImpl::RenderNotify` vtable `+0x18` (`EntryChanges`) wrapper.
+extern "system" fn entry_changes_hook(
+    notify: *mut c_void,
+    ctx: *mut c_void,
+    changes: *mut c_void,
+    force_update: u8,
+) {
+    let Some(rt) = LIVE_RUNTIME.get() else {
+        return;
+    };
+    RENDER_THREAD_ID.store(current_os_thread_id(), Ordering::Release);
+    // SAFETY: always run Scaleform's real `EntryChanges` first so all pending
+    // `TreeCacheRoot` update queues are drained and clean.
+    unsafe { (rt.renderer_entry_changes)(notify, ctx, changes, force_update) };
+
+    // SAFETY: running on Scaleform's render thread with live `RenderNotify*`.
+    unsafe { sweep_live_icons(rt, notify, false) };
 }
 
 #[cfg(test)]
@@ -484,8 +1393,9 @@ mod tests {
 
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
-        InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        InMemory, LARGEST_MOVIE_BYTES, Location, PromptMode, Request, Style, TEXT_BUFFER_BYTES,
+        TITLE, Title, UiString, UiText, active_style, address_text, movie_address, set_auto_style,
+        set_icons, set_mode,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -639,16 +1549,19 @@ mod tests {
         )
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
-        assert!(
-            TITLE
-                .set(Title {
-                    build_address,
-                    assign_string,
-                })
-                .is_ok()
-        );
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = TITLE.set(Title {
+            build_address,
+            assign_string,
+        });
+        set_icons(true);
+        set_mode(PromptMode::Auto);
+        set_auto_style(Style::KeyCaps);
+
         let name = block(b"our.movie");
         let icons = icon_movie(&known_icons());
         let again = icons.clone();
@@ -680,5 +1593,40 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+    }
+
+    #[test]
+    fn live_prompt_mode_and_auto_style_transitions() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_icons(true);
+        set_mode(PromptMode::Auto);
+        set_auto_style(Style::KeyCaps);
+        assert_eq!(active_style(), Style::KeyCaps);
+
+        set_auto_style(Style::Xbox);
+        assert_eq!(active_style(), Style::Xbox);
+
+        set_auto_style(Style::PlayStation);
+        assert_eq!(active_style(), Style::PlayStation);
+
+        set_auto_style(Style::KeyCaps);
+        assert_eq!(active_style(), Style::KeyCaps);
+
+        // Fixed mode ignores hotplug updates.
+        set_mode(PromptMode::Fixed(Style::PlayStation));
+        assert_eq!(active_style(), Style::PlayStation);
+        set_auto_style(Style::Xbox);
+        assert_eq!(active_style(), Style::PlayStation);
+
+        // Returning to Auto picks up the latest hotplug style immediately.
+        set_mode(PromptMode::Auto);
+        assert_eq!(active_style(), Style::Xbox);
+
+        // Turning off key_icons falls back to Xbox; turning back on restores active style.
+        set_auto_style(Style::KeyCaps);
+        set_icons(false);
+        assert_eq!(active_style(), Style::Xbox);
+        set_icons(true);
+        assert_eq!(active_style(), Style::KeyCaps);
     }
 }

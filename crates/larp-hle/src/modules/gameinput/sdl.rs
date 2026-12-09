@@ -25,6 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, ConnectedPad, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets,
+    PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -157,6 +158,7 @@ api! {
         get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
         get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
         get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+        get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
         send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
         set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
     }
@@ -260,6 +262,8 @@ struct Shared {
     /// The 4 motor speeds `[low, high, left_trigger, right_trigger]` the title
     /// asked for last per slot that the thread has not sent yet.
     rumble: Mutex<[Option<[u16; 4]>; PADS]>,
+    /// Live connected physical controller kind ([`ConnectedPad as u8`]).
+    pad_kind: AtomicU8,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -287,6 +291,10 @@ impl Source for Sdl {
         let shared = self.shared.clone();
         Box::new(move |slot, motors| lock(&shared.rumble)[slot] = Some(motors))
     }
+
+    fn connected_pad(&self) -> ConnectedPad {
+        ConnectedPad::from_u8(self.shared.pad_kind.load(Ordering::Relaxed))
+    }
 }
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
@@ -295,6 +303,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
+        pad_kind: AtomicU8::new(ConnectedPad::None as u8),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -367,6 +376,8 @@ struct Pad {
     trigger_rumble: bool,
     /// Sony pad classification (`DualSense` vs `DualShock4`) for SDL3 HIDAPI effect routing.
     sony: Option<super::playstation::Sony>,
+    /// Whether this pad should display PlayStation button prompts (Sony VID/PID or SDL PS3/PS4/PS5 type).
+    is_playstation: bool,
     /// Last DualSense adaptive trigger effect sent through `SDL_SendGamepadEffect`.
     ds_triggers: super::playstation::Triggers,
     /// Last DualSense lightbar color sent through `SDL_SetGamepadLED`.
@@ -550,6 +561,12 @@ impl Thread<'_> {
                 }
                 _ => None,
             };
+            // SDL_GamepadType: PS3 = 3, PS4 = 4, PS5 = 5 (covers third-party licensed PlayStation pads too).
+            let is_playstation = sony.is_some()
+                || self.api.get_gamepad_type.is_some_and(|type_fn| {
+                    // SAFETY: open gamepad.
+                    matches!(unsafe { type_fn(gamepad) }, 3 | 4 | 5)
+                });
             let trigger_rumble = sony != Some(super::playstation::Sony::DualSense)
                 && match (self.api.get_gamepad_properties, self.api.get_boolean_property) {
                     (Some(props_fn), Some(bool_fn)) => {
@@ -563,6 +580,7 @@ impl Thread<'_> {
             tracing::info!(
                 slot,
                 ?sony,
+                is_playstation,
                 trigger_rumble,
                 "host pads: connected: {name}"
             );
@@ -576,6 +594,7 @@ impl Thread<'_> {
                 trigger_rumble_held: None,
                 trigger_rumble,
                 sony,
+                is_playstation,
                 ds_triggers: super::playstation::Triggers::default(),
                 ds_lightbar: None,
             });
@@ -586,6 +605,14 @@ impl Thread<'_> {
                 changes: self.changes[slot],
             });
         }
+        let kind = if self.pads.iter().flatten().any(|p| p.is_playstation) {
+            ConnectedPad::PlayStation
+        } else if self.pads.iter().any(Option::is_some) {
+            ConnectedPad::Xbox
+        } else {
+            ConnectedPad::None
+        };
+        self.shared.pad_kind.store(kind as u8, Ordering::Relaxed);
     }
 
     /// The open pads' states into the snapshot.
