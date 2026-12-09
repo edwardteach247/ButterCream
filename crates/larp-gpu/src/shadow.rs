@@ -3597,6 +3597,7 @@ impl KeptCache {
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
     Shared(Arc<Shadow>),
+    Static(&'static Arc<Shadow>),
 }
 
 impl std::ops::Deref for Found {
@@ -3606,6 +3607,7 @@ impl std::ops::Deref for Found {
         match self {
             Found::Kept(copy) => copy,
             Found::Shared(copy) => copy,
+            Found::Static(copy) => copy,
         }
     }
 }
@@ -3616,6 +3618,7 @@ impl Found {
         match self {
             Found::Kept(copy) => Arc::clone(&copy),
             Found::Shared(copy) => copy,
+            Found::Static(copy) => Arc::clone(copy),
         }
     }
 }
@@ -4341,6 +4344,9 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
+        if let Some(copy) = crate::pieces::answer_static(address) {
+            return Some(Found::Static(copy));
+        }
         return crate::pieces::answer(address).map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with
