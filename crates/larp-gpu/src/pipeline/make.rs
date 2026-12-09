@@ -1459,7 +1459,15 @@ fn listed() {
             {
                 if used_exact.contains(p.key()) {
                     used_shader_sets.insert(sig);
-                } else if p.graphics.is_some() && !p.keep_resident.load(Ordering::Relaxed) {
+                } else if p.graphics.is_some()
+                    && !p.keep_resident.load(Ordering::Relaxed)
+                    && !p.is_async_geometry()
+                {
+                    // Only promote non-async-geometry siblings (`graphics_no_depth` /
+                    // fullscreen / UI / post-FX / bake). Depth-tested geometry & mesh
+                    // siblings already load asynchronously via the urgent-blob lane
+                    // without blocking draws, so skipping ~4,500 unused mesh variants
+                    // saves hundreds of MiB of RAM + driver PSO VRAM and ~8s of boot.
                     sibling_candidates.push((sig, Arc::clone(&p)));
                 }
             }
@@ -1473,7 +1481,7 @@ fn listed() {
                 {
                     if used_exact.contains(q.key()) {
                         used_shader_sets.insert(sig);
-                    } else if !q.keep_resident.load(Ordering::Relaxed) {
+                    } else if !q.keep_resident.load(Ordering::Relaxed) && !q.is_async_geometry() {
                         sibling_candidates.push((sig, Arc::clone(&q)));
                     }
                 }
@@ -1483,10 +1491,6 @@ fn listed() {
             }
         });
         if promote_siblings && !used_shader_sets.is_empty() {
-            // Promote non-async-geometry (`graphics_no_depth` / fullscreen / UI /
-            // post-FX) siblings first because those cannot compile asynchronously
-            // without flashing and would otherwise stall live draws mid-gameplay.
-            sibling_candidates.sort_by_key(|(_, p)| p.is_async_geometry());
             for (sig, p) in sibling_candidates {
                 if kept_resident_total >= cap {
                     break;
@@ -1856,13 +1860,20 @@ static LAST_IN_USE_STUTTER_US: AtomicU64 = AtomicU64::new(0);
 /// concurrent recording threads.
 static IN_USE_FRAME_WAIT: AtomicU64 = AtomicU64::new(0);
 /// Live gameplay threads currently blocked waiting on or compiling an in-use
-/// pipeline, and the `now_us()` timestamp when the current wait burst started.
+/// pipeline, the `now_us()` timestamp when the current wait burst started, and
+/// the latest `now_us()` of an actual blocking wait (distinct from non-blocking
+/// async `REQUESTED` background reloads).
 static IN_USE_WAITERS: AtomicU64 = AtomicU64::new(0);
 static IN_USE_WAIT_SINCE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_BLOCKING_WAIT_US: AtomicU64 = AtomicU64::new(0);
 /// Worker / urgent-blob threads currently compiling an on-demand (`REQUESTED`)
 /// in-use pipeline, and the `now_us()` of the latest `REQUESTED` activity.
 static REQUESTED_MAKING: AtomicU64 = AtomicU64::new(0);
 static LAST_REQUESTED_COMPILE_US: AtomicU64 = AtomicU64::new(0);
+/// Count of newly queued pipelines that already had a cached blob on disk
+/// (`has_blob(p)`), used so micro-batches of cached-blob reloads immediately
+/// display "Loading" rather than flashing "Compiling" before the first finishes.
+static WARMED_QUEUED: AtomicU64 = AtomicU64::new(0);
 /// Wakes the progress thread immediately when a gameplay pipeline stutter hits.
 static PROGRESS_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 static LAST_WAKE_US: AtomicU64 = AtomicU64::new(0);
@@ -1941,6 +1952,7 @@ impl InUseWaitGuard {
                     Ordering::Relaxed,
                 );
             }
+            LAST_BLOCKING_WAIT_US.fetch_max(now_us, Ordering::Relaxed);
             LAST_REQUESTED_COMPILE_US.fetch_max(now_us, Ordering::Relaxed);
         }
         Self { frame, live, started: Instant::now() }
@@ -1957,6 +1969,7 @@ impl Drop for InUseWaitGuard {
         }
         let waited_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let now_us = crate::host::now_us().max(1);
+        LAST_BLOCKING_WAIT_US.fetch_max(now_us, Ordering::Relaxed);
         LAST_REQUESTED_COMPILE_US.fetch_max(now_us, Ordering::Relaxed);
         if !gameplay_live() {
             return;
@@ -2001,20 +2014,48 @@ pub(super) fn on_frame_presented(dt_us: u32) {
     on_frame_presented_slow(dt_us);
 }
 
+fn blocking_frame_stutter(
+    dt_us: u32,
+    now_us: u64,
+    active_waiters: u64,
+    here_now: u64,
+    last_blocking_wait_us: u64,
+) -> bool {
+    if active_waiters > 0 || here_now > 0 {
+        return true;
+    }
+    let recent_window = u64::from(dt_us).max(100_000);
+    last_blocking_wait_us != 0 && now_us.saturating_sub(last_blocking_wait_us) <= recent_window
+}
+
 #[cold]
 fn on_frame_presented_slow(dt_us: u32) {
     if !gameplay_live() {
         return;
     }
     let now_us = crate::host::now_us().max(1);
-    let active = REQUESTED_MAKING.load(Ordering::Relaxed) > 0
-        || IN_USE_WAITERS.load(Ordering::Relaxed) > 0
-        || HERE_NOW.load(Ordering::Relaxed) > 0;
-    let last_req = LAST_REQUESTED_COMPILE_US.load(Ordering::Relaxed);
-    let recent_window = u64::from(dt_us).max(100_000);
-    let recent = last_req != 0 && now_us.saturating_sub(last_req) <= recent_window;
-    if active || recent {
+    // Only attribute a slow presented frame to in-use pipelines when a draw or
+    // dispatch thread actually blocked (`IN_USE_WAITERS` / `HERE_NOW` /
+    // `LAST_BLOCKING_WAIT_US`). Non-blocking async `REQUESTED` background
+    // reloads must never falsely blame GPU-bound or streaming-bound frames.
+    if blocking_frame_stutter(
+        dt_us,
+        now_us,
+        IN_USE_WAITERS.load(Ordering::Relaxed),
+        HERE_NOW.load(Ordering::Relaxed),
+        LAST_BLOCKING_WAIT_US.load(Ordering::Relaxed),
+    ) {
         note_in_use_stutter_at(now_us);
+    }
+}
+
+/// Whether the current batch is predominantly loading cached blobs from disk
+/// rather than compiling shaders from scratch.
+fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64) -> bool {
+    if loaded > 0 || compiled > 0 {
+        loaded >= compiled
+    } else {
+        warmed_queued > 0 && warmed_queued >= of
     }
 }
 
@@ -2033,6 +2074,7 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut base_empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool)> = None;
@@ -2073,7 +2115,8 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            let warmed_queued = WARMED_QUEUED.load(Ordering::Relaxed).saturating_sub(batch_warmed_from);
+            let loading_cache = is_loading_cache(loaded, compiled, warmed_queued, of);
             let hold = HOLD.load(Ordering::Relaxed);
             if hold && fp.enabled {
                 let base_waiting = BASE_WAITING.load(Ordering::Relaxed);
@@ -2144,6 +2187,7 @@ fn progress() {
                 batch_from = FINISHED.load(Ordering::Relaxed);
                 batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                 batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
                 }
@@ -2419,14 +2463,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
+        let blob = has_blob(p);
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            if blob {
+                WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if priority == BASE && !p.is_base.swap(true, Ordering::Relaxed) {
             BASE_WAITING.fetch_add(1, Ordering::Relaxed);
         }
         if priority == REQUESTED {
-            if has_blob(p) {
+            if blob {
                 URGENT_BLOB.notify_one();
             }
             REQUESTED_AVAIL.notify_one();
@@ -3199,6 +3247,25 @@ mod tests {
         assert!(!stutter_banner_active(1_007_999, 0, 1, 1_000_000));
         assert!(stutter_banner_active(1_008_000, 0, 1, 1_000_000));
         assert!(!stutter_banner_active(1_050_000, 0, 0, 1_000_000));
+    }
+
+    #[test]
+    fn slow_frame_ignores_non_blocking_async_loads_and_labels_cached_batches() {
+        // No active blocking waiters and no recent blocking wait -> never blame a slow frame.
+        assert!(!blocking_frame_stutter(55_000, 10_000_000, 0, 0, 0));
+        assert!(!blocking_frame_stutter(55_000, 10_200_000, 0, 0, 10_000_000));
+        // Active waiter, on-thread compile, or recent blocking wait within frame window -> attribute.
+        assert!(blocking_frame_stutter(55_000, 10_000_000, 1, 0, 0));
+        assert!(blocking_frame_stutter(55_000, 10_000_000, 0, 1, 0));
+        assert!(blocking_frame_stutter(55_000, 10_050_000, 0, 0, 10_000_000));
+
+        // Cached-blob micro-batch shows "Loading" immediately before first blob completes.
+        assert!(is_loading_cache(0, 0, 4, 4));
+        assert!(!is_loading_cache(0, 0, 1, 4));
+        assert!(!is_loading_cache(0, 0, 0, 4));
+        // Once completions arrive, actual loaded vs compiled counts take precedence.
+        assert!(is_loading_cache(3, 1, 0, 4));
+        assert!(!is_loading_cache(1, 3, 4, 4));
     }
 
     #[test]

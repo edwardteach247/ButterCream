@@ -2353,6 +2353,7 @@ fn mirror_heap_slot(
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
     const CHUNK: usize = 32;
+    let _retire_batch = crate::descriptor::host::batch_retire_guard();
     // SAFETY: valid for the duration of the active job.
     let heap = unsafe { &*job.heap };
     let host = unsafe { &*job.host };
@@ -2533,6 +2534,66 @@ const PICKS_PAGE_BITS: u32 = 9;
 const PICKS_PAGE: usize = 1 << PICKS_PAGE_BITS;
 const PICKS_PAGE_MASK: usize = PICKS_PAGE - 1;
 
+/// Compact slot list for `Picks::by_entry`: inline for the 99% single-slot case
+/// (zero heap allocations) with O(1) `FastMap` lookup instead of an 80k-entry `BTreeSet`.
+enum EntrySlots {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl EntrySlots {
+    #[inline]
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::One(existing) => {
+                if *existing != slot {
+                    *self = Self::Many(vec![*existing, slot]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&slot) {
+                    list.push(slot);
+                }
+            }
+        }
+    }
+
+    /// Removes `slot`, returning `true` when empty.
+    #[inline]
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::One(existing) => *existing == slot,
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().position(|&s| s == slot) {
+                    list.swap_remove(pos);
+                }
+                if list.len() == 1 {
+                    *self = Self::One(list[0]);
+                    false
+                } else {
+                    list.is_empty()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_into(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::One(s) => out.push(*s),
+            Self::Many(list) => out.extend_from_slice(list),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, slot: u32) -> bool {
+        match self {
+            Self::One(s) => *s == slot,
+            Self::Many(list) => list.contains(&slot),
+        }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2549,8 +2610,8 @@ struct Picks {
     /// Two-level paged slot table (`512` slots / ~24 KiB per allocated page):
     /// O(1) direct indexing without paying 30+ MB for sparse high descriptor indices.
     slots: Vec<Option<Box<[Option<Picked>]>>>,
-    /// (entry, slot) of the slots whose record names a table entry.
-    by_entry: std::collections::BTreeSet<(u32, u32)>,
+    /// View-table entry -> descriptor slots naming that entry (O(1) hash map).
+    by_entry: crate::host::FastMap<u32, EntrySlots>,
     /// Small watched ranges (`len <= SMALL_WATCH_MAX`) stored flat as
     /// `(start, end, slot)` for O(log N + k) overlap queries with zero nested BTreeSet allocs.
     by_watch_small: std::collections::BTreeSet<(u64, u64, u32)>,
@@ -2761,7 +2822,28 @@ impl Picks {
         ))
     }
 
-    /// Replaces `slot`'s picked record, skipping all BTree mutations and
+    #[inline]
+    fn insert_entry(&mut self, entry: u32, slot: u32) {
+        match self.by_entry.entry(entry) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(EntrySlots::One(slot));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_entry(&mut self, entry: u32, slot: u32) {
+        if let std::collections::hash_map::Entry::Occupied(mut o) = self.by_entry.entry(entry)
+            && o.get_mut().remove(slot)
+        {
+            o.remove();
+        }
+    }
+
+    /// Replaces `slot`'s picked record, skipping all index mutations and
     /// `spans_cache` invalidation when the new record is identical to the old,
     /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
     fn replace(&mut self, slot: u32, next: Option<Picked>) {
@@ -2789,10 +2871,10 @@ impl Picks {
                 };
                 if was.entry != cur_entry {
                     if let Some(entry) = was.entry {
-                        self.by_entry.remove(&(entry, slot));
+                        self.remove_entry(entry, slot);
                     }
                     if let Some(entry) = cur_entry {
-                        self.by_entry.insert((entry, slot));
+                        self.insert_entry(entry, slot);
                     }
                 }
                 if was.watch != cur_watch {
@@ -2870,7 +2952,7 @@ impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slot_cell_mut(slot)?.take()?;
         if let Some(entry) = was.entry {
-            self.by_entry.remove(&(entry, slot));
+            self.remove_entry(entry, slot);
         }
         if let Some((shadow, from, to)) = &was.copy {
             self.remove_span(shadow, *from, *to);
@@ -2888,7 +2970,7 @@ impl Picks {
 
     fn put(&mut self, slot: u32, picked: Picked) {
         if let Some(entry) = picked.entry {
-            self.by_entry.insert((entry, slot));
+            self.insert_entry(entry, slot);
         }
         if let Some((shadow, from, to)) = &picked.copy {
             self.insert_span(shadow, *from, *to);
@@ -5147,7 +5229,9 @@ impl State {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
                 for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                    if let Some(at) = picks.by_entry.get(&entry) {
+                        at.extend_into(&mut slots);
+                    }
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
@@ -9780,15 +9864,15 @@ mod retained_capacity_tests {
             12,
             Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) }),
         );
-        assert!(picks.by_entry.contains(&(7, 12)));
+        assert!(picks.by_entry.get(&7).is_some_and(|e| e.contains(12)));
 
         // Partial update changes entry and watch cleanly.
         picks.replace(
             12,
             Some(Picked { copy: None, watch: (0x3000, 0x4000), entry: Some(8) }),
         );
-        assert!(!picks.by_entry.contains(&(7, 12)));
-        assert!(picks.by_entry.contains(&(8, 12)));
+        assert!(!picks.by_entry.get(&7).is_some_and(|e| e.contains(12)));
+        assert!(picks.by_entry.get(&8).is_some_and(|e| e.contains(12)));
 
         let mut matched = Vec::new();
         picks.extend_matching_watches(&[(0x3500, 0x3600)], &mut matched);

@@ -68,12 +68,13 @@ const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Idle hysteresis before releasing empty heaps above `spare_cap` (ms).
-/// Absorbs per-frame upload/scratch release waves so `put_back` does not destroy
-/// a 64 MiB heap 16 ms before the next frame's burst forces a 45 ms `CreateHeap`.
-const IDLE_MS: u64 = 15_000;
+/// Absorbs per-frame upload/scratch release waves while returning idle VRAM/RAM
+/// promptly (5 s instead of 15 s) so streaming bursts do not hoard hundreds of
+/// MiB of empty heaps.
+const IDLE_MS: u64 = 5_000;
 /// Hard burst headroom above `spare_cap` before `put_back` immediately sheds
 /// excess empty heaps even within the idle hysteresis window.
-const BURST_SLACK: usize = 4;
+const BURST_SLACK: usize = 1;
 
 const KINDS: usize = 7;
 
@@ -393,16 +394,10 @@ fn start_warmer() {
                         }
                         let desc = heap_desc(kind);
                         let mut heap: Option<ID3D12Heap> = None;
-                        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
                         // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
+                        // Intentionally not recorded in `Extra::CreateHeap` so hitch attribution
+                        // reflects only genuine foreground CreateHeap stalls.
                         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                        if let Some(t0) = t0 {
-                            crate::hitch::record_extra(
-                                crate::hitch::Extra::CreateHeap,
-                                t0.elapsed().as_micros() as u64,
-                                hs,
-                            );
-                        }
                         let Some(heap) = made.ok().and(heap) else { break };
                         crate::made::at("heap of placed buffers (prewarmed)", hs);
                         crate::hostmem::heap_of_pieces(kind.place(), hs);
