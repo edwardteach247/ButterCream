@@ -97,6 +97,35 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+fn parse_hex_pair(prefix: &str, rest: &str) -> Option<[u8; 16]> {
+    let pb = prefix.as_bytes();
+    let rb = rest.as_bytes();
+    if pb.len() != 2 || rb.len() != 30 {
+        return None;
+    }
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    out[0] = (hex(pb[0])? << 4) | hex(pb[1])?;
+    for i in 0..15 {
+        out[i + 1] = (hex(rb[2 * i])? << 4) | hex(rb[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+fn parse_blob_key(name: &str) -> Option<[u8; 16]> {
+    if name.len() != 32 {
+        return None;
+    }
+    parse_hex_pair(&name[..2], &name[2..])
+}
+
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
@@ -106,8 +135,9 @@ struct Store {
     /// `pending` mutex completely when no blob writes are in flight.
     pending_count: Arc<AtomicUsize>,
     /// One-time parallel `read_dir` snapshot of valid blob names on disk behind
-    /// a `RwLock` so concurrent warmup workers never serialize on reads.
-    disk_index: OnceLock<RwLock<crate::host::FastSet<String>>>,
+    /// a `RwLock` as packed 16-byte keys (zero per-entry `String` heap allocs
+    /// across ~95,000 cached blobs).
+    disk_index: OnceLock<RwLock<crate::host::FastSet<[u8; 16]>>>,
 }
 
 impl Store {
@@ -131,7 +161,7 @@ impl Store {
         }
     }
 
-    fn scan_buckets(buckets: &[(String, PathBuf)]) -> Vec<String> {
+    fn scan_buckets(buckets: &[(String, PathBuf)]) -> Vec<[u8; 16]> {
         let mut names = Vec::with_capacity(buckets.len() * 384);
         for (prefix, bucket_path) in buckets {
             let Ok(files) = std::fs::read_dir(bucket_path) else { continue };
@@ -140,18 +170,17 @@ impl Store {
                 if rest.ends_with(".tmp") {
                     continue;
                 }
-                if entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
-                    let mut full = String::with_capacity(prefix.len() + rest.len());
-                    full.push_str(prefix);
-                    full.push_str(&rest);
-                    names.push(full);
+                if let Some(key) = parse_hex_pair(prefix, &rest)
+                    && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+                {
+                    names.push(key);
                 }
             }
         }
         names
     }
 
-    fn scan_disk(dir: &Path) -> crate::host::FastSet<String> {
+    fn scan_disk(dir: &Path) -> crate::host::FastSet<[u8; 16]> {
         let Ok(top) = std::fs::read_dir(dir) else {
             return crate::host::FastSet::default();
         };
@@ -173,7 +202,7 @@ impl Store {
             return set;
         }
         let chunk_size = buckets.len().div_ceil(threads);
-        let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let parts: Vec<Vec<[u8; 16]>> = std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .chunks(chunk_size)
                 .map(|chunk| scope.spawn(move || Self::scan_buckets(chunk)))
@@ -203,8 +232,11 @@ impl Store {
         let Some(dir) = self.entries.as_ref() else {
             return false;
         };
+        let Some(key) = parse_blob_key(name) else {
+            return path_of(dir, name).metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
+        };
         let index = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
-        index.read().unwrap_or_else(|e| e.into_inner()).contains(name)
+        index.read().unwrap_or_else(|e| e.into_inner()).contains(&key)
     }
 }
 
@@ -849,8 +881,10 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         WRITER_BYTES.fetch_sub(bytes, Relaxed);
         WRITER_SKIPPED.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
-    } else if let Some(index) = store.disk_index.get() {
-        index.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+    } else if let Some(index) = store.disk_index.get()
+        && let Some(key) = parse_blob_key(name)
+    {
+        index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
 }
 

@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -111,14 +111,60 @@ fn retry_frames(tries: u32) -> u64 {
     (30u64 << tries.saturating_sub(1).min(5)).min(600)
 }
 
+/// Inline 32-byte ASCII hex pipeline key (16 raw BLAKE3 bytes) stored directly
+/// inside [`Pending`] with zero heap allocation per pipeline (~84,000 fewer
+/// `<4 KiB` heap blocks).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct InlineKey {
+    raw: [u8; 16],
+    hex: [u8; 32],
+}
+
+impl InlineKey {
+    fn from_hash(hash: blake3::Hash) -> Self {
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&hash.as_bytes()[..16]);
+        let full_hex = hash.to_hex();
+        let mut hex = [0u8; 32];
+        hex.copy_from_slice(&full_hex.as_bytes()[..32]);
+        Self { raw, hex }
+    }
+
+    #[inline]
+    fn raw(&self) -> [u8; 16] {
+        self.raw
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `hex` holds exclusively ASCII hex digits produced by `blake3::Hash::to_hex`.
+        unsafe { std::str::from_utf8_unchecked(&self.hex) }
+    }
+}
+
+impl std::ops::Deref for InlineKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for InlineKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    shaders: Box<[Arc<Shader>]>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
-    key: String,
+    key: InlineKey,
     /// Last time the cache saw a use outside its own reference (`LARP_MEMORY_EXPERIMENT`).
     cache_used_ms: AtomicU64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -222,12 +268,12 @@ fn should_keep_resident(key: &str, computes: bool) -> bool {
 }
 
 impl Pending {
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
+        let key = inline_key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         let computes = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let keep_resident = should_keep_resident(&key, computes);
         Pending {
-            shaders,
+            shaders: shaders.into_boxed_slice(),
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
@@ -247,6 +293,10 @@ impl Pending {
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
         }
+    }
+
+    pub(crate) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
     }
 
     /// What the quad mask variant of `base`'s host pipeline is made from
@@ -280,7 +330,7 @@ impl Pending {
 
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
-        &self.key
+        self.key.as_str()
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -417,7 +467,7 @@ impl Pending {
 
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
-        matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+        matches!(&*self.shaders, [only] if only.stage == "compute")
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -463,14 +513,35 @@ impl Pending {
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+fn inline_key_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> InlineKey {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
-    key.finalize().to_hex()[..32].to_owned()
+    if let Some(g) = graphics {
+        g.with_described(|s| key.update(s.as_bytes()));
+    }
+    InlineKey::from_hash(key.finalize())
+}
+
+#[cfg(test)]
+pub(crate) fn key_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> String {
+    inline_key_of(shaders, graphics).as_str().to_owned()
+}
+
+/// Raw 16-byte form of [`inline_key_of`] without allocating a `String`.
+pub(crate) fn key_bytes_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> [u8; 16] {
+    inline_key_of(shaders, graphics).raw()
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -1242,21 +1313,24 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+fn quad_key(key: &str) -> InlineKey {
+    let mut h = blake3::Hasher::new();
+    h.update(key.as_bytes());
+    h.update(b" quad mask");
+    InlineKey::from_hash(h.finalize())
 }
 
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<crate::host::FastMap<[u8; 16], Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let p = shared
-        .get_or_insert_with(HashMap::new)
-        .entry(p.key.clone())
+        .get_or_insert_with(Default::default)
+        .entry(p.key.raw())
         .or_insert_with(|| Arc::new(p));
     if crate::perf_flags::memory_experiment() {
         p.cache_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -1271,12 +1345,12 @@ pub(crate) fn trim_unused() {
     if let Some(shared) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         let unused: Vec<_> = shared
             .iter()
-            .filter_map(|(key, p)| {
+            .filter_map(|(&key, p)| {
                 if Arc::strong_count(p) > 1 {
                     p.cache_used_ms.store(now, Ordering::Relaxed);
                     return None;
                 }
-                (now.saturating_sub(p.cache_used_ms.load(Ordering::Relaxed)) >= 120_000).then(|| key.clone())
+                (now.saturating_sub(p.cache_used_ms.load(Ordering::Relaxed)) >= 120_000).then_some(key)
             })
             .collect();
         released.extend(unused.into_iter().filter_map(|key| shared.remove(&key)));
@@ -1427,12 +1501,15 @@ fn listed() {
                 }
             }
         }
+        let (unique_states, intern_calls) = GraphicsState::intern_stats();
         tracing::info!(
             listed = total_listed,
             queued,
             quad_mask_variants = variants,
             kept_resident_keys = used_exact.len(),
             siblings_promoted,
+            unique_graphics_states = unique_states,
+            graphics_state_intern_calls = intern_calls,
             without_a_stored_shader = without_shader,
             fast_play = fp.enabled,
             ms = began.elapsed().as_millis() as u64,
@@ -2953,13 +3030,13 @@ fn lost(slot: usize) {
     };
     let parked = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
     tracing::error!(
-        key = p.key,
+        key = p.key(),
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD=0: not caught)"
     );
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
+    let known = bad_keys(|keys| !keys.insert(p.key().to_owned()));
     if !known
         && let Some(dir) = super::blobs::dir()
     {

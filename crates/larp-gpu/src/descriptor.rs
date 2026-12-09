@@ -1549,6 +1549,29 @@ impl Views {
     }
 }
 
+/// Record words for an already-extracted placed buffer SRV `(shape, address)`,
+/// skipping redundant normalization, mip-handle checks, and `Shape` copying on
+/// the ~460k/sec `create_placed_srv` buffer fast path.
+#[inline]
+fn words_for_placed_buffer(view: &View, shape: &Shape, address: u64) -> [u32; 2] {
+    if setnames::on()
+        && address >> PLACED_ADDRESS_BITS == 0
+        && let Some(words) = named_words(view, shape, address)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return words;
+    }
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(shape) = shape_number(shape)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return placed_words(shape, address);
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+}
+
 /// Record words for an already-normalized placed view (skipping duplicate
 /// `placed_desc_key` / `normalize_placed_desc` and avoiding `View` cloning on
 /// the 99.99%+ inline-record path).
@@ -2061,6 +2084,7 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 /// The table entry the record at `handle` names, if it names one: a view of
 /// a resource object, which that resource's release ends ([`forget`]). A
 /// view its record holds whole is of no resource object.
+#[allow(dead_code)]
 pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     if handle == 0 {
         return None;
@@ -2333,14 +2357,63 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(false, &desc);
+    if let (Some(mut resource), Some(raw_desc)) = (words(resource), words(desc)) {
         if resource[0] == 1 {
+            if handle == 0 {
+                return;
+            }
+            resource[1] = 0;
+            resource[13] = 0;
+            let desc = if raw_desc[1] == 1 {
+                [
+                    raw_desc[0],
+                    1,
+                    raw_desc[2],
+                    0,
+                    raw_desc[4],
+                    raw_desc[5],
+                    raw_desc[6],
+                    raw_desc[7],
+                    raw_desc[8],
+                    0,
+                    raw_desc[10],
+                    raw_desc[11],
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            } else {
+                normalize_placed_desc(false, &raw_desc)
+            };
+            let rest = [
+                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8], desc[9], 0, 0, 0, 0,
+            ];
+            let shape: Shape = (false, resource, rest);
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let view = View::Placed(false, resource, desc);
-            placed_record(handle, &view);
+            let [i, generation] = words_for_placed_buffer(&view, &shape, address);
+            let carried = stage::carry(&view, i, generation);
+            write_words(handle, i, generation, Some(carried));
+            if let Some((heap, index)) = shader_slot(handle)
+                && let Some(Some(host)) = heap.host.get()
+            {
+                host.mirror_written_buffer(
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    &view,
+                    false,
+                    stage::is_carried_bytes(&carried),
+                );
+                return;
+            }
+            mirror(handle, host::By::Write);
             return;
         }
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(false, &raw_desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {

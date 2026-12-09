@@ -2323,7 +2323,7 @@ fn mirror_heap_slot(
     index: u32,
 ) -> Option<Picked> {
     let handle = heap.handle(index)?;
-    let (_view, watched) = host.mirror_for_pass(index, handle)?;
+    let (entry, watched) = host.mirror_for_pass_entry(index, handle)?;
     let (found, watch) = watched?;
     let copy = found.map(|((shadow, address, len), _)| {
         #[cfg(feature = "diagnostics")]
@@ -2332,11 +2332,11 @@ fn mirror_heap_slot(
         }
         (shadow.shared(), address, address + len)
     });
-    Some(Picked { copy, watch, entry: crate::descriptor::entry_at(handle) })
+    Some(Picked { copy, watch, entry })
 }
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
-    const CHUNK: usize = 64;
+    const CHUNK: usize = 32;
     // SAFETY: valid for the duration of the active job.
     let heap = unsafe { &*job.heap };
     let host = unsafe { &*job.host };
@@ -2439,12 +2439,13 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
-        // Wake all helpers on massive `all=true` (>= 4096 slot) sweeps, and scale
-        // conservatively (~1024 slots per helper) on normal passes to avoid wakeup tail.
-        let wake_helpers = if slots.len() >= 4096 {
+        // Wake all helpers on burst (>= 2048 slot) sweeps, and ramp quickly
+        // (~384 slots per helper) so streaming bursts of 1k-6k slots engage
+        // all available cores instead of leaving helpers idle.
+        let wake_helpers = if slots.len() >= 2048 {
             self.helpers
         } else {
-            (slots.len() / 1024).min(self.helpers)
+            (slots.len() / 384).clamp(1, self.helpers)
         };
         if wake_helpers == 0 {
             for (k, &index) in slots.iter().enumerate() {
@@ -5022,14 +5023,15 @@ impl State {
         let par_len = if crate::perf_flags::diag_checks() { named } else { slots.len() };
         #[cfg(not(feature = "diagnostics"))]
         let par_len = slots.len();
-        // Only fan out across helper threads on genuinely large sweeps (>= 1024 slots);
-        // normal 200-450 slot updates finish serially in ~0.2-0.4 ms with zero thread-wakeup
-        // tail stalls while holding `KEPT`.
-        let serial_start = if par_len >= 1024 && heap_pass_parallel_enabled() {
+        // Fan out across helper threads on burst sweeps (>= 512 slots);
+        // small steady updates (< 512 slots) finish serially with zero wakeup tail.
+        let mut t_pool = t_collect;
+        let serial_start = if par_len >= 512 && heap_pass_parallel_enabled() {
             let mut results = std::mem::take(&mut picks.results_scratch);
             results.clear();
             results.resize_with(par_len, || None);
             HeapMirrorPool::get().run(heap, host, &slots[..par_len], &mut results);
+            t_pool = started.elapsed();
             if alive && let Some(why) = crate::descriptor::host::device_removed() {
                 alive = false;
                 GONE.store(true, Ordering::Relaxed);
@@ -5054,9 +5056,9 @@ impl State {
             let handle = heap.handle(index);
             let mirrored = handle.and_then(|handle| host.mirror_for_pass(index, handle));
             #[cfg(feature = "diagnostics")]
-            let view = mirrored.as_ref().map(|(v, _)| v.clone());
+            let view = mirrored.as_ref().map(|(v, _, _)| v.clone());
             let now = match (mirrored, handle) {
-                (Some((_view, watched)), Some(handle)) => {
+                (Some((_view, entry, watched)), Some(_handle)) => {
                     // Every 64 views while the device lives (a cheap query).
                     if alive
                         && n % 64 == 63
@@ -5082,7 +5084,7 @@ impl State {
                             }
                             (shadow.shared(), address, address + len)
                         });
-                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                        Picked { copy, watch, entry }
                     })
                 }
                 _ => None,
@@ -5150,11 +5152,13 @@ impl State {
         crate::hitch::record_extra(crate::hitch::Extra::HeapPass, pass_us, spans.all.len() as u64);
         if pass_us >= 5_000 && crate::hitch::enabled() {
             let collect_ms = t_collect.as_secs_f64() * 1000.0;
+            let pool_ms = (t_pool.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
+            let replace_ms = (t_mirror.saturating_sub(t_pool)).as_secs_f64() * 1000.0;
             let mirror_ms = (t_mirror.saturating_sub(t_collect)).as_secs_f64() * 1000.0;
             let refresh_ms = (started.elapsed().saturating_sub(t_mirror)).as_secs_f64() * 1000.0;
             tracing::warn!(
                 target: "larp_gpu::hitch",
-                "heap_pass_detail frame={frame} all={all} slots={} spans={} total_ms={:.1} collect_ms={collect_ms:.1} mirror_ms={mirror_ms:.1} refresh_ms={refresh_ms:.1}",
+                "heap_pass_detail frame={frame} all={all} slots={} spans={} total_ms={:.1} collect_ms={collect_ms:.1} mirror_ms={mirror_ms:.1} (pool={pool_ms:.1} replace={replace_ms:.1}) refresh_ms={refresh_ms:.1}",
                 slots.len(),
                 spans.all.len(),
                 pass_us as f64 / 1000.0,
@@ -6541,9 +6545,47 @@ impl State {
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, &mut built);
+                let stood_placed = if stood.is_some()
+                    && built.bytes.is_empty()
+                    && table_plan.half_dwords.is_empty()
+                    && reach as usize <= built.words.len()
+                {
+                    Some(Placed {
+                        slot,
+                        source: Source::Table(at),
+                        len: built.words.len(),
+                        chunk: built.chunk,
+                        offset: built.offset,
+                    })
+                } else {
+                    None
+                };
                 self.lent = Some(std::mem::replace(self.built_existing_mut(compute, at), built));
                 if stood? {
                     *stage_counts = None;
+                }
+                if let Some(placed) = stood_placed {
+                    if first_chunk == 0 {
+                        first_chunk = placed.chunk;
+                    } else if placed.chunk != first_chunk {
+                        all_same_chunk = false;
+                    }
+                    starts.push(placed);
+                    #[cfg(feature = "diagnostics")]
+                    if !table_plan.constant_reads.is_empty() {
+                        let built = self.built_ref(compute, at);
+                        for &(dword, end, computed) in &table_plan.constant_reads {
+                            let k = (dword / 8) as usize;
+                            let word = built.words.get(k).copied();
+                            if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
+                                && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
+                            {
+                                let place = (std::ptr::from_ref(t) as usize, slot, dword);
+                                crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                            }
+                        }
+                    }
+                    continue;
                 }
             }
             // The entries at which the shader is shown the unsigned twin of
@@ -6958,8 +7000,7 @@ impl State {
                 }
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
-                    (now, count, layout, tablefill::layout_header(layout), true);
+                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
                 tablefill::add(N::BuiltTransient, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7045,8 +7086,7 @@ impl State {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
-                    (now, count, layout, tablefill::layout_header(layout), true);
+                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
                 tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
