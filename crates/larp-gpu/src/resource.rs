@@ -2803,11 +2803,11 @@ impl Drop for Resource {
             }
         }
         // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
+        // texture's colour twin); release-only COM drops go via larp-reaper.
         if let Some((host, twin)) = made {
-            crate::host::retire(host);
+            crate::host::retire_release(0, host);
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                crate::host::retire_release(0, twin);
             }
         }
         if let Backing::Address(at) = self.backing {

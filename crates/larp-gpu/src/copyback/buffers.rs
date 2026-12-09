@@ -176,7 +176,7 @@ impl Block {
 fn release(block: Block) {
     add(RELEASED, 1);
     add(RELEASED_BYTES, block.size);
-    crate::host::retire(block.buffer);
+    crate::host::retire_release(0, block.buffer);
 }
 
 /// A texture's buffer.
