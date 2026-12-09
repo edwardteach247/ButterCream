@@ -163,6 +163,61 @@ fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     count
 }
 
+/// Thread-local direct-mapped cache of parsed transient `rage_desc_table_layout`
+/// headers & entry lists, validated by the 8-byte header word (`count`, `n_srv`,
+/// `n_uav`, `n_cbv`) at `layout + 8` on every lookup.
+const LAYOUT_CACHE_SLOTS: usize = 256;
+
+#[derive(Default)]
+struct CachedLayout {
+    layout: u64,
+    hdr: u64,
+    count: u32,
+    entries: Vec<u32>,
+}
+
+thread_local! {
+    static LAYOUT_CACHE: std::cell::RefCell<Vec<CachedLayout>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads the 8-byte layout header word `(count, srv_counts, uav_counts, cbv_count)`
+/// at `layout + 8` (`0` if `layout == 0`).
+#[inline]
+pub(crate) fn layout_header(layout: u64) -> u64 {
+    if layout == 0 {
+        return 0;
+    }
+    // SAFETY: a layout the title's fill just read, title data (header is 24 bytes).
+    unsafe { ((layout + 8) as *const u64).read_unaligned() }
+}
+
+/// Fast header-checked shape match for `State::stand`'s transient carry path
+/// (`built.layout == layout`): avoids walking all layout entry words on every
+/// fill of an immutable static `rage_desc_table_layout`. Diagnostics builds
+/// cross-check against `matches_transient` and warn once if a title ever
+/// mutates layout entries in place without changing its header.
+#[inline]
+pub(crate) fn matches_transient_fast(layout: u64, expected_hdr: u64, expected_count: u32, existing: &[u32]) -> bool {
+    if layout == 0 {
+        return false;
+    }
+    if expected_hdr != 0 && layout_header(layout) == expected_hdr {
+        #[cfg(feature = "diagnostics")]
+        if !matches_transient(layout, expected_count, existing) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    layout = format_args!("{layout:#x}"),
+                    "descriptor tables: transient layout entries changed with identical header (falling back)"
+                );
+            });
+            return false;
+        }
+        return true;
+    }
+    matches_transient(layout, expected_count, existing)
+}
+
 /// Fast in-place shape check for transient carry builds (`from_before`): returns
 /// `true` iff `layout` still has slot count `expected_count` and exact same
 /// `(index, class)` entries as `existing`, avoiding clearing/re-populating `entries`.
@@ -217,7 +272,25 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             if layout == 0 {
                 return None;
             }
-            Some(read_layout(layout, false, out))
+            let hdr = layout_header(layout);
+            let slot_idx = ((layout >> 4) as usize) & (LAYOUT_CACHE_SLOTS - 1);
+            LAYOUT_CACHE.with_borrow_mut(|cache| {
+                if cache.is_empty() {
+                    cache.resize_with(LAYOUT_CACHE_SLOTS, CachedLayout::default);
+                }
+                let slot = &mut cache[slot_idx];
+                if slot.layout == layout && slot.hdr == hdr {
+                    out.extend_from_slice(&slot.entries);
+                    return Some(slot.count);
+                }
+                slot.entries.clear();
+                let count = read_layout(layout, false, &mut slot.entries);
+                slot.layout = layout;
+                slot.hdr = hdr;
+                slot.count = count;
+                out.extend_from_slice(&slot.entries);
+                Some(count)
+            })
         }
         Described::Persistent(i) => {
             let parsed = persistent()?.parsed.get(i as usize)?.as_ref()?;
@@ -574,4 +647,50 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_layout_cache_and_fast_header_match_raw_parser() {
+        // Synthetic rage_desc_table_layout: 24-byte header + 3 entry words (1 SRV @ 2, 1 UAV @ 5, 1 CBV @ 7).
+        let mut buf = [0u32; 9];
+        // Bytes 8..16 -> buf[2], buf[3]:
+        // count = 16 at bytes 8..10; header[11]=1 (SRV), header[13]=1 (UAV), header[15]=1 (CBV).
+        let mut hdr = [0u8; 8];
+        hdr[0..2].copy_from_slice(&16u16.to_le_bytes());
+        hdr[3] = 1; // byte 11: SRV count
+        hdr[5] = 1; // byte 13: UAV count
+        hdr[7] = 1; // byte 15: CBV count
+        buf[2] = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        buf[3] = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        // Entry words from offset 24 -> buf[6..9]: slot index at bits 16..26.
+        buf[6] = 2u32 << 16;
+        buf[7] = 5u32 << 16;
+        buf[8] = 7u32 << 16;
+
+        let ptr = buf.as_ptr() as u64;
+        let hdr_u64 = layout_header(ptr);
+        assert_ne!(hdr_u64, 0);
+
+        let mut e1 = Vec::new();
+        assert_eq!(entries(Described::Transient(ptr), &mut e1), Some(16));
+        assert_eq!(e1, vec![2 | (SRV << CLASS_SHIFT), 5 | (UAV << CLASS_SHIFT), 7 | (CBV << CLASS_SHIFT)]);
+        // Second call hits LAYOUT_CACHE and returns identical entries.
+        let mut e2 = Vec::new();
+        assert_eq!(entries(Described::Transient(ptr), &mut e2), Some(16));
+        assert_eq!(e2, e1);
+        assert!(matches_transient_fast(ptr, hdr_u64, 16, &e1));
+
+        // Mutating header count invalidates fast match and cache cleanly.
+        hdr[0..2].copy_from_slice(&20u16.to_le_bytes());
+        buf[2] = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let ptr2 = buf.as_ptr() as u64;
+        assert!(!matches_transient_fast(ptr2, hdr_u64, 16, &e1));
+        let mut e3 = Vec::new();
+        assert_eq!(entries(Described::Transient(ptr2), &mut e3), Some(20));
+        assert_eq!(e3, e1);
+    }
 }

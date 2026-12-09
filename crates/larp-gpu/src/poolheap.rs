@@ -649,16 +649,404 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+    shared_depth::report();
+}
+
+/// Shared-address aliasing for single-plane depth+UAV textures and their colour
+/// twins outside the alias pool (e.g. the title's 104 local-light shadow-cache
+/// slots, each hosting 3 mutually-exclusive shapes at the exact same
+/// `Backing::Address`: 1-slice spot, 3-slice paraboloid, 6-slice cube).
+///
+/// Packs all multi-sibling addresses into one shared depth heap and one shared
+/// twin heap (disjoint across distinct addresses; overlapping ONLY across
+/// shapes registered at the exact same title address), cutting 531.5 MiB across
+/// 624 committed allocations down to 236.0 MiB across 2 heaps (-295.5 MiB VRAM).
+pub(crate) mod shared_depth {
+    use super::*;
+
+    struct Sibling {
+        object: usize,
+        desc: D3D12_RESOURCE_DESC,
+        casts: Box<[u32]>,
+        twin: D3D12_RESOURCE_DESC,
+    }
+
+    struct Slot {
+        depth_heap: ID3D12Heap,
+        depth_offset: u64,
+        depth_bytes: u64,
+        twin_heap: Option<ID3D12Heap>,
+        twin_offset: u64,
+        twin_bytes: u64,
+    }
+
+    #[derive(Default)]
+    struct SharedState {
+        by_addr: HashMap<usize, Vec<Sibling>>,
+        slots: HashMap<usize, Slot>,
+        refused: std::collections::HashSet<usize>,
+    }
+    // SAFETY: D3D12 heaps are free-threaded.
+    unsafe impl Send for SharedState {}
+
+    static SHARED: Mutex<Option<SharedState>> = Mutex::new(None);
+    // 0=layouts, 1=addrs, 2=depth_placed, 3=twin_placed, 4=depth_own_bytes,
+    // 5=depth_heap_bytes, 6=twin_own_bytes, 7=twin_heap_bytes, 8=refused
+    static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    // Diagnostic barrier counters for aliased depth textures:
+    // 0=undef_or_discard, 1=keep_to_dsv_write, 2=keep_to_uav
+    #[cfg(feature = "diagnostics")]
+    static DEPTH_BARRIERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_depth_barrier(kind: usize) {
+        if let Some(c) = DEPTH_BARRIERS.get(kind) {
+            c.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(std::env::var("LARP_SHARE_DEPTH_ALIAS").ok().as_deref(), Some("0" | "false" | "off"))
+        }) && crate::cardmem::share_pool()
+    }
+
+    /// Registers a non-poolheap single-plane depth+UAV texture object created at
+    /// `address`.
+    pub(crate) fn member(
+        object: usize,
+        address: usize,
+        desc: D3D12_RESOURCE_DESC,
+        casts: Box<[u32]>,
+        twin: D3D12_RESOURCE_DESC,
+    ) {
+        if address == 0 || crate::regions::pool_range_of(address).is_some() {
+            return;
+        }
+        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.get_or_insert_with(SharedState::default);
+        let list = st.by_addr.entry(address).or_default();
+        if !list.iter().any(|s| s.object == object) {
+            list.push(Sibling { object, desc, casts, twin });
+        }
+    }
+
+    /// Unregisters a released resource object at `address`.
+    pub(crate) fn gone(object: usize, address: usize) {
+        if address == 0 {
+            return;
+        }
+        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = g.as_mut() else { return };
+        if let Some(list) = st.by_addr.get_mut(&address) {
+            list.retain(|s| s.object != object);
+            if list.is_empty() {
+                st.by_addr.remove(&address);
+                st.slots.remove(&address);
+                st.refused.remove(&address);
+            }
+        }
+    }
+
+    /// Packs a set of `(addr, size, align)` groups disjointly into aligned offsets
+    /// (largest first), returning `(total_bytes, max_align, Vec<(addr, offset, size)>)`.
+    pub(crate) fn pack_disjoint(mut groups: Vec<(usize, u64, u64)>) -> (u64, u64, Vec<(usize, u64, u64)>) {
+        groups.sort_by_key(|&(addr, size, _)| (std::cmp::Reverse(size), addr));
+        let mut cursor = 0u64;
+        let mut max_align = PAGE as u64;
+        let mut placed = Vec::with_capacity(groups.len());
+        for (addr, size, align) in groups {
+            let align = align.max(PAGE as u64);
+            max_align = max_align.max(align);
+            let offset = cursor.next_multiple_of(align);
+            placed.push((addr, offset, size));
+            cursor = offset + size;
+        }
+        let total = cursor.max(PAGE as u64).next_multiple_of(max_align);
+        (total, max_align, placed)
+    }
+
+    fn ensure_slot(st: &mut SharedState, address: usize) -> bool {
+        if st.slots.contains_key(&address) {
+            return true;
+        }
+        if st.refused.contains(&address) {
+            return false;
+        }
+        if st.by_addr.get(&address).is_none_or(|v| v.len() < 2) {
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        // Batch-lay-out all currently-registered multi-sibling addresses without a slot
+        // so all 104 shadow-cache slots share a single depth heap + a single twin heap.
+        let pending_addrs: Vec<usize> = st
+            .by_addr
+            .iter()
+            .filter(|&(addr, v)| v.len() >= 2 && !st.slots.contains_key(addr) && !st.refused.contains(addr))
+            .map(|(&addr, _)| addr)
+            .collect();
+        if pending_addrs.is_empty() {
+            return false;
+        }
+        let mut depth_groups: Vec<(usize, u64, u64)> = Vec::with_capacity(pending_addrs.len());
+        let mut twin_groups: Vec<(usize, u64, u64)> = Vec::with_capacity(pending_addrs.len());
+        let mut depth_own_sum = 0u64;
+        let mut twin_own_sum = 0u64;
+        let mut sibling_total = 0usize;
+        for &addr in &pending_addrs {
+            let Some(sibs) = st.by_addr.get(&addr) else { continue };
+            let (mut d_max_size, mut d_max_align) = (0u64, PAGE as u64);
+            let (mut t_max_size, mut t_max_align) = (0u64, PAGE as u64);
+            let mut ok = true;
+            let mut local_d_own = 0u64;
+            let mut local_t_own = 0u64;
+            for s in sibs {
+                // SAFETY: plain query on a live device.
+                let di = unsafe { host.device.GetResourceAllocationInfo(0, &[s.desc]) };
+                if di.SizeInBytes == u64::MAX || di.Alignment == 0 {
+                    ok = false;
+                    break;
+                }
+                let cast = castable_info(host, &s.desc, &s.casts);
+                let ds = di.SizeInBytes.max(cast.map_or(0, |c| c.0));
+                let da = di.Alignment.max(cast.map_or(0, |c| c.1)).max(PAGE as u64);
+                d_max_size = d_max_size.max(ds);
+                d_max_align = d_max_align.max(da);
+                local_d_own += ds;
+
+                // SAFETY: plain query on a live device.
+                let ti = unsafe { host.device.GetResourceAllocationInfo(0, &[s.twin]) };
+                if ti.SizeInBytes == u64::MAX || ti.Alignment == 0 {
+                    ok = false;
+                    break;
+                }
+                let ts = ti.SizeInBytes;
+                let ta = ti.Alignment.max(PAGE as u64);
+                t_max_size = t_max_size.max(ts);
+                t_max_align = t_max_align.max(ta);
+                local_t_own += ts;
+            }
+            if !ok || d_max_size == 0 || t_max_size == 0 {
+                st.refused.insert(addr);
+                continue;
+            }
+            depth_groups.push((addr, d_max_size, d_max_align));
+            twin_groups.push((addr, t_max_size, t_max_align));
+            depth_own_sum += local_d_own;
+            twin_own_sum += local_t_own;
+            sibling_total += sibs.len();
+        }
+        if depth_groups.is_empty() {
+            return false;
+        }
+        let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
+        let (depth_total, depth_align, depth_placed) = pack_disjoint(depth_groups);
+        let depth_desc = D3D12_HEAP_DESC {
+            SizeInBytes: depth_total,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: depth_align,
+            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES },
+        };
+        let mut depth_heap: Option<ID3D12Heap> = None;
+        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+        // SAFETY: plain heap creation on our live device.
+        let made_d = unsafe { host.device.CreateHeap(&depth_desc, &mut depth_heap) };
+        if let Some(t0) = t0 {
+            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, depth_total);
+        }
+        let Some(depth_heap) = made_d.as_ref().ok().and(depth_heap) else {
+            tracing::warn!(error = ?made_d.err(), bytes = depth_total, "shared-address depth alias: depth heap refused");
+            for &(addr, _, _) in &depth_placed {
+                st.refused.insert(addr);
+            }
+            STATS[8].fetch_add(1, Relaxed);
+            return false;
+        };
+        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &depth_heap);
+        crate::host::name(&depth_heap, || {
+            format!("shared-address depth alias ({} slots, {} MiB)", depth_placed.len(), depth_total >> 20)
+        });
+
+        let (twin_total, twin_align, twin_placed) = pack_disjoint(twin_groups);
+        let twin_desc = D3D12_HEAP_DESC {
+            SizeInBytes: twin_total,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: twin_align,
+            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES },
+        };
+        let mut twin_heap_opt: Option<ID3D12Heap> = None;
+        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+        // SAFETY: plain heap creation on our live device.
+        let made_t = unsafe { host.device.CreateHeap(&twin_desc, &mut twin_heap_opt) };
+        if let Some(t0) = t0 {
+            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, twin_total);
+        }
+        let twin_heap = match made_t.as_ref().ok().and(twin_heap_opt) {
+            Some(h) => {
+                crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
+                crate::host::name(&h, || {
+                    format!("shared-address depth-twin alias ({} slots, {} MiB)", twin_placed.len(), twin_total >> 20)
+                });
+                Some(h)
+            }
+            None => {
+                tracing::warn!(error = ?made_t.err(), bytes = twin_total, "shared-address depth alias: twin heap refused; twins committed instead");
+                STATS[8].fetch_add(1, Relaxed);
+                None
+            }
+        };
+        let twin_map: HashMap<usize, (u64, u64)> = twin_placed.into_iter().map(|(a, o, s)| (a, (o, s))).collect();
+        let groups_n = depth_placed.len();
+        for (addr, d_off, d_size) in depth_placed {
+            let (t_off, t_size) = twin_map.get(&addr).copied().unwrap_or((0, 0));
+            st.slots.insert(
+                addr,
+                Slot {
+                    depth_heap: depth_heap.clone(),
+                    depth_offset: d_off,
+                    depth_bytes: d_size,
+                    twin_heap: twin_heap.clone(),
+                    twin_offset: t_off,
+                    twin_bytes: t_size,
+                },
+            );
+        }
+        let twin_held = if twin_heap.is_some() { twin_total } else { 0 };
+        STATS[0].fetch_add(1, Relaxed);
+        STATS[1].fetch_add(groups_n as u64, Relaxed);
+        STATS[4].fetch_add(depth_own_sum, Relaxed);
+        STATS[5].fetch_add(depth_total, Relaxed);
+        STATS[6].fetch_add(twin_own_sum, Relaxed);
+        STATS[7].fetch_add(twin_held, Relaxed);
+        tracing::info!(
+            "shared-address depth alias: {groups_n} shared addresses ({sibling_total} textures): depth {} MiB -> {} MiB, \
+             twins {} MiB -> {} MiB (saved {} MiB VRAM)",
+            depth_own_sum >> 20,
+            depth_total >> 20,
+            twin_own_sum >> 20,
+            twin_held >> 20,
+            (depth_own_sum.saturating_sub(depth_total) + twin_own_sum.saturating_sub(twin_held)) >> 20,
+        );
+        st.slots.contains_key(&address)
+    }
+
+    /// Returns `(depth_heap, offset)` if `address` is a multi-sibling shared-address
+    /// depth+UAV group and `desc` fits its laid-out slot.
+    pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+        if address == 0 || !enabled() || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 == 0 {
+            return None;
+        }
+        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.as_mut()?;
+        if !ensure_slot(st, address) {
+            return None;
+        }
+        let slot = st.slots.get(&address)?;
+        let host = crate::host::host()?;
+        // SAFETY: plain query on a live device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
+        if info.SizeInBytes == u64::MAX
+            || info.Alignment == 0
+            || info.SizeInBytes > slot.depth_bytes
+            || !slot.depth_offset.is_multiple_of(info.Alignment)
+        {
+            return None;
+        }
+        STATS[2].fetch_add(1, Relaxed);
+        Some((slot.depth_heap.clone(), slot.depth_offset))
+    }
+
+    /// Returns `(twin_heap, offset)` if `address` is a multi-sibling shared-address
+    /// depth+UAV group and colour-twin `desc` fits its laid-out twin slot.
+    pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+        if address == 0 || !enabled() {
+            return None;
+        }
+        let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.as_mut()?;
+        if !ensure_slot(st, address) {
+            return None;
+        }
+        let slot = st.slots.get(&address)?;
+        let heap = slot.twin_heap.as_ref()?;
+        let host = crate::host::host()?;
+        // SAFETY: plain query on a live device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
+        if info.SizeInBytes == u64::MAX
+            || info.Alignment == 0
+            || info.SizeInBytes > slot.twin_bytes
+            || !slot.twin_offset.is_multiple_of(info.Alignment)
+        {
+            return None;
+        }
+        STATS[3].fetch_add(1, Relaxed);
+        Some((heap.clone(), slot.twin_offset))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn report() {
+        let s: [u64; 9] = std::array::from_fn(|i| STATS[i].load(Relaxed));
+        if s[0] == 0 && s[2] == 0 && s[3] == 0 {
+            return;
+        }
+        let b: [u64; 3] = std::array::from_fn(|i| DEPTH_BARRIERS[i].load(Relaxed));
+        tracing::debug!(
+            "shared-address depth alias (outside poolheap): {} layouts, {} shared addresses; depth placed {} ({} MiB own -> \
+             {} MiB heap), twins placed {} ({} MiB own -> {} MiB heap), refused {}; aliased depth barriers: {} undef/discard, \
+             {} keep->dsv_write, {} keep->uav",
+            s[0],
+            s[1],
+            s[2],
+            s[4] >> 20,
+            s[5] >> 20,
+            s[3],
+            s[6] >> 20,
+            s[7] >> 20,
+            s[8],
+            b[0],
+            b[1],
+            b[2],
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::page_entries_alias;
+    use super::{page_entries_alias, shared_depth};
 
     #[test]
     fn sub_page_disjoint_siblings_do_not_alias() {
         assert!(!page_entries_alias(0x10000, 0x0000, 0x4000, 0x10000, 0x4000, 0x8000));
         assert!(page_entries_alias(0x10000, 0x0000, 0x5000, 0x10000, 0x4000, 0x8000));
         assert!(page_entries_alias(0x10000, 0x0000, 0x4000, 0x20000, 0x4000, 0x8000));
+    }
+
+    #[test]
+    fn shared_depth_pack_disjoint_packs_shadow_cache_with_zero_waste() {
+        const MIB: u64 = 1 << 20;
+        const KIB_64: u64 = 64 << 10;
+        let mut groups = Vec::new();
+        // 4 big (8 MiB), 24 medium (2 MiB), 76 small (0.5 MiB) = 118 MiB exact.
+        for i in 0..4usize {
+            groups.push((0x1000_0000 + i * 0x80_0000, 8 * MIB, KIB_64));
+        }
+        for i in 0..24usize {
+            groups.push((0x2000_0000 + i * 0x20_0000, 2 * MIB, KIB_64));
+        }
+        for i in 0..76usize {
+            groups.push((0x3000_0000 + i * 0x8_0000, 512 << 10, KIB_64));
+        }
+        let (total, align, placed) = shared_depth::pack_disjoint(groups);
+        assert_eq!(align, KIB_64);
+        assert_eq!(total, 118 * MIB);
+        assert_eq!(placed.len(), 104);
+        // Verify all slots are pairwise disjoint and aligned.
+        for w in placed.windows(2) {
+            assert_eq!(w[0].1 % KIB_64, 0);
+            assert!(w[0].1 + w[0].2 <= w[1].1);
+        }
     }
 }

@@ -4546,7 +4546,7 @@ fn late_most() -> usize {
         std::env::var("LARP_LATE_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(384)
+            .unwrap_or(512)
             .clamp(128, 2048)
     })
 }
