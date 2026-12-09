@@ -6289,6 +6289,7 @@ public:
     void CalculateStatistics(TotalStatistics& outStats, DetailedStatistics outCustomHeaps[2] = NULL);
 
     void GetBudget(Budget* outLocalBudget, Budget* outNonLocalBudget);
+    void GetLocalStatistics(Statistics& outStats) const { m_Budget.GetStatistics(outStats, DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY); }
     void GetBudgetForHeapProperties(Budget& outBudget, const D3D12_HEAP_PROPERTIES& heapProps);
 
     void BuildStatsString(WCHAR** ppStatsString, BOOL detailedMap);
@@ -10596,6 +10597,15 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
     }
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetBudget(pLocalBudget, pNonLocalBudget);
+}
+
+void Allocator::GetLocalStatistics(Statistics* pStats) const
+{
+    if (pStats == NULL)
+    {
+        return;
+    }
+    m_Pimpl->GetLocalStatistics(*pStats);
 }
 
 void Allocator::CalculateStatistics(TotalStatistics* pStats)

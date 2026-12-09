@@ -406,7 +406,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             .iter()
             .map(|&(p, b)| {
                 if p == Pool::Streamed {
-                    format!("{} {} (kept mip textures {})", p.name(), mb(b), mb(kept))
+                    let (hits, misses, parked) = crate::texheap::make::stats();
+                    format!(
+                        "{} {} (kept mip textures {}, recycled park {} [{} hits/{} misses])",
+                        p.name(),
+                        mb(b),
+                        mb(kept),
+                        mb(parked),
+                        hits,
+                        misses
+                    )
                 } else {
                     format!("{} {}", p.name(), mb(b))
                 }

@@ -611,7 +611,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -669,7 +669,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// Places a single-sample title texture object inside D3D12MA's 64 MiB heaps
@@ -854,6 +854,8 @@ mod tests {
         assert!(!super::is_rtds(non_rtds));
         assert_eq!(super::bucket_target(rtds, 10, true), 2);
         assert_eq!(super::bucket_target(non_rtds, 10, true), 8);
+        assert_eq!(super::bucket_target(rtds, 5, true), 1);
+        assert_eq!(super::bucket_target(non_rtds, 5, true), 4);
         assert_eq!(super::bucket_target(rtds, 4, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 4, true), 3);
     }

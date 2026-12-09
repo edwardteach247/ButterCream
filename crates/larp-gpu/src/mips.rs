@@ -521,23 +521,34 @@ struct Mips {
     /// Released mip handles notified to `texevents::handle_released` immediately
     /// after releasing `MIPS` lock, avoiding nested `MIPS -> REGISTRY` contention.
     released_handles: Vec<u64>,
+    /// Newly opened/copied `Arc<Hosted>` handles queued to `texevents::prewarm_texture`
+    /// immediately after releasing `MIPS` lock, breaking `MIPS -> PREWARM` lock nesting.
+    prewarm_hosted: Vec<Arc<Hosted>>,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let (res, evicted, evicted_hosted, evicted_records, released_handles) = {
+    let (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
         let res = f(m);
         let evicted = std::mem::take(&mut m.store.evicted);
         let evicted_hosted = std::mem::take(&mut m.store.evicted_hosted);
         let evicted_records = std::mem::take(&mut m.evicted_records);
+        let evicted_resources = std::mem::take(&mut m.store.evicted_resources);
         let released_handles = std::mem::take(&mut m.released_handles);
-        (res, evicted, evicted_hosted, evicted_records, released_handles)
+        let prewarm_hosted = std::mem::take(&mut m.prewarm_hosted);
+        (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted)
     };
+    for h in prewarm_hosted {
+        crate::texevents::prewarm_texture(h);
+    }
     for handle in released_handles {
         crate::texevents::handle_released(handle);
+    }
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
     }
     if !evicted.is_empty() || !evicted_hosted.is_empty() || !evicted_records.is_empty() {
         crate::host::reap_now(0, (evicted, evicted_hosted, evicted_records));
@@ -598,9 +609,16 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = crate::texevents::handle_shape(&r.key, first);
+/// texture of its own. `precomputed_shape` avoids looking up `SHAPES` under `MIPS.lock()`.
+fn open_change(
+    store: &mut Store,
+    prewarm: &mut Vec<Arc<Hosted>>,
+    r: &mut Record,
+    first: u32,
+    new: (u32, u32),
+    precomputed_shape: Option<Option<Arc<Shape>>>,
+) {
+    let shape = precomputed_shape.unwrap_or_else(|| crate::texevents::handle_shape(&r.key, first));
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -611,7 +629,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         None => {
             let h = shape.as_deref().and_then(Hosted::for_handle);
             if let Some(hosted) = &h {
-                crate::texevents::prewarm_texture(hosted.clone());
+                prewarm.push(hosted.clone());
                 crate::texheap::make::ahead(hosted);
             }
             (h, false, None)
@@ -674,8 +692,9 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
+    let precomputed_shape = Some(crate::texevents::handle_shape(&record.key, range.first));
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut m.prewarm_hosted, &mut record, range.first, (range.first, mips.max(range.first)), precomputed_shape);
         insert(m, record)
     })
 }
@@ -736,7 +755,7 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        open_change(&mut m.store, &mut m.prewarm_hosted, r, first, (first, before.max(first)), None);
     });
 }
 
@@ -847,7 +866,7 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
     });
 }
 
@@ -1031,7 +1050,7 @@ pub fn landed(into: Destination, ok: bool) {
         Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
-    type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    type Image = Option<([u32; 14], u32)>;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1081,7 +1100,7 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = (check.shifted && check.first > 0).then_some((check.key, check.first));
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -1090,27 +1109,29 @@ pub fn landed(into: Destination, ok: bool) {
         let origin = (r.range.kind, r.range.shifted);
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+            let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
             return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
         None
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
-        Some((Some(layout), first)) => Some((layout, first)),
-        Some((None, first)) => {
-            premise(PLACE, || {
-                format!(
-                    "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
-                     {first}: its read is detiled by the full one"
-                )
-            });
-            None
-        }
+        Some((key, first)) => match shifted_layout(&key, first) {
+            Some(layout) => Some((layout, first)),
+            None => {
+                premise(PLACE, || {
+                    format!(
+                        "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
+                         {first}: its read is detiled by the full one"
+                    )
+                });
+                None
+            }
+        },
         None => None,
     };
     // SAFETY: every byte of it has landed.
@@ -1171,7 +1192,7 @@ pub fn landed(into: Destination, ok: bool) {
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, &mut m.prewarm_hosted, handle, r);
     });
 }
 
@@ -1461,10 +1482,10 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+fn advance(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, prewarm, handle, r, c);
     }
 }
 
@@ -1475,7 +1496,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1552,7 +1573,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
                     if hosted.made().is_none() {
-                        crate::texevents::prewarm_texture(hosted.clone());
+                        prewarm.push(hosted.clone());
                     }
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
@@ -1670,6 +1691,9 @@ struct Store {
     /// Evicted `Arc<Hosted>` handles from replaced `Record::shown` fields,
     /// drained outside `MIPS` lock into `larp-reaper`.
     evicted_hosted: Vec<Arc<Hosted>>,
+    /// Budget-evicted parked `ID3D12Resource` handles from `texheap::make::evict_for_budget`,
+    /// drained outside `MIPS` lock via `host::retire_release`.
+    evicted_resources: Vec<ID3D12Resource>,
 }
 
 impl Store {
@@ -1728,7 +1752,9 @@ impl Store {
             KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot });
+        if let Some(old) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot }) {
+            self.evicted.push(old);
+        }
         true
     }
 
@@ -1775,7 +1801,7 @@ impl Store {
         LAST_TRIM_FRAME.store(frame, Relaxed);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = crate::cardmem::cached_figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
@@ -1790,11 +1816,15 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures before dropping kept textures.
-        while free < asked {
-            let Some(bytes) = crate::texheap::make::evict_for_budget() else { break };
-            self.going.push_back((crate::host::started(), frame, bytes));
-            free += bytes;
+        // `LARP_TEX_MAKE=recycle`: evict parked recyclable textures in one batch
+        // before dropping kept textures; COM retirement happens after `MIPS.lock()` drops.
+        if free < asked {
+            let (freed, resources) = crate::texheap::make::evict_for_budget(asked - free);
+            if freed > 0 {
+                self.going.push_back((crate::host::started(), frame, freed));
+                free += freed;
+                self.evicted_resources.extend(resources);
+            }
         }
         if free < asked {
             self.drop_for(asked - free, frame);
@@ -1865,8 +1895,9 @@ impl Store {
 /// - Low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
 ///   (`128..512 MiB`).
 /// - Mid-VRAM cards (`9 GiB <= target < 13 GiB`, e.g. 10-12 GB GPUs) cap kept mips to
-///   `target / 20` (`256..512 MiB`), keeping ~500 MiB of idle kept textures out of VRAM
-///   so 1440p Series X stays comfortably below the 12 GB WDDM paging cliff (~94%+).
+///   `target / 32` (`192..320 MiB`), leaving headroom for the 128 MiB shape-keyed mip
+///   recycler (`texheap::make`) while reducing total kept+parked VRAM below 448 MiB so
+///   1440p Series X stays comfortably below the 12 GB WDDM paging cliff.
 /// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) keep mips up to the natural
 ///   VRAM budget target.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
@@ -1876,7 +1907,7 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
         if target >= HIGH_VRAM_TARGET {
             u64::MAX
         } else if target >= MID_VRAM_TARGET {
-            (target / 20).clamp(256 << 20, 512 << 20)
+            (target / 32).clamp(192 << 20, 320 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -1908,7 +1939,7 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(10 << 30, None), 512 << 20);
+        assert_eq!(kept_limit(10 << 30, None), 320 << 20);
         assert_eq!(kept_limit(13 << 30, None), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
@@ -1949,15 +1980,21 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame {
         return;
     }
+    // Refresh DXGI budget snapshot outside `MIPS.lock()` so `Store::trim()` never
+    // acquires `cardmem::LOOK` or calls `QueryVideoMemoryInfo` while holding `MIPS`.
+    let _ = crate::cardmem::figures();
     let Ok(mut g) = MIPS.try_lock() else {
         return;
     };
-    let evicted = {
+    let (evicted, evicted_resources) = {
         let m = g.get_or_insert_with(Mips::default);
         m.store.trim();
-        std::mem::take(&mut m.store.evicted)
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
     };
     drop(g);
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
     if !evicted.is_empty() {
         crate::host::reap_now(0, evicted);
     }
@@ -2155,13 +2192,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         }),
     }
-    let handle = with_mips(|m| {
-        let handle = insert(m, record);
-        if handle == HANDLE {
-            return handle;
-        }
-        // The entry and the ops under the queue's lock, as at a change's
-        // completion: a drain takes both or neither.
+    let handle = with_mips(|m| insert(m, record));
+    if handle != HANDLE {
+        // The handle has not been returned to the title yet, so no other thread
+        // can reference or release it; publish its registry entry and ops under
+        // `OPS.lock()` outside `MIPS.lock()` so `REGISTRY` never stalls `MIPS`.
         if let (Some(shape), Some(hosted)) = (&shape, &hosted)
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
@@ -2170,9 +2205,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
-        handle
-    });
-    if handle != HANDLE {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle

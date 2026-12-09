@@ -8787,20 +8787,26 @@ impl Host {
             s.hosted.drained();
         }
         let shows_len = shows.len();
-        let mut show_handles: Vec<u64> = Vec::with_capacity(shows_len);
+        let mut loaded_show_handles: Vec<u64> = Vec::new();
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
-            show_handles.push(*handle);
+            if hosted.is_loaded() {
+                loaded_show_handles.push(*handle);
+            }
         }
-        // Batched registry update + slot collection (1 `REGISTRY` lock instead of 2*N)
-        // and batched `MIPS` lock update (1 lock instead of N), with all evicted COM
-        // handles offloaded to `larp-reaper`.
-        let (mut all_slots, remade_count) = if !shows.is_empty() {
+        // Batched registry update + slot collection (1 `REGISTRY` lock instead of 2*N),
+        // and only acquire `MIPS.lock()` (`sent_many`) when at least one shown handle
+        // is a loaded texture (99%+ of gameplay mip swaps have zero loaded handles,
+        // eliminating 4-11 ms submit-thread stalls behind streaming `MIPS.lock()` holders).
+        let (mut all_slots, remade_count, t_reg) = if !shows.is_empty() {
             let res = crate::texevents::handle_sent_and_slots(&shows);
-            crate::mips::sent_many(&show_handles);
-            res
+            let t_reg = hitch_on.then(std::time::Instant::now);
+            if !loaded_show_handles.is_empty() {
+                crate::mips::sent_many(&loaded_show_handles);
+            }
+            (res.0, res.1, t_reg)
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), 0, t_record)
         };
         if remade_count > 0 {
             crate::mips::remade(remade_count);
@@ -8850,6 +8856,8 @@ impl Host {
                     encode_ms = format_args!("{:.1}", ms(t_op, t_enc)),
                     close_ms = format_args!("{:.1}", ms(t_enc, t3)),
                     sent_ms = format_args!("{:.1}", ms(t3, t4)),
+                    reg_ms = format_args!("{:.1}", t_reg.map_or(0.0, |tr| ms(t3, tr))),
+                    mips_ms = format_args!("{:.1}", t_reg.map_or(0.0, |tr| ms(tr, t4))),
                     remake_ms = format_args!("{:.1}", ms(t4, t5)),
                     ops = ops_len,
                     shows = shows_len,

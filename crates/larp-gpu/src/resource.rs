@@ -2481,7 +2481,7 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, _bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default(), false));
@@ -3297,12 +3297,27 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// resource description `desc` (words), made in the copy destination state,
+/// together with its cached D3D12 allocation size in bytes.
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    let host = crate::host::host()?;
     // SAFETY: 56 bytes in the description's layout.
-    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    let desc = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let d = host_desc(&desc);
+    if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let _zone = larp_tracy::zone!("host texture: placed in a heap");
+    let state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+        crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32,
+    );
+    let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+    crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
+    crate::host::note_texture("placed texture", &texture);
+    Some((texture, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
