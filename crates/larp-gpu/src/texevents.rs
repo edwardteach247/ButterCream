@@ -781,8 +781,12 @@ struct Registry {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
     /// Evicted entries drained outside `REGISTRY` lock into `larp-reaper` so
-    /// `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::mips_send`.
+    /// `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::mips_send`
+    /// or parallel `texture_drain` mirrors.
     evicted: Vec<Entry>,
+    /// Evicted `Arc<Hosted>` handles from `by_address` / `lingering` drained
+    /// outside `REGISTRY` lock into `larp-reaper`.
+    evicted_hosted: Vec<Arc<Hosted>>,
 }
 
 impl Registry {
@@ -793,8 +797,10 @@ impl Registry {
             self.forget_slot(handle);
             return;
         };
-        if !self.lingering.is_empty() {
-            self.lingering.remove(&handle);
+        if !self.lingering.is_empty()
+            && let Some((_, old)) = self.lingering.remove(&handle)
+        {
+            self.evicted_hosted.push(old);
         }
         let at = address(desc);
         let key = crate::resource::placed_desc_key(resource);
@@ -809,7 +815,8 @@ impl Registry {
                 if let Some(slots) = self.by_address.get_mut(&at) {
                     if let Some((_, cur)) = slots.iter_mut().find(|(h, _)| *h == handle) {
                         if !Arc::ptr_eq(cur, hosted) {
-                            *cur = hosted.clone();
+                            let old = std::mem::replace(cur, hosted.clone());
+                            self.evicted_hosted.push(old);
                         }
                     } else {
                         slots.push((handle, hosted.clone()));
@@ -821,7 +828,8 @@ impl Registry {
             }
             if let Some(slots) = self.by_address.get_mut(&old_at) {
                 if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
-                    slots.swap_remove(pos);
+                    let (_, old) = slots.swap_remove(pos);
+                    self.evicted_hosted.push(old);
                 }
                 if slots.is_empty() {
                     self.by_address.remove(&old_at);
@@ -835,13 +843,16 @@ impl Registry {
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        if !self.lingering.is_empty() {
-            self.lingering.remove(&handle);
+        if !self.lingering.is_empty()
+            && let Some((_, old)) = self.lingering.remove(&handle)
+        {
+            self.evicted_hosted.push(old);
         }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
             if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
-                slots.swap_remove(pos);
+                let (_, old) = slots.swap_remove(pos);
+                self.evicted_hosted.push(old);
             }
             if slots.is_empty() {
                 self.by_address.remove(&at);
@@ -884,15 +895,16 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let (res, evicted) = {
+    let (res, evicted, evicted_hosted) = {
         let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let r = g.get_or_insert_with(Registry::default);
         let res = f(r);
         let evicted = std::mem::take(&mut r.evicted);
-        (res, evicted)
+        let evicted_hosted = std::mem::take(&mut r.evicted_hosted);
+        (res, evicted, evicted_hosted)
     };
-    if !evicted.is_empty() {
-        crate::host::reap_now(0, evicted);
+    if !evicted.is_empty() || !evicted_hosted.is_empty() {
+        crate::host::reap_now(0, (evicted, evicted_hosted));
     }
     res
 }
@@ -1196,6 +1208,15 @@ enum Made {
     Arena(Arena),
 }
 
+impl Made {
+    fn into_resource(self) -> ID3D12Resource {
+        match self {
+            Self::Own(b, _) => b,
+            Self::Arena(a) => a.buffer,
+        }
+    }
+}
+
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
@@ -1331,7 +1352,9 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Ok((cut, spare, warm)) => {
                 let r = then(q, cut);
                 drop(g);
-                drop(spare);
+                if let Some(spare) = spare {
+                    crate::host::reap_now(0, spare.into_resource());
+                }
                 if warm {
                     schedule_warm_arena();
                 }
@@ -1345,13 +1368,15 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
-        drop(made);
+        crate::host::reap_now(0, made.into_resource());
         return None;
     }
     let (cut, spare, warm) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
-    drop(spare);
+    if let Some(spare) = spare {
+        crate::host::reap_now(0, spare.into_resource());
+    }
     if warm {
         schedule_warm_arena();
     }
@@ -1653,6 +1678,7 @@ pub(crate) fn placed(view: &View) {
             );
             if let Some(old) = replaced {
                 old.hosted.leave();
+                r.evicted.push(old);
             }
             told(address);
         } else if let Some(e) = r.entries.get_mut(&address)
@@ -2534,8 +2560,10 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
+            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
+                && let Some((_, old)) = r.lingering.remove(handle)
+            {
+                r.evicted_hosted.push(old);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2821,11 +2849,13 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         }
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
+            r.evicted.push(old);
         }
         if let Some(passed) = r.waiting.remove(&handle) {
             add(HANDLE_PASSED, passed.len() as u64);
             for e in passed {
                 e.hosted.leave();
+                r.evicted.push(e);
             }
         }
         true

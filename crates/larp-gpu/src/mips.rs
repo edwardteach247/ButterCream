@@ -515,20 +515,32 @@ struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    /// Freed handle records drained outside `MIPS` lock into `larp-reaper` so
+    /// dropping `Arc<Hosted>` / `Unsent` upload COM handles never stalls `MIPS`.
+    evicted_records: Vec<Box<Record>>,
+    /// Released mip handles notified to `texevents::handle_released` immediately
+    /// after releasing `MIPS` lock, avoiding nested `MIPS -> REGISTRY` contention.
+    released_handles: Vec<u64>,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let (res, evicted) = {
+    let (res, evicted, evicted_hosted, evicted_records, released_handles) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
         let res = f(m);
         let evicted = std::mem::take(&mut m.store.evicted);
-        (res, evicted)
+        let evicted_hosted = std::mem::take(&mut m.store.evicted_hosted);
+        let evicted_records = std::mem::take(&mut m.evicted_records);
+        let released_handles = std::mem::take(&mut m.released_handles);
+        (res, evicted, evicted_hosted, evicted_records, released_handles)
     };
-    if !evicted.is_empty() {
-        crate::host::reap_now(0, evicted);
+    for handle in released_handles {
+        crate::texevents::handle_released(handle);
+    }
+    if !evicted.is_empty() || !evicted_hosted.is_empty() || !evicted_records.is_empty() {
+        crate::host::reap_now(0, (evicted, evicted_hosted, evicted_records));
     }
     res
 }
@@ -702,10 +714,12 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(old_record) = slot.record.take() {
+        m.evicted_records.push(old_record);
+    }
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    m.released_handles.push(handle);
 }
 
 /// The in-place handle's level set becomes the levels from `first` on
@@ -1474,7 +1488,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
-        r.shown = Some((c.first, shape, hosted));
+        if let Some((_, _, prev)) = r.shown.replace((c.first, shape, hosted)) {
+            store.evicted_hosted.push(prev);
+        }
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
     }
@@ -1558,7 +1574,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
-    r.shown = Some((c.first, shape, hosted));
+    if let Some((_, _, prev)) = r.shown.replace((c.first, shape, hosted)) {
+        store.evicted_hosted.push(prev);
+    }
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
@@ -1649,6 +1667,9 @@ struct Store {
     /// Evicted entries drained outside `MIPS` lock into the off-thread COM reaper
     /// so `ID3D12Resource::Release()` / D3D12MA pool locks never stall `Host::submit`.
     evicted: Vec<Stored>,
+    /// Evicted `Arc<Hosted>` handles from replaced `Record::shown` fields,
+    /// drained outside `MIPS` lock into `larp-reaper`.
+    evicted_hosted: Vec<Arc<Hosted>>,
 }
 
 impl Store {

@@ -321,16 +321,10 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 Flags: D3D12_HEAP_FLAGS(spec.flags as i32),
                             };
                             let mut heap: Option<ID3D12Heap> = None;
-                            let t0 = crate::hitch::enabled().then(std::time::Instant::now);
                             // SAFETY: live device, valid heap desc matching D3D12MA's `MemoryBlock::Init`.
+                            // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
+                            // foreground `Extra::CreateHeap` hitch attribution.
                             let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                            if let Some(t0) = t0 {
-                                crate::hitch::record_extra(
-                                    crate::hitch::Extra::CreateHeap,
-                                    t0.elapsed().as_micros() as u64,
-                                    spec.size,
-                                );
-                            }
                             made.ok().and(heap)
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));

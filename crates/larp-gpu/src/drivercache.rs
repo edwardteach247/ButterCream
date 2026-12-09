@@ -28,7 +28,7 @@
 //! [`DEFAULT_EVERY`]).
 
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
@@ -37,8 +37,26 @@ const PIECE: usize = 64 << 20;
 /// Skip trimming tiny mapped driver-cache views (< 32 MiB) so periodic scans
 /// do not acquire Windows' `WorkingSetMutex` (`VirtualUnlock`) for ~0 MB gain.
 const MIN_VIEW_BYTES: usize = 32 << 20;
+/// Minimum working-set reduction (8 MiB) required for a low-RAM re-trim pass
+/// to be considered productive; smaller gains trigger exponential backoff so
+/// we do not repeatedly scan VAS and lock `WorkingSetMutex` for 0 MB freed.
+const MIN_PRESSURE_GAIN_BYTES: u64 = 8 << 20;
+/// Maximum cooldown between zero-gain low-RAM pressure re-trims (seconds).
+const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
+/// Idle poll period once initial warmup views are handled (seconds).
+const IDLE_POLL_SECS: u64 = 300;
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 3072;
+
+fn pressure_backoff(base_period: Duration, zero_gain_streak: u32) -> Duration {
+    let mult: u64 = match zero_gain_streak {
+        0 => 1,
+        1 => 3,
+        _ => 10,
+    };
+    let secs = base_period.as_secs().saturating_mul(mult).clamp(base_period.as_secs(), MAX_PRESSURE_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
 
 /// `LARP_DRIVER_CACHE_PRESSURE_MB`: available MB under which every view is
 /// taken out again at each look, 0 for never.
@@ -116,6 +134,8 @@ fn run(every: u64) {
     let mut looks = 0u32;
     let base_period = Duration::from_secs(every);
     let mut period = base_period;
+    let mut zero_gain_streak = 0u32;
+    let mut next_pressure_at: Option<Instant> = None;
     loop {
         {
             let (lock, cv) = &WAKE;
@@ -132,19 +152,26 @@ fn run(every: u64) {
             // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
             // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
             if looks >= LOOKS {
-                period = base_period.max(Duration::from_secs(300));
+                period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
         }
-        period = base_period;
         let views = fresh(found.clone(), &done);
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
-        let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) {
+        let now = Instant::now();
+        let pressure_ready = next_pressure_at.is_none_or(|at| now >= at);
+        let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) && pressure_ready {
             (found, true)
         } else {
             (views, false)
         };
         if views.is_empty() {
+            if looks >= LOOKS {
+                let target = next_pressure_at
+                    .map(|at| at.saturating_duration_since(now).max(base_period))
+                    .unwrap_or_else(|| base_period.max(Duration::from_secs(IDLE_POLL_SECS)));
+                period = target.min(Duration::from_secs(MAX_PRESSURE_BACKOFF_SECS));
+            }
             continue;
         }
         let before = working_set();
@@ -152,17 +179,43 @@ fn run(every: u64) {
             take_out(base, len, Duration::from_millis(2));
         }
         let after = working_set();
+        let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
         if again {
-            tracing::info!(
-                "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
-                mb(available),
-                views.len(),
-                mb(views.iter().map(|v| v.1 as u64).sum()),
-                mb(before),
-                mb(after),
-            );
+            if freed < MIN_PRESSURE_GAIN_BYTES {
+                zero_gain_streak = zero_gain_streak.saturating_add(1);
+                let cooldown = pressure_backoff(base_period, zero_gain_streak);
+                next_pressure_at = Some(Instant::now() + cooldown);
+                period = cooldown;
+                tracing::debug!(
+                    "driver shader cache: low-RAM re-trim freed {} MB (< {} MB); backing off for {}s (working set {} -> {} MB)",
+                    mb(freed),
+                    mb(MIN_PRESSURE_GAIN_BYTES),
+                    cooldown.as_secs(),
+                    mb(before),
+                    mb(after),
+                );
+            } else {
+                zero_gain_streak = 0;
+                next_pressure_at = None;
+                period = base_period;
+                tracing::info!(
+                    "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
+                    mb(available),
+                    views.len(),
+                    mb(views.iter().map(|v| v.1 as u64).sum()),
+                    mb(before),
+                    mb(after),
+                );
+            }
         } else {
+            zero_gain_streak = 0;
+            next_pressure_at = None;
+            period = if looks >= LOOKS {
+                base_period.max(Duration::from_secs(IDLE_POLL_SECS))
+            } else {
+                base_period
+            };
             done.extend(views.iter().map(|v| v.0));
             tracing::info!(
                 "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
@@ -307,6 +360,15 @@ mod tests {
         assert!(short_of_memory(2 << 30, 3072));
         assert!(!short_of_memory(4 << 30, 3072));
         assert!(!short_of_memory(0, 0));
+    }
+
+    #[test]
+    fn zero_gain_pressure_retrim_backs_off() {
+        let base = Duration::from_secs(60);
+        assert_eq!(pressure_backoff(base, 0), Duration::from_secs(60));
+        assert_eq!(pressure_backoff(base, 1), Duration::from_secs(180));
+        assert_eq!(pressure_backoff(base, 2), Duration::from_secs(600));
+        assert_eq!(pressure_backoff(base, 10), Duration::from_secs(600));
     }
 
     #[test]
