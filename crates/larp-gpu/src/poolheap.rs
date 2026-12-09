@@ -82,6 +82,10 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+    /// If this member is a single-plane depth+UAV texture, the host description
+    /// of its colour twin (`crate::resource::one_plane_twin_desc`), placed in a
+    /// sibling alias heap under the exact same physical-page sharing graph.
+    twin: Option<D3D12_RESOURCE_DESC>,
 }
 
 /// Where a member's host copy lies.
@@ -99,6 +103,11 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// Separate alias heap for depth+UAV colour twins of pool members, packed
+    /// using the exact same `shares` graph (so a twin never aliases its own
+    /// depth texture, only twins whose parent depth textures share physical pages).
+    twin_heap: Option<ID3D12Heap>,
+    twin_places: HashMap<usize, (u64, D3D12_RESOURCE_DESC)>,
 }
 
 #[derive(Default)]
@@ -132,21 +141,30 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+const PLACED_TWINS: usize = 8;
+const COUNTS: usize = 9;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
-/// heaps' bytes.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// heaps' bytes, twin own bytes, twin heap bytes.
+static LAST: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
-pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+/// `twin`: optional single-plane colour-twin description for depth+UAV textures.
+pub(crate) fn member(
+    object: usize,
+    address: usize,
+    end: usize,
+    desc: D3D12_RESOURCE_DESC,
+    casts: Box<[u32]>,
+    twin: Option<D3D12_RESOURCE_DESC>,
+) {
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts, twin });
 }
 
 /// `object` at `address` ended.
@@ -180,6 +198,27 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
     found
+}
+
+/// Where the colour twin of the depth+UAV texture at `address` (description
+/// `desc`) is placed in the sibling twin alias heap. `None` if not in the
+/// alias pool, pool sharing is off, or twin placement was not laid out.
+pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    let range = crate::regions::pool_range_of(address)?;
+    if !crate::cardmem::share_pool() {
+        return None;
+    }
+    let placement = crate::regions::pool_placements();
+    let mut g = state();
+    let s = g.as_mut()?;
+    let layout = ensure_layout(s, range, placement)?;
+    let heap = layout.twin_heap.as_ref()?;
+    let &(offset, ref laid) = layout.twin_places.get(&address)?;
+    if !same(laid, desc) {
+        return None;
+    }
+    COUNT[PLACED_TWINS].fetch_add(1, Relaxed);
+    Some((heap.clone(), offset))
 }
 
 /// A placement the host refused: the caller made the copy on its own.
@@ -228,14 +267,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
-        return None;
-    }
-    let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
+fn ensure_layout(s: &mut State, range: (usize, usize), placement: u64) -> Option<&Layout> {
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
@@ -259,7 +291,18 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    s.layouts.iter().find(|l| l.range == range && l.placement == placement)
+}
+
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    let range = crate::regions::pool_range_of(address)?;
+    if !crate::cardmem::share_pool() {
+        return None;
+    }
+    let placement = crate::regions::pool_placements();
+    let mut g = state();
+    let s = g.as_mut()?;
+    let layout = ensure_layout(s, range, placement)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -308,6 +351,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        twin: Option<D3D12_RESOURCE_DESC>,
     }
     let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let share_buffers = crate::cardmem::share_buffers();
@@ -345,7 +389,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            twin: m.twin,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -418,14 +469,101 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    // Pack single-plane colour twins of depth+UAV pool members into a separate
+    // sibling alias heap using the exact same physical-page `shares` graph: a
+    // twin never overlaps its own depth texture (separate heap) and overlaps
+    // another twin only where their parent depth textures share a physical page.
+    struct TwinOne {
+        one_idx: usize,
+        address: usize,
+        desc: D3D12_RESOURCE_DESC,
+        size: u64,
+        alignment: u64,
+    }
+    let mut twin_ones: Vec<TwinOne> = Vec::new();
+    for (idx, o) in ones.iter().enumerate() {
+        let Some(tdesc) = o.twin else { continue };
+        // SAFETY: plain query on a live device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[tdesc]) };
+        if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+            continue;
+        }
+        twin_ones.push(TwinOne {
+            one_idx: idx,
+            address: o.address,
+            desc: tdesc,
+            size: info.SizeInBytes,
+            alignment: info.Alignment.max(PAGE as u64),
+        });
+    }
+    let mut twin_heap: Option<ID3D12Heap> = None;
+    let mut twin_places: HashMap<usize, (u64, D3D12_RESOURCE_DESC)> = HashMap::new();
+    let mut twin_own = 0u64;
+    let mut twin_held = 0u64;
+    if !twin_ones.is_empty() {
+        let mut torder: Vec<usize> = (0..twin_ones.len()).collect();
+        torder.sort_by_key(|&k| (std::cmp::Reverse(twin_ones[k].size), twin_ones[k].address));
+        let mut tplaced: Vec<(u64, u64, usize)> = Vec::new();
+        let mut tends: Vec<u64> = vec![0];
+        let mut toffsets = vec![0u64; twin_ones.len()];
+        for &k in &torder {
+            let t = &twin_ones[k];
+            let i = t.one_idx;
+            let at = tends
+                .iter()
+                .map(|&end| end.next_multiple_of(t.alignment))
+                .find(|&at| tplaced.iter().all(|&(from, to, j)| to <= at || from >= at + t.size || shares[i][j]))
+                .unwrap_or(0);
+            toffsets[k] = at;
+            tplaced.push((at, at + t.size, i));
+            let end = at + t.size;
+            if let Err(spot) = tends.binary_search(&end) {
+                tends.insert(spot, end);
+            }
+        }
+        let top = tplaced.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let talign = twin_ones.iter().map(|t| t.alignment).max().unwrap_or(PAGE as u64);
+        let tdesc = D3D12_HEAP_DESC {
+            SizeInBytes: top.next_multiple_of(talign),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: talign,
+            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES },
+        };
+        let mut theap: Option<ID3D12Heap> = None;
+        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+        // SAFETY: plain creation.
+        let tmade = unsafe { host.device.CreateHeap(&tdesc, &mut theap) };
+        if let Some(t0) = t0 {
+            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, tdesc.SizeInBytes);
+        }
+        if let Some(h) = tmade.as_ref().ok().and(theap) {
+            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
+            crate::host::name(&h, || format!("the alias pool {:#x}+{:#x}, depth twins", range.0, range.1 - range.0));
+            twin_own = twin_ones.iter().map(|t| t.size).sum();
+            twin_held = tdesc.SizeInBytes;
+            for (k, t) in twin_ones.iter().enumerate() {
+                twin_places.insert(t.address, (toffsets[k], t.desc));
+            }
+            twin_heap = Some(h);
+        } else {
+            tracing::warn!(
+                error = ?tmade.err(),
+                bytes = tdesc.SizeInBytes,
+                "alias pool: no heap for depth twins: each twin gets memory of its own"
+            );
+        }
+    }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
+    LAST[3].store(twin_own, Relaxed);
+    LAST[4].store(twin_held, Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s); depth twins: {} members, {} MB with memory of its own each, {} MB in {} heap(s); \
+         members overlapping only where the title has them share a page",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -433,13 +571,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         own >> 20,
         held >> 20,
         heaps.len(),
+        twin_places.len(),
+        twin_own >> 20,
+        twin_held >> 20,
+        usize::from(twin_heap.is_some()),
     );
     let places = ones
         .iter()
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, places, twin_heap, twin_places })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -487,17 +629,20 @@ pub(crate) fn report() {
     let members = state().as_ref().map_or(0, |s| s.members.len());
     tracing::debug!(
         "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
-         of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
-         {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
-         description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         of {} members, {} MB with memory of its own each, {} MB in its heaps (depth twins: {} MB own -> {} MB in heap); \
+         host copies placed in a heap since the start: {} textures, {} buffers, {} twins; made with memory of their own: \
+         {} not in the layout (made after it), {} of another description than laid out, {} whose placement the host refused \
+         (each expected 0); layouts put off because the pages' table was busy {}, heaps refused {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
         LAST[1].load(Relaxed) >> 20,
         LAST[2].load(Relaxed) >> 20,
+        LAST[3].load(Relaxed) >> 20,
+        LAST[4].load(Relaxed) >> 20,
         c[PLACED_TEXTURES],
         c[PLACED_BUFFERS],
+        c[PLACED_TWINS],
         c[LATE],
         c[UNLIKE],
         c[REFUSED],

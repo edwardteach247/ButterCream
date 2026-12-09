@@ -595,6 +595,10 @@ pub(crate) struct Read {
     /// Hardware-cleared to `[0, 0, 0, 0]` right after the barrier so unwritten
     /// pixels never inherit stale `#8080FF` bytes from aliased siblings.
     aliased_clears: Vec<(usize, usize, [u32; 6])>,
+    /// Depth twins placed in `crate::poolheap`'s sibling twin alias heap that
+    /// are entering `UNORDERED_ACCESS` in this barrier call: emit a D3D12
+    /// `ALIASING` barrier before `twin_in` / subsequent compute shaders.
+    twin_aliases: Vec<std::sync::Arc<crate::resource::Twin>>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -623,6 +627,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.aliased_clears.clear();
+    read.twin_aliases.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -837,6 +842,9 @@ impl Read {
             let discard = (r.flags & 1) != 0;
             let elide = crate::perf_flags::opt_twin_elide();
             let asked = twin.uav_asked();
+            if twin.aliased && to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
+                self.twin_aliases.push(twin.clone());
+            }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 let seen = twin.note_barrier();
                 let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
@@ -1314,6 +1322,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 record(&list.list7, &[], &post_clear_barriers);
             }
         }
+        if !read.twin_aliases.is_empty() {
+            list.twin_aliases(&read.twin_aliases);
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1322,6 +1333,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.copies.clear();
         read.twins.clear();
         read.aliased_clears.clear();
+        read.twin_aliases.clear();
         read.orders_indirect
     })
 }

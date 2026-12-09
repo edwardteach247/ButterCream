@@ -890,6 +890,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::heaps::trim_idle(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -12415,6 +12416,34 @@ impl HostList {
         true
     }
 
+    /// Emits a batched `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` for aliased depth
+    /// twins entering `UNORDERED_ACCESS` (`crate::barriers`), so cache/metadata
+    /// from any aliased sibling in `crate::poolheap`'s twin heap is flushed
+    /// before `twin_in` or subsequent compute shaders touch the twin.
+    pub(crate) fn twin_aliases(&self, twins: &[std::sync::Arc<crate::resource::Twin>]) {
+        if twins.is_empty() {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(twins.len());
+        for twin in twins {
+            self.holds_twin(twin);
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        // SAFETY: a borrowed pointer; `self.holds_twin` keeps it live until list reset.
+                        pResourceAfter: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                    }),
+                },
+            });
+        }
+        self.mark_gpu_work();
+        // SAFETY: open command list and live placed resources held by `self.twins`.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+    }
+
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
@@ -14528,6 +14557,25 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());
+    read(src, dst.as_mut_ptr(), dst.len())
+}
+
+/// Fast-path [`read_title`] for caller-verified non-stack title allocations
+/// (e.g. `texevents::video_written` / `tex_unlock` texture planes): tries the
+/// leaf AVX2 VEH-protected copy directly without taking `watch` locks or
+/// falling back to `ReadProcessMemory` when the allocation lies outside
+/// `regions::COMMITTED` and `pager` (e.g. Bink video buffers), falling back to
+/// [`read_title`] only if a page faults.
+pub(crate) fn read_title_known(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, dst.len());
+    let ok = crate::vmcalls::timed(
+        || crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len()),
+        |_| crate::vmcalls::Vm::ReadInPlace,
+    );
+    if ok {
+        return true;
+    }
     read(src, dst.as_mut_ptr(), dst.len())
 }
 

@@ -390,6 +390,9 @@ pub(crate) struct Twin {
     /// lets WP-6.5 keep `twin_in` on initial transitions in case a lazy UAV
     /// view is created on the first cycle before eliding permanently unused twins.
     barriers_seen: std::sync::atomic::AtomicU64,
+    /// Placed in `crate::poolheap`'s sibling depth-twin alias heap: an
+    /// `ALIASING` barrier is emitted before entering `UNORDERED_ACCESS`.
+    pub(crate) aliased: bool,
 }
 
 impl Twin {
@@ -476,6 +479,37 @@ pub(crate) fn twin_plane_resource<'a>(
     twin.plane.as_ref().map(|p| &p.texture)
 }
 
+/// Host `D3D12_RESOURCE_DESC` of the single-plane colour twin for a depth+UAV
+/// texture (`R16_TYPELESS` or `R32_TYPELESS`, 1 sample), shared by both
+/// `crate::poolheap::member` registration and [`twin_texture`] placement so
+/// descriptions match bit-for-bit. Returns `None` for non-depth+UAV, MSAA, or
+/// depth-stencil textures.
+pub(crate) fn one_plane_twin_desc(
+    desc: &ResourceDesc,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    const UNORDERED: u32 = 4;
+    const ONE_PLANE: [u32; 2] = [39, 53];
+    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED || desc.sample_count > 1 {
+        return None;
+    }
+    let typeless = family(pc_format(desc.format));
+    if !ONE_PLANE.contains(&typeless) {
+        return None;
+    }
+    let mut d = *desc;
+    d.layout = 0;
+    d.alignment = 0;
+    d.flags = UNORDERED;
+    d.format = typeless;
+    // SAFETY: `ResourceDesc` has the host `D3D12_RESOURCE_DESC` layout (checked in `host_texture`).
+    Some(unsafe {
+        std::ptr::from_ref(&d)
+            .cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>()
+            .read()
+    })
+}
+
 /// The colour twin for a texture described by `desc` whose host copy is
 /// `depth`, if the title asks for depth and unordered access both and the
 /// host can copy between the two: the same size, mips and slices in the
@@ -487,6 +521,7 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    at: usize,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -518,27 +553,68 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    let mut aliased = false;
     let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
-    };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+    if !stencil && at != 0 {
+        // SAFETY: `d` matches `D3D12_RESOURCE_DESC` layout (as in `one_plane_twin_desc`).
+        let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+        if let Some((twin_heap, offset)) = crate::poolheap::twin(at, &plain) {
+            let mut placed: Option<ID3D12Resource> = None;
+            // SAFETY: live heap and validated offset from `poolheap::lay_out`.
+            let made = unsafe {
+                host.device.CreatePlacedResource(
+                    &twin_heap,
+                    offset,
+                    &plain,
+                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                    None,
+                    &mut placed,
+                )
+            };
+            match (made, placed.take()) {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, &twin_heap) => {
+                    texture = Some(t);
+                    aliased = true;
+                }
+                (made, _) => {
+                    crate::poolheap::refused();
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = ?made.err(),
+                            desc = ?d,
+                            offset,
+                            "a depth twin of the alias pool could not be placed in the twin heap: committed instead (said once)"
+                        );
+                    });
+                }
+            }
+        }
+    }
+    if texture.is_none() {
+        // SAFETY: the description has the host layout, as in `host_texture`;
+        // the out pointer is ours.
+        let made = unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                (&raw const d).cast(),
+                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                None,
+                &mut texture,
+            )
+        };
+        if let Err(e) = made {
+            tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+        }
     }
     let Some(texture) = texture else {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    if !aliased {
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    }
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -615,6 +691,7 @@ fn twin_texture(
         plane,
         asked: Default::default(),
         barriers_seen: std::sync::atomic::AtomicU64::new(0),
+        aliased,
     }))
 }
 
@@ -1639,7 +1716,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
+    let twin = twin_texture(&r.desc, &texture, at);
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
@@ -2864,6 +2941,7 @@ pub(crate) extern "system" fn create_at_address(
                 (address + desc.width) as usize,
                 crate::poolheap::buffer_desc(size),
                 Box::default(),
+                None,
             );
         } else if let Some(title) = footprint(&desc) {
             let d = host_desc(&desc);
@@ -2876,7 +2954,14 @@ pub(crate) extern "system" fn create_at_address(
             } else {
                 Vec::new()
             };
-            crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
+            crate::poolheap::member(
+                object,
+                address as usize,
+                (address + title.size) as usize,
+                plain,
+                casts.into_boxed_slice(),
+                one_plane_twin_desc(&desc),
+            );
         }
     }
     // The title's own texture objects at addresses (not those `texture_at`
