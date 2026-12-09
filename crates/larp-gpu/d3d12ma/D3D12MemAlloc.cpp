@@ -5478,7 +5478,11 @@ protected:
     const UINT64 m_Size;
     const UINT m_Id;
 
-    HRESULT Init(ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
+    HRESULT Init(
+        ID3D12ProtectedResourceSession* pProtectedSession,
+        bool denyMsaaTextures,
+        ID3D12Heap* preHeap = NULL,
+        bool skipSpare = false);
 
 private:
     ID3D12Heap* m_Heap = NULL;
@@ -5510,7 +5514,12 @@ public:
     BlockVector* GetBlockVector() const { return m_BlockVector; }
 
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
-    HRESULT Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
+    HRESULT Init(
+        UINT32 algorithm,
+        ID3D12ProtectedResourceSession* pProtectedSession,
+        bool denyMsaaTextures,
+        ID3D12Heap* preHeap = NULL,
+        bool skipSpare = false);
 
     // Validates all data structures inside this object. If not valid, returns false.
     bool Validate() const;
@@ -5903,7 +5912,8 @@ private:
 
     HRESULT CreateBlock(
         UINT64 blockSize,
-        size_t* pNewBlockIndex);
+        size_t* pNewBlockIndex,
+        bool unlockMutex = false);
 };
 #endif // _D3D12MA_BLOCK_VECTOR
 
@@ -8434,7 +8444,11 @@ MemoryBlock::~MemoryBlock()
     }
 }
 
-HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures)
+HRESULT MemoryBlock::Init(
+    ID3D12ProtectedResourceSession* pProtectedSession,
+    bool denyMsaaTextures,
+    ID3D12Heap* preHeap,
+    bool skipSpare)
 {
     D3D12MA_ASSERT(m_Heap == NULL && m_Size > 0);
 
@@ -8445,7 +8459,13 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
     heapDesc.Flags = m_HeapFlags;
 
     HRESULT hr = E_FAIL;
-    if (pProtectedSession == NULL &&
+    if (preHeap != NULL)
+    {
+        m_Heap = preHeap;
+        hr = S_OK;
+    }
+    else if (!skipSpare &&
+        pProtectedSession == NULL &&
         m_HeapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
         m_HeapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
         m_HeapProps.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN &&
@@ -8509,9 +8529,14 @@ NormalBlock::~NormalBlock()
     }
 }
 
-HRESULT NormalBlock::Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures)
+HRESULT NormalBlock::Init(
+    UINT32 algorithm,
+    ID3D12ProtectedResourceSession* pProtectedSession,
+    bool denyMsaaTextures,
+    ID3D12Heap* preHeap,
+    bool skipSpare)
 {
-    HRESULT hr = MemoryBlock::Init(pProtectedSession, denyMsaaTextures);
+    HRESULT hr = MemoryBlock::Init(pProtectedSession, denyMsaaTextures, preHeap, skipSpare);
     if (FAILED(hr))
     {
         return hr;
@@ -9013,7 +9038,7 @@ HRESULT BlockVector::AllocatePage(
         HRESULT hr = E_OUTOFMEMORY;
         if (newBlockSize <= freeMemory || canExceedFreeMemory)
         {
-            hr = CreateBlock(newBlockSize, &newBlockIndex);
+            hr = CreateBlock(newBlockSize, &newBlockIndex, m_hAllocator->UseMutex());
         }
         // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
         if (!m_ExplicitBlockSize)
@@ -9030,7 +9055,7 @@ HRESULT BlockVector::AllocatePage(
                 ++newBlockSizeShift;
                 if (newBlockSize <= freeMemory || canExceedFreeMemory)
                 {
-                    hr = CreateBlock(newBlockSize, &newBlockIndex);
+                    hr = CreateBlock(newBlockSize, &newBlockIndex, m_hAllocator->UseMutex());
                 }
             }
         }
@@ -9113,8 +9138,23 @@ HRESULT BlockVector::CommitAllocationRequest(
 
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
-    size_t* pNewBlockIndex)
+    size_t* pNewBlockIndex,
+    bool unlockMutex)
 {
+    ID3D12Heap* preHeap = NULL;
+    bool triedSpare = false;
+    if (m_ProtectedSession == NULL &&
+        m_HeapProps.Type == D3D12_HEAP_TYPE_DEFAULT &&
+        m_HeapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN &&
+        m_HeapProps.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN &&
+        m_HeapProps.CreationNodeMask <= 1 &&
+        m_HeapProps.VisibleNodeMask <= 1)
+    {
+        const UINT64 align = HeapFlagsToAlignment(m_HeapFlags, m_DenyMsaaTextures);
+        preHeap = larp_texheap_take_spare(blockSize, align, (UINT32)m_HeapFlags);
+        triedSpare = true;
+    }
+
     NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
         m_hAllocator,
         this,
@@ -9122,7 +9162,38 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
-    HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+
+    HRESULT hr = E_FAIL;
+    if (preHeap == NULL && unlockMutex)
+    {
+        // Release BlockVector::m_Mutex across the slow WDDM CreateHeap kernel
+        // call so other texture threads sub-allocating or freeing existing
+        // blocks never pile up in a 38-44 ms mutex convoy.
+        const UINT32 algorithm = m_Algorithm;
+        ID3D12ProtectedResourceSession* const protectedSession = m_ProtectedSession;
+        const bool denyMsaa = m_DenyMsaaTextures;
+        const D3D12_RESIDENCY_PRIORITY residencyPriority = m_ResidencyPriority;
+        m_Mutex.UnlockWrite();
+        hr = pBlock->Init(algorithm, protectedSession, denyMsaa, NULL, triedSpare);
+        if (SUCCEEDED(hr))
+        {
+            m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), residencyPriority);
+        }
+        m_Mutex.LockWrite();
+        if (FAILED(hr) || m_Blocks.size() >= m_MaxBlockCount)
+        {
+            D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+            return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        }
+        m_Blocks.push_back(pBlock);
+        if (pNewBlockIndex != NULL)
+        {
+            *pNewBlockIndex = m_Blocks.size() - 1;
+        }
+        return hr;
+    }
+
+    hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures, preHeap, triedSpare);
     if (FAILED(hr))
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);

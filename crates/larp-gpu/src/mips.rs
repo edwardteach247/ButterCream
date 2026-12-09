@@ -1843,9 +1843,8 @@ impl Store {
 /// - Low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
 ///   (`128..512 MiB`).
 /// - Mid-VRAM cards (`9 GiB <= target < 13 GiB`, e.g. 10-12 GB GPUs) cap kept mips to
-///   `target / 10` (`512..1024 MiB`), preventing ~2 GB of idle kept textures from
-///   pushing VRAM into the budget wall, causing late panic-eviction heap fragmentation
-///   (`1.2 GB` Swiss-cheese free space) and 170-190 ms WDDM paging `CardWait` spikes.
+///   `target / 20` (`256..512 MiB`), keeping ~500 MiB of idle kept textures out of VRAM
+///   so 1440p Series X stays comfortably below the 12 GB WDDM paging cliff (~94%+).
 /// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) keep mips up to the natural
 ///   VRAM budget target.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
@@ -1855,7 +1854,7 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
         if target >= HIGH_VRAM_TARGET {
             u64::MAX
         } else if target >= MID_VRAM_TARGET {
-            (target / 10).clamp(512 << 20, 1024 << 20)
+            (target / 20).clamp(256 << 20, 512 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -1887,7 +1886,7 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(10 << 30, None), 1024 << 20);
+        assert_eq!(kept_limit(10 << 30, None), 512 << 20);
         assert_eq!(kept_limit(13 << 30, None), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);

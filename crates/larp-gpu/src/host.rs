@@ -744,6 +744,19 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     out
 }
 
+/// Total installed physical RAM on the host in bytes, queried once.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+    })
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -7373,13 +7386,15 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
     /// Early copy-queue kick at the start of [`Host::submit`]: drains already-queued
-    /// non-readback buffer objects / taken buffers (~22 MB/frame) and any queued fed-heap
-    /// copies onto the copy queue and signals `copy_fence` immediately, so PCIe DMA runs
-    /// in parallel with CPU submission prep (`object_send`, `AskOnce`, `Steps`, `Preludes`,
-    /// `TextureSend`) and typically finishes before `behind_copies()` checks the fence.
+    /// streamed geometry `pieces`, non-readback buffer objects / taken buffers (~22 MB/frame),
+    /// and any queued fed-heap copies onto the copy queue and signals `copy_fence` immediately,
+    /// so PCIe DMA (and any required geometry `UpdateTileMappings`) runs in parallel with CPU
+    /// submission prep (`object_send`, `AskOnce`, `Steps`, `Preludes`, `TextureSend`) and
+    /// typically finishes before `behind_copies()` checks the fence.
     /// Any readback objects are returned untouched to be submitted on the graphics queue
-    /// in [`Self::small_and_heap_send_with`].
+    /// in [`Self::small_and_heap_send`].
     fn early_copy_kick(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -7393,35 +7408,101 @@ impl Host {
         } else {
             None
         };
-        let total = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + non_pieces;
         if total > 0 {
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+            let split_for_tiles = !pieces.is_empty()
+                && non_pieces > 0
+                && (crate::sparse::has_pending() || self.tiles_would_wait());
+            if split_for_tiles {
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
+                for send in &up {
                     copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
                     });
                 }
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &copies);
+                drop(copies);
+                crate::sparse::send(self);
+                self.copies_behind_tiles();
+                let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
+                for c in &pieces {
+                    piece_copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    });
+                }
+                self.copy_send_refs(number, &piece_copies);
+                drop(piece_copies);
+            } else {
+                if !pieces.is_empty() {
+                    crate::sparse::send(self);
+                    self.copies_behind_tiles();
+                }
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                for c in &pieces {
+                    copies.push(CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    });
+                }
+                for send in &up {
+                    copies.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    });
+                }
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
+                }
+                self.copy_send_refs(number, &copies);
+                drop(copies);
             }
-            self.copy_send_refs(number, &copies);
             self.signal_copies();
-            drop(copies);
-            let mut retired_bytes: usize = 0;
+            if !pieces.is_empty() {
+                crate::pieces::sent(&pieces);
+            }
+            let mut retired_bytes: usize = pieces
+                .iter()
+                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
@@ -7440,8 +7521,8 @@ impl Host {
                     }
                 }
             }
-            if !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (retired_up, retired_shadows));
+            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
         owned
@@ -10765,13 +10846,6 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        // Kick off already-queued buffer-object / taken-buffer DMA on the copy queue
-        // immediately so PCIe transfers overlap with submission preparation below.
-        let early_readbacks = if crate::perf_flags::opt_copy_batch() {
-            self.early_copy_kick(this_submission)
-        } else {
-            Vec::new()
-        };
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -10799,6 +10873,14 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
+        // Kick off already-queued geometry `pieces` (with any required tile
+        // mappings), buffer-object / taken-buffer, and fed-heap DMA on the copy
+        // queue immediately so PCIe transfers overlap with submission preparation.
+        let early_readbacks = if crate::perf_flags::opt_copy_batch() {
+            self.early_copy_kick(this_submission)
+        } else {
+            Vec::new()
+        };
         // Batch layer upload helper lists (`object_send`, `mips_send`, `texture_drain`)
         // ahead of `lists` in one `ExecuteCommandLists` call when submitting late
         // on the graphics queue, eliminating 1-3 separate WDDM submits & GPU bubbles.
