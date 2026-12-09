@@ -8301,19 +8301,23 @@ impl Host {
         let t_take = prof.map(|t| t.elapsed());
         let uploads_n = drained.as_ref().map_or(0, |d| d.uploads.len());
         let mirrors_n = drained.as_ref().map_or(0, |d| d.mirrors.len());
-        let drain_created = if let Some(drained) = drained {
-            self.texture_drain(number, drained, pre)
+        let unbind_n = drained.as_ref().map_or(0, |d| d.unbind.len());
+        let slot_created_before = prof.map(|_| crate::descriptor::host::slot_textures_created());
+        let (drain_created, d_unbind, d_uploads, d_mirrors) = if let Some(drained) = drained {
+            self.texture_drain(number, drained, pre, prof.is_some())
         } else {
-            0
+            (0, std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO)
         };
         let t_drain = prof.map(|t| t.elapsed());
         let mut due = crate::texevents::due();
         let due_n = due.len();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            if due.len() >= 512 {
+            if due.len() >= 16 {
                 due.sort_unstable();
                 due.dedup();
+            }
+            if due.len() >= 64 {
                 run_parallel_handles(&due, |handle| {
                     crate::descriptor::mirror_now(handle);
                     crate::texevents::tried(handle);
@@ -8351,14 +8355,19 @@ impl Host {
                 let tt = t_take.unwrap_or(tm);
                 let td = t_drain.unwrap_or(tt);
                 let tu = t_due.unwrap_or(td);
+                let slot_created = crate::descriptor::host::slot_textures_created()
+                    .saturating_sub(slot_created_before.unwrap_or(0));
                 tracing::warn!(
                     target: "larp_gpu::hitch",
-                    "texture_send_detail frame={} total_ms={:.1} mips_ms={:.1} take_ms={:.1} drain_ms={:.1} due_ms={:.1} linger_ms={:.1} uploads={uploads_n} mirrors={mirrors_n} due={due_n} drain_created={drain_created}",
+                    "texture_send_detail frame={} total_ms={:.1} mips_ms={:.1} take_ms={:.1} drain_ms={:.1} (unbind={:.1} uploads={:.1} mirrors={:.1}) due_ms={:.1} linger_ms={:.1} uploads={uploads_n} mirrors={mirrors_n} unbind={unbind_n} due={due_n} drain_created={drain_created} slot_created={slot_created}",
                     crate::frame::current(),
                     ms(total),
                     ms(tm),
                     ms(tt.saturating_sub(tm)),
                     ms(td.saturating_sub(tt)),
+                    ms(d_unbind),
+                    ms(d_uploads),
+                    ms(d_mirrors),
                     ms(tu.saturating_sub(td)),
                     ms(total.saturating_sub(tu)),
                 );
@@ -8367,19 +8376,20 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    /// Returns how many textures had to be created synchronously on the submit thread.
+    /// Returns `(drain_created, unbind_dur, uploads_dur, mirrors_dur)`.
     fn texture_drain(
         &self,
         number: u64,
         drained: crate::texevents::Drained,
         pre: Option<&mut Vec<Option<ID3D12CommandList>>>,
-    ) -> u32 {
+        timed: bool,
+    ) -> (u32, std::time::Duration, std::time::Duration, std::time::Duration) {
         let mut drain_created: u32 = 0;
+        let t0 = timed.then(std::time::Instant::now);
         // Slots showing a texture whose memory was released keep it for
-        // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
-        }
+        // the lists that may still read them (`crate::texevents::linger_many`).
+        crate::texevents::linger_many(drained.unbind, number);
+        let t_unbind = t0.map(|t| t.elapsed());
         if !drained.uploads.is_empty() {
             // Fresh textures (`!hosted.ready()`) have never been bound on any
             // in-flight compute list, so only existing textures need to wait
@@ -8502,17 +8512,24 @@ impl Host {
         if !retired.is_empty() {
             retire_release(0, retired);
         }
+        let t_uploads = t0.map(|t| t.elapsed());
         let mut mirrors = drained.mirrors;
-        if mirrors.len() >= 512 {
+        if mirrors.len() >= 16 {
             mirrors.sort_unstable();
             mirrors.dedup();
+        }
+        if mirrors.len() >= 64 {
             run_parallel_handles(&mirrors, crate::descriptor::mirror_now);
         } else {
             for handle in mirrors {
                 crate::descriptor::mirror_now(handle);
             }
         }
-        drain_created
+        let t_end = t0.map(|t| t.elapsed());
+        let du = t_unbind.unwrap_or_default();
+        let dup = t_uploads.unwrap_or(du);
+        let dm = t_end.unwrap_or(dup);
+        (drain_created, du, dup.saturating_sub(du), dm.saturating_sub(dup))
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):

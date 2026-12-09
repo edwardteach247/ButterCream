@@ -505,7 +505,7 @@ struct Check {
 /// An index of handles: its next handle's generation and its record.
 struct Slot {
     generation: u16,
-    record: Option<Record>,
+    record: Option<Box<Record>>,
 }
 
 #[derive(Default)]
@@ -581,7 +581,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     if slot.generation != generation {
         return Err(STALE);
     }
-    slot.record.as_mut().ok_or(STALE)
+    slot.record.as_deref_mut().ok_or(STALE)
 }
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
@@ -684,7 +684,7 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         }
     };
     let slot = &mut m.slots[index as usize];
-    slot.record = Some(record);
+    slot.record = Some(Box::new(record));
     handle_of(index, slot.generation)
 }
 
