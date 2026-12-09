@@ -60,6 +60,14 @@ pub(crate) fn check() -> bool {
         && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
 }
 
+/// `LARP_DSTORAGE_CRC=1`: verify full-payload CRC-32 on every disk cache hit
+/// (off by default: header magic + 48-byte key + path + exact length are still
+/// checked on every hit, avoiding megabytes/sec of redundant software CRC-32).
+fn crc_check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CRC").is_some_and(|v| v == "1"))
+}
+
 /// `LARP_DSTORAGE_HIT_DIRECT` (on unless `0`; from DropItLikeItsHot's
 /// `DILIH_DSTORAGE_HIT_DIRECT`, 0d6870a78): a hit whose destination is a
 /// transient buffer of ours is read straight into it, its CRC checked on
@@ -658,6 +666,13 @@ impl Hash for Key {
 }
 
 impl Key {
+    #[inline]
+    pub(crate) fn shard_index(&self) -> usize {
+        let a = u64::from_le_bytes(self.0[0..8].try_into().unwrap_or_default());
+        let b = u64::from_le_bytes(self.0[24..32].try_into().unwrap_or_default());
+        (a ^ b.rotate_left(17)) as usize
+    }
+
     pub(crate) fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -854,6 +869,10 @@ impl Wanted<'_> {
 
     /// Reads and checks the record at `loc` using per-thread scratch reuse.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+        self.read_checked(store, loc, crc_check_on())
+    }
+
+    fn read_checked(&self, store: &Store, loc: Loc, verify_crc: bool) -> Result<Stored, Unread> {
         let total = loc.record_len() as usize;
         let start = RECORD_HEAD + loc.path_len as usize;
         READER.with_borrow_mut(|reader| {
@@ -864,7 +883,7 @@ impl Wanted<'_> {
             };
             let ok = read_all_at(f, &mut record[..total], loc.offset).is_ok()
                 && self.head_is_mine(&record[..start], loc)
-                && zlib_rs::crc32::crc32(0, &record[start..total]) == loc.crc;
+                && (!verify_crc || zlib_rs::crc32::crc32(0, &record[start..total]) == loc.crc);
             if ok {
                 Ok(Stored { record, start, end: total })
             } else {
@@ -877,6 +896,10 @@ impl Wanted<'_> {
     /// Reads the record at `loc`, its decoded bytes into `out`, and checks it
     /// using per-thread scratch for the record header.
     fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
+        self.read_into_checked(store, loc, out, crc_check_on())
+    }
+
+    fn read_into_checked(&self, store: &Store, loc: Loc, out: &mut [u8], verify_crc: bool) -> Result<usize, Unread> {
         let n = loc.len as usize;
         let out = out.get_mut(..n).ok_or(Unread::NoReader)?;
         let head_len = RECORD_HEAD + loc.path_len as usize;
@@ -890,7 +913,7 @@ impl Wanted<'_> {
             let ok = read_all_at(f, &mut head[..head_len], loc.offset).is_ok()
                 && read_all_at(f, out, body).is_ok()
                 && self.head_is_mine(&head[..head_len], loc)
-                && zlib_rs::crc32::crc32(0, out) == loc.crc;
+                && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc);
             reader.return_scratch(head);
             if ok { Ok(n) } else { Err(Unread::Bad) }
         })
@@ -1045,13 +1068,13 @@ mod tests {
         write_one(store, files, &entry, &mut write_buf).unwrap();
     }
 
-    /// The stored bytes of the request at `offset` (by both reads).
+    /// The stored bytes of the request at `offset` (by both reads, verifying CRC).
     fn get(store: &Store, file: &FileId, offset: u64, n: u32) -> Option<Vec<u8>> {
         let wanted = Wanted { key: Key::of(file, &request(offset, n)), file };
         let loc = store.index.read().unwrap().get(&wanted.key).copied()?;
-        let copied = wanted.read(store, loc).ok().map(|s| s.bytes().to_vec());
+        let copied = wanted.read_checked(store, loc, true).ok().map(|s| s.bytes().to_vec());
         let mut direct = vec![0xee; loc.decoded_len() + 3];
-        let into = wanted.read_into(store, loc, &mut direct).ok().map(|n| direct[..n].to_vec());
+        let into = wanted.read_into_checked(store, loc, &mut direct, true).ok().map(|n| direct[..n].to_vec());
         assert_eq!(copied, into, "the direct read gives the copy's bytes");
         assert!(direct[loc.decoded_len()..].iter().all(|&b| b == 0xee), "nothing past the entry");
         copied

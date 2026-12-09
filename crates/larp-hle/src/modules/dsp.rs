@@ -15,9 +15,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -210,12 +211,114 @@ pub struct Status {
 
 const _: () = assert!(size_of::<Status>() == 16);
 
-pub struct Stream {
-    dsp: *mut Dsp,
+struct PendingCmd {
+    ticket: u32,
+    gains: [f32; 2],
+    input: usize,
+    output: usize,
+}
+
+struct StreamQueue {
+    running: bool,
+    pending: VecDeque<PendingCmd>,
+}
+
+struct StreamInner {
     frames: u32,
     channels: u32,
+    has_convolution: bool,
     status: Box<Status>,
     convolution: Mutex<Option<ConvolutionState>>,
+    queue: Mutex<StreamQueue>,
+    done_cv: Condvar,
+}
+
+impl StreamInner {
+    fn execute_one(&self, cmd: PendingCmd) {
+        let mut convolution = self.convolution.lock().unwrap_or_else(|e| e.into_inner());
+        let out_ptr = cmd.output as *mut f32;
+        let in_ptr = cmd.input as *const f32;
+        if !out_ptr.is_null() {
+            if let Some(conv) = convolution.as_mut()
+                && !in_ptr.is_null()
+            {
+                // SAFETY: title provides `block * channels` floats for both input and output;
+                // `process_raw` copies into disjoint scratch buffers first so `input == output` is safe.
+                unsafe { conv.process_raw(in_ptr, out_ptr, cmd.gains) };
+            } else {
+                let samples = (self.frames * self.channels) as usize;
+                // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
+                unsafe { std::ptr::write_bytes(out_ptr, 0, samples) };
+            }
+        }
+        self.status.result.store(S_OK, Ordering::Relaxed);
+        self.status.completed.store(cmd.ticket, Ordering::Release);
+    }
+
+    fn drain_worker(&self) {
+        loop {
+            let cmd = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                match q.pending.pop_front() {
+                    Some(c) => c,
+                    None => {
+                        q.running = false;
+                        self.done_cv.notify_all();
+                        return;
+                    }
+                }
+            };
+            self.execute_one(cmd);
+        }
+    }
+
+    fn wait_idle(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while q.running || !q.pending.is_empty() {
+            q = self.done_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct DspPool {
+    ready: Mutex<VecDeque<Arc<StreamInner>>>,
+    wake: Condvar,
+}
+
+fn dsp_pool() -> &'static DspPool {
+    static POOL: OnceLock<Arc<DspPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(DspPool {
+            ready: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        });
+        for i in 0..2usize {
+            let p = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-dsp-{i}"))
+                .spawn(move || loop {
+                    let stream = {
+                        let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().unwrap()
+                    };
+                    stream.drain_worker();
+                });
+        }
+        pool
+    })
+}
+
+fn dsp_async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DSP_ASYNC").map_or(true, |v| v.trim() != "0"))
+}
+
+pub struct Stream {
+    dsp: *mut Dsp,
+    inner: Arc<StreamInner>,
 }
 
 /// One block of work.
@@ -340,26 +443,36 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let new = Box::new(Stream {
-        dsp,
+    let conv = if kind == CONVOLUTION && convolution_enabled() {
+        ConvolutionState::from_desc(desc)
+    } else {
+        None
+    };
+    let has_convolution = conv.is_some();
+    let inner = Arc::new(StreamInner {
         frames: desc.frames,
         channels: desc.channels,
+        has_convolution,
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
             completed: AtomicU32::new(0),
             reserved: AtomicU32::new(0),
             result: AtomicI32::new(S_OK),
         }),
-        convolution: Mutex::new(if kind == CONVOLUTION && convolution_enabled() {
-            ConvolutionState::from_desc(desc)
-        } else {
-            None
+        convolution: Mutex::new(conv),
+        queue: Mutex::new(StreamQueue {
+            running: false,
+            pending: VecDeque::new(),
         }),
+        done_cv: Condvar::new(),
     });
+    let status_ptr: *const Status = &*inner.status;
+    let new = Box::new(Stream { dsp, inner });
     let raw = Box::into_raw(new);
-    // SAFETY: checked non-null.
+    // SAFETY: checked non-null; `status_ptr` points to the heap-boxed `Status` inside `Arc<StreamInner>`
+    // which stays pinned and alive until `XDspDeactivate` drains and drops the stream.
     unsafe {
-        status.write(&*(*raw).status);
+        status.write(status_ptr);
         stream.write(raw);
     }
     S_OK
@@ -371,14 +484,18 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
+    // Drain any in-flight async DSP jobs for this stream before freeing it or letting
+    // the title reclaim its DMA buffers.
+    stream.inner.wait_idle();
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
 
-/// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// Processes one block and publishes completion: active convolution streams run
+/// asynchronously on the DSP worker pool (`LARP_DSP_ASYNC`, default ON) with strict
+/// per-stream FIFO ordering; unsupported/silent streams complete inline.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -389,25 +506,57 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&*stream, &*command) };
-    let mut convolution = stream.convolution.lock().unwrap_or_else(|e| e.into_inner());
-    let status = &*stream.status;
-    let next = status.submitted.load(Ordering::Relaxed).wrapping_add(1);
-    status.submitted.store(next, Ordering::Release);
-    if !command.output.is_null() {
-        if let Some(conv) = convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: title provides `block * channels` floats for both input and output;
-            // `process_raw` copies into disjoint scratch buffers first so `input == output` is safe.
-            unsafe { conv.process_raw(command.input, command.output, command.gains) };
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+    let inner = &stream.inner;
+    let run_async = inner.has_convolution
+        && dsp_async_enabled()
+        && !command.output.is_null()
+        && !command.input.is_null();
+    let next = if run_async {
+        let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let next = inner.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
+        inner.status.submitted.store(next, Ordering::Release);
+        q.pending.push_back(PendingCmd {
+            ticket: next,
+            gains: command.gains,
+            input: command.input as usize,
+            output: command.output as usize,
+        });
+        let wake_pool = !q.running;
+        if wake_pool {
+            q.running = true;
         }
-    }
-    status.result.store(S_OK, Ordering::Relaxed);
-    status.completed.store(next, Ordering::Release);
+        drop(q);
+        if wake_pool {
+            let pool = dsp_pool();
+            let mut ready = pool.ready.lock().unwrap_or_else(|e| e.into_inner());
+            ready.push_back(Arc::clone(inner));
+            pool.wake.notify_one();
+        }
+        next
+    } else {
+        // Ensure any earlier queued async commands on this stream complete first
+        // so ticket ordering stays monotonic even on mixed/null commands.
+        inner.wait_idle();
+        let mut convolution = inner.convolution.lock().unwrap_or_else(|e| e.into_inner());
+        let next = inner.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
+        inner.status.submitted.store(next, Ordering::Release);
+        if !command.output.is_null() {
+            if let Some(conv) = convolution.as_mut()
+                && !command.input.is_null()
+            {
+                // SAFETY: title provides `block * channels` floats for both input and output;
+                // `process_raw` copies into disjoint scratch buffers first so `input == output` is safe.
+                unsafe { conv.process_raw(command.input, command.output, command.gains) };
+            } else {
+                let samples = (inner.frames * inner.channels) as usize;
+                // SAFETY: the title's output buffer holds one block of the stream (`samples` f32s).
+                unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            }
+        }
+        inner.status.result.store(S_OK, Ordering::Relaxed);
+        inner.status.completed.store(next, Ordering::Release);
+        next
+    };
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -658,6 +807,9 @@ mod tests {
         };
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        while unsafe { &*status }.completed.load(Ordering::Acquire) < ticket {
+            std::thread::yield_now();
+        }
         // Output is hardware-scaled by 2.0 (matches IFFT_SCALE = 2/N); tolerance accounts
         // for the omitted Nyquist bin in the 512-sample hardware layout (<= 2/(2*512)).
         assert!((buf[0] - 1.0).abs() < 2e-3, "L[0]={}", buf[0]);
@@ -693,6 +845,9 @@ mod tests {
             reserved: 0,
         };
         assert_eq!(XDspSubmitCommand(stream2, &cmd2, &mut ticket), S_OK);
+        while unsafe { &*status2 }.completed.load(Ordering::Acquire) < ticket {
+            std::thread::yield_now();
+        }
         assert!((deint[0] - 1.0).abs() < 2e-3, "deint L[0]={}", deint[0]);
         assert!((deint[1] - 0.5).abs() < 2e-3, "deint L[1]={}", deint[1]);
         assert!((deint[BLOCK_512] - (-0.5)).abs() < 2e-3, "deint R[0]={}", deint[BLOCK_512]);

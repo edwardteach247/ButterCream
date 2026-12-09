@@ -18,13 +18,14 @@ use std::sync::{Arc, OnceLock};
 
 use larp_simd::float::FloatKernels;
 
-const MAX_FFT: usize = 2048;
+const MAX_HALF_FFT: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// The fewest butterflies in a group that go to the vector kernel: one vector's.
 const WIDE_STAGE: usize = 8;
 
-/// A complex radix-2 FFT plan of `fft_size` points (`1024` for 512-block, `2048` for 1024-block).
+/// A half-size complex radix-2 FFT plan (`block` points: `512` for 512-block / 1024-pt RFFT,
+/// `1024` for 1024-block / 2048-pt RFFT) paired with real-FFT pack/unpack twiddles.
 struct Plan {
     fft_size: usize,
     cos: Vec<f32>,
@@ -32,6 +33,9 @@ struct Plan {
     rev: Vec<u16>,
     stage_cos: Vec<f32>,
     stage_sin: [Vec<f32>; 2],
+    /// Length-`fft_size` twiddles `exp(-i * 2*pi*k / (2*fft_size))` for real-FFT unpack/pack.
+    rfft_cos: Vec<f32>,
+    rfft_sin: Vec<f32>,
 }
 
 impl Plan {
@@ -43,6 +47,13 @@ impl Plan {
         let (cos, sin): (Vec<f32>, Vec<f32>) = (0..fft_size / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / fft_size as f64;
+                (a.cos() as f32, a.sin() as f32)
+            })
+            .unzip();
+        let full_n = 2 * fft_size;
+        let (rfft_cos, rfft_sin): (Vec<f32>, Vec<f32>) = (0..fft_size)
+            .map(|k| {
+                let a = -2.0 * std::f64::consts::PI * k as f64 / full_n as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
@@ -58,7 +69,7 @@ impl Plan {
             }
             half *= 2;
         }
-        Self { fft_size, cos, sin, rev, stage_cos, stage_sin }
+        Self { fft_size, cos, sin, rev, stage_cos, stage_sin, rfft_cos, rfft_sin }
     }
 
     #[cfg(test)]
@@ -109,14 +120,60 @@ impl Plan {
             len *= 2;
         }
     }
+    /// Unpacks a size-`B` forward complex DFT of even/odd packed real samples into
+    /// bins `0..B` of the size-`2B` real DFT (bin 0 imaginary is 0; Nyquist omitted).
+    #[inline]
+    fn unpack_rfft(&self, z_re: &[f32], z_im: &[f32], out_re: &mut [f32], out_im: &mut [f32]) {
+        let b = self.fft_size;
+        out_re[0] = z_re[0] + z_im[0];
+        out_im[0] = 0.0;
+        let wr_tab = &self.rfft_cos;
+        let wi_tab = &self.rfft_sin;
+        for k in 1..b {
+            let bk = b - k;
+            let (ar, ai) = (z_re[k], z_im[k]);
+            let (br, bi) = (z_re[bk], z_im[bk]);
+            let zer = 0.5 * (ar + br);
+            let zei = 0.5 * (ai - bi);
+            let zor = 0.5 * (ai + bi);
+            let zoi = 0.5 * (br - ar);
+            let (wr, wi) = (wr_tab[k], wi_tab[k]);
+            out_re[k] = zer + (wr * zor - wi * zoi);
+            out_im[k] = zei + (wr * zoi + wi * zor);
+        }
+    }
+
+    /// Packs bins `0..B` of a conjugate-symmetric size-`2B` real spectrum (with
+    /// `Im(Y[0]) = 0` and Nyquist `Y[B] = 0`) into a size-`B` complex spectrum `2U`
+    /// whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`.
+    #[inline]
+    fn pack_irfft(&self, y_re: &[f32], y_im: &[f32], u_re: &mut [f32], u_im: &mut [f32]) {
+        let b = self.fft_size;
+        u_re[0] = y_re[0];
+        u_im[0] = y_re[0];
+        let wr_tab = &self.rfft_cos;
+        let wi_tab = &self.rfft_sin;
+        for k in 1..b {
+            let bk = b - k;
+            let (ar, ai) = (y_re[k], y_im[k]);
+            let (br, bi) = (y_re[bk], y_im[bk]);
+            let sr = ar + br;
+            let si = ai - bi;
+            let dr = ar - br;
+            let di = ai + bi;
+            let (wr, wi) = (wr_tab[k], wi_tab[k]);
+            u_re[k] = sr + (wi * dr - wr * di);
+            u_im[k] = si + (wr * dr + wi * di);
+        }
+    }
 }
 
 fn plan(block: usize) -> &'static Plan {
     static PLAN_512: OnceLock<Plan> = OnceLock::new();
     static PLAN_1024: OnceLock<Plan> = OnceLock::new();
     match block {
-        512 => PLAN_512.get_or_init(|| Plan::build(1024)),
-        1024 => PLAN_1024.get_or_init(|| Plan::build(2048)),
+        512 => PLAN_512.get_or_init(|| Plan::build(512)),
+        1024 => PLAN_1024.get_or_init(|| Plan::build(1024)),
         other => unreachable!("unsupported convolution block size {other}"),
     }
 }
@@ -220,6 +277,7 @@ impl Convolver {
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
         let b = self.ir.block;
         let n = 2 * b;
+        let half_b = b / 2;
         let parts = self.ir.parts;
         let fft = plan(b);
 
@@ -236,18 +294,33 @@ impl Convolver {
                 return;
             }
         } else {
-            let mut re = [0f32; MAX_FFT];
-            let mut im = [0f32; MAX_FFT];
-            for (r, &v) in re[..b].iter_mut().zip(input.iter().take(b)) {
-                *r = if v.is_finite() { v } else { 0.0 };
+            // Pack real input `x[0..b]` (with zero-padded second half `x[b..2b] = 0`)
+            // into a size-`b` complex array `z[m] = x[2m] + i*x[2m+1]` for `m < b/2`.
+            let mut re = [0f32; MAX_HALF_FFT];
+            let mut im = [0f32; MAX_HALF_FFT];
+            let in_len = input.len().min(b);
+            let pairs = in_len / 2;
+            for m in 0..pairs {
+                let a = input[2 * m];
+                let c = input[2 * m + 1];
+                re[m] = if a.is_finite() { a } else { 0.0 };
+                im[m] = if c.is_finite() { c } else { 0.0 };
             }
-            fft.run_with(&mut re[..n], &mut im[..n], false, kernels);
-            self.x_re[slot..slot + b].copy_from_slice(&re[..b]);
-            self.x_im[slot..slot + b].copy_from_slice(&im[..b]);
+            if in_len % 2 == 1 {
+                let a = input[in_len - 1];
+                re[pairs] = if a.is_finite() { a } else { 0.0 };
+            }
+            fft.run_with(&mut re[..b], &mut im[..b], false, kernels);
+            fft.unpack_rfft(
+                &re[..b],
+                &im[..b],
+                &mut self.x_re[slot..slot + b],
+                &mut self.x_im[slot..slot + b],
+            );
         }
         // Sum over k of X[t-k] * H[k]
-        let mut yr = [0f32; MAX_FFT];
-        let mut yi = [0f32; MAX_FFT];
+        let mut yr = [0f32; MAX_HALF_FFT];
+        let mut yi = [0f32; MAX_HALF_FFT];
         for k in 0..parts {
             let x = ((self.head + parts - k) % parts) * b;
             let h = k * b;
@@ -255,16 +328,22 @@ impl Convolver {
             let (hr, hi) = (&self.ir.h_re[h..h + b], &self.ir.h_im[h..h + b]);
             (kernels.complex_mac)(&mut yr[..b], &mut yi[..b], xr, xi, hr, hi);
         }
-        // Conjugate symmetry of a real signal's spectrum (Nyquist stays 0).
-        for bin in 1..b {
-            yr[n - bin] = yr[bin];
-            yi[n - bin] = -yi[bin];
-        }
+        // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = 0).
         yi[0] = 0.0;
-        fft.run_with(&mut yr[..n], &mut yi[..n], true, kernels);
+        let mut ur = [0f32; MAX_HALF_FFT];
+        let mut ui = [0f32; MAX_HALF_FFT];
+        fft.pack_irfft(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b]);
+        fft.run_with(&mut ur[..b], &mut ui[..b], true, kernels);
         let scale = gain / n as f32;
         let out_n = output.len().min(b);
-        (kernels.scale)(&mut output[..out_n], &yr[b..b + out_n], scale);
+        let out_pairs = out_n / 2;
+        for j in 0..out_pairs {
+            output[2 * j] = ur[half_b + j] * scale;
+            output[2 * j + 1] = ui[half_b + j] * scale;
+        }
+        if out_n % 2 == 1 {
+            output[out_n - 1] = ur[half_b + out_pairs] * scale;
+        }
     }
 }
 
@@ -276,15 +355,22 @@ pub(super) fn layout_for(ir: &[f32], block: usize) -> Vec<f32> {
     let blocks = ir.len().div_ceil(block) + 1;
     let mut out = vec![0f32; (blocks + 1) * n];
     for k in 0..blocks {
-        let mut re = vec![0f32; n];
-        let mut im = vec![0f32; n];
-        for (i, r) in re.iter_mut().enumerate() {
-            let t = (k * block + i) as isize - block as isize;
-            if t >= 0 && (t as usize) < ir.len() {
-                *r = ir[t as usize];
+        let mut z_re = vec![0f32; block];
+        let mut z_im = vec![0f32; block];
+        for m in 0..block {
+            let t0 = (k * block + 2 * m) as isize - block as isize;
+            let t1 = t0 + 1;
+            if t0 >= 0 && (t0 as usize) < ir.len() {
+                z_re[m] = ir[t0 as usize];
+            }
+            if t1 >= 0 && (t1 as usize) < ir.len() {
+                z_im[m] = ir[t1 as usize];
             }
         }
-        fft.run(&mut re, &mut im, false);
+        fft.run(&mut z_re, &mut z_im, false);
+        let mut re = vec![0f32; block];
+        let mut im = vec![0f32; block];
+        fft.unpack_rfft(&z_re, &z_im, &mut re, &mut im);
         for bin in 0..block {
             out[k * n + 2 * bin] = re[bin];
             out[k * n + 2 * bin + 1] = if bin == 0 { 0.0 } else { im[bin] };
@@ -327,7 +413,7 @@ mod tests {
         let Some(vector) = larp_simd::float::vector_kernels(false) else { return };
         let scalar = larp_simd::float::SCALAR;
         for block in [512usize, 1024] {
-            let n = 2 * block;
+            let n = block;
             for inverse in [false, true] {
                 let mut re: Vec<f32> = (0..n).map(|i| ((i * 7919 % 257) as f32 - 128.0) / 37.0).collect();
                 let mut im: Vec<f32> = (0..n)

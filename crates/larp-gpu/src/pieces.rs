@@ -1187,6 +1187,79 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     Some(p.system as u64 + (at - a))
 }
 
+/// Outcome of reading an unwritten CPU-accessible range (ordinary memory or an
+/// unwritten `pieces` system copy, guarded under `STATE` against concurrent release).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnwrittenRead {
+    Ok,
+    Owned,
+    Unreadable,
+}
+
+/// Fast pre-check that `[at, at + len)` is readable either from ordinary memory
+/// (not GPU-owned) or from an unwritten `pieces` system copy.
+pub(crate) fn check_unwritten_range(at: u64, len: u64) -> UnwrittenRead {
+    if len == 0 {
+        return UnwrittenRead::Ok;
+    }
+    if !holds(at, len) {
+        return if crate::regions::owned(at as usize, len as usize) {
+            UnwrittenRead::Owned
+        } else {
+            UnwrittenRead::Ok
+        };
+    }
+    let g = state();
+    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+        return UnwrittenRead::Unreadable;
+    };
+    if p.written {
+        return UnwrittenRead::Owned;
+    }
+    if (at - a).saturating_add(len) > p.used as u64 {
+        return UnwrittenRead::Unreadable;
+    }
+    UnwrittenRead::Ok
+}
+
+/// Reads `[at + from, at + from + dst.len())` into `dst`, transparently resolving
+/// unwritten `pieces` addresses to their CPU system copy while holding `STATE` so
+/// the system copy cannot be unmapped concurrently.
+pub(crate) fn read_unwritten_into(at: u64, from: u64, dst: &mut [u8]) -> UnwrittenRead {
+    if dst.is_empty() {
+        return UnwrittenRead::Ok;
+    }
+    let len = dst.len() as u64;
+    let addr = at.wrapping_add(from);
+    if !holds(at, from.saturating_add(len)) {
+        if crate::regions::owned(addr as usize, dst.len()) {
+            return UnwrittenRead::Owned;
+        }
+        return if crate::host::read_into(addr as *const u8, dst) {
+            UnwrittenRead::Ok
+        } else {
+            UnwrittenRead::Unreadable
+        };
+    }
+    let g = state();
+    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+        return UnwrittenRead::Unreadable;
+    };
+    if p.written {
+        return UnwrittenRead::Owned;
+    }
+    let rel = (at - a).saturating_add(from);
+    if rel.saturating_add(len) > p.used as u64 {
+        return UnwrittenRead::Unreadable;
+    }
+    let src = (p.system as u64).wrapping_add(rel);
+    if crate::host::read_into(src as *const u8, dst) {
+        UnwrittenRead::Ok
+    } else {
+        UnwrittenRead::Unreadable
+    }
+}
+
 /// Shaders were declared to write `[address, address + len)`, piece
 /// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
 /// Counted by asker, kind and bind.

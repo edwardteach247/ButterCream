@@ -13,9 +13,8 @@
 //! `toggled!` switches of `larp-gpu` are (read the same way here,
 //! because this crate sits below that one): `LARP_SIMD_MEMORY` and
 //! `LARP_SIMD_AUDIO`. The global baseline overrides them.
-//! `LARP_SIMD_FMA=1` lets the float kernels fuse multiplies and adds
-//! (off by default: results then differ in the last bits from the
-//! reference). `LARP_SIMD_VERIFY=1` runs the reference beside each
+//! `LARP_SIMD_FMA=0` disables fusing multiplies and adds in the float kernels
+//! (on by default when the processor has FMA). `LARP_SIMD_VERIFY=1` runs the reference beside each
 //! vector kernel on the same inputs and warns on the first difference; a
 //! check for a test run, not for play.
 
@@ -92,8 +91,9 @@ impl SimdConfig {
                 cpu.avx2
             }
         };
-        let fma = vector && asked_for("LARP_SIMD_FMA");
-        if fma && !cpu.fma {
+        let fma_explicit_on = asked_for("LARP_SIMD_FMA");
+        let fma_wanted = vector && toggled("LARP_SIMD_FMA");
+        if vector && fma_explicit_on && !cpu.fma {
             refused.push(Refused::NoFma);
         }
         let config = SimdConfig {
@@ -101,7 +101,7 @@ impl SimdConfig {
             vector,
             memory: vector && toggled("LARP_SIMD_MEMORY"),
             audio: vector && toggled("LARP_SIMD_AUDIO"),
-            fma: fma && cpu.fma,
+            fma: fma_wanted && cpu.fma,
             verify: vector && asked_for("LARP_SIMD_VERIFY"),
             cpu,
         };
@@ -166,10 +166,10 @@ mod tests {
     #[test]
     fn auto_uses_what_the_processor_has() {
         let (on, refused) = read(all(), &[]);
-        assert!(on.vector && on.memory && on.audio && !on.fma && !on.verify);
+        assert!(on.vector && on.memory && on.audio && on.fma && !on.verify);
         assert!(refused.is_empty());
         let (off, refused) = read(CpuFeatures { avx2: false, ..all() }, &[]);
-        assert!(!off.vector && !off.memory && !off.audio);
+        assert!(!off.vector && !off.memory && !off.audio && !off.fma);
         assert!(refused.is_empty());
     }
 
@@ -195,10 +195,13 @@ mod tests {
 
     #[test]
     fn fma_is_asked_for_and_needs_the_processor() {
-        let (c, _) = read(all(), &[("LARP_SIMD_FMA", "true")]);
+        let (c, _) = read(all(), &[("LARP_SIMD_FMA", "0")]);
         assert!(!c.fma);
         let (c, _) = read(all(), &[("LARP_SIMD_FMA", "1")]);
         assert!(c.fma);
+        let (c, refused) = read(CpuFeatures { fma: false, ..all() }, &[]);
+        assert!(!c.fma);
+        assert!(refused.is_empty());
         let (c, refused) = read(CpuFeatures { fma: false, ..all() }, &[("LARP_SIMD_FMA", "1")]);
         assert!(!c.fma);
         assert_eq!(refused, vec![Refused::NoFma]);
