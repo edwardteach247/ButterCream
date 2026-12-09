@@ -182,7 +182,7 @@ pub(crate) fn mover() {
             room -= bytes;
             let (s, l) = copy.span();
             moved_spans.push((s, l, frame));
-            crate::host::retire(copy);
+            crate::host::retire_release(0, copy);
         }
     }
     if !moved_spans.is_empty() {

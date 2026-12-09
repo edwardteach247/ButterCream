@@ -417,7 +417,7 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }

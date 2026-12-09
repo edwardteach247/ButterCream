@@ -236,8 +236,8 @@ struct LetGo(Vec<Arc<Shadow>>);
 
 impl Drop for LetGo {
     fn drop(&mut self) {
-        for shadow in self.0.drain(..) {
-            crate::host::retire(shadow);
+        if !self.0.is_empty() {
+            crate::host::retire_release(0, std::mem::take(&mut self.0));
         }
     }
 }

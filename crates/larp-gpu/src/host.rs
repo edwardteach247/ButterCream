@@ -1198,7 +1198,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        reap_now(bytes, object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -4152,13 +4152,59 @@ impl Deferred {
     }
 }
 
+/// Send wrapper for COM `IUnknown` references held by a finished `HostList`
+/// (`Deferred::kept`). D3D12 COM `Release()` is free-threaded, matching
+/// `unsafe impl Send for HostList`.
+struct SendKept(#[allow(dead_code)] Vec<windows::core::IUnknown>);
+// SAFETY: D3D12 COM objects stored in `Deferred::kept` (pipelines, root
+// signatures, descriptor heaps, resources) are free-threaded interfaces whose
+// `Release()` may execute on `larp-reaper`.
+unsafe impl Send for SendKept {}
+
+/// Release-only GPU resources taken from one or more finished `HostList`s so
+/// `list::recycle` (`Place::Land`) and `HostList::reset` can hand them to
+/// `larp-reaper` in a single batch instead of running COM `Release()` and
+/// `Shadow`/`HeapPassSpans` drops on the submit/recording threads.
+#[derive(Default)]
+pub(crate) struct DeferredReap {
+    upload_bytes: usize,
+    uploads: Vec<ID3D12Resource>,
+    held: Vec<Box<dyn std::any::Any + Send>>,
+    kept: Vec<SendKept>,
+    shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    spans: Vec<std::sync::Arc<HeapPassSpans>>,
+    textures: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl DeferredReap {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uploads.is_empty()
+            && self.held.is_empty()
+            && self.kept.is_empty()
+            && self.shadows.is_empty()
+            && self.spans.is_empty()
+            && self.textures.is_empty()
+    }
+
+    pub(crate) fn upload_bytes(&self) -> usize {
+        self.upload_bytes
+    }
+
+    pub(crate) fn flush(self) {
+        if !self.is_empty() {
+            let bytes = self.upload_bytes;
+            reap_now(bytes, self);
+        }
+    }
+}
+
 impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
     /// capacity ([`Reuse`]): the counts of [`Drop`] first, then each field
     /// in the order of its declaration, the order they were dropped in.
-    /// Returns any non-empty upload resources and `held` boxes so the caller
-    /// can drop them outside `self.deferred()` via `reap_now`.
-    fn clear(&mut self) -> (usize, Vec<ID3D12Resource>, Vec<Box<dyn std::any::Any + Send>>) {
+    /// Appends release-only COM resources and last-ref `Arc`s into `reap` so
+    /// the caller can offload them outside `self.deferred()` via `reap_now`.
+    fn clear(&mut self, reap: &mut DeferredReap) {
         let Deferred {
             copies,
             uploads,
@@ -4189,21 +4235,55 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-        let reap_upload_bytes = *upload_bytes as usize;
-        let reap_uploads = if uploads.is_empty() { Vec::new() } else { std::mem::take(uploads) };
-        let reap_held = if held.is_empty() { Vec::new() } else { std::mem::take(held) };
+        if !uploads.is_empty() {
+            reap.upload_bytes = reap.upload_bytes.saturating_add(*upload_bytes as usize);
+            reap.uploads.extend(uploads.drain(..));
+            uploads.reuse();
+        }
+        if !held.is_empty() {
+            reap.held.extend(held.drain(..));
+            held.reuse();
+        }
         copies.reuse();
         *upload_bytes = 0;
-        kept.reuse();
+        if !kept.is_empty() {
+            reap.kept.push(SendKept(std::mem::take(kept)));
+        }
         kept_ids.reuse();
-        copies_held.reuse();
-        held_spans.reuse();
+        if !copies_held.is_empty() {
+            for (_, shadow) in copies_held.drain() {
+                if std::sync::Arc::strong_count(&shadow) == 1 {
+                    reap.shadows.push(shadow);
+                }
+            }
+            copies_held.reuse();
+        }
+        if !held_spans.is_empty() {
+            for span in held_spans.drain(..) {
+                if std::sync::Arc::strong_count(&span) == 1 {
+                    reap.spans.push(span);
+                }
+            }
+            held_spans.reuse();
+        }
         staged_directories.reuse();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
-        backs.reuse();
-        wrote.reuse();
+        if !backs.is_empty() {
+            for (res, _, _) in backs.drain(..) {
+                reap.uploads.push(res);
+            }
+            backs.reuse();
+        }
+        if !wrote.is_empty() {
+            for (_, tex) in wrote.drain() {
+                if std::sync::Arc::strong_count(&tex) == 1 {
+                    reap.textures.push(tex);
+                }
+            }
+            wrote.reuse();
+        }
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
@@ -4216,7 +4296,6 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
-        (reap_upload_bytes, reap_uploads, reap_held)
     }
 }
 
@@ -8222,9 +8301,11 @@ impl Host {
         let t_take = prof.map(|t| t.elapsed());
         let uploads_n = drained.as_ref().map_or(0, |d| d.uploads.len());
         let mirrors_n = drained.as_ref().map_or(0, |d| d.mirrors.len());
-        if let Some(drained) = drained {
-            self.texture_drain(number, drained, pre);
-        }
+        let drain_created = if let Some(drained) = drained {
+            self.texture_drain(number, drained, pre)
+        } else {
+            0
+        };
         let t_drain = prof.map(|t| t.elapsed());
         let mut due = crate::texevents::due();
         let due_n = due.len();
@@ -8264,7 +8345,7 @@ impl Host {
         }
         if let Some(t0) = prof {
             let total = t0.elapsed();
-            if total.as_micros() >= 15_000 {
+            if total.as_micros() >= 4_000 {
                 let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
                 let tm = t_mips.unwrap_or_default();
                 let tt = t_take.unwrap_or(tm);
@@ -8272,7 +8353,7 @@ impl Host {
                 let tu = t_due.unwrap_or(td);
                 tracing::warn!(
                     target: "larp_gpu::hitch",
-                    "texture_send_detail frame={} total_ms={:.1} mips_ms={:.1} take_ms={:.1} drain_ms={:.1} due_ms={:.1} linger_ms={:.1} uploads={uploads_n} mirrors={mirrors_n} due={due_n}",
+                    "texture_send_detail frame={} total_ms={:.1} mips_ms={:.1} take_ms={:.1} drain_ms={:.1} due_ms={:.1} linger_ms={:.1} uploads={uploads_n} mirrors={mirrors_n} due={due_n} drain_created={drain_created}",
                     crate::frame::current(),
                     ms(total),
                     ms(tm),
@@ -8286,12 +8367,14 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
+    /// Returns how many textures had to be created synchronously on the submit thread.
     fn texture_drain(
         &self,
         number: u64,
         drained: crate::texevents::Drained,
         pre: Option<&mut Vec<Option<ID3D12CommandList>>>,
-    ) {
+    ) -> u32 {
+        let mut drain_created: u32 = 0;
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -8322,7 +8405,14 @@ impl Host {
                 .iter()
                 .map(|u| &*u.hosted)
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+                .filter_map(|h| {
+                    let was_made = h.made().is_some();
+                    let tex = h.texture(crate::texevents::Maker::Drain)?;
+                    if !was_made {
+                        drain_created += 1;
+                    }
+                    Some((h, tex))
+                })
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
@@ -8422,6 +8512,7 @@ impl Host {
                 crate::descriptor::mirror_now(handle);
             }
         }
+        drain_created
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -8449,7 +8540,7 @@ impl Host {
         let ops = crate::mips::take();
         if ops.is_empty() {
             if let (Some(t0), Some(t1)) = (t_all, t_sub)
-                && t1.duration_since(t0).as_millis() >= 15
+                && t1.duration_since(t0).as_micros() >= 4_000
             {
                 tracing::warn!(
                     target: "larp_gpu::hitch",
@@ -8729,7 +8820,7 @@ impl Host {
             (t_all, t_sub, t_take, t_open, t_encode, t_record, t_sent)
         {
             let total = t0.elapsed();
-            if total.as_millis() >= 15 {
+            if total.as_micros() >= 4_000 {
                 let t5 = std::time::Instant::now();
                 let ms = |a: std::time::Instant, b: std::time::Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
                 tracing::warn!(
@@ -11954,7 +12045,15 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
-        self.clear();
+        let mut reap = DeferredReap::default();
+        self.release_into(&mut reap);
+        reap.flush();
+    }
+
+    /// As [`HostList::release`], appending release-only objects to `reap` so
+    /// callers recycling many lists (`list::recycle`) flush in a single batch.
+    pub(crate) fn release_into(&self, reap: &mut DeferredReap) {
+        self.clear_into(reap);
         let old = std::mem::replace(
             &mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()),
             [None, None, None],
@@ -12030,13 +12129,19 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        let mut reap = DeferredReap::default();
+        self.clear_into(&mut reap);
+        reap.flush();
+    }
+
+    fn clear_into(&self, reap: &mut DeferredReap) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
-        let (reap_upload_bytes, reap_uploads, reap_held) = {
+        {
             let mut deferred = self.deferred();
             let had_copies = !deferred.copies_held.is_empty();
             let had_kept = !deferred.kept_ids.is_empty();
-            let reaped = deferred.clear();
+            deferred.clear(reap);
             if had_copies {
                 for held in &self.held_lately {
                     held.store(0, Ordering::Relaxed);
@@ -12047,10 +12152,6 @@ impl HostList {
                     kept.store(0, Ordering::Relaxed);
                 }
             }
-            reaped
-        };
-        if !reap_uploads.is_empty() || !reap_held.is_empty() {
-            reap_now(reap_upload_bytes, (reap_uploads, reap_held));
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);

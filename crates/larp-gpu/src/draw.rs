@@ -613,13 +613,29 @@ struct Memo {
 
 impl Memo {
     fn clear(&mut self) {
+        let mut retired: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         if self.recent_filled > 0 {
-            self.recent = [None, None, None, None];
+            for entry in &mut self.recent {
+                if let Some(b) = entry.take()
+                    && std::sync::Arc::strong_count(&b.copy) == 1
+                {
+                    retired.push(b.copy);
+                }
+            }
             self.recent_filled = 0;
         }
         if self.filled > 0 {
-            self.slots.iter_mut().for_each(|s| *s = None);
+            for slot in &mut self.slots {
+                if let Some((_, _, shadow)) = slot.take()
+                    && std::sync::Arc::strong_count(&shadow) == 1
+                {
+                    retired.push(shadow);
+                }
+            }
             self.filled = 0;
+        }
+        if !retired.is_empty() {
+            crate::host::reap_now(0, retired);
         }
     }
 
@@ -2526,7 +2542,9 @@ struct Picks {
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    slots: crate::host::FastMap<u32, Picked>,
+    /// Dense slot table indexed by title descriptor slot (`0..heap.count`),
+    /// avoiding hash-map probing and per-entry key overhead on ~84k slots.
+    slots: Vec<Option<Picked>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// Small watched ranges (`len <= SMALL_WATCH_MAX`) stored flat as
@@ -2542,6 +2560,13 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// Cached pre-partitioned snapshot of `spans` (rebuilt only when `spans` mutates).
     spans_cache: Option<std::sync::Arc<crate::host::HeapPassSpans>>,
+    /// Invalidated last-ref `HeapPassSpans` snapshots deferred to `larp-reaper`
+    /// at the end of `heap_pass` so dropping ~6,100 `Arc<Shadow>` refs and their
+    /// COM resources never stalls the submit thread inside `picks.replace`.
+    retired_caches: Vec<std::sync::Arc<crate::host::HeapPassSpans>>,
+    /// Last-ref `Arc<Shadow>` instances removed during `picks.replace`, deferred
+    /// to `larp-reaper` at the end of `heap_pass`.
+    retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Reusable scratch buffer for parallel `HeapMirrorPool` outputs.
     results_scratch: Vec<Option<Picked>>,
     /// The slots whose view reads a copy.
@@ -2561,36 +2586,183 @@ fn picked_eq(a: &Picked, b: &Picked) -> bool {
         }
 }
 
+/// Start/end range multiset for one [`Span`]: inline for the 90%+ of copies
+/// whose views share a single `(from, to)` range (zero `BTreeMap` allocations),
+/// spilling to dual `BTreeMap`s only when distinct endpoints coexist.
+enum SpanEnds {
+    Single {
+        from: u64,
+        to: u64,
+        count: u32,
+    },
+    Multi {
+        from: std::collections::BTreeMap<u64, u32>,
+        to: std::collections::BTreeMap<u64, u32>,
+    },
+}
+
+impl SpanEnds {
+    #[inline]
+    fn new(from: u64, to: u64) -> Self {
+        Self::Single { from, to, count: 1 }
+    }
+
+    #[inline]
+    fn bounds(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Single { from, to, count } => (*count > 0).then_some((*from, *to)),
+            Self::Multi { from, to } => Some((*from.keys().next()?, *to.keys().next_back()?)),
+        }
+    }
+
+    /// Inserts `(f, t)`. Returns `true` if the overall `(min_from, max_to)` changed.
+    fn insert(&mut self, f: u64, t: u64) -> bool {
+        match self {
+            Self::Single { from, to, count } => {
+                if f == *from && t == *to {
+                    *count += 1;
+                    return false;
+                }
+                let (old_from, old_to, old_count) = (*from, *to, *count);
+                let mut from_map = std::collections::BTreeMap::new();
+                from_map.insert(old_from, old_count);
+                *from_map.entry(f).or_default() += 1;
+                let mut to_map = std::collections::BTreeMap::new();
+                to_map.insert(old_to, old_count);
+                *to_map.entry(t).or_default() += 1;
+                *self = Self::Multi { from: from_map, to: to_map };
+                f < old_from || t > old_to
+            }
+            Self::Multi { from, to } => {
+                let old_min = from.keys().next().copied();
+                let old_max = to.keys().next_back().copied();
+                *from.entry(f).or_default() += 1;
+                *to.entry(t).or_default() += 1;
+                old_min.is_none_or(|m| f < m) || old_max.is_none_or(|m| t > m)
+            }
+        }
+    }
+
+    /// Removes one occurrence of `(f, t)`. Returns `(is_empty, bounds_changed)`.
+    fn remove(&mut self, f: u64, t: u64) -> (bool, bool) {
+        match self {
+            Self::Single { from, to, count } => {
+                if f == *from && t == *to && *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        return (true, true);
+                    }
+                }
+                (false, false)
+            }
+            Self::Multi { from, to } => {
+                let old_min = from.keys().next().copied();
+                let old_max = to.keys().next_back().copied();
+                for (ends, at) in [(&mut *from, &f), (&mut *to, &t)] {
+                    if let Some(n) = ends.get_mut(at) {
+                        *n -= 1;
+                        if *n == 0 {
+                            ends.remove(at);
+                        }
+                    }
+                }
+                if from.is_empty() {
+                    return (true, true);
+                }
+                let new_min = from.keys().next().copied();
+                let new_max = to.keys().next_back().copied();
+                if from.len() == 1 && to.len() == 1 {
+                    let (&sf, &cnt) = from.iter().next().unwrap();
+                    let (&st, _) = to.iter().next().unwrap();
+                    *self = Self::Single { from: sf, to: st, count: cnt };
+                }
+                (false, old_min != new_min || old_max != new_max)
+            }
+        }
+    }
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    ends: SpanEnds,
 }
 
+type RetiredPicks = (
+    Vec<std::sync::Arc<crate::host::HeapPassSpans>>,
+    Vec<std::sync::Arc<crate::shadow::Shadow>>,
+);
+
 impl Picks {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[inline]
+    fn slot_get(&self, slot: u32) -> Option<&Picked> {
+        self.slots.get(slot as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn invalidate_spans_cache(&mut self) {
+        if let Some(old) = self.spans_cache.take() {
+            if std::sync::Arc::strong_count(&old) == 1 {
+                self.retired_caches.push(old);
+            }
+        }
+    }
+
+    #[inline]
+    fn retire_shadow(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        if std::sync::Arc::strong_count(&shadow) == 1 {
+            self.retired_shadows.push(shadow);
+        }
+    }
+
+    fn take_retired(&mut self) -> Option<RetiredPicks> {
+        if self.retired_caches.is_empty() && self.retired_shadows.is_empty() {
+            return None;
+        }
+        Some((
+            std::mem::take(&mut self.retired_caches),
+            std::mem::take(&mut self.retired_shadows),
+        ))
+    }
+
     /// Replaces `slot`'s picked record, skipping all BTree mutations and
     /// `spans_cache` invalidation when the new record is identical to the old,
     /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
     fn replace(&mut self, slot: u32, next: Option<Picked>) {
-        match (self.slots.get(&slot), &next) {
+        let idx = slot as usize;
+        match (self.slots.get(idx).and_then(Option::as_ref), &next) {
             (None, None) => return,
             (Some(old), Some(new)) if picked_eq(old, new) => return,
             (Some(_), Some(_)) => {
                 let new = next.unwrap();
-                let was = self.slots.insert(slot, new).unwrap();
-                let cur = &self.slots[&slot];
-                if was.entry != cur.entry {
+                let was = self.slots[idx].replace(new).unwrap();
+                let cur = self.slots[idx].as_ref().unwrap();
+                let cur_entry = cur.entry;
+                let cur_watch = cur.watch;
+                let same_copy = match (&was.copy, &cur.copy) {
+                    (None, None) => true,
+                    (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
+                        fa == fb && ta == tb && std::sync::Arc::ptr_eq(sa, sb)
+                    }
+                    _ => false,
+                };
+                let new_copy = if !same_copy {
+                    cur.copy.as_ref().map(|(s, f, t)| (s.clone(), *f, *t))
+                } else {
+                    None
+                };
+                if was.entry != cur_entry {
                     if let Some(entry) = was.entry {
                         self.by_entry.remove(&(entry, slot));
                     }
-                    if let Some(entry) = cur.entry {
+                    if let Some(entry) = cur_entry {
                         self.by_entry.insert((entry, slot));
                     }
                 }
-                if was.watch != cur.watch {
+                if was.watch != cur_watch {
                     if was.watch.1.saturating_sub(was.watch.0) <= SMALL_WATCH_MAX {
                         self.by_watch_small.remove(&(was.watch.0, was.watch.1, slot));
                     } else if let Some(at) = self.by_watch_large.get_mut(&was.watch) {
@@ -2599,26 +2771,18 @@ impl Picks {
                             self.by_watch_large.remove(&was.watch);
                         }
                     }
-                    let watch = cur.watch;
-                    if watch.1.saturating_sub(watch.0) <= SMALL_WATCH_MAX {
-                        self.by_watch_small.insert((watch.0, watch.1, slot));
+                    if cur_watch.1.saturating_sub(cur_watch.0) <= SMALL_WATCH_MAX {
+                        self.by_watch_small.insert((cur_watch.0, cur_watch.1, slot));
                     } else {
-                        self.by_watch_large.entry(watch).or_default().insert(slot);
+                        self.by_watch_large.entry(cur_watch).or_default().insert(slot);
                     }
                 }
-                let same_copy = match (&was.copy, &cur.copy) {
-                    (None, None) => true,
-                    (Some((sa, fa, ta)), Some((sb, fb, tb))) => {
-                        fa == fb && ta == tb && std::sync::Arc::ptr_eq(sa, sb)
-                    }
-                    _ => false,
-                };
                 if !same_copy {
-                    if let Some((shadow, from, to)) = &was.copy {
-                        self.remove_span(shadow, *from, *to);
+                    if let Some((shadow, from, to)) = was.copy {
+                        self.remove_span(&shadow, from, to);
+                        self.retire_shadow(shadow);
                     }
-                    if let Some((shadow, from, to)) = &self.slots[&slot].copy {
-                        let (shadow, from, to) = (shadow.clone(), *from, *to);
+                    if let Some((shadow, from, to)) = new_copy {
                         self.insert_span(&shadow, from, to);
                     }
                 }
@@ -2626,7 +2790,11 @@ impl Picks {
             }
             _ => {}
         }
-        self.take(slot);
+        if let Some(was) = self.take(slot)
+            && let Some((shadow, _, _)) = was.copy
+        {
+            self.retire_shadow(shadow);
+        }
         if let Some(new) = next {
             self.put(slot, new);
         }
@@ -2634,26 +2802,15 @@ impl Picks {
 
     fn remove_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if let Some(span) = self.spans.get_mut(&key) {
-            let old_min = span.from.keys().next().copied();
-            let old_max = span.to.keys().next_back().copied();
-            for (ends, at) in [(&mut span.from, &from), (&mut span.to, &to)] {
-                if let Some(n) = ends.get_mut(at) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ends.remove(at);
-                    }
+        let outcome = self.spans.get_mut(&key).map(|span| span.ends.remove(from, to));
+        if let Some((is_empty, bounds_changed)) = outcome {
+            if is_empty {
+                if let Some(removed) = self.spans.remove(&key) {
+                    self.retire_shadow(removed.shadow);
                 }
-            }
-            if span.from.is_empty() {
-                self.spans.remove(&key);
-                self.spans_cache = None;
-            } else {
-                let new_min = span.from.keys().next().copied();
-                let new_max = span.to.keys().next_back().copied();
-                if old_min != new_min || old_max != new_max {
-                    self.spans_cache = None;
-                }
+                self.invalidate_spans_cache();
+            } else if bounds_changed {
+                self.invalidate_spans_cache();
             }
             self.views -= 1;
         }
@@ -2661,27 +2818,24 @@ impl Picks {
 
     fn insert_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let mut is_new = false;
-        let span = self.spans.entry(key).or_insert_with(|| {
-            is_new = true;
-            Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+        let bounds_changed = match self.spans.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(Span {
+                    shadow: shadow.clone(),
+                    ends: SpanEnds::new(from, to),
+                });
+                true
             }
-        });
-        let old_min = span.from.keys().next().copied();
-        let old_max = span.to.keys().next_back().copied();
-        *span.from.entry(from).or_default() += 1;
-        *span.to.entry(to).or_default() += 1;
-        if is_new || old_min.is_none_or(|m| from < m) || old_max.is_none_or(|m| to > m) {
-            self.spans_cache = None;
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().ends.insert(from, to),
+        };
+        if bounds_changed {
+            self.invalidate_spans_cache();
         }
         self.views += 1;
     }
 
     fn take(&mut self, slot: u32) -> Option<Picked> {
-        let was = self.slots.remove(&slot)?;
+        let was = self.slots.get_mut(slot as usize)?.take()?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
@@ -2711,7 +2865,11 @@ impl Picks {
         } else {
             self.by_watch_large.entry(picked.watch).or_default().insert(slot);
         }
-        self.slots.insert(slot, picked);
+        let idx = slot as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        self.slots[idx] = Some(picked);
     }
 
     fn extend_matching_watches(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
@@ -2746,7 +2904,7 @@ impl Picks {
         all_ptrs.reserve(n);
         let mut total_bytes = 0u64;
         for span in self.spans.values() {
-            let (Some(&from), Some(&to)) = (span.from.keys().next(), span.to.keys().next_back()) else {
+            let Some((from, to)) = span.ends.bounds() else {
                 continue;
             };
             total_bytes += to.saturating_sub(from);
@@ -4974,7 +5132,13 @@ impl State {
             }
             _ => {
                 slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
+                slots.extend(
+                    picks
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| s.is_some().then_some(i as u32)),
+                );
                 true
             }
         };
@@ -5091,7 +5255,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = picks.slots.get(&index)
+                && let before = picks.slot_get(index)
                 && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
@@ -5137,7 +5301,11 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' cached snapshot).
         let views = picks.views;
         let spans = picks.cached_spans();
+        let retired = picks.take_retired();
         drop(kept);
+        if let Some(retired) = retired {
+            crate::host::reap_now(0, retired);
+        }
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         {
             let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -9524,5 +9692,82 @@ mod retained_capacity_tests {
         assert!(!built_owes_reads(&high, Reads { bits: &[u64::MAX], picks: &[] }));
         assert!(built_owes_reads(&high, Reads { bits: &[0, 0, 1u64 << 5], picks: &[] }));
         assert!(built_owes_reads(&high, Reads { bits: &[0], picks: &[128 + 5] }));
+    }
+
+    #[test]
+    fn span_ends_transitions_single_multi_single_and_empty() {
+        let mut ends = SpanEnds::new(100, 200);
+        assert_eq!(ends.bounds(), Some((100, 200)));
+        assert!(matches!(ends, SpanEnds::Single { from: 100, to: 200, count: 1 }));
+
+        // Duplicate identical range stays inline with no bounds change.
+        assert!(!ends.insert(100, 200));
+        assert!(matches!(ends, SpanEnds::Single { from: 100, to: 200, count: 2 }));
+
+        // Wider range promotes to Multi and reports bounds_changed = true.
+        assert!(ends.insert(50, 200));
+        assert!(matches!(ends, SpanEnds::Multi { .. }));
+        assert_eq!(ends.bounds(), Some((50, 200)));
+
+        // Interior range does not change bounds.
+        assert!(!ends.insert(100, 150));
+        assert_eq!(ends.bounds(), Some((50, 200)));
+
+        // Removing the wider start changes bounds back to 100.
+        assert_eq!(ends.remove(50, 200), (false, true));
+        assert_eq!(ends.bounds(), Some((100, 200)));
+
+        // Removing the interior range leaves only (100, 200) x 2 -> demotes back to Single.
+        assert_eq!(ends.remove(100, 150), (false, false));
+        assert!(matches!(ends, SpanEnds::Single { from: 100, to: 200, count: 2 }));
+        assert_eq!(ends.bounds(), Some((100, 200)));
+
+        assert_eq!(ends.remove(100, 200), (false, false));
+        assert_eq!(ends.remove(100, 200), (true, true));
+        assert_eq!(ends.bounds(), None);
+    }
+
+    #[test]
+    fn picks_dense_slots_replace_and_watch_queries() {
+        let mut picks = Picks::default();
+        picks.replace(
+            12,
+            Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) }),
+        );
+        picks.replace(
+            5,
+            Some(Picked { copy: None, watch: (0x1000, 0x2000 + SMALL_WATCH_MAX + 64), entry: Some(9) }),
+        );
+        assert_eq!(picks.slot_get(12).and_then(|p| p.entry), Some(7));
+        assert_eq!(picks.slot_get(5).and_then(|p| p.entry), Some(9));
+        assert!(picks.slot_get(100).is_none());
+
+        // Identical replace is a no-op.
+        picks.replace(
+            12,
+            Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(7) }),
+        );
+        assert!(picks.by_entry.contains(&(7, 12)));
+
+        // Partial update changes entry and watch cleanly.
+        picks.replace(
+            12,
+            Some(Picked { copy: None, watch: (0x3000, 0x4000), entry: Some(8) }),
+        );
+        assert!(!picks.by_entry.contains(&(7, 12)));
+        assert!(picks.by_entry.contains(&(8, 12)));
+
+        let mut matched = Vec::new();
+        picks.extend_matching_watches(&[(0x3500, 0x3600)], &mut matched);
+        assert!(matched.contains(&12));
+        assert!(matched.contains(&5));
+
+        picks.replace(12, None);
+        picks.replace(5, None);
+        assert!(picks.slot_get(12).is_none());
+        assert!(picks.slot_get(5).is_none());
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch_small.is_empty());
+        assert!(picks.by_watch_large.is_empty());
     }
 }

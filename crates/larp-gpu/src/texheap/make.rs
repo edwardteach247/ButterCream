@@ -208,8 +208,8 @@ pub(crate) fn park(
             evicted.push(p.texture);
         }
     }
-    for t in evicted {
-        crate::host::retire(t);
+    if !evicted.is_empty() {
+        crate::host::retire_release(0, evicted);
     }
     None
 }
@@ -268,7 +268,7 @@ pub(crate) fn take(
                 "LARP_TEX_MAKE=recycle: parked texture failed take verification; retiring instead"
             );
         });
-        crate::host::retire(p.texture);
+        crate::host::retire_release(0, p.texture);
         return None;
     }
     Some((p.texture, p.bytes, p.state))
@@ -285,7 +285,7 @@ pub(crate) fn evict_for_budget() -> Option<u64> {
         park.pop_oldest()?
     };
     let bytes = p.bytes;
-    crate::host::retire(p.texture);
+    crate::host::retire_release(0, p.texture);
     Some(bytes)
 }
 
