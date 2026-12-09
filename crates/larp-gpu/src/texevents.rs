@@ -492,6 +492,7 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -548,6 +549,13 @@ impl Hosted {
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
+    }
+
+    /// True if this is a loaded-handle texture (`Hosted::for_loaded`), which is
+    /// the only kind whose `sent` state `crate::mips::sent_many` updates.
+    #[inline]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.kind == MIP_HANDLE && self.rest != SHADER_READ
     }
 
     /// The state the texture starts in before its first drain (`COPY_DEST` for a
@@ -613,28 +621,28 @@ impl Hosted {
                         (texture, bytes)
                     }
                     None => {
-                        let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                        let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
                             NOT_MADE.fetch_add(1, Relaxed);
                             return None;
                         };
-                        // SAFETY: plain queries on a live resource and device.
-                        let (made, bytes) = unsafe {
-                            let made = texture.GetDesc();
-                            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                        };
-                        // What the footprints go by ([`footprints`]).
-                        let d = &self.desc;
-                        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                            tracing::error!(
-                                ?made,
-                                described = ?d,
-                                "texture events: a host texture was made with another description than the one its levels' \
-                                 footprints were worked out from (said once; counted)"
-                            );
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            // SAFETY: plain query on a live resource; verifies what footprints go by.
+                            let made = unsafe { texture.GetDesc() };
+                            let d = &self.desc;
+                            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+                            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                                tracing::error!(
+                                    ?made,
+                                    described = ?d,
+                                    "texture events: a host texture was made with another description than the one its levels' \
+                                     footprints were worked out from (said once; counted)"
+                                );
+                            }
                         }
+                        let _ = host;
                         (texture, bytes)
                     }
                 };

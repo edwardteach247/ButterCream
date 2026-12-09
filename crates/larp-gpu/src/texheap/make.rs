@@ -1,15 +1,15 @@
-//! `LARP_TEX_MAKE=recycle|ahead` (opt-in, off by default):
+//! `LARP_TEX_MAKE=off|recycle|ahead` (opt-in, off by default):
 //! - `recycle`: parks dropped mip-handle textures by host resource shape (up to
-//!   `LARP_TEX_RECYCLE_MB`, default 256 MiB) and hands them back to matching makes
-//!   once their last submission has finished, skipping `CreatePlacedResource` +
-//!   D3D12MA allocation overhead. Evicted before kept textures under VRAM budget
-//!   pressure (`evict_for_budget`).
+//!   `LARP_TEX_RECYCLE_MB`, default VRAM-tiered: 64 MiB on <9 GiB, 128 MiB on 9-13 GiB,
+//!   256 MiB on >=13 GiB) and hands them back to matching makes once their last submission
+//!   has finished, skipping `CreatePlacedResource` + D3D12MA pool-mutex allocation overhead.
+//!   Evicted in a single batch before kept textures under VRAM budget pressure (`evict_for_budget`).
+//!   Note: kept opt-in because parked textures pin 32 MiB D3D12MA blocks on 12 GB GPUs (+226 MiB VRAM).
 //! - `ahead`: `recycle` plus an off-thread worker that pre-creates mip-handle
 //!   textures as soon as a kept-store miss opens a change.
-//!
-//! When unset/0, every hook is a single cached check with zero overhead.
+//! - `off` / `0` (default): disables parking and pre-creation.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -18,6 +18,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
+
+use crate::host::FastMap;
 
 pub(crate) const KIND_MIP: u8 = 0;
 pub(crate) const KIND_LOADED: u8 = 1;
@@ -65,16 +67,36 @@ pub(crate) fn ahead_on() -> bool {
     mode() >= 2
 }
 
-fn recycle_cap() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
+#[inline]
+fn default_recycle_cap_for_target(target: Option<u64>) -> u64 {
+    const MID_VRAM_TARGET: u64 = 9 << 30;
+    const HIGH_VRAM_TARGET: u64 = 13 << 30;
+    match target {
+        Some(t) if t >= HIGH_VRAM_TARGET => 256 << 20,
+        Some(t) if t >= MID_VRAM_TARGET => 128 << 20,
+        Some(_) => 64 << 20,
+        None => 128 << 20,
+    }
+}
+
+fn recycle_cap_override() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("LARP_TEX_RECYCLE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&mb| mb < (1 << 20))
-            .unwrap_or(256)
-            << 20
+            .map(|mb| mb << 20)
     })
+}
+
+#[inline]
+fn recycle_cap() -> u64 {
+    if let Some(bytes) = recycle_cap_override() {
+        return bytes;
+    }
+    let target = crate::cardmem::cached_figures().map(|f| f.target());
+    default_recycle_cap_for_target(target)
 }
 
 /// Exact shape key of a host `D3D12_RESOURCE_DESC`.
@@ -148,7 +170,7 @@ struct Parked {
 
 #[derive(Default)]
 struct Park {
-    by: HashMap<Key, VecDeque<Parked>>,
+    by: FastMap<Key, VecDeque<Parked>>,
     order: BTreeMap<u64, Key>,
     seq: u64,
     bytes: u64,
@@ -159,13 +181,22 @@ unsafe impl Send for Park {}
 
 static PARK: Mutex<Option<Park>> = Mutex::new(None);
 static MBZ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static PARKED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Park {
     fn pop_oldest(&mut self) -> Option<Parked> {
         let (seq, k) = self.order.pop_first()?;
         let q = self.by.get_mut(&k)?;
-        let i = q.iter().position(|p| p.seq == seq)?;
-        let p = q.remove(i)?;
+        // Entries are pushed in monotonically increasing `seq` order, so the oldest
+        // entry for `k` is at the front of `q`.
+        let p = if q.front().is_some_and(|f| f.seq == seq) {
+            q.pop_front()?
+        } else {
+            let i = q.iter().position(|p| p.seq == seq)?;
+            q.remove(i)?
+        };
         if q.is_empty() {
             self.by.remove(&k);
         }
@@ -207,6 +238,7 @@ pub(crate) fn park(
             let Some(p) = park.pop_oldest() else { break };
             evicted.push(p.texture);
         }
+        PARKED_BYTES.store(park.bytes, Relaxed);
     }
     if !evicted.is_empty() {
         crate::host::retire_release(0, evicted);
@@ -222,19 +254,38 @@ pub(crate) fn take(
     if !recycle_on() || kind != KIND_MIP {
         return None;
     }
+    if PARKED_BYTES.load(Relaxed) == 0 {
+        MISSES.fetch_add(1, Relaxed);
+        return None;
+    }
     let k = key(desc);
     let finished = crate::host::finished();
     let p = {
         let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
-        let park = park.as_mut()?;
-        let q = park.by.get_mut(&k)?;
-        let i = q.iter().position(|p| p.started <= finished)?;
-        let p = q.remove(i)?;
+        let Some(park) = park.as_mut() else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        let Some(q) = park.by.get_mut(&k) else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
+        // `park()` pushes to the back with monotonically non-decreasing `started`,
+        // so `front()` is always the oldest submission; if it is not finished, none are.
+        if q.front().is_none_or(|f| f.started > finished) {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        }
+        let Some(p) = q.pop_front() else {
+            MISSES.fetch_add(1, Relaxed);
+            return None;
+        };
         if q.is_empty() {
             park.by.remove(&k);
         }
         park.order.remove(&p.seq);
         park.bytes = park.bytes.saturating_sub(p.bytes);
+        PARKED_BYTES.store(park.bytes, Relaxed);
         p
     };
     // SAFETY: live COM object; AddRef + Release probe leaves refcount unchanged.
@@ -269,24 +320,38 @@ pub(crate) fn take(
             );
         });
         crate::host::retire_release(0, p.texture);
+        MISSES.fetch_add(1, Relaxed);
         return None;
     }
+    HITS.fetch_add(1, Relaxed);
     Some((p.texture, p.bytes, p.state))
 }
 
-/// Evicts the oldest parked texture under VRAM budget pressure before `crate::mips` drops kept textures.
-pub(crate) fn evict_for_budget() -> Option<u64> {
-    if !recycle_on() {
-        return None;
+/// Evicts up to `need` bytes of oldest parked textures under VRAM budget pressure
+/// in a single lock acquisition, returning `(freed_bytes, resources_to_retire)` so the
+/// caller (`crate::mips::Store::trim`) can retire COM handles outside `MIPS.lock()`.
+pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
+    if !recycle_on() || need == 0 || PARKED_BYTES.load(Relaxed) == 0 {
+        return (0, Vec::new());
     }
-    let p = {
-        let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
-        let park = park.as_mut()?;
-        park.pop_oldest()?
+    let mut freed = 0u64;
+    let mut evicted = Vec::new();
+    let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(park) = park.as_mut() else {
+        return (0, evicted);
     };
-    let bytes = p.bytes;
-    crate::host::retire_release(0, p.texture);
-    Some(bytes)
+    while freed < need {
+        let Some(p) = park.pop_oldest() else { break };
+        freed += p.bytes;
+        evicted.push(p.texture);
+    }
+    PARKED_BYTES.store(park.bytes, Relaxed);
+    (freed, evicted)
+}
+
+/// Recycler counters: `(hits, misses, parked_bytes)`.
+pub(crate) fn stats() -> (u64, u64, u64) {
+    (HITS.load(Relaxed), MISSES.load(Relaxed), PARKED_BYTES.load(Relaxed))
 }
 
 #[cfg(test)]
@@ -302,6 +367,14 @@ mod tests {
         assert_eq!(parse_mode("1"), Some(1));
         assert_eq!(parse_mode("ahead"), Some(2));
         assert_eq!(parse_mode("unknown"), None);
+    }
+
+    #[test]
+    fn default_cap_scales_with_vram_target() {
+        assert_eq!(default_recycle_cap_for_target(Some(7 << 30)), 64 << 20);
+        assert_eq!(default_recycle_cap_for_target(Some(10 << 30)), 128 << 20);
+        assert_eq!(default_recycle_cap_for_target(Some(14 << 30)), 256 << 20);
+        assert_eq!(default_recycle_cap_for_target(None), 128 << 20);
     }
 
     #[test]

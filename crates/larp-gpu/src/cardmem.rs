@@ -159,6 +159,28 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Lock-free shadow of the most recent [`Figures`] snapshot from [`look`],
+/// updated whenever DXGI is queried so hot callers (e.g. `mips::Store::trim`
+/// under `MIPS.lock()`, `texheap::make::recycle_cap`) never acquire `LOOK`
+/// or issue a WDDM `QueryVideoMemoryInfo` syscall under another subsystem lock.
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LAST_SYSTEM: AtomicU64 = AtomicU64::new(0);
+static LAST_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Most recent cached card memory figures, lock-free and syscall-free.
+/// Returns `None` before the first [`figures`] query succeeds.
+pub(crate) fn cached_figures() -> Option<Figures> {
+    if !LAST_VALID.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(Figures {
+        budget: LAST_BUDGET.load(Relaxed),
+        system: LAST_SYSTEM.load(Relaxed),
+        used: LAST_USED.load(Relaxed),
+    })
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -180,6 +202,12 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
+    if let Some(f) = l.figures {
+        LAST_BUDGET.store(f.budget, Relaxed);
+        LAST_SYSTEM.store(f.system, Relaxed);
+        LAST_USED.store(f.used, Relaxed);
+        LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));

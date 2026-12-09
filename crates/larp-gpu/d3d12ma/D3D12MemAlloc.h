@@ -1493,6 +1493,10 @@ public:
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
 
+    /// Lock-free atomic read of local-segment `BlockBytes`/`AllocationBytes`
+    /// without acquiring `m_BudgetMutex` or invoking `IDXGIAdapter3::QueryVideoMemoryInfo`.
+    void GetLocalStatistics(Statistics* pStats) const;
+
     /** \brief Retrieves statistics from current state of the allocator.
 
     This function is called "calculate" not "get" because it has to traverse all
