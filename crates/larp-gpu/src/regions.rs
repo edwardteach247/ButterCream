@@ -541,7 +541,9 @@ impl<const INLINE: usize> RangeSet<INLINE> {
 }
 
 /// Inline capacity for [`WC_HEAPS`], [`COHERENT`] and [`COMMITTED`].
-const HEAP_INLINE: usize = 8;
+/// Sized to hold all top-level committed `XMemVirtualAlloc` heaps lock-free
+/// without spilling into the `RwLock` overflow path.
+const HEAP_INLINE: usize = 16;
 
 /// The write-combined heap's reservations.
 static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
@@ -632,15 +634,19 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it
-/// is the write-combined heap's or one labelled GPU coherent, and the call
-/// commits it readable and writable.
-fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
+/// is a top-level `XMemVirtualAlloc` heap committed readable and writable
+/// without `PAGE_GUARD` (the write-combined heap, coherent heaps, and other
+/// plain committed graphics/video heaps).
+fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
     const MEM_COMMIT: u32 = 0x1000;
     const PAGE_READWRITE: u32 = 4;
-    let heap = (kind, flags, protect) == WC_HEAP || protect & GPU_COHERENT != 0;
-    if !heap || kind & MEM_COMMIT == 0 || protect & 0xff != PAGE_READWRITE {
+    const HOST_PROTECTION: u32 = 0x1ff;
+    // Reject placeholder/split reservations, sub-allocations (`title_placed`),
+    // non-committed reservations, and anything with `PAGE_GUARD` or non-RW protection.
+    if title_placed || kind & MEM_COMMIT == 0 || protect & HOST_PROTECTION != PAGE_READWRITE {
         return;
     }
+    let _ = flags;
     COMMITTED.add(base, len);
 }
 
@@ -1125,7 +1131,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
-    committed_heap(base, len, kind, flags, protect);
+    committed_heap(base, len, kind, flags, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
