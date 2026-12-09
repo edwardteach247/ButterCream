@@ -574,9 +574,9 @@ impl Drop for Ended {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
-        // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+        // A running submission may still read them; batch into one reaper push.
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
         }
     }
 }
@@ -643,7 +643,7 @@ fn let_go(ready: Ready) {
 }
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
-const REAPED_FROM: usize = 32;
+const REAPED_FROM: usize = 8;
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;

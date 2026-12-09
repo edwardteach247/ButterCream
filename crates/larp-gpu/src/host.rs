@@ -14514,7 +14514,8 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     fn noop(_: u64) {}
 
     fn drain_chunks(job: &Job) {
-        const CHUNK: usize = 64;
+        const CHUNK: usize = 32;
+        let _retire_batch = crate::descriptor::host::batch_retire_guard();
         let len = job.len;
         let f = job.func;
         loop {
@@ -14534,9 +14535,10 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
     static POOL: OnceLock<Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // Cap helpers to at most 3 and boost priority to `frame_thread()` so
-        // submit-thread mirror bursts never stall waiting on OS-preempted helpers.
-        let helpers = (logical / 4).clamp(1, 3);
+        // Scale helpers up to half the logical threads (capped at 6, so caller + helpers <= 7)
+        // and boost priority to `frame_thread()` so submit-thread mirror bursts finish quickly
+        // without oversubscribing recording cores or stalling on OS-preempted helpers.
+        let helpers = (logical / 2).clamp(2, 6);
         let shared: &'static Shared = Box::leak(Box::new(Shared {
             dispatch: Mutex::new(Dispatch { epoch: 0, tickets: 0 }),
             work_cv: std::sync::Condvar::new(),
@@ -14583,8 +14585,13 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
         Pool { run_lock: Mutex::new(()), helpers: spawned, shared }
     });
 
-    let wake_helpers = (handles.len() / 256).saturating_sub(1).min(pool.helpers);
+    let wake_helpers = if handles.len() >= 64 {
+        (handles.len() / 64).saturating_sub(1).clamp(1, pool.helpers)
+    } else {
+        0
+    };
     if wake_helpers == 0 {
+        let _retire_batch = (handles.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
         for &h in handles {
             func(h);
         }

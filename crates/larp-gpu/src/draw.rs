@@ -6680,6 +6680,7 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
+            let needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
             // Fast path: table already stands under `now` and owes no work for `reads`.
             // Keeps the single `&Built` lookup live for the common un-twinned/un-viewed path,
             // avoiding `lent` swap, `stand()`, and a redundant second `built_ref` lookup.
@@ -6700,7 +6701,7 @@ impl State {
                 {
                     let owed = b.owed;
                     let len = b.words.len();
-                    let simple = b.bytes.is_empty() && table_plan.half_dwords.is_empty();
+                    let simple = (!needs_slot_views || b.bytes.is_empty()) && table_plan.half_dwords.is_empty();
                     let placed_if_simple = (simple && reach as usize <= len).then_some(Placed {
                         slot,
                         source: Source::Table(at),
@@ -6746,7 +6747,7 @@ impl State {
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, &mut built);
                 let stood_placed = if stood.is_some()
-                    && built.bytes.is_empty()
+                    && (!needs_slot_views || built.bytes.is_empty())
                     && table_plan.half_dwords.is_empty()
                     && reach as usize <= built.words.len()
                 {
@@ -6800,7 +6801,7 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             viewed.clear();
-            if !built.bytes.is_empty() {
+            if needs_slot_views && !built.bytes.is_empty() {
                 for &k in &built.bytes {
                     let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     if (table_plan.every_slot || slot_bit) && reads.has(u32::from(k)) {
