@@ -107,11 +107,17 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
+/// Computes the 2 MiB-aligned UI memory pool size for a `w x h` output.
+/// Below 4K (`uiOverlay` on), allocates two 3840x2160 legacy UI surfaces plus
+/// two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile) back buffers.
+/// At 4K (`(3840, 2160)`), `settings.rs` turns the separate UI plane off so
+/// only two 4K back buffers (`0x0400_0000`, 64 MiB) are allocated (matching
+/// Series X stock and avoiding the Series S `+0x247AF2D` assert at 4K).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
+    if (w, h) == (3840, 2160) {
+        let surface_64k = u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 65_536;
+        return (surface_64k * 2).next_multiple_of(2 << 20) as u32;
+    }
     ui_pool_bytes_for_layout((3840, 2160), (w, h))
 }
 
@@ -312,7 +318,7 @@ mod ui_pool_tests {
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0400_0000); // 64 MiB (4K UI plane off; Series X & Series S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);

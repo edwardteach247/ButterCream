@@ -159,7 +159,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
     put(out, file)
 }
 
@@ -288,9 +288,47 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Per-worker reopened handles so concurrent `seek_read` calls don't
+    /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
+    readers: Mutex<Vec<std::fs::File>>,
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl File {
+    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        Self {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id,
+        }
+    }
+
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+            }
+            return None;
+        }
+        // SAFETY: freshly opened handle owned exclusively by this `File`.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
 }
 
 impl Drop for File {
@@ -1493,12 +1531,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let use_ioring = ioring::enabled();
+    let owned = (!use_ioring).then(|| entry.reader()).flatten();
+    let file = owned.as_ref().unwrap_or(&entry.file);
     let mut done = 0;
-    loop {
+    let result = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1512,7 +1550,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = owned {
+        entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
+    result
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
