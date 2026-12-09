@@ -2529,6 +2529,10 @@ fn heap_pass_parallel_enabled() -> bool {
 /// `BTreeMap` range) from rare large watched ranges (`> 4 MiB`, linear scan).
 const SMALL_WATCH_MAX: u64 = 4 << 20;
 
+const PICKS_PAGE_BITS: u32 = 9;
+const PICKS_PAGE: usize = 1 << PICKS_PAGE_BITS;
+const PICKS_PAGE_MASK: usize = PICKS_PAGE - 1;
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2542,9 +2546,9 @@ struct Picks {
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    /// Dense slot table indexed by title descriptor slot (`0..heap.count`),
-    /// avoiding hash-map probing and per-entry key overhead on ~84k slots.
-    slots: Vec<Option<Picked>>,
+    /// Two-level paged slot table (`512` slots / ~24 KiB per allocated page):
+    /// O(1) direct indexing without paying 30+ MB for sparse high descriptor indices.
+    slots: Vec<Option<Box<[Option<Picked>]>>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// Small watched ranges (`len <= SMALL_WATCH_MAX`) stored flat as
@@ -2696,10 +2700,39 @@ type RetiredPicks = (
 );
 
 impl Picks {
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     #[inline]
     fn slot_get(&self, slot: u32) -> Option<&Picked> {
-        self.slots.get(slot as usize).and_then(Option::as_ref)
+        let idx = slot as usize;
+        self.slots
+            .get(idx >> PICKS_PAGE_BITS)?
+            .as_deref()?
+            .get(idx & PICKS_PAGE_MASK)?
+            .as_ref()
+    }
+
+    #[inline]
+    fn slot_cell_mut(&mut self, slot: u32) -> Option<&mut Option<Picked>> {
+        let idx = slot as usize;
+        self.slots
+            .get_mut(idx >> PICKS_PAGE_BITS)?
+            .as_deref_mut()?
+            .get_mut(idx & PICKS_PAGE_MASK)
+    }
+
+    #[inline]
+    fn slot_cell_or_alloc(&mut self, slot: u32) -> &mut Option<Picked> {
+        let idx = slot as usize;
+        let page = idx >> PICKS_PAGE_BITS;
+        if page >= self.slots.len() {
+            self.slots.resize_with(page + 1, || None);
+        }
+        let slice = self.slots[page].get_or_insert_with(|| {
+            std::iter::repeat_with(|| None)
+                .take(PICKS_PAGE)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        &mut slice[idx & PICKS_PAGE_MASK]
     }
 
     #[inline]
@@ -2732,14 +2765,14 @@ impl Picks {
     /// `spans_cache` invalidation when the new record is identical to the old,
     /// and avoiding redundant `entry`/`watch` remove+insert when unchanged.
     fn replace(&mut self, slot: u32, next: Option<Picked>) {
-        let idx = slot as usize;
-        match (self.slots.get(idx).and_then(Option::as_ref), &next) {
+        match (self.slot_get(slot), &next) {
             (None, None) => return,
             (Some(old), Some(new)) if picked_eq(old, new) => return,
             (Some(_), Some(_)) => {
                 let new = next.unwrap();
-                let was = self.slots[idx].replace(new).unwrap();
-                let cur = self.slots[idx].as_ref().unwrap();
+                let cell = self.slot_cell_mut(slot).unwrap();
+                let was = cell.replace(new).unwrap();
+                let cur = cell.as_ref().unwrap();
                 let cur_entry = cur.entry;
                 let cur_watch = cur.watch;
                 let same_copy = match (&was.copy, &cur.copy) {
@@ -2835,7 +2868,7 @@ impl Picks {
     }
 
     fn take(&mut self, slot: u32) -> Option<Picked> {
-        let was = self.slots.get_mut(slot as usize)?.take()?;
+        let was = self.slot_cell_mut(slot)?.take()?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
@@ -2865,11 +2898,7 @@ impl Picks {
         } else {
             self.by_watch_large.entry(picked.watch).or_default().insert(slot);
         }
-        let idx = slot as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, || None);
-        }
-        self.slots[idx] = Some(picked);
+        *self.slot_cell_or_alloc(slot) = Some(picked);
     }
 
     fn extend_matching_watches(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
@@ -5132,13 +5161,16 @@ impl State {
             }
             _ => {
                 slots.extend(host.buffer_slots());
-                slots.extend(
-                    picks
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, s)| s.is_some().then_some(i as u32)),
-                );
+                for (page_idx, page) in picks.slots.iter().enumerate() {
+                    if let Some(page) = page.as_deref() {
+                        let base = (page_idx << PICKS_PAGE_BITS) as u32;
+                        for (off, s) in page.iter().enumerate() {
+                            if s.is_some() {
+                                slots.push(base + off as u32);
+                            }
+                        }
+                    }
+                }
                 true
             }
         };
@@ -9762,10 +9794,20 @@ mod retained_capacity_tests {
         assert!(matched.contains(&12));
         assert!(matched.contains(&5));
 
+        // Sparse high descriptor index allocates only its single page, not the gap.
+        picks.replace(
+            341_782,
+            Some(Picked { copy: None, watch: (0x5000, 0x6000), entry: Some(11) }),
+        );
+        assert_eq!(picks.slot_get(341_782).and_then(|p| p.entry), Some(11));
+        assert_eq!(picks.slots.iter().filter(|p| p.is_some()).count(), 2);
+
         picks.replace(12, None);
         picks.replace(5, None);
+        picks.replace(341_782, None);
         assert!(picks.slot_get(12).is_none());
         assert!(picks.slot_get(5).is_none());
+        assert!(picks.slot_get(341_782).is_none());
         assert!(picks.by_entry.is_empty());
         assert!(picks.by_watch_small.is_empty());
         assert!(picks.by_watch_large.is_empty());

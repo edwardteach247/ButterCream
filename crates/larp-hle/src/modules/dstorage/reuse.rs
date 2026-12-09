@@ -34,10 +34,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 /// The most bytes all workers keep together across reusable source/bounce/records buffers.
-pub(super) const BUDGET: usize = 128 << 20;
+pub(super) const BUDGET: usize = 32 << 20;
 
 /// The largest buffer kept; a larger request allocates its own.
-pub(super) const CAP: usize = 16 << 20;
+pub(super) const CAP: usize = 2 << 20;
 
 /// Kept buffers grow in steps of this.
 pub(super) const STEP: usize = 64 << 10;

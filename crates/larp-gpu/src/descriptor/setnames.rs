@@ -45,7 +45,7 @@ pub(super) fn on() -> bool {
 pub(super) const FRAMED_SHAPE: u32 = (super::SHAPES - 1) as u32;
 const RING_BITS: u32 = 20;
 const RING: usize = 1 << RING_BITS;
-static LIMIT: AtomicUsize = AtomicUsize::new(1 << 18);
+static LIMIT: AtomicUsize = AtomicUsize::new(1 << 15);
 const EPOCH_BITS: u32 = super::PLACED_ADDRESS_BITS - RING_BITS;
 /// Frames a slot must remain unused before reuse.
 pub(super) const AGE: u64 = 300;
