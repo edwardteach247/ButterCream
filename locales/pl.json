@@ -162,6 +162,8 @@
     "overlay.loading_pipelines": "Ładowanie pamięci podręcznej potoków",
     "overlay.loading_startup_pipelines": "Ładowanie potoków startowych",
     "overlay.loading_world_pipelines": "Ładowanie potoków świata",
+    "overlay.shaders_progress": "{0} z {1} shaderów",
+    "overlay.stuttering_in_use_pipelines": "Przycięcia przez kompilację używanych potoków",
     "perf.01pct_low": "0,1% low",
     "perf.1pct_low": "1% low",
     "perf.compiling": "kompilacja",

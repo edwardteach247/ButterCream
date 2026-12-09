@@ -165,6 +165,8 @@
     "overlay.loading_pipelines": "正在載入管線快取",
     "overlay.loading_startup_pipelines": "正在載入啟動管線",
     "overlay.loading_world_pipelines": "正在載入世界管線",
+    "overlay.shaders_progress": "{0} / {1} 著色器",
+    "overlay.stuttering_in_use_pipelines": "正在編譯使用中的管線導致卡頓",
     "perf.01pct_low": "0.1% 低幀",
     "perf.1pct_low": "1% 低幀",
     "perf.compiling": "編譯中",
