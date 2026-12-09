@@ -34,10 +34,11 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] between sweeps.
-/// 8 x 16 MiB = 128 MiB (one `heaps.rs` block) so short scene transitions never
-/// empty and recreate 128 MiB upload heaps in WDDM.
-const MAX_IDLE_ARENAS: usize = 8;
-const IDLE_MS: u64 = 60_000;
+/// 3 x 16 MiB = 48 MiB warm per staging (while `heaps.rs` keeps 1 spare 128 MiB
+/// upload heap), allowing post-teleport burst upload heaps to drain promptly
+/// instead of pinning 128 MiB+ per staging for 60s.
+const MAX_IDLE_ARENAS: usize = 3;
+const IDLE_MS: u64 = 15_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.

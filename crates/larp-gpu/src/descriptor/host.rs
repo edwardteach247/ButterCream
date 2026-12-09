@@ -18,7 +18,6 @@ use crate::host::host;
 
 const MADE_STRIPES: usize = 256;
 const KEPT_STRIPES: usize = 256;
-const CHANGED_SHARDS: usize = 16;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -272,60 +271,69 @@ fn retire_slot_resource(old: ID3D12Resource) {
 /// the last `buffer_changes()` drain. Repeat writes to an already-dirty slot
 /// return without locking; new writes spread across 16 cache-line-padded shards
 /// with zero `FastSet` hashing.
-#[repr(align(64))]
-struct ChangedShard(Mutex<Vec<u32>>);
-
+/// Lock-free 2-level atomic bitmap of changed buffer descriptor slots.
+/// Eliminates all mutex acquisition and `Vec::push` traffic on the 460k/sec
+/// `create_placed_srv` write path while keeping `drain()` O(dirty_words) and
+/// naturally sorted in ascending slot order.
 struct ChangedSlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
-    shards: [ChangedShard; CHANGED_SHARDS],
+    summary: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl ChangedSlots {
     fn new(count: u32) -> Self {
+        let words = (count as usize).div_ceil(64);
+        let summary_words = words.div_ceil(64);
         Self {
-            bits: (0..(count as usize).div_ceil(64))
+            bits: (0..words)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            shards: std::array::from_fn(|_| ChangedShard(Mutex::new(Vec::new()))),
+            summary: (0..summary_words)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
         }
     }
 
     #[inline]
     fn mark(&self, index: u32) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::sync::atomic::Ordering::SeqCst;
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         let Some(slot_word) = self.bits.get(word) else {
             return;
         };
-        if slot_word.load(Acquire) & bit != 0 {
-            return;
+        if slot_word.load(SeqCst) & bit == 0 {
+            slot_word.fetch_or(bit, SeqCst);
         }
-        let mut shard = self.shards[(index as usize) & (CHANGED_SHARDS - 1)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if slot_word.fetch_or(bit, AcqRel) & bit == 0 {
-            shard.push(index);
+        let sw = word >> 6;
+        let sbit = 1u64 << (word & 63);
+        let summary_word = &self.summary[sw];
+        if summary_word.load(SeqCst) & sbit == 0 {
+            summary_word.fetch_or(sbit, SeqCst);
         }
     }
 
     fn drain(&self) -> Vec<u32> {
-        use std::sync::atomic::Ordering::AcqRel;
+        use std::sync::atomic::Ordering::SeqCst;
         let mut out = Vec::new();
-        for shard in &self.shards {
-            let mut guard = shard.0.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
+        for (sw, summary_word) in self.summary.iter().enumerate() {
+            if summary_word.load(SeqCst) == 0 {
                 continue;
             }
-            for &index in guard.iter() {
-                let word = (index as usize) >> 6;
-                let bit = 1u64 << (index & 63);
-                if let Some(slot_word) = self.bits.get(word) {
-                    slot_word.fetch_and(!bit, AcqRel);
+            let mut smask = summary_word.swap(0, SeqCst);
+            let base_word = sw << 6;
+            while smask != 0 {
+                let tz = smask.trailing_zeros() as usize;
+                smask &= smask - 1;
+                let word = base_word + tz;
+                let mut bits = self.bits[word].swap(0, SeqCst);
+                let base_slot = (word as u32) << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    out.push(base_slot + b);
                 }
             }
-            out.extend(guard.drain(..));
         }
         out
     }
@@ -1694,8 +1702,13 @@ impl HostHeap {
                 _ => {}
             }
         }
-        let opt = crate::perf_flags::opt_view_mirror();
         let stride_and_kind = view.and_then(view_stride_and_kind);
+        self.note_buffer_known(index, stride_and_kind, mark_changed);
+    }
+
+    #[inline]
+    fn note_buffer_known(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
+        let opt = crate::perf_flags::opt_view_mirror();
         let stride_val = stride_and_kind.unwrap_or(0);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
@@ -2078,6 +2091,16 @@ impl HostHeap {
             let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
             return;
         }
+        // Precompute pure view properties before acquiring `made_locks` so the
+        // 460k/sec `create_placed_srv` path holds the stripe lock for the
+        // minimum possible critical section.
+        let stride_and_kind = view_stride_and_kind(view);
+        let wanted = null_kind_for(view);
+        let ahead = if !in_fed_heap && crate::bufahead::on() {
+            ahead_range(view).filter(|&(address, len)| !self.in_heap_view(address, len))
+        } else {
+            None
+        };
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
@@ -2097,18 +2120,10 @@ impl HostHeap {
                 if !again && prev_made == key {
                     return;
                 }
-                self.note_buffer(index, Some(view), true);
-                if !in_fed_heap
-                    && crate::bufahead::on()
-                    && let Some((address, len)) = ahead_range(view)
-                    && !self.in_heap_view(address, len)
-                {
-                    crate::bufahead::written(address, len);
-                }
+                self.note_buffer_known(index, stride_and_kind, true);
                 if prev_made != 0 {
                     self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 }
-                let wanted = null_kind_for(view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
@@ -2123,6 +2138,10 @@ impl HostHeap {
                 }
                 #[cfg(feature = "diagnostics")]
                 self.set_null_why(index, 0);
+                drop(guard);
+                if let Some((address, len)) = ahead {
+                    crate::bufahead::written(address, len);
+                }
                 return;
             }
         }
@@ -4717,20 +4736,71 @@ mod tests {
 
     #[test]
     fn changed_slots_dedups_and_drains_across_shards() {
-        let changed = ChangedSlots::new(512);
-        for &slot in &[0u32, 1, 15, 16, 63, 64, 127, 255, 511] {
+        let changed = ChangedSlots::new(5000);
+        let expected = vec![0u32, 1, 15, 16, 63, 64, 127, 255, 511, 4095, 4096, 4999];
+        for &slot in &expected {
             changed.mark(slot);
             changed.mark(slot);
             assert!(changed.contains(slot));
         }
         assert!(!changed.contains(2));
-        let mut drained = changed.drain();
-        drained.sort_unstable();
-        assert_eq!(drained, vec![0, 1, 15, 16, 63, 64, 127, 255, 511]);
+        // Lock-free 2-level bitmap drains in strictly ascending order with zero duplicates.
+        let drained = changed.drain();
+        assert_eq!(drained, expected);
         assert!(changed.drain().is_empty());
         assert!(!changed.contains(64));
         changed.mark(64);
         assert_eq!(changed.drain(), vec![64]);
+    }
+
+    #[test]
+    fn changed_slots_concurrent_mark_and_drain_never_loses_slot() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let count = 8192u32;
+        let changed = Arc::new(ChangedSlots::new(count));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for t in 0..4u32 {
+            let c = changed.clone();
+            writers.push(std::thread::spawn(move || {
+                for round in 0..8u32 {
+                    for slot in (t..count).step_by(4) {
+                        c.mark(slot);
+                        if (slot + round) & 31 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }));
+        }
+        let c_drain = changed.clone();
+        let d_flag = done.clone();
+        let drainer = std::thread::spawn(move || {
+            let mut seen = vec![0u32; count as usize];
+            while !d_flag.load(Ordering::Acquire) {
+                for slot in c_drain.drain() {
+                    seen[slot as usize] += 1;
+                }
+            }
+            for slot in c_drain.drain() {
+                seen[slot as usize] += 1;
+            }
+            seen
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        // Final post-join mark of every slot must be visible in the final drain.
+        for slot in 0..count {
+            changed.mark(slot);
+        }
+        done.store(true, Ordering::Release);
+        let seen = drainer.join().unwrap();
+        assert!(seen.iter().all(|&n| n >= 1));
+        assert!(changed.drain().is_empty());
     }
 
     #[test]
