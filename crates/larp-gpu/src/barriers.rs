@@ -90,7 +90,6 @@ pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-#[cfg(test)]
 const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 const SYNC_RAYTRACING: u32 = 0x100;
@@ -105,6 +104,7 @@ pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_VERTEX_BUFFER: u32 = 0x1;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 const ACCESS_INDEX_BUFFER: u32 = 0x4;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -590,6 +590,11 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// Aliased alias-pool render targets acquired from `LAYOUT_UNDEFINED` or
+    /// with `DISCARD`: `(tex_barrier_idx, copy_idx, subresource_range)`.
+    /// Hardware-cleared to `[0, 0, 0, 0]` right after the barrier so unwritten
+    /// pixels never inherit stale `#8080FF` bytes from aliased siblings.
+    aliased_clears: Vec<(usize, usize, [u32; 6])>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -617,6 +622,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.aliased_clears.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -843,6 +849,13 @@ impl Read {
                     self.twins.push((false, at, twin, r.sub));
                 }
             }
+        }
+        let tex_idx = self.textures.len();
+        if self.copies[at].aliased_rt()
+            && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
+            && after.0 != LAYOUT_UNDEFINED
+        {
+            self.aliased_clears.push((tex_idx, at, r.sub));
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1255,6 +1268,33 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         list.stated_batch(&read.copies, &read.textures, &read.says);
+        let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
+        let mut post_clear_barriers: Vec<Texture> = Vec::new();
+        if do_clears {
+            for &(tex_idx, _, _) in &read.aliased_clears {
+                let t = &mut read.textures[tex_idx];
+                if t.layout[1] == LAYOUT_RENDER_TARGET {
+                    if t.sync[1] == SYNC_NONE {
+                        t.sync[1] = SYNC_RENDER_TARGET;
+                        t.access[1] = ACCESS_RENDER_TARGET;
+                    } else if t.access[1] == ACCESS_NO_ACCESS {
+                        t.access[1] = ACCESS_RENDER_TARGET;
+                    }
+                } else {
+                    post_clear_barriers.push(Texture {
+                        sync: [SYNC_RENDER_TARGET, t.sync[1]],
+                        access: [ACCESS_RENDER_TARGET, t.access[1]],
+                        layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+                        resource: t.resource,
+                        sub: t.sub,
+                        flags: 0,
+                    });
+                    t.sync[1] = SYNC_RENDER_TARGET;
+                    t.access[1] = ACCESS_RENDER_TARGET;
+                    t.layout[1] = LAYOUT_RENDER_TARGET;
+                }
+            }
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1266,6 +1306,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
+        if do_clears {
+            for &(_, at, sub) in &read.aliased_clears {
+                clear_aliased_rt(list, &read.copies[at].texture, sub);
+            }
+            if !post_clear_barriers.is_empty() {
+                record(&list.list7, &[], &post_clear_barriers);
+            }
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1273,8 +1321,176 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.aliased_clears.clear();
         read.orders_indirect
     })
+}
+
+/// Maps a typeless DXGI format to a concrete render-target format of the same
+/// bit width so `ClearRenderTargetView([0, 0, 0, 0])` zeroes all bits via
+/// hardware fast-clear. Returns `None` for non-render-target formats.
+fn clear_rt_format(dxgi: i32) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let resolved = match dxgi {
+        1 => 2,   // R32G32B32A32_TYPELESS -> R32G32B32A32_FLOAT
+        9 => 10,  // R16G16B16A16_TYPELESS -> R16G16B16A16_FLOAT
+        15 => 16, // R32G32_TYPELESS -> R32G32_FLOAT
+        23 => 24, // R10G10B10A2_TYPELESS -> R10G10B10A2_UNORM
+        27 => 28, // R8G8B8A8_TYPELESS -> R8G8B8A8_UNORM
+        33 => 34, // R16G16_TYPELESS -> R16G16_FLOAT
+        39 => 41, // R32_TYPELESS -> R32_FLOAT
+        48 => 49, // R8G8_TYPELESS -> R8G8_UNORM
+        53 => 54, // R16_TYPELESS -> R16_FLOAT
+        60 => 61, // R8_TYPELESS -> R8_UNORM
+        90 => 87, // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+        92 => 88, // B8G8R8X8_TYPELESS -> B8G8R8X8_UNORM
+        // Block-compressed / depth-only / unknown formats cannot be RTV-cleared.
+        0 | 5 | 19..=22 | 44..=47 | 70..=84 | 94..=99 => return None,
+        concrete => concrete,
+    };
+    Some(DXGI_FORMAT(resolved))
+}
+
+/// Resolves an enhanced-barrier subresource range (`[index_or_first_mip, num_mips,
+/// first_slice, num_slices, first_plane, num_planes]`) into `(mip_range, first_slice,
+/// slice_count)` clamped to `(total_mips, total_slices)`.
+fn clear_subresource_bounds(sub: [u32; 6], total_mips: u32, total_slices: u32) -> (std::ops::Range<u32>, u32, u32) {
+    let total_mips = total_mips.max(1);
+    let total_slices = total_slices.max(1);
+    if sub[1] == 0 {
+        if sub[0] == ALL_SUBRESOURCES {
+            (0..total_mips, 0, total_slices)
+        } else {
+            let mip = (sub[0] % total_mips).min(total_mips - 1);
+            let slice = (sub[0] / total_mips).min(total_slices - 1);
+            (mip..mip + 1, slice, 1)
+        }
+    } else {
+        let first_mip = sub[0].min(total_mips - 1);
+        let num_mips = sub[1].min(total_mips - first_mip).max(1);
+        let first_slice = sub[2].min(total_slices - 1);
+        let num_slices = sub[3].min(total_slices - first_slice).max(1);
+        (first_mip..first_mip + num_mips, first_slice, num_slices)
+    }
+}
+
+/// Issues a hardware zero-clear on an aliased `poolheap` render target acquired
+/// from `LAYOUT_UNDEFINED` / `DISCARD` so unwritten pixels match freshly zeroed
+/// committed resources instead of inheriting stale sibling VRAM (`#8080FF`).
+fn clear_aliased_rt(list: &HostList, texture: &ID3D12Resource, sub: [u32; 6]) {
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: plain query on a live D3D12 texture.
+    let desc = unsafe { texture.GetDesc() };
+    let Some(format) = clear_rt_format(desc.Format.0) else { return };
+    let total_mips = u32::from(desc.MipLevels).max(1);
+    let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let total_slices = if is_3d { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mips, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
+    let zero = [0.0f32; 4];
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            if desc.SampleDesc.Count > 1 {
+                let rtv_desc = if total_slices > 1 {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                                FirstArraySlice: first_slice,
+                                ArraySize: slice_count,
+                            },
+                        },
+                    }
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2DMS: D3D12_TEX2DMS_RTV::default(),
+                        },
+                    }
+                };
+                let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+                // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+                unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+            } else {
+                for mip in mips {
+                    let rtv_desc = if total_slices > 1 {
+                        D3D12_RENDER_TARGET_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                                    MipSlice: mip,
+                                    FirstArraySlice: first_slice,
+                                    ArraySize: slice_count,
+                                    PlaneSlice: 0,
+                                },
+                            },
+                        }
+                    } else {
+                        D3D12_RENDER_TARGET_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
+                            },
+                        }
+                    };
+                    let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+                    // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+                    unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+                }
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            for mip in mips {
+                let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_RTV {
+                            MipSlice: mip,
+                            FirstWSlice: 0,
+                            WSize: u32::MAX,
+                        },
+                    },
+                };
+                let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+                // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+                unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            for mip in mips {
+                let rtv_desc = if total_slices > 1 {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
+                                MipSlice: mip,
+                                FirstArraySlice: first_slice,
+                                ArraySize: slice_count,
+                            },
+                        },
+                    }
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture1D: D3D12_TEX1D_RTV { MipSlice: mip },
+                        },
+                    }
+                };
+                let handle = host.rtv(0, Some(texture), Some(&rtv_desc));
+                // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list.
+                unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1839,5 +2055,20 @@ mod scoped_copy_tests {
             assert_eq!(Wait::TextureCopyBefore.global_for(true, rt).sync[0], SYNC_ALL);
             assert_eq!(Wait::TextureCopyAfter.global_for(true, rt).sync[1], SYNC_ALL);
         }
+    }
+
+    #[test]
+    fn aliased_rt_clear_format_and_subresource_bounds() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        assert_eq!(clear_rt_format(27), Some(DXGI_FORMAT(28))); // R8G8B8A8_TYPELESS -> UNORM
+        assert_eq!(clear_rt_format(9), Some(DXGI_FORMAT(10)));  // R16G16B16A16_TYPELESS -> FLOAT
+        assert_eq!(clear_rt_format(39), Some(DXGI_FORMAT(41))); // R32_TYPELESS -> FLOAT
+        assert_eq!(clear_rt_format(26), Some(DXGI_FORMAT(26))); // R11G11B10_FLOAT concrete
+        assert_eq!(clear_rt_format(71), None);                  // BC1_UNORM not clearable as RTV
+        assert_eq!(clear_rt_format(45), None);                  // D24_UNORM_S8_UINT not RTV
+
+        assert_eq!(clear_subresource_bounds([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 4, 6), (0..4, 0, 6));
+        assert_eq!(clear_subresource_bounds([5, 0, 0, 0, 0, 0], 4, 6), (1..2, 1, 1));
+        assert_eq!(clear_subresource_bounds([1, 2, 2, 3, 0, 0], 4, 6), (1..3, 2, 3));
     }
 }

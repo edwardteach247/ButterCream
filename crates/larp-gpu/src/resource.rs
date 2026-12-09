@@ -1196,6 +1196,10 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// Placed in the shared alias-pool heap (`crate::poolheap`): unwritten
+    /// render-target pixels may inherit stale VRAM from aliased siblings unless
+    /// cleared on `LAYOUT_UNDEFINED` / `DISCARD` acquisition (`crate::barriers`).
+    aliased: bool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1619,7 +1623,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+    let Some((texture, casts, aliased)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1649,6 +1653,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
+    host.aliased = aliased;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -1953,8 +1958,17 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            aliased: false,
             rest: None,
         }
+    }
+
+    /// Whether this host texture is a render target placed in the shared
+    /// alias-pool heap (`crate::poolheap`), requiring a zero-clear when
+    /// acquired from `LAYOUT_UNDEFINED` / `DISCARD`.
+    #[inline]
+    pub(crate) fn aliased_rt(&self) -> bool {
+        self.aliased && (self.flags & 1) != 0
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2280,7 +2294,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2333,7 +2347,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2358,6 +2372,7 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
+    let aliased_pool = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
@@ -2381,6 +2396,7 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
+                    aliased_pool.set(true);
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2471,7 +2487,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), aliased_pool.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3129,7 +3145,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
