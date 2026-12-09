@@ -257,6 +257,9 @@ impl Source for Scripted {
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }
+    fn connected_pad(&self) -> super::ConnectedPad {
+        self.host.connected_pad()
+    }
 }
 
 /// When the process was created; the script's seconds count from it.
