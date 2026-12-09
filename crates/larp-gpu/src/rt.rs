@@ -132,9 +132,10 @@ fn pool_bytes() -> u64 {
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
 
-/// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
-/// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
-const POOL_CHUNK: u64 = 1 << 20;
+/// The pool's chunk where it is a reserved buffer ([`Sparse`]): 256 KiB
+/// (4 × 64 KiB tiles) cuts slack vs 1 MiB chunks while dividing 32 MiB heaps
+/// cleanly and coalescing contiguous runs in `sparse::update`.
+const POOL_CHUNK: u64 = 256 << 10;
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -1007,6 +1008,8 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
@@ -1055,11 +1058,23 @@ where
     (table, offsets, buffers, leases, spans, ranges)
 }
 
+/// Per-bottom-level hold metadata aligned 1:1 with [`Live::offsets`] and
+/// [`Live::table`] pairs (`table[2 * i]` = title address), enabling exact
+/// per-TLAS subsetting so an infrequently rebuilt TLAS never pins unloaded
+/// bottom levels from other districts in VRAM.
+struct LiveEntry {
+    buffer: ID3D12Resource,
+    lease: Option<Arc<Lease>>,
+    span: Option<Arc<Span>>,
+    range: Option<Arc<Range>>,
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
+/// beside each entry the pool offset of its copy, and per-entry hold metadata so each top
+/// level retains only the bottom levels its instances actually reference (falling back to
+/// the full snapshot in `full` if instance addresses cannot be verified on the CPU).
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
@@ -1068,13 +1083,112 @@ struct Live {
     /// across all TLAS builds while `BOTTOMS` is unchanged, eliminating per-TLAS
     /// `l.scratch()` allocations and 100–200 KB `memcpy`s.
     gpu_upload: Option<(ID3D12Resource, u64, u64)>,
-    holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
+    entries: Vec<LiveEntry>,
+    full: OnceLock<(Arc<Holds>, Arc<Vec<Arc<Range>>>)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
+
+/// Two-pointer match of sorted unique title BLAS addresses (`addrs`) against
+/// sorted `(title_addr, gpu_addr)` pairs in `table`. Returns `None` if any
+/// address is absent (so the caller falls back to full holds conservatively).
+fn live_subset_indices(table: &[u64], addrs: &[u64]) -> Option<Vec<usize>> {
+    let n = table.len() / 2;
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut i = 0usize;
+    for &addr in addrs {
+        // Binary search when skipping large gaps, linear step otherwise.
+        if i < n && table[2 * i] < addr {
+            let mut lo = i + 1;
+            let mut hi = n;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if table[2 * mid] < addr {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            i = lo;
+        }
+        if i >= n || table[2 * i] != addr {
+            return None;
+        }
+        out.push(i);
+        i += 1;
+    }
+    Some(out)
+}
+
+#[cfg(feature = "diagnostics")]
+static SUBSET_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [hit, fallback_none, fallback_missing, matched_entries]
+
+impl Live {
+    fn full_holds(&self) -> (Arc<Holds>, Arc<Vec<Arc<Range>>>) {
+        let (h, r) = self.full.get_or_init(|| {
+            let mut buffers = Vec::with_capacity(self.entries.len());
+            let mut leases = Vec::new();
+            let mut spans = Vec::new();
+            let mut ranges = Vec::new();
+            for e in &self.entries {
+                buffers.push(e.buffer.clone());
+                if let Some(l) = &e.lease {
+                    leases.push(l.clone());
+                }
+                if let Some(s) = &e.span {
+                    spans.push(s.clone());
+                }
+                if let Some(r) = &e.range {
+                    ranges.push(r.clone());
+                }
+            }
+            buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
+            buffers.dedup_by_key(|r| r.as_raw() as usize);
+            (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges))
+        });
+        (h.clone(), r.clone())
+    }
+
+    fn holds_for(&self, addrs: Option<&[u64]>) -> (Arc<Holds>, Arc<Vec<Arc<Range>>>) {
+        let Some(addrs) = addrs else {
+            #[cfg(feature = "diagnostics")]
+            SUBSET_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return self.full_holds();
+        };
+        let Some(indices) = live_subset_indices(&self.table, addrs) else {
+            #[cfg(feature = "diagnostics")]
+            SUBSET_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return self.full_holds();
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            SUBSET_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SUBSET_STATS[3].fetch_add(indices.len() as u64, Ordering::Relaxed);
+        }
+        let mut buffers = Vec::with_capacity(indices.len());
+        let mut leases = Vec::new();
+        let mut spans = Vec::new();
+        let mut ranges = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let e = &self.entries[idx];
+            buffers.push(e.buffer.clone());
+            if let Some(l) = &e.lease {
+                leases.push(l.clone());
+            }
+            if let Some(s) = &e.span {
+                spans.push(s.clone());
+            }
+            if let Some(r) = &e.range {
+                ranges.push(r.clone());
+            }
+        }
+        buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
+        buffers.dedup_by_key(|r| r.as_raw() as usize);
+        (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges))
+    }
+}
 
 /// Packs `table` and `offsets` into a single upload buffer (`heaps::Kind::Upload`)
 /// so every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
@@ -1132,7 +1246,7 @@ fn live() -> Arc<Live> {
     {
         return live.clone();
     }
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
+    let (at, table, offsets, entries) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1140,39 +1254,35 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
         let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let items = m
-            .as_ref()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
-        (at, table, offsets, buffers, leases, spans, ranges)
+        let mut table = Vec::with_capacity(count * 2);
+        let mut offsets = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count);
+        if let Some(m) = m.as_ref() {
+            for (&address, s) in m {
+                if s.top {
+                    continue;
+                }
+                table.extend_from_slice(&[address, s.gpu]);
+                offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                entries.push(LiveEntry {
+                    buffer: s.resource.clone(),
+                    lease: s.lease.clone(),
+                    span: s.span.clone(),
+                    range: s.range.clone(),
+                });
+            }
+        }
+        (at, table, offsets, entries)
     };
     // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let gpu_upload = upload_live_tables(&table, &offsets);
     let live = Arc::new(Live {
         table,
         offsets,
         gpu_upload,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        entries,
+        full: OnceLock::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.replace((at, live.clone()));
@@ -1320,12 +1430,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
         }
-        if let Some(r) = &s.ranges {
+        if let Some(r) = &s.ranges
+            && list.first(Arc::as_ptr(r) as usize)
+        {
             list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
-                list.hold(Box::new(r.clone()));
+                if list.first(Arc::as_ptr(r) as usize) {
+                    list.hold(Box::new(r.clone()));
+                }
                 pool + r.at
             }
             None => pool,
@@ -2132,6 +2246,10 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: sorted unique non-zero bottom-level title addresses referenced
+    /// by this TLAS's CPU-written instance descriptions (`None` -> conservative
+    /// fallback to all live BLASes).
+    referenced_blas: Option<Vec<u64>>,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -2569,6 +2687,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        referenced_blas: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
@@ -2594,16 +2713,51 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        #[cfg(feature = "diagnostics")]
-        {
-            let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
-            // SAFETY: plain data of that many bytes.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
-            // Title memory holds the descriptions as the CPU wrote them, which is
-            // what the build reads, also when the ring member is a buffer the GPU
-            // owns (its shader writes come after the build): not a stale read.
-            if crate::host::read_title(at as *const u8, bytes) {
-                job.described = d;
+        // Title memory holds the descriptions as the CPU wrote them, which is
+        // what the build reads, also when the ring member is a buffer the GPU
+        // owns (its shader writes come after the build): not a stale read.
+        // Extract sorted unique non-zero BLAS addresses so each TLAS holds only
+        // the bottom levels it actually references (falling back to full holds
+        // if unreadable, oversized, or all-zero).
+        const MAX_SCAN: u32 = 1 << 16;
+        if count <= MAX_SCAN {
+            let n = count as usize;
+            let extracted = TLAS_DESC_SCRATCH.with(|cell| {
+                let mut d = cell.borrow_mut();
+                d.resize(n, [0u32; 16]);
+                // SAFETY: plain `[u32; 16]` data of `n * 64` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), n * 64) };
+                if !crate::host::read_title(at as *const u8, bytes) {
+                    return None;
+                }
+                let mut addrs = Vec::with_capacity(n.min(2048));
+                for inst in &d[..n] {
+                    let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
+                    if bottom != 0 {
+                        addrs.push(bottom);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    job.described = d[..n].to_vec();
+                }
+                if addrs.is_empty() {
+                    return None;
+                }
+                addrs.sort_unstable();
+                addrs.dedup();
+                Some(addrs)
+            });
+            job.referenced_blas = extracted;
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut d = vec![[0u32; 16]; MAX_SCAN as usize];
+                // SAFETY: plain data of that many bytes.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
+                if crate::host::read_title(at as *const u8, bytes) {
+                    job.described = d;
+                }
             }
         }
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
@@ -2668,6 +2822,10 @@ thread_local! {
     /// Host copies the jobs being made read, with the title range: brought up to date on the
     /// list the jobs are recorded on.
     static COPIES: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-thread buffer for reading TLAS instance descriptions on the CPU
+    /// without per-call heap allocations.
+    static TLAS_DESC_SCRATCH: std::cell::RefCell<Vec<[u32; 16]>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -3315,8 +3473,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             continue;
         };
         let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
+        let (table, offsets) = (&live.table, &live.offsets);
+        let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
         let (table_gpu, offsets_gpu) = if let Some((buf, tg, og)) = &live.gpu_upload {
             l.keep(buf);
             (*tg, *og)
@@ -3505,7 +3663,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
                 keep_holds(l, h);
             }
             let ranges = instances.map(|t| t.3.clone());
-            if let Some(r) = &ranges {
+            if let Some(r) = &ranges
+                && l.first(Arc::as_ptr(r) as usize)
+            {
                 l.hold(Box::new(r.clone()));
             }
             // A bottom level's copy: in its own range again where its structure is built in
@@ -5101,12 +5261,27 @@ pub(crate) fn report(frames: f64) {
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        let sub_hit = SUBSET_STATS[0].swap(0, Ordering::Relaxed);
+        let sub_none = SUBSET_STATS[1].swap(0, Ordering::Relaxed);
+        let sub_miss = SUBSET_STATS[2].swap(0, Ordering::Relaxed);
+        let sub_ent = SUBSET_STATS[3].swap(0, Ordering::Relaxed);
+        let top_detail: Vec<String> = map_read().as_ref().map_or_else(Vec::new, |m| {
+            m.iter()
+                .filter(|(_, s)| s.top)
+                .map(|(&addr, s)| {
+                    let nl = s.holds.as_ref().map_or(0, |h| h.leases.len());
+                    let ns = s.holds.as_ref().map_or(0, |h| h.spans.len());
+                    let nr = s.ranges.as_ref().map_or(0, |r| r.len());
+                    format!("{addr:#x}(leases={nl},spans={ns},ranges={nr})")
+                })
+                .collect()
+        });
         tracing::debug!(
             "  host ray tracing, prebuilt structures (rehydrated, ended with their memory): ranges held {leases} ({:.1} MB) \
              in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
-             structure ended with its memory {:.2} (must be 0)",
+             structure ended with its memory {:.2} (must be 0); tlas_subset hit={sub_hit} fb_none={sub_none} fb_miss={sub_miss} avg_blas={:.1}; tops=[{}]",
             mb(leased),
             mb(slab_bytes),
             per(C_SLABS_MADE),
@@ -5115,6 +5290,8 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+            if sub_hit > 0 { sub_ent as f64 / sub_hit as f64 } else { 0.0 },
+            top_detail.join(", "),
         );
     }
     {
@@ -5338,7 +5515,17 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::live_parts;
+    use super::{live_parts, live_subset_indices};
+
+    #[test]
+    fn live_subset_indices_matches_sorted_subset_and_rejects_missing() {
+        let table = [0x10, 0x110, 0x20, 0x220, 0x30, 0x330, 0x50, 0x550];
+        assert_eq!(live_subset_indices(&table, &[0x10, 0x30, 0x50]), Some(vec![0, 2, 3]));
+        assert_eq!(live_subset_indices(&table, &[0x20]), Some(vec![1]));
+        assert_eq!(live_subset_indices(&table, &[]), Some(vec![]));
+        assert_eq!(live_subset_indices(&table, &[0x10, 0x40]), None);
+        assert_eq!(live_subset_indices(&table, &[0x60]), None);
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {

@@ -501,7 +501,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             if idle.is_empty() {
-                NEXT_IDLE_US.store(now.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(now.saturating_add(current_idle_us()), Ordering::Release);
             }
             idle.push_back((now, id, c));
         } else {
