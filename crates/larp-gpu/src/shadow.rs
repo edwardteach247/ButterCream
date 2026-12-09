@@ -3886,7 +3886,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        crate::host::retire_release(0, shadow);
     }
     if take.is_some() {
         let windows = {
@@ -3921,7 +3921,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        crate::host::retire_release(0, shadow);
     }
 }
 
@@ -4018,7 +4018,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+        crate::host::retire_release(0, shadow);
     }
     any
 }
@@ -5061,7 +5061,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));

@@ -395,6 +395,130 @@ fn capture_big_stack(slot: usize) {
     }
 }
 
+/// Lock-free, zero-allocation live call-site tracker for `128 KiB..32 MiB` Rust
+/// blocks in `diag` builds (attributes in-world `to 1 MiB` and `1..32 MiB` heap
+/// growth to exact `larp.exe` module-relative PCs).
+const MID_MIN: usize = 128 << 10;
+const MID_SLOTS: usize = 4096;
+const MID_PROBE: usize = 16;
+static MID_AT: [std::sync::atomic::AtomicUsize; MID_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MID_SLOTS];
+static MID_BYTES: [AtomicU64; MID_SLOTS] = [const { AtomicU64::new(0) }; MID_SLOTS];
+static MID_PC: [[std::sync::atomic::AtomicUsize; 4]; MID_SLOTS] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 4] }; MID_SLOTS];
+static MID_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mid_slot(at: usize) -> usize {
+    (at.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) & (MID_SLOTS - 1)
+}
+
+fn capture_mid_stack(slot: usize) {
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            backtrace: *mut *mut std::ffi::c_void,
+            backtrace_hash: *mut u32,
+        ) -> u16;
+    }
+    let mut frames = [std::ptr::null_mut(); 4];
+    // SAFETY: stack buffer of 4 pointers; zero heap allocation.
+    let n = unsafe { RtlCaptureStackBackTrace(2, 4, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    for i in 0..4 {
+        MID_PC[slot][i].store(if i < n { frames[i] as usize } else { 0 }, Relaxed);
+    }
+}
+
+fn mid(at: *mut u8, size: usize, made: bool) {
+    if !(MID_MIN..BIG).contains(&size) {
+        return;
+    }
+    let addr = at as usize;
+    let base = mid_slot(addr);
+    if made {
+        for d in 0..MID_PROBE {
+            let idx = (base + d) & (MID_SLOTS - 1);
+            if MID_AT[idx].compare_exchange(0, addr, Relaxed, Relaxed).is_ok() {
+                MID_BYTES[idx].store(size as u64, Relaxed);
+                capture_mid_stack(idx);
+                return;
+            }
+        }
+        MID_DROPPED.fetch_add(1, Relaxed);
+    } else {
+        for d in 0..MID_PROBE {
+            let idx = (base + d) & (MID_SLOTS - 1);
+            if MID_AT[idx].load(Relaxed) == addr {
+                MID_BYTES[idx].store(0, Relaxed);
+                for pc in &MID_PC[idx] {
+                    pc.store(0, Relaxed);
+                }
+                MID_AT[idx].store(0, Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+fn mid_blocks() -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: null requests the main executable module base.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let mut by_site: std::collections::HashMap<[usize; 4], (u64, u32)> = std::collections::HashMap::new();
+    let mut total_bytes = 0u64;
+    let mut total_blocks = 0u32;
+    for i in 0..MID_SLOTS {
+        let sz = MID_BYTES[i].load(Relaxed);
+        if sz == 0 {
+            continue;
+        }
+        let pcs = std::array::from_fn(|j| MID_PC[i][j].load(Relaxed));
+        let entry = by_site.entry(pcs).or_insert((0, 0));
+        entry.0 += sz;
+        entry.1 += 1;
+        total_bytes += sz;
+        total_blocks += 1;
+    }
+    let mut entries: Vec<(u64, u32, [usize; 4])> = by_site
+        .into_iter()
+        .map(|(pcs, (sz, cnt))| (sz, cnt, pcs))
+        .collect();
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    entries.truncate(12);
+    let text: Vec<String> = entries
+        .iter()
+        .map(|(sz, cnt, pcs)| {
+            let frames: Vec<String> = pcs
+                .iter()
+                .copied()
+                .filter(|&pc| pc != 0)
+                .map(|pc| {
+                    if base != 0 && pc > base && pc - base < 0x1000_0000 {
+                        format!("+{:#x}", pc - base)
+                    } else {
+                        format!("{pc:#x}")
+                    }
+                })
+                .collect();
+            format!(
+                "{:.2} MB x{cnt} [{}]",
+                *sz as f64 / (1 << 20) as f64,
+                frames.join(" < ")
+            )
+        })
+        .collect();
+    let dropped = MID_DROPPED.load(Relaxed);
+    let summary = if text.is_empty() { "none".to_string() } else { text.join(", ") };
+    format!(
+        "tracked {:.1} MB in {} blocks (overflow={}): {}",
+        total_bytes as f64 / (1 << 20) as f64,
+        total_blocks,
+        dropped,
+        summary
+    )
+}
+
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
     if size < BIG {
@@ -486,6 +610,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            mid(at, layout.size(), true);
         }
         at
     }
@@ -496,6 +621,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            mid(at, layout.size(), true);
         }
         at
     }
@@ -503,6 +629,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        mid(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         unsafe { backing().dealloc(at, layout) };
     }
@@ -515,6 +642,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            mid(at, layout.size(), false);
+            mid(moved, size, true);
         }
         moved
     }
@@ -906,6 +1035,7 @@ fn log_memory() {
         mb(census[9]),
         big_blocks(),
     );
+    tracing::debug!("memory, mid blocks (128 KiB..32 MiB): {}", mid_blocks());
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

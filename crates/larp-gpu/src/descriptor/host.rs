@@ -1660,9 +1660,9 @@ impl HostHeap {
                 }
             }
             // A running submission may still read the old resource through
-            // this slot.
+            // this slot; release-only COM drop goes via larp-reaper.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }
@@ -1689,7 +1689,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }

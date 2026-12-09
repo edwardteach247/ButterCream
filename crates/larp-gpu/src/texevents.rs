@@ -721,8 +721,8 @@ impl Drop for Hosted {
             state,
             self.queued.load(Relaxed),
         ) {
-            // A running submission may still read it.
-            crate::host::retire(texture);
+            // A running submission may still read it; release-only COM drop goes via larp-reaper.
+            crate::host::retire_release(0, texture);
         }
     }
 }

@@ -594,6 +594,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut to_idle = Vec::with_capacity(n_lists);
         let mut dropped_hosts: Vec<Idle> = Vec::new();
         let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
+        let mut reap = crate::host::DeferredReap::default();
         let mut projected: [usize; 3] = {
             let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
@@ -619,7 +620,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 dropped_hosts.push(Idle(host, 0));
                 continue;
             }
-            host.release();
+            host.release_into(&mut reap);
             let bytes = host.scratch_kept();
             to_idle.push((kind, host, bytes));
             projected[kind] += 1;
@@ -642,8 +643,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 }
             }
         }
-        if !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
-            crate::host::reap_now(0, (dropped_hosts, dropped_uploads));
+        if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
+            let upload_bytes = reap.upload_bytes();
+            crate::host::reap_now(upload_bytes, (reap, dropped_hosts, dropped_uploads));
         }
         return;
     }

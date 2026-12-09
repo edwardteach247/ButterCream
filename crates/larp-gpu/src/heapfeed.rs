@@ -1878,9 +1878,13 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
+    let mut retired = Vec::new();
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            retired.push(q.buffer);
         }
+    }
+    if !retired.is_empty() {
+        crate::host::retire_release(0, retired);
     }
 }
