@@ -107,7 +107,7 @@ const BUFFER: u32 = 1;
 const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+const ARENA: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1030,6 +1030,7 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
 enum TexTask {
     Detile(Arc<Late>),
     Precreate(Arc<Hosted>),
+    WarmArena,
 }
 
 fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, std::sync::Condvar)> {
@@ -1065,6 +1066,7 @@ fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, st
                         TexTask::Precreate(hosted) => {
                             let _ = hosted.texture(Maker::Thread);
                         }
+                        TexTask::WarmArena => warm_arena_worker(),
                     }
                 }
             };
@@ -1128,6 +1130,11 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    /// Pre-allocated next upload arena minted off-thread on `larp-textures`
+    /// once `arena.used >= ARENA / 2`, so `video_written` on the title thread
+    /// never stalls on synchronous `CreatePlacedResource`/`CreateHeap`.
+    next_arena: Option<Arena>,
+    arena_warming: bool,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1177,28 +1184,89 @@ impl Queue {
     /// current one only if that still lacks room. What is not used any more
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
+    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>, bool), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None, false)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
-            match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+            if let Some(next) = self.next_arena.take() {
+                let prev = self.arena.replace(next);
+                // If caller also passed a `made` arena, keep whichever was unused to drop unlocked.
+                if let Some(Made::Arena(m)) = made {
+                    if self.next_arena.is_none() {
+                        self.next_arena = Some(m);
+                        prev.map(Made::Arena)
+                    } else {
+                        prev.map(Made::Arena).or(Some(Made::Arena(m)))
+                    }
+                } else {
+                    prev.map(Made::Arena)
+                }
+            } else {
+                match made {
+                    Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                    _ => return Err(Want::Arena),
+                }
             }
         } else {
-            made
+            // Stash any unneeded `made` arena into `next_arena` instead of discarding it!
+            match made {
+                Some(Made::Arena(a)) if self.next_arena.is_none() => {
+                    self.next_arena = Some(a);
+                    None
+                }
+                other => other,
+            }
         };
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        let warm = a.used >= ARENA / 2 && self.next_arena.is_none() && !self.arena_warming;
+        if warm {
+            self.arena_warming = true;
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare, warm))
     }
+}
+
+fn schedule_warm_arena() {
+    if let Some(pool) = tex_pool() {
+        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_front(TexTask::WarmArena);
+        drop(q);
+        pool.1.notify_one();
+    } else {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.as_mut() {
+            q.arena_warming = false;
+        }
+    }
+}
+
+fn warm_arena_worker() {
+    let made = make_upload(Want::Arena);
+    let mut spare: Option<Arena> = None;
+    {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.as_mut() {
+            q.arena_warming = false;
+            if let Some(Made::Arena(a)) = made {
+                if q.next_arena.is_none() {
+                    q.next_arena = Some(a);
+                } else {
+                    spare = Some(a);
+                }
+            }
+        } else if let Some(Made::Arena(a)) = made {
+            spare = Some(a);
+        }
+    }
+    drop(spare);
 }
 
 /// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
@@ -1220,7 +1288,15 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
+            Ok((cut, spare, warm)) => {
+                let r = then(q, cut);
+                drop(g);
+                drop(spare);
+                if warm {
+                    schedule_warm_arena();
+                }
+                return Some(r);
+            }
             Err(want) => want,
         }
     };
@@ -1232,10 +1308,13 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare, warm) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);
+    if warm {
+        schedule_warm_arena();
+    }
     Some(r)
 }
 

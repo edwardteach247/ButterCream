@@ -1452,8 +1452,11 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
-            // One buffer: through one of the list's own.
+        if std::sync::Arc::ptr_eq(&from, &to)
+            || windows::core::Interface::as_raw(&from.buffer) == windows::core::Interface::as_raw(&to.buffer)
+        {
+            // One buffer (or two sub-allocated shadows inside the same slab):
+            // D3D12 forbids CopyBufferRegion with pDstBuffer == pSrcBuffer.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);

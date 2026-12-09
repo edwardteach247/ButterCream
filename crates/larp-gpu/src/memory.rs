@@ -470,7 +470,7 @@ impl Memory {
                 n
             }
         };
-        let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
+        let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(shadow.base(), |s| s.0);
         if self.copy_number(page) == 0 {
             self.fill(
                 page,
@@ -925,7 +925,7 @@ pub(crate) fn ready(
             match c {
                 Some(c) => {
                     let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
+                    let at = c.section.map_or(c.shadow.base(), |s| s.0);
                     heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),

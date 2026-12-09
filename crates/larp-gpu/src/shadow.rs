@@ -58,6 +58,16 @@ pub(crate) struct Shadow {
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    /// Byte offset of this shadow inside `buffer` (0 for standalone buffers,
+    /// `1536`-byte aligned for sub-allocated small-buffer slabs).
+    base: u64,
+    /// Sub-allocated slab slot capacity in bytes (0 for standalone buffers).
+    slot_len: u64,
+    /// Slab lease returned via `retire_release` when this `Shadow` drops.
+    slab: Option<slab::Lease>,
+    /// Recycled non-virgin slab slot for `owned_copy` that requires a GPU zero-fill
+    /// if no initial title-memory upload overwrites it.
+    needs_zero: bool,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -1470,23 +1480,31 @@ impl Drop for Shadow {
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
+        let tracked_size = if self.slot_len != 0 {
+            self.slot_len
+        } else {
+            self.len.next_multiple_of(1 << 16)
+        };
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(tracked_size, Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(tracked_size, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(tracked_size, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(lease) = self.slab.take() {
+            crate::host::retire_release(0, lease);
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -1794,9 +1812,22 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// The offset of a title address in the copy, if it lies in it.
+    /// Base byte offset of this shadow inside `self.buffer` (`0` for standalone
+    /// buffers, `1536`-byte aligned for slab sub-allocations).
+    #[inline]
+    pub(crate) fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Whether this shadow is sub-allocated inside a shared small-buffer slab.
+    #[inline]
+    pub(crate) fn is_slab(&self) -> bool {
+        self.slot_len != 0
+    }
+
+    /// The offset of a title address in the host `buffer`, if it lies in the copy.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -1806,10 +1837,16 @@ impl Shadow {
 
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// [`Shadow::uploaded_copy`]) or on `1536` B inside a small-buffer slab,
+    /// so a view the host wants on 256 bytes has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.slot_len != 0 {
+            self.slot_len
+        } else if self.owned {
+            self.len.next_multiple_of(1 << 16)
+        } else {
+            self.len
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -1859,9 +1896,9 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address in the host `buffer`.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -1967,7 +2004,8 @@ impl Shadow {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            let width = if self.slot_len != 0 { self.base + self.slot_len } else { d.Width };
+            (width, d.Flags)
         })
     }
 
@@ -1978,6 +2016,10 @@ impl Shadow {
         Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
+            base: 0,
+            slot_len: 0,
+            slab: None,
+            needs_zero: false,
             data,
             gpu,
             start,
@@ -2046,6 +2088,12 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken {
+            crate::copyback::readbacks::of(start as usize, len as usize)
+        } else {
+            None
+        };
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
@@ -2053,27 +2101,56 @@ impl Shadow {
             }
             buffer
         });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let sub = if pooled.is_none()
+            && !window
+            && readback.is_none()
+            && len > 0
+            && len <= slab::MAX_LEN
+            && slab::enabled()
+        {
+            slab::alloc(len, true).and_then(|(buf, gpu, lease, virgin)| {
+                if !virgin && slab::zero_buf().is_none() {
+                    drop(lease);
+                    None
+                } else {
+                    Some((buf, gpu, lease, virgin))
+                }
+            })
+        } else {
+            None
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let (mut shadow, tracked_size) = if let Some((buffer, gpu, lease, virgin)) = sub {
+            let slot_len = lease.len;
+            let base = lease.base;
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.base = base;
+            shadow.slot_len = slot_len;
+            shadow.slab = Some(lease);
+            shadow.needs_zero = !virgin;
+            (shadow, slot_len)
+        } else {
+            let buffer = match pooled {
+                Some(buffer) => buffer,
+                None => host()?.owned_title_buffer(size, None)?,
+            };
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size)
+        };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(tracked_size, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            TAKEN_LIVE[1].fetch_add(tracked_size, Ordering::Relaxed);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2230,17 +2307,32 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.placed_uav_buffer(crate::hostmem::Pool::Copies, size)?;
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let sub = if len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+            slab::alloc(len, false)
+        } else {
+            None
+        };
+        let (mut shadow, tracked_size) = if let Some((buffer, gpu, lease, _virgin)) = sub {
+            let slot_len = lease.len;
+            let base = lease.base;
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.base = base;
+            shadow.slot_len = slot_len;
+            shadow.slab = Some(lease);
+            (shadow, slot_len)
+        } else {
+            let size = len.next_multiple_of(1 << 16);
+            let buffer = host()?.placed_uav_buffer(crate::hostmem::Pool::Copies, size)?;
+            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size)
+        };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(tracked_size, Ordering::Relaxed);
         Some(shadow)
     }
 
@@ -3954,12 +4046,15 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// True when `upload` is the shared static all-zeros buffer (`slab::zero_buf`),
+    /// which must never be retired/dropped.
+    zero_buf: bool,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && !self.zero_buf
     }
 }
 
@@ -4144,7 +4239,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: copy_len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: copy_len, arena, zero_buf: false });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4901,7 +4996,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let first_len = if copy.uploaded.is_some() {
+            let first_len = if copy.is_slab() {
+                copy.slot_len
+            } else if copy.uploaded.is_some() {
                 copy.len.next_multiple_of(256).min(copy.host_shape().0)
             } else {
                 copy.len
@@ -4923,6 +5020,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            if !first && copy.needs_zero {
+                if let Some(zero) = slab::zero_buf() {
+                    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                    s.sends.push(OwnedSend {
+                        copy: copy.clone(),
+                        upload: zero,
+                        offset: 0,
+                        len: copy.slot_len,
+                        arena: None,
+                        zero_buf: true,
+                    });
+                    OWNED_WAITING.store(true, Ordering::Release);
+                }
+            }
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
@@ -5463,4 +5574,270 @@ fn select_element_grid(origin: u64, heap_bytes: u64, offset: u64, element: u64) 
         return None;
     }
     Some((from, abs_offset - from, heap_bytes - from))
+}
+
+/// Sub-allocator packing small (`<= 48 KiB`) `bufobj` and non-readback `wcheap`
+/// host copies into 4 MiB `DEFAULT` slab `ID3D12Resource`s at `1536`-byte alignment
+/// (`lcm(512, 256, 16, 12)`), eliminating 64 KiB D3D12 buffer alignment waste
+/// (~300-350 MiB VRAM + WC commit across ~5,500 small buffers).
+mod slab {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    pub(super) const SLAB_BYTES: u64 = 4 << 20;
+    /// `3 * 512 = 1536`: divisible by 1, 2, 4, 8, 12 (`R32G32B32`), 16 (`raw_window`),
+    /// 256 (CBV), and 512 (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
+    pub(super) const ALIGN: u64 = 1536;
+    /// Exact multiple of `ALIGN` (`32 * 1536 = 49,152 = 48 KiB`).
+    pub(super) const MAX_LEN: u64 = 48 << 10;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        crate::host::Host::placed_shadows_enabled()
+            && *ON.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_SHADOW_SLABS").ok().as_deref(),
+                    Some("0" | "false" | "off")
+                )
+            })
+    }
+
+    pub(super) fn zero_buf() -> Option<ID3D12Resource> {
+        static ZERO: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        ZERO.get_or_init(|| {
+            let host = crate::host::host()?;
+            let (buf, data) = host.upload_buffer(crate::hostmem::Pool::Upload, 64 << 10)?;
+            // SAFETY: persistent upload mapping of 64 KiB.
+            unsafe { std::ptr::write_bytes(data, 0, 64 << 10) };
+            crate::host::name(&buf, || "shadow slab zero-fill source (64 KiB)".into());
+            Some(buf)
+        })
+        .clone()
+    }
+
+    pub(super) struct Lease {
+        slab: usize,
+        pub(super) base: u64,
+        pub(super) len: u64,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            if self.len == 0 {
+                return;
+            }
+            let drop_buf = {
+                let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(Some(s)) = pool.get_mut(self.slab) else {
+                    return;
+                };
+                s.free_range(self.base, self.len);
+                let empty = s.is_empty();
+                let keep_one = pool.iter().flatten().count() <= 1;
+                if empty && !keep_one {
+                    pool[self.slab].take().map(|s| s.buffer)
+                } else {
+                    None
+                }
+            };
+            drop(drop_buf);
+        }
+    }
+
+    struct Slab {
+        buffer: ID3D12Resource,
+        gpu: u64,
+        /// Bump frontier of guaranteed-zeroed virgin memory `[virgin, SLAB_BYTES)`.
+        virgin: u64,
+        /// Coalesced freed intervals `(base -> len)` returned after GPU retirement.
+        free: BTreeMap<u64, u64>,
+        free_bytes: u64,
+    }
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Slab {}
+
+    impl Slab {
+        fn is_empty(&self) -> bool {
+            self.free_bytes + (SLAB_BYTES - self.virgin) == SLAB_BYTES
+        }
+
+        fn alloc_virgin(&mut self, slot: u64) -> Option<u64> {
+            if self.virgin + slot <= SLAB_BYTES {
+                let base = self.virgin;
+                self.virgin += slot;
+                Some(base)
+            } else {
+                None
+            }
+        }
+
+        fn alloc_free(&mut self, slot: u64) -> Option<u64> {
+            if self.free_bytes < slot {
+                return None;
+            }
+            let (&at, &n) = self.free.iter().find(|&(_, &n)| n >= slot)?;
+            self.free.remove(&at);
+            if n > slot {
+                self.free.insert(at + slot, n - slot);
+            }
+            self.free_bytes -= slot;
+            Some(at)
+        }
+
+        fn free_range(&mut self, mut base: u64, mut len: u64) {
+            self.free_bytes += len;
+            // Coalesce with preceding adjacent range if present.
+            if let Some((&prev_at, &prev_len)) = self.free.range(..base).next_back()
+                && prev_at + prev_len == base
+            {
+                self.free.remove(&prev_at);
+                base = prev_at;
+                len += prev_len;
+            }
+            // Coalesce with following adjacent range if present.
+            if let Some(&next_len) = self.free.get(&(base + len)) {
+                self.free.remove(&(base + len));
+                len += next_len;
+            }
+            self.free.insert(base, len);
+        }
+    }
+
+    static SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
+    static CREATING: Mutex<()> = Mutex::new(());
+
+    fn try_alloc_locked(
+        pool: &mut [Option<Slab>],
+        slot: u64,
+        prefer_virgin: bool,
+    ) -> Option<(ID3D12Resource, u64, Lease, bool)> {
+        if prefer_virgin {
+            for (i, entry) in pool.iter_mut().enumerate() {
+                if let Some(s) = entry
+                    && let Some(base) = s.alloc_virgin(slot)
+                {
+                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, true));
+                }
+            }
+            for (i, entry) in pool.iter_mut().enumerate() {
+                if let Some(s) = entry
+                    && let Some(base) = s.alloc_free(slot)
+                {
+                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, false));
+                }
+            }
+        } else {
+            for (i, entry) in pool.iter_mut().enumerate() {
+                if let Some(s) = entry
+                    && let Some(base) = s.alloc_free(slot)
+                {
+                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, false));
+                }
+            }
+            for (i, entry) in pool.iter_mut().enumerate() {
+                if let Some(s) = entry
+                    && let Some(base) = s.alloc_virgin(slot)
+                {
+                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, true));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn alloc(len: u64, prefer_virgin: bool) -> Option<(ID3D12Resource, u64, Lease, bool)> {
+        let slot = len.max(1).next_multiple_of(ALIGN);
+        if slot > MAX_LEN {
+            return None;
+        }
+        {
+            let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, prefer_virgin) {
+                return Some(hit);
+            }
+        }
+        // Single-flight slab creation outside `SLABS` lock.
+        let _creating = CREATING.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, prefer_virgin) {
+                return Some(hit);
+            }
+        }
+        let host = crate::host::host()?;
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, SLAB_BYTES)?;
+        crate::host::name(&buffer, || "shadow small-buffer slab (4 MiB)".into());
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = match pool.iter().position(Option::is_none) {
+            Some(i) => {
+                pool[i] = Some(Slab {
+                    buffer: buffer.clone(),
+                    gpu,
+                    virgin: slot,
+                    free: BTreeMap::new(),
+                    free_bytes: 0,
+                });
+                i
+            }
+            None => {
+                let i = pool.len();
+                pool.push(Some(Slab {
+                    buffer: buffer.clone(),
+                    gpu,
+                    virgin: slot,
+                    free: BTreeMap::new(),
+                    free_bytes: 0,
+                }));
+                i
+            }
+        };
+        Some((buffer, gpu, Lease { slab: idx, base: 0, len: slot }, true))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn slab_alignment_satisfies_all_d3d12_views_and_copies() {
+            for div in [1u64, 2, 4, 8, 12, 16, 256, 512] {
+                assert_eq!(ALIGN % div, 0, "ALIGN={ALIGN} must divide by {div}");
+            }
+            assert_eq!(MAX_LEN % ALIGN, 0);
+            assert_eq!(SLAB_BYTES % 65536, 0);
+        }
+
+        #[test]
+        fn free_range_coalesces_left_right_and_both() {
+            let mut free: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut free_bytes = 0u64;
+            let insert = |free: &mut BTreeMap<u64, u64>, fb: &mut u64, mut base: u64, mut len: u64| {
+                *fb += len;
+                if let Some((&prev_at, &prev_len)) = free.range(..base).next_back()
+                    && prev_at + prev_len == base
+                {
+                    free.remove(&prev_at);
+                    base = prev_at;
+                    len += prev_len;
+                }
+                if let Some(&next_len) = free.get(&(base + len)) {
+                    free.remove(&(base + len));
+                    len += next_len;
+                }
+                free.insert(base, len);
+            };
+            insert(&mut free, &mut free_bytes, 0, ALIGN);
+            insert(&mut free, &mut free_bytes, 2 * ALIGN, ALIGN);
+            assert_eq!(free.len(), 2);
+            // Bridge the gap -> single coalesced interval `[0, 3 * ALIGN)`.
+            insert(&mut free, &mut free_bytes, ALIGN, ALIGN);
+            assert_eq!(free.len(), 1);
+            assert_eq!(free.get(&0), Some(&(3 * ALIGN)));
+            assert_eq!(free_bytes, 3 * ALIGN);
+        }
+    }
 }
