@@ -166,6 +166,8 @@
     "overlay.loading_pipelines": "正在加载管线缓存",
     "overlay.loading_startup_pipelines": "正在加载启动管线",
     "overlay.loading_world_pipelines": "正在加载世界管线",
+    "overlay.shaders_progress": "{0} / {1} 着色器",
+    "overlay.stuttering_in_use_pipelines": "正在编译使用中的管线导致卡顿",
     "perf.01pct_low": "0.1% 低帧",
     "perf.1pct_low": "1% 低帧",
     "perf.compiling": "编译中",

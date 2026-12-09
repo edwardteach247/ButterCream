@@ -813,6 +813,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Called on each presented frame to attribute frame stutters caused while
+/// compiling on-demand in-use pipelines.
+#[inline]
+pub(crate) fn on_frame_presented(dt_us: u32) {
+    make::on_frame_presented(dt_us);
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

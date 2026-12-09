@@ -162,6 +162,8 @@
     "overlay.loading_pipelines": "Carregando cache de pipelines",
     "overlay.loading_startup_pipelines": "Carregando pipelines iniciais",
     "overlay.loading_world_pipelines": "Carregando pipelines do mundo",
+    "overlay.shaders_progress": "{0} de {1} shaders",
+    "overlay.stuttering_in_use_pipelines": "Travamentos ao compilar pipelines em uso",
     "perf.01pct_low": "0,1% low",
     "perf.1pct_low": "1% low",
     "perf.compiling": "compilando",

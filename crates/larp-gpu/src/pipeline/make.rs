@@ -814,40 +814,44 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
-    if made_here_flag {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
-    } else {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiterGuard::enter();
-        let mut boosted_tid = 0u32;
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() && !p.backed_off() {
-            let tid = p.maker_tid.load(Ordering::Acquire);
-            if tid != 0 && tid != boosted_tid {
-                boost_maker_thread(tid);
-                boosted_tid = tid;
-            }
-            let step = if boosted_tid == 0 {
-                Duration::from_millis(10)
-            } else {
-                Duration::from_secs(1)
-            };
-            held = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+    let made_here_flag = {
+        let _in_use_wait = InUseWaitGuard::enter(frame);
+        let made_here_flag = claim(p);
+        if made_here_flag {
+            let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+            make_here(p);
+        } else {
+            let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+            let _waiter = DoneWaiterGuard::enter();
+            let mut boosted_tid = 0u32;
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(60);
+            while p.made.get().is_none() && !p.backed_off() {
+                let tid = p.maker_tid.load(Ordering::Acquire);
+                if tid != 0 && tid != boosted_tid {
+                    boost_maker_thread(tid);
+                    boosted_tid = tid;
+                }
+                let step = if boosted_tid == 0 {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::from_secs(1)
+                };
+                held = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
-    }
+        made_here_flag
+    };
     let waited = started.elapsed();
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
@@ -1174,11 +1178,14 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
-        until_made(p, left);
+    {
+        let _in_use_wait = InUseWaitGuard::enter(frame);
+        if !p.computes() && claim(p) {
+            make_here(p);
+        } else {
+            bump(p);
+            until_made(p, left);
+        }
     }
     let waited = started.elapsed().min(left);
     {
@@ -1742,13 +1749,196 @@ fn finished(p: &Pending) {
     }
 }
 
+/// Minimum single-wait or per-frame cumulative in-use pipeline wait duration
+/// that triggers the gameplay stutter warning in the top progress box.
+const IN_USE_STUTTER_THRESHOLD_US: u64 = 8_000;
+/// Presented frame interval threshold for attributing a frame hitch to
+/// concurrent on-demand (`REQUESTED`) pipeline compilation.
+const PRESENT_STUTTER_US: u32 = 40_000;
+/// How long the stutter notice remains visible after the most recent in-use
+/// pipeline stutter so the player can clearly read it without 1-frame flicker.
+const IN_USE_STUTTER_HOLD_US: u64 = 3_000_000;
+/// Minimum spacing between immediate condvar wakeups to the progress thread.
+const STUTTER_WAKE_MIN_GAP_US: u64 = 50_000;
+
+/// Monotonic timestamp (`crate::host::now_us().max(1)`) of the most recent
+/// gameplay stutter caused by compiling/waiting on an in-use pipeline (`0` = none).
+static LAST_IN_USE_STUTTER_US: AtomicU64 = AtomicU64::new(0);
+/// Packed `(frame as u32) << 32 | (accumulated_wait_us.min(u32::MAX) as u32)`
+/// for lock-free per-frame accumulation of in-use pipeline waits across
+/// concurrent recording threads.
+static IN_USE_FRAME_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Live gameplay threads currently blocked waiting on or compiling an in-use
+/// pipeline, and the `now_us()` timestamp when the current wait burst started.
+static IN_USE_WAITERS: AtomicU64 = AtomicU64::new(0);
+static IN_USE_WAIT_SINCE_US: AtomicU64 = AtomicU64::new(0);
+/// Worker / urgent-blob threads currently compiling an on-demand (`REQUESTED`)
+/// in-use pipeline, and the `now_us()` of the latest `REQUESTED` activity.
+static REQUESTED_MAKING: AtomicU64 = AtomicU64::new(0);
+static LAST_REQUESTED_COMPILE_US: AtomicU64 = AtomicU64::new(0);
+/// Wakes the progress thread immediately when a gameplay pipeline stutter hits.
+static PROGRESS_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static LAST_WAKE_US: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn gameplay_live() -> bool {
+    !HOLD.load(Ordering::Relaxed)
+        && !AT_PHASES.load(Ordering::Relaxed)
+        && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+}
+
+fn accumulate_frame_wait_us(slot: &AtomicU64, frame: u64, waited_us: u64) -> u64 {
+    let tag = (frame as u32) as u64;
+    let add = waited_us.min(u64::from(u32::MAX));
+    let mut cur = slot.load(Ordering::Relaxed);
+    loop {
+        let prev_tag = cur >> 32;
+        let prev_us = if prev_tag == tag { cur & 0xFFFF_FFFF } else { 0 };
+        let next_us = prev_us.saturating_add(add).min(u64::from(u32::MAX));
+        let next = (tag << 32) | next_us;
+        match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next_us,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn note_in_use_stutter_at(now_us: u64) {
+    let stamp = now_us.max(1);
+    LAST_IN_USE_STUTTER_US.fetch_max(stamp, Ordering::Release);
+    let prev_wake = LAST_WAKE_US.load(Ordering::Relaxed);
+    if stamp.saturating_sub(prev_wake) >= STUTTER_WAKE_MIN_GAP_US
+        && LAST_WAKE_US
+            .compare_exchange(prev_wake, stamp, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let (lock, cv) = &PROGRESS_WAKE;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+fn stutter_banner_active(
+    now_us: u64,
+    last_stutter_us: u64,
+    active_waiters: u64,
+    wait_since_us: u64,
+) -> bool {
+    if last_stutter_us != 0 && now_us.saturating_sub(last_stutter_us) < IN_USE_STUTTER_HOLD_US {
+        return true;
+    }
+    active_waiters > 0
+        && wait_since_us != 0
+        && now_us.saturating_sub(wait_since_us) >= IN_USE_STUTTER_THRESHOLD_US
+}
+
+struct InUseWaitGuard {
+    frame: u64,
+    live: bool,
+    started: Instant,
+}
+
+impl InUseWaitGuard {
+    fn enter(frame: u64) -> Self {
+        let live = gameplay_live();
+        if live {
+            let now_us = crate::host::now_us().max(1);
+            if IN_USE_WAITERS.fetch_add(1, Ordering::Relaxed) == 0 {
+                IN_USE_WAIT_SINCE_US.store(now_us, Ordering::Release);
+            } else {
+                let _ = IN_USE_WAIT_SINCE_US.compare_exchange(
+                    0,
+                    now_us,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            LAST_REQUESTED_COMPILE_US.fetch_max(now_us, Ordering::Relaxed);
+        }
+        Self { frame, live, started: Instant::now() }
+    }
+}
+
+impl Drop for InUseWaitGuard {
+    fn drop(&mut self) {
+        if !self.live {
+            return;
+        }
+        if IN_USE_WAITERS.fetch_sub(1, Ordering::Relaxed) == 1 {
+            IN_USE_WAIT_SINCE_US.store(0, Ordering::Release);
+        }
+        let waited_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let now_us = crate::host::now_us().max(1);
+        LAST_REQUESTED_COMPILE_US.fetch_max(now_us, Ordering::Relaxed);
+        if !gameplay_live() {
+            return;
+        }
+        let frame_total_us = accumulate_frame_wait_us(&IN_USE_FRAME_WAIT, self.frame, waited_us);
+        if waited_us >= IN_USE_STUTTER_THRESHOLD_US
+            || frame_total_us >= IN_USE_STUTTER_THRESHOLD_US
+        {
+            note_in_use_stutter_at(now_us);
+        }
+    }
+}
+
+struct RequestedCompileGuard;
+
+impl RequestedCompileGuard {
+    fn enter() -> Self {
+        REQUESTED_MAKING.fetch_add(1, Ordering::Relaxed);
+        if gameplay_live() {
+            LAST_REQUESTED_COMPILE_US.fetch_max(crate::host::now_us().max(1), Ordering::Relaxed);
+        }
+        Self
+    }
+}
+
+impl Drop for RequestedCompileGuard {
+    fn drop(&mut self) {
+        REQUESTED_MAKING.fetch_sub(1, Ordering::Relaxed);
+        if gameplay_live() {
+            LAST_REQUESTED_COMPILE_US.fetch_max(crate::host::now_us().max(1), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Called on each presented frame (`hitch::frame_end`) to flag frame-time
+/// stutters occurring while on-demand (`REQUESTED`) in-use pipelines compile.
+#[inline]
+pub(super) fn on_frame_presented(dt_us: u32) {
+    if dt_us < PRESENT_STUTTER_US {
+        return;
+    }
+    on_frame_presented_slow(dt_us);
+}
+
+#[cold]
+fn on_frame_presented_slow(dt_us: u32) {
+    if !gameplay_live() {
+        return;
+    }
+    let now_us = crate::host::now_us().max(1);
+    let active = REQUESTED_MAKING.load(Ordering::Relaxed) > 0
+        || IN_USE_WAITERS.load(Ordering::Relaxed) > 0
+        || HERE_NOW.load(Ordering::Relaxed) > 0;
+    let last_req = LAST_REQUESTED_COMPILE_US.load(Ordering::Relaxed);
+    let recent_window = u64::from(dt_us).max(100_000);
+    let recent = last_req != 0 && now_us.saturating_sub(last_req) <= recent_window;
+    if active || recent {
+        note_in_use_stutter_at(now_us);
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
-/// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
-/// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
+/// the picture while pipelines are being made, a bar and "X of X shaders" for
+/// the batch since the queue was last empty (while the title is held, during
+/// background compilation, and when an in-use pipeline compile causes a
+/// gameplay stutter), and that ends the hold.
 fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
+    /// made in play would flash the bar (unless an in-use compile stuttered).
     const SHOWN_FROM: u64 = 10;
     let fp = fast_play();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
@@ -1758,10 +1948,25 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut base_empty_since: Option<Instant> = None;
-        let mut shown: Option<(ProgressStage, u64, u64, bool)> = None;
+        let mut shown: Option<(ProgressStage, u64, u64, bool, bool)> = None;
         let mut last = (0u64, Instant::now());
+        let mut wake_seq = 0u64;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let poll = if shown.is_some() || WAITING.load(Ordering::Relaxed) > 0 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(250)
+            };
+            {
+                let (lock, cv) = &PROGRESS_WAKE;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard == wake_seq {
+                    let (guard, _) = cv.wait_timeout(guard, poll).unwrap_or_else(|e| e.into_inner());
+                    wake_seq = *guard;
+                } else {
+                    wake_seq = *guard;
+                }
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_now = FINISHED.load(Ordering::Relaxed);
             if finished_now != last.0 {
@@ -1838,7 +2043,17 @@ fn progress() {
                 }
             }
             let hold_now = HOLD.load(Ordering::Relaxed);
-            if !hold_now && waiting == 0 {
+            let at_phases = AT_PHASES.load(Ordering::Relaxed);
+            let now_us = crate::host::now_us();
+            let stuttering = !hold_now
+                && !at_phases
+                && stutter_banner_active(
+                    now_us,
+                    LAST_IN_USE_STUTTER_US.load(Ordering::Acquire),
+                    IN_USE_WAITERS.load(Ordering::Acquire),
+                    IN_USE_WAIT_SINCE_US.load(Ordering::Acquire),
+                );
+            if !hold_now && waiting == 0 && !stuttering {
                 batch_from = FINISHED.load(Ordering::Relaxed);
                 batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                 batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1851,7 +2066,7 @@ fn progress() {
                 ProgressStage::FastBase
             } else if hold_now {
                 ProgressStage::Startup
-            } else if AT_PHASES.load(Ordering::Relaxed) {
+            } else if at_phases {
                 ProgressStage::RenderPhases
             } else {
                 ProgressStage::Background
@@ -1860,13 +2075,30 @@ fn progress() {
                 let bm = BASE_FINISHED.load(Ordering::Relaxed);
                 let bo = bm + BASE_WAITING.load(Ordering::Relaxed);
                 (bm, bo)
+            } else if of == 0 && stuttering {
+                (finished_now, finished_now)
             } else {
                 (made, of)
             };
-            let should_show = hold_now || stage == ProgressStage::RenderPhases || disp_of >= SHOWN_FROM;
-            if should_show && shown != Some((stage, disp_made, disp_of, loading_cache)) {
-                shown = Some((stage, disp_made, disp_of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(stage, disp_made, disp_of, loading_cache));
+            let should_show = hold_now
+                || stage == ProgressStage::RenderPhases
+                || disp_of >= SHOWN_FROM
+                || stuttering;
+            if !should_show {
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
+            }
+            if shown != Some((stage, disp_made, disp_of, loading_cache, stuttering)) {
+                shown = Some((stage, disp_made, disp_of, loading_cache, stuttering));
+                crate::overlay::show_at_top(progress_panel(
+                    stage,
+                    disp_made,
+                    disp_of,
+                    loading_cache,
+                    stuttering,
+                ));
             }
         }
     });
@@ -1877,29 +2109,57 @@ fn progress() {
     }
 }
 
-/// The progress panel: a distinct phase label, the count, and a bar under it.
-fn progress_panel(stage: ProgressStage, made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+/// The top F9-style progress panel: a distinct phase label, `X of X shaders`,
+/// an optional live stutter warning when compiling in-use pipelines, and a bar.
+fn progress_panel(
+    stage: ProgressStage,
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    stuttering: bool,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
+    const BAR_NORMAL: [u8; 3] = [120, 170, 255];
+    const BAR_STUTTER: [u8; 3] = [255, 168, 72];
+    const TEXT_STUTTER: [u8; 3] = [255, 178, 86];
+
     let key = progress_title_key(stage, loading_cache);
     let title = larp_core::i18n::text(key);
-    let count = format!("{made} / {of}");
-    let title_w = larp_core::i18n::display_width(&title) as u16;
+    let count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
+    let stutter_text = stuttering.then(|| larp_core::i18n::text("overlay.stuttering_in_use_pipelines"));
+    let title_w = larp_core::i18n::display_width(title) as u16;
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let columns = (title_w.saturating_add(2).saturating_add(count_w)).clamp(46, 64);
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: columns.saturating_sub(count_w), text: count, tone: Tone::Value },
-                ],
-            },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+    let stutter_w = stutter_text.map_or(0, |s| larp_core::i18n::display_width(s) as u16);
+    let row1_w = title_w.saturating_add(2).saturating_add(count_w);
+    let columns = row1_w.max(stutter_w).clamp(46, 74);
+    let filled = if of == 0 { u16::MAX } else { (made.min(of) * u64::from(u16::MAX) / of) as u16 };
+    let mut rows = Vec::with_capacity(if stuttering { 3 } else { 2 });
+    rows.push(Row {
+        band: Band::Plain,
+        spans: vec![
+            Span { column: 0, text: title.into(), tone: Tone::Text },
+            Span { column: columns.saturating_sub(count_w), text: count, tone: Tone::Value },
         ],
+    });
+    if let Some(warning) = stutter_text {
+        rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span {
+                column: 0,
+                text: warning.into(),
+                tone: Tone::Rgb(TEXT_STUTTER),
+            }],
+        });
     }
+    rows.push(Row {
+        band: Band::Meter {
+            parts: vec![(filled, if stuttering { BAR_STUTTER } else { BAR_NORMAL })],
+            mark: None,
+            thick: 4,
+        },
+        spans: Vec::new(),
+    });
+    Panel { columns, rows }
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -1933,7 +2193,10 @@ fn run_with_frame_budget(
         return;
     }
     let started = Instant::now();
-    f(left);
+    {
+        let _in_use_wait = InUseWaitGuard::enter(frame);
+        f(left);
+    }
     let waited = started.elapsed().min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2241,6 +2504,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             }
             let began = Instant::now();
             {
+                let _req = requested.then(RequestedCompileGuard::enter);
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
             }
@@ -2287,6 +2551,7 @@ fn spawn_urgent_blob_worker() {
         }
         loop {
             let p = next_urgent_blob();
+            let _req = RequestedCompileGuard::enter();
             let _compile = Compile::begin(slot, &p);
             let _ = run_make(&p, &BUSY);
         }
@@ -2756,8 +3021,95 @@ mod tests {
         ];
         let unique: HashSet<&str> = keys.into_iter().collect();
         assert_eq!(unique.len(), 8);
-        let panel = progress_panel(ProgressStage::RenderPhases, 12345, 22867, false);
+        let panel = progress_panel(ProgressStage::RenderPhases, 12345, 22867, false, false);
         assert!(panel.columns >= 46);
+    }
+
+    #[test]
+    fn progress_panel_shows_shader_count_and_in_use_stutter_notice() {
+        larp_core::i18n::set_language(Some("en"));
+        let normal = progress_panel(ProgressStage::Background, 1234, 80500, false, false);
+        assert_eq!(normal.rows.len(), 2);
+        assert_eq!(normal.rows[0].spans[0].text, "Compiling background pipelines");
+        assert_eq!(normal.rows[0].spans[1].text, "1234 of 80500 shaders");
+        assert!(matches!(
+            &normal.rows[1].band,
+            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == [120, 170, 255]
+        ));
+
+        let stuttering = progress_panel(ProgressStage::Background, 1234, 80500, false, true);
+        assert_eq!(stuttering.rows.len(), 3);
+        assert_eq!(stuttering.rows[0].spans[0].text, "Compiling background pipelines");
+        assert_eq!(stuttering.rows[0].spans[1].text, "1234 of 80500 shaders");
+        assert_eq!(
+            stuttering.rows[1].spans[0].text,
+            "Stuttering from compiling in use pipelines"
+        );
+        assert!(matches!(
+            &stuttering.rows[2].band,
+            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == [255, 168, 72]
+        ));
+        // Width remains stable in English so toggling the stutter notice does not jitter horizontally.
+        assert_eq!(normal.columns, stuttering.columns);
+
+        // Every bundled locale fits inside panel.columns without clipping.
+        let stages = [
+            ProgressStage::Startup,
+            ProgressStage::FastBase,
+            ProgressStage::RenderPhases,
+            ProgressStage::Background,
+        ];
+        for (tag, _) in larp_core::i18n::languages() {
+            larp_core::i18n::set_language(Some(tag));
+            for stage in stages {
+                for loading in [false, true] {
+                    let p = progress_panel(stage, 123456, 123456, loading, true);
+                    let row1_end = p.rows[0].spans[1].column
+                        + larp_core::i18n::display_width(&p.rows[0].spans[1].text) as u16;
+                    let title_end = larp_core::i18n::display_width(&p.rows[0].spans[0].text) as u16;
+                    let warn_end = larp_core::i18n::display_width(&p.rows[1].spans[0].text) as u16;
+                    assert!(
+                        title_end + 2 <= p.rows[0].spans[1].column,
+                        "locale {tag} {stage:?} title overlaps count: title_end={title_end}, count_col={}",
+                        p.rows[0].spans[1].column
+                    );
+                    assert!(
+                        row1_end <= p.columns && warn_end <= p.columns,
+                        "locale {tag} {stage:?} clips: cols={}, row1_end={row1_end}, warn_end={warn_end}",
+                        p.columns
+                    );
+                }
+            }
+        }
+        larp_core::i18n::set_language(Some("en"));
+    }
+
+    #[test]
+    fn stutter_banner_hold_and_active_wait_logic() {
+        assert!(!stutter_banner_active(10_000_000, 0, 0, 0));
+        // Active immediately and throughout the 3.0s hold window after a stutter.
+        assert!(stutter_banner_active(1_000_000, 1_000_000, 0, 0));
+        assert!(stutter_banner_active(3_999_999, 1_000_000, 0, 0));
+        assert!(!stutter_banner_active(4_000_000, 1_000_000, 0, 0));
+        // Active mid-flight once a live draw wait crosses the 8ms stutter threshold.
+        assert!(!stutter_banner_active(1_007_999, 0, 1, 1_000_000));
+        assert!(stutter_banner_active(1_008_000, 0, 1, 1_000_000));
+        assert!(!stutter_banner_active(1_050_000, 0, 0, 1_000_000));
+    }
+
+    #[test]
+    fn accumulate_frame_wait_tracks_per_frame_totals() {
+        let slot = AtomicU64::new(0);
+        assert_eq!(accumulate_frame_wait_us(&slot, 42, 3_000), 3_000);
+        assert_eq!(accumulate_frame_wait_us(&slot, 42, 6_000), 9_000);
+        // New frame resets the accumulated total cleanly.
+        assert_eq!(accumulate_frame_wait_us(&slot, 43, 2_500), 2_500);
+        // Saturates cleanly at u32::MAX without overflowing into the frame tag bits.
+        assert_eq!(
+            accumulate_frame_wait_us(&slot, 43, u64::from(u32::MAX)),
+            u64::from(u32::MAX)
+        );
+        assert_eq!(accumulate_frame_wait_us(&slot, 44, 1_000), 1_000);
     }
 
     #[test]

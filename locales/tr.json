@@ -163,6 +163,8 @@
     "overlay.loading_pipelines": "Önbellekteki ardışık düzenler yükleniyor",
     "overlay.loading_startup_pipelines": "Başlangıç ardışık düzenleri yükleniyor",
     "overlay.loading_world_pipelines": "Dünya ardışık düzenleri yükleniyor",
+    "overlay.shaders_progress": "{0} / {1} gölgelendirici",
+    "overlay.stuttering_in_use_pipelines": "Kullanımdaki ardışık düzenler derlenirken takılma",
     "perf.01pct_low": "%0,1 düşük",
     "perf.1pct_low": "%1 düşük",
     "perf.compiling": "derleniyor",
