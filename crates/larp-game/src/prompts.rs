@@ -27,31 +27,55 @@ mod font;
 pub mod hook;
 mod playstation;
 
-/// What the icon movie's button pictures become.
+/// Number of distinct button prompt styles.
+pub const STYLE_COUNT: usize = 3;
+
+/// What the icon movie's button pictures show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Style {
+    /// The title's own Xbox button pictures.
+    Xbox = 0,
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
-    KeyCaps,
+    KeyCaps = 1,
     /// A PlayStation pad's symbols, in the title's own button frames.
-    PlayStation,
+    PlayStation = 2,
 }
 
 impl Style {
-    /// `movie` redrawn in this style, its lettering from `glyph`.
-    #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only the Windows hook redraws the movie")
-    )]
-    pub(crate) fn redraw(
-        self,
-        movie: &[u8],
-        glyph: &dyn Fn(char) -> Option<Glyph>,
-    ) -> Result<Vec<u8>, Refusal> {
-        match self {
-            Self::KeyCaps => key_caps(movie, glyph),
-            Self::PlayStation => playstation::playstation(movie, glyph),
+    pub const ALL: [Self; STYLE_COUNT] = [Self::Xbox, Self::KeyCaps, Self::PlayStation];
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::KeyCaps,
+            2 => Self::PlayStation,
+            _ => Self::Xbox,
         }
     }
+
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Xbox => "Xbox buttons",
+            Self::KeyCaps => "Keyboard key caps",
+            Self::PlayStation => "PlayStation symbols",
+        }
+    }
+}
+
+/// Whether button prompts follow live controller connect/disconnect or stay fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    /// Automatically switch between Xbox, PlayStation, and Keyboard key caps as controllers plug in or disconnect.
+    Auto,
+    /// Stay locked to one explicit style (`LARP_PROMPTS=xbox|playstation|keys`).
+    Fixed(Style),
 }
 
 /// An offset from an image's base to an 8-byte pointer.
@@ -62,6 +86,40 @@ pub struct PointerOffset(pub u32);
 #[derive(Debug, Clone, Copy)]
 pub struct CodeOffset(pub u32);
 
+/// Checked offsets enabling zero-detour live Scaleform icon switching on already-visible
+/// and newly-created UI nodes when controllers connect or disconnect mid-game.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveSwapOffsets {
+    /// `SWF_TagLoaderTable[32]` (`DefineShape3`) function pointer slot.
+    pub define_shape_3_loader: PointerOffset,
+    /// `SwfShapeCharacterDef` vtable slot `+0x38` (`GetBoundsLocal`).
+    pub swf_shape_get_bounds_local: PointerOffset,
+    /// `TreeShape::NodeData` vtable slot `+0x28` (`UpdateCache`).
+    pub tree_shape_update_cache: PointerOffset,
+    /// `Renderer2DImpl::RenderNotify` vtable `+0x18` (`EntryChanges`) slots.
+    pub renderer_entry_changes: [PointerOffset; 3],
+    /// `Renderer2DImpl` primary vtable `+0x98` (`GetContextNotify`) slots.
+    pub renderer_get_context_notify: [PointerOffset; 3],
+    /// `TreeNode::GetReadOnlyData(TreeNode*) -> NodeData*`.
+    pub tree_node_get_read_only_data: CodeOffset,
+    /// `Renderer2DImpl::EntryDestroy(RenderNotify*, TreeNode*)`.
+    pub entry_destroy: CodeOffset,
+    /// `TreeCacheRoot::AddToUpdate(TreeCacheRoot*, TreeCacheNode*, u32)`.
+    pub tree_cache_root_add_to_update: CodeOffset,
+    /// `TreeCacheRoot::SortUpdateList(TreeCacheRoot*)`.
+    pub tree_cache_root_sort_updates: CodeOffset,
+    /// `TreeCacheRoot::UpdateTreeData(TreeCacheRoot*, Renderer2DImpl*)`.
+    pub tree_cache_root_update_tree_data: CodeOffset,
+    /// `TreeCacheContainer` vtable RVA.
+    pub vtable_tree_cache_container: u32,
+    /// `TreeCacheRoot` vtable RVA.
+    pub vtable_tree_cache_root: u32,
+    /// `TreeCacheShapeLayer` (single-layer) vtable RVA.
+    pub vtable_tree_cache_shape_layer: u32,
+    /// `TreeCacheShape` (multi-layer) vtable RVA.
+    pub vtable_tree_cache_shape: u32,
+}
+
 /// Where a build keeps what the hook needs.
 #[derive(Debug, Clone, Copy)]
 pub struct HookOffsets {
@@ -70,6 +128,8 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// Optional offsets for live mid-game Scaleform icon switching.
+    pub live: Option<LiveSwapOffsets>,
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -492,17 +552,15 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// Replacement `DefineShape3` bodies for keyboard key caps.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
-pub(crate) fn key_caps(
-    movie: &[u8],
+fn key_caps_bodies(
+    icons: &[(u32, Vec<u16>)],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
+) -> Result<Vec<ShapeBody>, Refusal> {
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -519,7 +577,7 @@ pub(crate) fn key_caps(
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
-    for (number, shapes) in &icons {
+    for (number, shapes) in icons {
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing.
         let [back, front, rest @ ..] = shapes.as_slice() else {
@@ -543,7 +601,162 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
+    Ok(bodies)
+}
+
+/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
+/// outlines.
+#[cfg(test)]
+pub(crate) fn key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    let bodies = key_caps_bodies(&icons, glyph)?;
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
+/// Metadata identifying one `DefineShape3` tag inside a [`MultiStyleMovie`] so
+/// the live hook can capture its Scaleform `SwfShapeCharacterDef` / `ShapeMeshProvider`
+/// as Scaleform parses it natively.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook builds multi-style movies")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveTagSpec {
+    pub(crate) shape_id: u16,
+    pub(crate) tag_offset: i32,
+    pub(crate) tag_length: i32,
+    pub(crate) tag_data_offset: i32,
+    pub(crate) group_idx: u16,
+    /// `true` for the icon movie's real live shape id; `false` for auxiliary variant shapes.
+    pub(crate) is_live: bool,
+    /// Bitmask of [`Style::bit`] values that share this parsed `ShapeMeshProvider`.
+    pub(crate) styles_mask: u8,
+}
+
+/// A synthesized icon movie carrying the `initial` style on the movie's real
+/// shape ids plus auxiliary `DefineShape3` tags for the other styles so
+/// Scaleform's own loader builds immutable `ShapeMeshProvider`s for all three
+/// styles (`Xbox`, `KeyCaps`, `PlayStation`).
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook builds multi-style movies")
+)]
+pub(crate) struct MultiStyleMovie {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) group_count: usize,
+    pub(crate) tags: Vec<LiveTagSpec>,
+}
+
+/// Builds a single icon movie containing all three button prompt styles
+/// (`Xbox`, `KeyCaps`, `PlayStation`) with `initial` active on the real shape ids.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook builds multi-style movies")
+)]
+pub(crate) fn build_multi_style(
+    original: &[u8],
+    initial: Style,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<MultiStyleMovie, Refusal> {
+    let Icons { movie, icons } = read_icons(original)?;
+    let kb_map: HashMap<u16, ShapeBody> = match key_caps_bodies(&icons, glyph) {
+        Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
+        Err(Refusal::NothingDrawn) => HashMap::new(),
+        Err(other) => return Err(other),
+    };
+    let ps_map: HashMap<u16, ShapeBody> = match playstation::bodies(&movie, &icons, glyph) {
+        Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
+        Err(Refusal::NothingDrawn) => HashMap::new(),
+        Err(other) => return Err(other),
+    };
+    if kb_map.is_empty() && ps_map.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+
+    let mut shape_ids: Vec<u16> = kb_map
+        .keys()
+        .chain(ps_map.keys())
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    shape_ids.sort_unstable();
+
+    let mut next_aux_id = movie
+        .max_character_id()
+        .checked_add(1)
+        .ok_or(Refusal::Unreadable)?;
+
+    let mut replacements: Vec<ShapeBody> = Vec::with_capacity(shape_ids.len());
+    let mut extras: Vec<ShapeBody> = Vec::with_capacity(shape_ids.len() * 2);
+    // Maps emitted DefineShape3 character id -> (group_idx, is_live, styles_mask).
+    let mut emitted_roles: HashMap<u16, (u16, bool, u8)> =
+        HashMap::with_capacity(shape_ids.len() * 3);
+
+    for (idx, &live_id) in shape_ids.iter().enumerate() {
+        let group_idx = u16::try_from(idx).map_err(|_| Refusal::Unreadable)?;
+        let xbox = movie.shape_body(live_id).ok_or(Refusal::Unreadable)?;
+        let key_caps = kb_map.get(&live_id).cloned().unwrap_or_else(|| xbox.clone());
+        let playstation = ps_map.get(&live_id).cloned().unwrap_or_else(|| xbox.clone());
+        let variants = [xbox, key_caps, playstation];
+
+        let live_body = &variants[initial as usize];
+        let mut covered = 0u8;
+        let mut live_mask = 0u8;
+        for style in Style::ALL {
+            if variants[style as usize].bytes() == live_body.bytes() {
+                live_mask |= style.bit();
+            }
+        }
+        covered |= live_mask;
+        replacements.push(live_body.clone());
+        emitted_roles.insert(live_id, (group_idx, true, live_mask));
+
+        for style in Style::ALL {
+            if covered & style.bit() != 0 {
+                continue;
+            }
+            let body = &variants[style as usize];
+            let mut mask = 0u8;
+            for other in Style::ALL {
+                if covered & other.bit() == 0 && variants[other as usize].bytes() == body.bytes() {
+                    mask |= other.bit();
+                }
+            }
+            covered |= mask;
+            let aux_id = next_aux_id;
+            next_aux_id = next_aux_id.checked_add(1).ok_or(Refusal::Unreadable)?;
+            let aux_body = body.with_id(aux_id).ok_or(Refusal::Unreadable)?;
+            extras.push(aux_body);
+            emitted_roles.insert(aux_id, (group_idx, false, mask));
+        }
+    }
+
+    let (bytes, locations) = movie
+        .replace_and_append_shapes(&replacements, &extras)
+        .ok_or(Refusal::Unreadable)?;
+    let mut tags = Vec::with_capacity(locations.len());
+    for loc in locations {
+        let &(group_idx, is_live, styles_mask) =
+            emitted_roles.get(&loc.id).ok_or(Refusal::Unreadable)?;
+        tags.push(LiveTagSpec {
+            shape_id: loc.id,
+            tag_offset: loc.tag_offset,
+            tag_length: loc.tag_length,
+            tag_data_offset: loc.tag_data_offset,
+            group_idx,
+            is_live,
+            styles_mask,
+        });
+    }
+    Ok(MultiStyleMovie {
+        bytes,
+        group_count: shape_ids.len(),
+        tags,
+    })
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1143,5 +1356,45 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn multi_style_movie_covers_all_three_styles_with_disjoint_aux_ids() {
+        use super::{Movie, Style, build_multi_style, fixtures};
+        let icons = fixtures::icon_movie(&fixtures::known_icons());
+        let glyph = |_: char| {
+            Some(Glyph {
+                contours: vec![Contour {
+                    start: [0.0, 0.0],
+                    edges: vec![
+                        Edge::Line([0.0, 0.7]),
+                        Edge::Line([0.7, 0.7]),
+                        Edge::Line([0.7, 0.0]),
+                        Edge::Line([0.0, 0.0]),
+                    ],
+                }],
+                advance_ems: 0.7,
+            })
+        };
+        for initial in Style::ALL {
+            let built = build_multi_style(&icons, initial, &glyph).unwrap();
+            assert!(built.group_count > 0);
+            assert!(Movie::parse(&built.bytes).is_some());
+            // Every group must have exactly one live tag and every style bit covered.
+            let mut live_counts = vec![0usize; built.group_count];
+            let mut masks = vec![0u8; built.group_count];
+            for spec in &built.tags {
+                let g = usize::from(spec.group_idx);
+                if spec.is_live {
+                    live_counts[g] += 1;
+                    assert_ne!(spec.styles_mask & initial.bit(), 0);
+                }
+                assert_eq!(masks[g] & spec.styles_mask, 0, "duplicate style coverage in group {g}");
+                masks[g] |= spec.styles_mask;
+            }
+            let all_bits = Style::Xbox.bit() | Style::KeyCaps.bit() | Style::PlayStation.bit();
+            assert!(live_counts.iter().all(|&c| c == 1));
+            assert!(masks.iter().all(|&m| m == all_bits));
+        }
     }
 }

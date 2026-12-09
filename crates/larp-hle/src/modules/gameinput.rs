@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -34,6 +34,59 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+
+/// Live connected physical controller classification for automatic button prompt switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConnectedPad {
+    None = 0,
+    Xbox = 1,
+    PlayStation = 2,
+}
+
+impl ConnectedPad {
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Xbox,
+            2 => Self::PlayStation,
+            _ => Self::None,
+        }
+    }
+
+    /// The button prompt style `LARP_PROMPTS=auto` picks for this live pad state
+    /// under `controls_mode`.
+    #[must_use]
+    pub const fn prompt_style(self, mode: mouse::ControlsMode) -> larp_game::prompts::Style {
+        use larp_game::prompts::Style;
+        match mode {
+            mouse::ControlsMode::Mnk => Style::KeyCaps,
+            mouse::ControlsMode::Pad => match self {
+                Self::PlayStation => Style::PlayStation,
+                Self::Xbox | Self::None => Style::Xbox,
+            },
+            mouse::ControlsMode::Auto => match self {
+                Self::PlayStation => Style::PlayStation,
+                Self::Xbox => Style::Xbox,
+                Self::None => Style::KeyCaps,
+            },
+        }
+    }
+}
+
+/// Updates the live prompt hook whenever the connected physical controller class changes.
+fn sync_live_prompts(pad_kind: ConnectedPad) {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let effective = padfile::pad_kind_override().unwrap_or(pad_kind);
+    let raw = effective as u8;
+    if LAST.swap(raw, Ordering::Relaxed) == raw {
+        return;
+    }
+    let style = effective.prompt_style(mouse::controls_mode());
+    #[cfg(windows)]
+    larp_game::prompts::hook::set_auto_style(style);
+    #[cfg(not(windows))]
+    let _ = style;
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -149,12 +202,36 @@ struct PadState {
 ///   (e.g. `hold=3.0 lx=0.0 ly=1.0 rx=0.85 ry=0.0 rt=1.0 btn=A+RB`)
 mod padfile {
     use super::{
-        A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER,
-        RIGHT_STICK, UP, VIEW, X, Y,
+        A, B, ConnectedPad, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT,
+        RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y,
     };
     use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Mutex, Once, OnceLock};
     use std::time::{Duration, Instant};
+
+    /// Optional live pad-kind override from `LARP_PAD_FILE` (`connect xbox`, `connect ps4`, `disconnect`, `connect auto`).
+    /// `0` = no override, `1` = None, `2` = Xbox, `3` = PlayStation.
+    static PAD_KIND_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+    pub(super) fn pad_kind_override() -> Option<ConnectedPad> {
+        match PAD_KIND_OVERRIDE.load(Ordering::Acquire) {
+            1 => Some(ConnectedPad::None),
+            2 => Some(ConnectedPad::Xbox),
+            3 => Some(ConnectedPad::PlayStation),
+            _ => None,
+        }
+    }
+
+    fn set_pad_kind_override(kind: Option<ConnectedPad>) {
+        let encoded = match kind {
+            None => 0,
+            Some(ConnectedPad::None) => 1,
+            Some(ConnectedPad::Xbox) => 2,
+            Some(ConnectedPad::PlayStation) => 3,
+        };
+        PAD_KIND_OVERRIDE.store(encoded, Ordering::Release);
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) struct LivePad {
@@ -163,9 +240,11 @@ mod padfile {
         pub(super) state: PadState,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) enum LineAction {
         Clear,
         Hold(LivePad),
+        PadKind(Option<ConnectedPad>),
     }
 
     fn merge_pad(base: PadState, over: PadState) -> PadState {
@@ -332,7 +411,23 @@ mod padfile {
         if stripped.eq_ignore_ascii_case("clear") {
             return Some(LineAction::Clear);
         }
+        if stripped.eq_ignore_ascii_case("disconnect") {
+            return Some(LineAction::PadKind(Some(ConnectedPad::None)));
+        }
         let words: Vec<&str> = stripped.split_whitespace().collect();
+        if words.len() == 2 && words[0].eq_ignore_ascii_case("connect") {
+            return match words[1].to_ascii_lowercase().as_str() {
+                "xbox" | "xinput" => Some(LineAction::PadKind(Some(ConnectedPad::Xbox))),
+                "ps" | "ps4" | "ps5" | "playstation" | "ds4" | "dualsense" => {
+                    Some(LineAction::PadKind(Some(ConnectedPad::PlayStation)))
+                }
+                "none" | "off" | "keys" | "mnk" | "keyboard" => {
+                    Some(LineAction::PadKind(Some(ConnectedPad::None)))
+                }
+                "auto" => Some(LineAction::PadKind(None)),
+                _ => None,
+            };
+        }
         let mut hold: Option<Duration> = None;
         let mut after = Duration::ZERO;
         let mut state = PadState::default();
@@ -436,6 +531,7 @@ mod padfile {
                         match parse_line(line, read) {
                             Some(LineAction::Clear) => holds.clear(),
                             Some(LineAction::Hold(h)) => holds.push(h),
+                            Some(LineAction::PadKind(kind)) => set_pad_kind_override(kind),
                             None if !line.split('#').next().unwrap_or("").trim().is_empty() => {
                                 tracing::warn!(line, "LARP_PAD_FILE: unrecognized pad command");
                             }
@@ -477,7 +573,39 @@ mod padfile {
         assert!((chord.state.left_y - 1.0).abs() < 1e-6);
         assert!((chord.state.right_x - 0.85).abs() < 1e-6);
         assert!((chord.state.right_trigger - 1.0).abs() < 1e-6);
+        assert_eq!(
+            parse_line("connect xbox", t0),
+            Some(LineAction::PadKind(Some(ConnectedPad::Xbox)))
+        );
+        assert_eq!(
+            parse_line("connect ps4", t0),
+            Some(LineAction::PadKind(Some(ConnectedPad::PlayStation)))
+        );
+        assert_eq!(
+            parse_line("disconnect", t0),
+            Some(LineAction::PadKind(Some(ConnectedPad::None)))
+        );
+        assert_eq!(parse_line("connect auto", t0), Some(LineAction::PadKind(None)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn connected_pad_maps_to_expected_prompt_styles() {
+    use larp_game::prompts::Style;
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+
+    assert_eq!(ConnectedPad::None.prompt_style(Auto), Style::KeyCaps);
+    assert_eq!(ConnectedPad::Xbox.prompt_style(Auto), Style::Xbox);
+    assert_eq!(ConnectedPad::PlayStation.prompt_style(Auto), Style::PlayStation);
+
+    assert_eq!(ConnectedPad::None.prompt_style(Mnk), Style::KeyCaps);
+    assert_eq!(ConnectedPad::Xbox.prompt_style(Mnk), Style::KeyCaps);
+    assert_eq!(ConnectedPad::PlayStation.prompt_style(Mnk), Style::KeyCaps);
+
+    assert_eq!(ConnectedPad::None.prompt_style(Pad), Style::Xbox);
+    assert_eq!(ConnectedPad::Xbox.prompt_style(Pad), Style::Xbox);
+    assert_eq!(ConnectedPad::PlayStation.prompt_style(Pad), Style::PlayStation);
 }
 
 impl PadState {
@@ -662,6 +790,10 @@ trait Source: Send {
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
     fn rumbler(&self) -> Rumbler;
+    /// Physical controller kind currently connected across all host slots.
+    fn connected_pad(&self) -> ConnectedPad {
+        ConnectedPad::None
+    }
 }
 
 type Rumbler = Box<dyn FnMut(usize, [u16; 4]) + Send>;
@@ -1199,11 +1331,12 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, keys, pad_kind) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let pad_kind = source.connected_pad();
             padfile::apply(&mut pads);
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -1216,8 +1349,9 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, keys, pad_kind)
         };
+        sync_live_prompts(pad_kind);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
@@ -2150,6 +2284,20 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+
+        fn connected_pad(&self) -> ConnectedPad {
+            if !self.ps_cache.is_empty()
+                || PS_SLOT_IDS
+                    .iter()
+                    .any(|id| id.load(Ordering::Relaxed) != u64::MAX)
+            {
+                ConnectedPad::PlayStation
+            } else if CONNECTED.iter().any(|c| c.load(Ordering::Relaxed)) {
+                ConnectedPad::Xbox
+            } else {
+                ConnectedPad::None
+            }
         }
     }
 

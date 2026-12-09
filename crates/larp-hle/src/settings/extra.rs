@@ -190,6 +190,21 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "prompts" {
+        #[cfg(windows)]
+        {
+            use larp_game::prompts::{PromptMode, Style};
+            let mode = match value {
+                "xbox" => PromptMode::Fixed(Style::Xbox),
+                "playstation" => PromptMode::Fixed(Style::PlayStation),
+                "keys" => PromptMode::Fixed(Style::KeyCaps),
+                _ => PromptMode::Auto,
+            };
+            larp_game::prompts::hook::set_mode(mode);
+        }
+        println!("settings       menu: prompts -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 

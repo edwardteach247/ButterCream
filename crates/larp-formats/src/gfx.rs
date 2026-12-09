@@ -112,12 +112,47 @@ impl<P: Copy> Contour<P> {
     }
 }
 
-/// The body of a `DefineShape3` tag, made by [`shape`]. It carries the id
-/// of the shape it defines.
+/// The body of a `DefineShape3` tag, made by [`shape`] or read from a movie.
+/// It carries the id of the shape it defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShapeBody {
     id: u16,
     bytes: Vec<u8>,
+}
+
+impl ShapeBody {
+    /// The shape character id this body defines.
+    #[must_use]
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// The raw `DefineShape3` tag body bytes (starting with the 2-byte id).
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// A copy of this shape body rewritten to define `new_id` instead.
+    #[must_use]
+    pub fn with_id(&self, new_id: u16) -> Option<Self> {
+        if self.bytes.len() < 2 {
+            return None;
+        }
+        let mut bytes = self.bytes.clone();
+        bytes[..2].copy_from_slice(&new_id.to_le_bytes());
+        Some(Self { id: new_id, bytes })
+    }
+}
+
+/// Exact byte location of an emitted `DefineShape3` tag inside a rebuilt movie,
+/// matching Scaleform's `GFx::TagInfo` (`TagOffset`, `TagLength`, `TagDataOffset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeTagLocation {
+    pub id: u16,
+    pub tag_offset: i32,
+    pub tag_length: i32,
+    pub tag_data_offset: i32,
 }
 
 /// What one placement tag does at its depth.
@@ -304,6 +339,50 @@ impl<'a> Movie<'a> {
         &self.shape_counts
     }
 
+    /// The raw `DefineShape3` body of `id`, when one `DefineShape3` defines it.
+    #[must_use]
+    pub fn shape_body(&self, id: u16) -> Option<ShapeBody> {
+        if self.shape_counts.get(&id) != Some(&1) {
+            return None;
+        }
+        let body = self
+            .bodies(DEFINE_SHAPE_3)
+            .find(|body| u16_at(body, 0) == Some(id))?;
+        Some(ShapeBody {
+            id,
+            bytes: body.to_vec(),
+        })
+    }
+
+    /// The highest character id defined or exported by any top-level tag in the movie.
+    #[must_use]
+    pub fn max_character_id(&self) -> u16 {
+        let mut max_id = 0u16;
+        for tag in &self.tags {
+            let Some(body) = self.bytes.get(tag.body.clone()) else {
+                continue;
+            };
+            match tag.code {
+                // Standard SWF & Scaleform GFx character-defining tags whose first two bytes are the u16 character id.
+                2 | 6 | 7 | 10 | 11 | 14 | 20 | 21 | 22 | 32 | 33 | 34 | 35 | 36 | 37 | 39 | 46
+                | 48 | 60 | 75 | 83 | 84 | 87 | 91 | 1001 | 1002 | 1005 | 1008 => {
+                    if let Some(id) = u16_at(body, 0) {
+                        max_id = max_id.max(id);
+                    }
+                }
+                SYMBOL_CLASS => {
+                    if let Some(classes) = self.classes() {
+                        for (id, _) in classes {
+                            max_id = max_id.max(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        max_id
+    }
+
     /// The bounds and the first fill of the shape `id`, when one
     /// `DefineShape3` defines it and its fields can be read.
     #[must_use]
@@ -373,31 +452,86 @@ impl<'a> Movie<'a> {
     /// shape, or a body names no `DefineShape3` or more than one.
     #[must_use]
     pub fn replace_shapes(&self, bodies: &[ShapeBody]) -> Option<Vec<u8>> {
+        self.replace_and_append_shapes(bodies, &[])
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// A copy of the movie with `replacements` replacing their matching
+    /// `DefineShape3` tags in-place, and `extras` emitted as additional
+    /// `DefineShape3` tags right before the first `ShowFrame` (or `End`) tag.
+    ///
+    /// Returns the rebuilt movie bytes along with the exact `ShapeTagLocation`
+    /// of every emitted replaced or extra `DefineShape3` tag.
+    #[must_use]
+    pub fn replace_and_append_shapes(
+        &self,
+        replacements: &[ShapeBody],
+        extras: &[ShapeBody],
+    ) -> Option<(Vec<u8>, Vec<ShapeTagLocation>)> {
         let counts = &self.shape_counts;
-        let mut by_id = HashMap::with_capacity(bodies.len());
-        for body in bodies {
+        let mut by_id = HashMap::with_capacity(replacements.len());
+        for body in replacements {
             if counts.get(&body.id) != Some(&1) || by_id.insert(body.id, body).is_some() {
                 return None;
             }
         }
-        let mut out = Vec::with_capacity(self.bytes.len());
+        let mut extra_ids = HashMap::with_capacity(extras.len());
+        for body in extras {
+            if counts.contains_key(&body.id)
+                || by_id.contains_key(&body.id)
+                || extra_ids.insert(body.id, ()).is_some()
+            {
+                return None;
+            }
+        }
+        let extra_bytes: usize = extras.iter().map(|b| 6 + b.bytes.len()).sum();
+        let mut out = Vec::with_capacity(self.bytes.len() + extra_bytes);
+        let mut locations = Vec::with_capacity(replacements.len() + extras.len());
         out.extend(self.bytes.get(..self.first)?);
+
+        let emit_shape = |out: &mut Vec<u8>,
+                          locations: &mut Vec<ShapeTagLocation>,
+                          body: &ShapeBody|
+         -> Option<()> {
+            let tag_offset = i32::try_from(out.len()).ok()?;
+            let tag_length = i32::try_from(body.bytes.len()).ok()?;
+            let tag_data_offset = tag_offset.checked_add(6)?;
+            out.extend(((DEFINE_SHAPE_3 << 6) | LONG_TAG).to_le_bytes());
+            out.extend(u32::try_from(body.bytes.len()).ok()?.to_le_bytes());
+            out.extend(&body.bytes);
+            locations.push(ShapeTagLocation {
+                id: body.id,
+                tag_offset,
+                tag_length,
+                tag_data_offset,
+            });
+            Some(())
+        };
+
+        let mut extras_emitted = extras.is_empty();
         for tag in &self.tags {
+            if !extras_emitted && (tag.code == SHOW_FRAME || tag.code == END) {
+                for body in extras {
+                    emit_shape(&mut out, &mut locations, body)?;
+                }
+                extras_emitted = true;
+            }
             let id = (tag.code == DEFINE_SHAPE_3)
                 .then(|| u16_at(self.bytes.get(tag.body.clone())?, 0))
                 .flatten();
             match id.and_then(|id| by_id.get(&id)) {
-                Some(body) => {
-                    out.extend(((DEFINE_SHAPE_3 << 6) | LONG_TAG).to_le_bytes());
-                    out.extend(u32::try_from(body.bytes.len()).ok()?.to_le_bytes());
-                    out.extend(&body.bytes);
-                }
+                Some(body) => emit_shape(&mut out, &mut locations, body)?,
                 None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        if !extras_emitted {
+            for body in extras {
+                emit_shape(&mut out, &mut locations, body)?;
             }
         }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
-        Some(out)
+        Some((out, locations))
     }
 }
 
@@ -1031,5 +1165,47 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    #[test]
+    fn replace_and_append_shapes_records_exact_tag_locations_before_show_frame() {
+        let s1 = shape(1, [0xFF; 4], &[]).unwrap();
+        let s2 = shape(2, [0, 0, 0, 0xFF], &[]).unwrap();
+        let bytes = movie(&[
+            tag(DEFINE_SHAPE_3, s1.bytes()),
+            tag(DEFINE_SHAPE_3, s2.bytes()),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&bytes).unwrap();
+        assert_eq!(parsed.max_character_id(), 2);
+        assert_eq!(parsed.shape_body(1).unwrap().bytes(), s1.bytes());
+
+        let rep = shape(1, [1, 2, 3, 4], &[]).unwrap();
+        let extra = s1.with_id(500).unwrap();
+        let (rebuilt, locs) = parsed
+            .replace_and_append_shapes(&[rep.clone()], &[extra.clone()])
+            .unwrap();
+
+        let reparsed = Movie::parse(&rebuilt).unwrap();
+        assert_eq!(reparsed.max_character_id(), 500);
+        assert_eq!(reparsed.shape_body(1).unwrap().bytes(), rep.bytes());
+        assert_eq!(reparsed.shape_body(500).unwrap().bytes(), extra.bytes());
+        assert_eq!(locs.len(), 2);
+        for loc in locs {
+            let off = usize::try_from(loc.tag_offset).unwrap();
+            let data_off = usize::try_from(loc.tag_data_offset).unwrap();
+            let len = usize::try_from(loc.tag_length).unwrap();
+            assert_eq!(data_off, off + 6);
+            let head = u16::from_le_bytes(rebuilt[off..off + 2].try_into().unwrap());
+            assert_eq!(head >> 6, DEFINE_SHAPE_3);
+            assert_eq!(head & 0x3F, 0x3F);
+            let id = u16::from_le_bytes(rebuilt[data_off..data_off + 2].try_into().unwrap());
+            assert_eq!(id, loc.id);
+            assert_eq!(
+                u32::from_le_bytes(rebuilt[off + 2..off + 6].try_into().unwrap()),
+                len as u32
+            );
+        }
     }
 }
