@@ -3503,9 +3503,9 @@ fn buffer_uav(
 /// stops the card (under vkd3d-proton an MMU fault and a submission that
 /// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
 /// seven unordered access views of two 128x512 textures).
-pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+/// Like [`in_texture`], using a pre-fetched `D3D12_RESOURCE_DESC` (avoids
+/// COM `ID3D12Resource::GetDesc()` on hot descriptor-mirror bursts).
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3548,6 +3548,12 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
     ok
 }
 
+pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
 /// A view's description as dwords.
 pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
     let mut words = [0u32; 10];
@@ -3567,10 +3573,9 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+/// Like [`fits`], using a pre-fetched `D3D12_RESOURCE_DESC`.
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -3630,6 +3635,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return stores(own, unordered);
     }
     stores(view, unordered)
+}
+
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, format, unordered, casts)
 }
 
 /// Whether the host supports typed unordered access views in `format`
@@ -4055,6 +4066,14 @@ fn make_event(
     make_event_found(at, crate::texevents::lookup(view))
 }
 
+/// Count of registry textures synchronously created inside `make_event_found`
+/// (read by `Host::texture_send` hitch breakdown when `LARP_HITCH_MS` is active).
+static SLOT_TEXTURES_CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn slot_textures_created() -> u64 {
+    SLOT_TEXTURES_CREATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`make_event`] of what the registry had for the view when it was read
 /// (`crate::texevents` `lookup`; a title slot's making: what
 /// `crate::texevents::hold` judged).
@@ -4076,6 +4095,7 @@ fn make_event_found(
             return None;
         }
     };
+    let was_made = hosted.made().is_some();
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
@@ -4083,8 +4103,12 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
+    if !was_made {
+        SLOT_TEXTURES_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let tex_desc = hosted.desc();
+    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
