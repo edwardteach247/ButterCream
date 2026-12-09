@@ -166,6 +166,8 @@
     "overlay.loading_pipelines": "Lade Pipeline-Cache",
     "overlay.loading_startup_pipelines": "Lade Start-Pipelines",
     "overlay.loading_world_pipelines": "Lade Welt-Pipelines",
+    "overlay.shaders_progress": "{0} von {1} Shadern",
+    "overlay.stuttering_in_use_pipelines": "Ruckeln durch Kompilieren aktiver Pipelines",
     "perf.01pct_low": "0,1%-Low",
     "perf.1pct_low": "1%-Low",
     "perf.compiling": "kompiliert",

@@ -465,6 +465,7 @@ pub(crate) fn frame_end(dt_us: u32) -> (u64, u64) {
 
     PRESENT_COUNT.fetch_add(1, Relaxed);
     LAST_PRESENT_MS.store(now_ms, Relaxed);
+    crate::pipeline::on_frame_presented(dt_us);
     crate::bench_ipc::on_frame_end(now_unix_ms, world_frames);
 
     if !enabled() {
