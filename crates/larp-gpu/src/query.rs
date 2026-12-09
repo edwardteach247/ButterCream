@@ -194,6 +194,10 @@ pub(crate) struct OnList {
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
+    /// Any query state (open, used slots, or held answers) was recorded since
+    /// the last reset; skips locking `state` on close/reset/hand_over of lists
+    /// that never use occlusion queries.
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
@@ -202,6 +206,7 @@ impl OnList {
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
+        self.active.store(true, Ordering::Relaxed);
         self.state().hold(&answers);
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
@@ -415,6 +420,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
+    list.queries().active.store(true, Ordering::Relaxed);
     let mut q = list.queries().state();
     q.hold(&heap.answers);
     q.end_segment(list);
@@ -456,6 +462,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
+    list.queries().active.store(true, Ordering::Relaxed);
     let mut q = list.queries().state();
     q.hold(&heap.answers);
     match q.open.iter().position(|o| Arc::ptr_eq(&o.answers, &heap.answers) && o.index == index) {
@@ -525,6 +532,9 @@ pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
 /// (`crate::list` `cut`): the open segment ends there, and the open
 /// queries go on in the next part ([`take_over`]).
 pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
+    if !list.queries().open() {
+        return Vec::new();
+    }
     let mut q = list.queries().state();
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
@@ -541,6 +551,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     if open.is_empty() {
         return;
     }
+    list.queries().active.store(true, Ordering::Relaxed);
     let mut q = list.queries().state();
     for o in &open {
         q.hold(&o.answers);
@@ -554,6 +565,9 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
+    if !list.queries().active.load(Ordering::Relaxed) {
+        return;
+    }
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;
@@ -581,6 +595,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    if !list.queries().active.swap(false, Ordering::Relaxed) {
+        return;
+    }
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;

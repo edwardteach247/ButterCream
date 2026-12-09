@@ -17,10 +17,256 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 const MADE_STRIPES: usize = 256;
+const KEPT_STRIPES: usize = 256;
 const CHANGED_SHARDS: usize = 16;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
+
+/// Striped storage for per-slot retained host resources (`0..kept_end`).
+/// Eliminates the per-slot `Mutex` overhead (16 B -> 8 B per slot) and omits
+/// the `STAGED` region managed separately by `descriptor::stage`.
+struct KeptSlots {
+    locks: Box<[MadeStripe]>,
+    slots: Box<[std::cell::UnsafeCell<Option<ID3D12Resource>>]>,
+    present: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and every access to `slots[idx]`
+// is serialized by `locks[idx & (KEPT_STRIPES - 1)]`.
+unsafe impl Send for KeptSlots {}
+// SAFETY: as above.
+unsafe impl Sync for KeptSlots {}
+
+impl KeptSlots {
+    fn new(len: usize) -> Self {
+        Self {
+            locks: (0..KEPT_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            slots: (0..len).map(|_| std::cell::UnsafeCell::new(None)).collect(),
+            present: (0..len.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn present_bit(&self, idx: usize) -> bool {
+        self.present
+            .get(idx >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (idx & 63)) != 0)
+    }
+
+    #[inline]
+    fn replace(&self, idx: usize, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        if resource.is_none() && !self.present_bit(idx) {
+            return None;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        let slot = unsafe { &mut *self.slots[idx].get() };
+        if let (Some(cur), Some(new_r)) = (slot.as_ref(), resource.as_ref())
+            && cur.as_raw() == new_r.as_raw()
+        {
+            return None;
+        }
+        let has = resource.is_some();
+        let old = std::mem::replace(slot, resource);
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if has {
+            self.present[word].fetch_or(bit, std::sync::atomic::Ordering::Release);
+        } else {
+            self.present[word].fetch_and(!bit, std::sync::atomic::Ordering::Release);
+        }
+        old
+    }
+
+    #[inline]
+    fn keep_shown(&self, idx: usize, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        let slot = unsafe { &mut *self.slots[idx].get() };
+        if slot.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            return None;
+        }
+        let old = slot.replace(resource.clone());
+        self.present[idx >> 6].fetch_or(1u64 << (idx & 63), std::sync::atomic::Ordering::Release);
+        old
+    }
+
+    fn take_range(&self, from: usize, to: usize, out: &mut Vec<ID3D12Resource>) {
+        let to = to.min(self.slots.len());
+        if from >= to {
+            return;
+        }
+        let first_word = from >> 6;
+        let last_word = (to - 1) >> 6;
+        for w in first_word..=last_word {
+            let mut mask = self.present[w].load(std::sync::atomic::Ordering::Acquire);
+            if mask == 0 {
+                continue;
+            }
+            if w == first_word {
+                mask &= !0u64 << (from & 63);
+            }
+            if w == last_word {
+                let end_bit = to & 63;
+                if end_bit != 0 {
+                    mask &= (1u64 << end_bit) - 1;
+                }
+            }
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let idx = (w << 6) | bit;
+                let old = {
+                    let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: `idx < to <= self.slots.len()` and stripe lock is held.
+                    let slot = unsafe { &mut *self.slots[idx].get() };
+                    let old = slot.take();
+                    self.present[w].fetch_and(!(1u64 << bit), std::sync::atomic::Ordering::Release);
+                    old
+                };
+                if let Some(old) = old {
+                    out.push(old);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_some(&self, idx: usize) -> bool {
+        if idx >= self.slots.len() || !self.present_bit(idx) {
+            return false;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        unsafe { (*self.slots[idx].get()).is_some() }
+    }
+
+    #[inline]
+    fn has_raw(&self, idx: usize, raw: *mut core::ffi::c_void) -> bool {
+        use windows::core::Interface;
+        if idx >= self.slots.len() || !self.present_bit(idx) {
+            return false;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        unsafe { (*self.slots[idx].get()).as_ref().is_some_and(|k| k.as_raw() == raw) }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn raw_ptr(&self, idx: usize) -> Option<usize> {
+        use windows::core::Interface;
+        if idx >= self.slots.len() || !self.present_bit(idx) {
+            return None;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        unsafe { (*self.slots[idx].get()).as_ref().map(|r| r.as_raw() as usize) }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    fn clone_at(&self, idx: usize) -> Option<ID3D12Resource> {
+        if idx >= self.slots.len() || !self.present_bit(idx) {
+            return None;
+        }
+        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
+        unsafe { (*self.slots[idx].get()).clone() }
+    }
+}
+
+thread_local! {
+    /// Per-thread retirement batch active during parallel `texture_drain` / `due`
+    /// bursts so `HostHeap::keep` pushes replaced COM resources locally and flushes
+    /// once per worker instead of locking global `RETIRED_RELEASE` per slot.
+    static RETIRE_BATCH: std::cell::RefCell<Option<Vec<ID3D12Resource>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct RetireBatchGuard(bool);
+
+pub(crate) fn batch_retire_guard() -> RetireBatchGuard {
+    let installed = RETIRE_BATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Vec::with_capacity(64));
+            true
+        } else {
+            false
+        }
+    });
+    RetireBatchGuard(installed)
+}
+
+impl Drop for RetireBatchGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let batch = RETIRE_BATCH.with(|cell| cell.borrow_mut().take());
+        if let Some(batch) = batch
+            && !batch.is_empty()
+        {
+            crate::host::retire_release(0, batch);
+        }
+    }
+}
+
+#[inline]
+fn retire_slot_resource(old: ID3D12Resource) {
+    let queued = RETIRE_BATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(vec) = slot.as_mut()
+        {
+            vec.push(old);
+            return None;
+        }
+        Some(old)
+    });
+    match queued {
+        Ok(None) => {}
+        Ok(Some(old)) => crate::host::retire_release(0, old),
+        Err(_) => {}
+    }
+}
 
 /// Lock-free bitmap-deduplicated sharded list of buffer slots changed since
 /// the last `buffer_changes()` drain. Repeat writes to an already-dirty slot
@@ -148,10 +394,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Lock-free 1-bit-per-slot shadow of `kept` occupancy so `HostHeap::release`
-    /// skips locking `kept[i]` on empty dynamic slots.
-    kept_present: Box<[std::sync::atomic::AtomicU64]>,
+    kept: KeptSlots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -599,6 +842,8 @@ impl HostHeap {
             let end = if null == 0 { count } else { title_end(size) };
             (SINGLES, end + 1)
         };
+        let kept_end = if sampler { count } else { dynamic_base + dynamic };
+        #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
@@ -620,10 +865,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-            kept_present: (0..(slots_end as usize).div_ceil(64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
+            kept: KeptSlots::new(kept_end as usize),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -647,7 +889,7 @@ impl HostHeap {
                 .collect(),
             changed: ChangedSlots::new(count),
             #[cfg(feature = "diagnostics")]
-            null_why: (0..if sampler { 0 } else { slots_end })
+            null_why: (0..if sampler { 0 } else { kept_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
         };
@@ -1305,9 +1547,7 @@ impl HostHeap {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
-        });
+        let shows = self.kept.has_raw(index as usize, texture.as_raw());
         if !shows {
             return false;
         }
@@ -1327,7 +1567,7 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.kept.is_some(index as usize)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1543,22 +1783,11 @@ impl HostHeap {
         drop(guard);
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
-        // next written. Skip empty slots lock-free via `kept_present`.
+        // next written. Skip empty slots word-at-a-time via `kept.present`.
         let from = (self.dynamic_base + at) as usize;
-        let to = (from + end.saturating_sub(at as usize)).min(self.kept.len());
+        let to = from + end.saturating_sub(at as usize);
         let mut retired: Vec<ID3D12Resource> = Vec::new();
-        for idx in from..to {
-            let word = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            if self.kept_present[word].load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
-                continue;
-            }
-            let old = self.kept[idx].lock().unwrap_or_else(|e| e.into_inner()).take();
-            self.kept_present[word].fetch_and(!bit, std::sync::atomic::Ordering::Release);
-            if let Some(old) = old {
-                retired.push(old);
-            }
-        }
+        self.kept.take_range(from, to, &mut retired);
         if !retired.is_empty() {
             crate::host::retire_release(0, retired);
         }
@@ -1638,32 +1867,11 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        let idx = index as usize;
-        let word = idx >> 6;
-        let bit = 1u64 << (idx & 63);
-        if resource.is_none()
-            && self
-                .kept_present
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit == 0)
-        {
-            return;
-        }
-        if let Some(slot) = self.kept.get(idx) {
-            let has = resource.is_some();
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
-            if let Some(w) = self.kept_present.get(word) {
-                if has {
-                    w.fetch_or(bit, std::sync::atomic::Ordering::Release);
-                } else {
-                    w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
-                }
-            }
+        if let Some(old) = self.kept.replace(index as usize, resource) {
             // A running submission may still read the old resource through
-            // this slot; release-only COM drop goes via larp-reaper.
-            if let Some(old) = old {
-                crate::host::retire_release(0, old);
-            }
+            // this slot; release-only COM drop goes via larp-reaper (batched
+            // per worker during parallel `texture_drain` / `due` bursts).
+            retire_slot_resource(old);
         }
     }
 
@@ -1673,24 +1881,11 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
-        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        let idx = index as usize;
-        if let Some(slot) = self.kept.get(idx) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            if let Some(w) = self.kept_present.get(idx >> 6) {
-                w.fetch_or(1u64 << (idx & 63), std::sync::atomic::Ordering::Release);
-            }
-            drop(kept);
+        if let Some(old) = self.kept.keep_shown(index as usize, resource) {
             // As in `keep`.
-            if let Some(old) = old {
-                crate::host::retire_release(0, old);
-            }
+            retire_slot_resource(old);
         }
     }
 
@@ -2146,8 +2341,7 @@ impl HostHeap {
                         None => "a view that has ended".to_string(),
                     };
                     let showed = crate::slotfree::nulled(handle, buffer, what, || {
-                        let kept =
-                            self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        let kept = self.kept.is_some(index as usize);
                         let from = match view_at(was as u32, (was >> 32) as u32) {
                             _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                             Some(View::Placed(buffer, resource, desc)) => {
@@ -2174,19 +2368,15 @@ impl HostHeap {
                     });
                     // The texture the slot lets go of with this null
                     // (`crate::host::let_go_at_null`).
-                    let kept = self
-                        .kept
-                        .get(index as usize)
-                        .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    let kept = self.kept.clone_at(index as usize);
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
-                            for (i, k) in self.kept.iter().enumerate() {
-                                if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
-                                {
+                            let raw = texture.as_raw();
+                            for i in 0..self.kept.len() {
+                                if i != index as usize && self.kept.has_raw(i, raw) {
                                     n += 1;
                                     if first.len() < 8 {
                                         first.push(i as u32);
@@ -2408,9 +2598,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        let shown = self.kept.raw_ptr(index as usize)?;
+        Some(shown == windows::core::Interface::as_raw(buffer) as usize)
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2467,11 +2656,7 @@ impl HostHeap {
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let kept = self
-            .kept
-            .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
-            .unwrap_or(0);
+        let kept = self.kept.raw_ptr(index as usize).unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
             if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
@@ -2518,7 +2703,7 @@ impl HostHeap {
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let kept = self.kept.clone_at(index as usize);
         let mut text = String::new();
         match &kept {
             None => text.push_str("NULL (holds no resource: reads zeros)"),
@@ -4600,5 +4785,29 @@ mod tests {
             view_elements(&View::Unordered(0, 0, Some(uav_words))),
             Some((32, true, DXGI_FORMAT_R32_TYPELESS.0 as u32))
         );
+    }
+
+    #[test]
+    fn kept_slots_empty_and_retire_batch_guard_nesting() {
+        let kept = KeptSlots::new(200);
+        assert_eq!(std::mem::size_of::<std::cell::UnsafeCell<Option<ID3D12Resource>>>(), 8);
+        assert!(!kept.is_some(0));
+        assert!(!kept.is_some(199));
+        assert!(!kept.is_some(200));
+        assert!(kept.replace(0, None).is_none());
+        assert!(kept.replace(200, None).is_none());
+        let mut out = Vec::new();
+        kept.take_range(0, 250, &mut out);
+        assert!(out.is_empty());
+
+        // Nested batch guards must only own the outermost slot and cleanly restore None.
+        let outer = batch_retire_guard();
+        assert!(outer.0);
+        let inner = batch_retire_guard();
+        assert!(!inner.0);
+        drop(inner);
+        assert!(RETIRE_BATCH.with(|c| c.borrow().is_some()));
+        drop(outer);
+        assert!(RETIRE_BATCH.with(|c| c.borrow().is_none()));
     }
 }

@@ -789,20 +789,60 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
+        if !self.lingering.is_empty() {
+            self.lingering.remove(&handle);
+        }
         let at = address(desc);
+        let key = crate::resource::placed_desc_key(resource);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        if let Some(existing) = self.by_handle.get_mut(&handle) {
+            let old_at = existing.address;
+            existing.address = at;
+            existing.key = key;
+            existing.view = words;
+            if old_at == at {
+                if let Some(slots) = self.by_address.get_mut(&at) {
+                    if let Some((_, cur)) = slots.iter_mut().find(|(h, _)| *h == handle) {
+                        if !Arc::ptr_eq(cur, hosted) {
+                            *cur = hosted.clone();
+                        }
+                    } else {
+                        slots.push((handle, hosted.clone()));
+                    }
+                } else {
+                    self.by_address.insert(at, vec![(handle, hosted.clone())]);
+                }
+                return;
+            }
+            if let Some(slots) = self.by_address.get_mut(&old_at) {
+                if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
+                    slots.swap_remove(pos);
+                }
+                if slots.is_empty() {
+                    self.by_address.remove(&old_at);
+                }
+            }
+            self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+            return;
+        }
+        self.by_handle.insert(handle, Shown { address: at, key, view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if !self.lingering.is_empty() {
+            self.lingering.remove(&handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
-            slots.retain(|(h, _)| *h != handle);
+            if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
+                slots.swap_remove(pos);
+            }
             if slots.is_empty() {
                 self.by_address.remove(&at);
             }
