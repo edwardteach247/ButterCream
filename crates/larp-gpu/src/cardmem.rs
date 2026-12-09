@@ -303,9 +303,17 @@ pub(crate) fn low_vram() -> bool {
     })
 }
 
-/// Whether card memory use currently exceeds the layer's target.
+/// Whether card memory use currently exceeds the layer's target (lock-free via
+/// cached figures so `heaps::put_back` / `trim_idle` never issue a DXGI syscall
+/// while holding a pool mutex).
 pub(crate) fn over_target() -> bool {
-    figures().is_some_and(|f| f.used > f.target())
+    cached_figures().or_else(figures).is_some_and(|f| f.used > f.target())
+}
+
+/// Whether the card has <= 12 GB VRAM budget (`budget < HIGH_VRAM_FROM`), lock-free
+/// once DXGI figures have been queried.
+pub(crate) fn mid_or_low_vram() -> bool {
+    low_vram() || cached_figures().is_some_and(|f| f.budget < HIGH_VRAM_FROM)
 }
 
 fn placeable_cap(budget: u64, low_vram: bool) -> u64 {

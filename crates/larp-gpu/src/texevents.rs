@@ -816,10 +816,17 @@ impl Registry {
         words.copy_from_slice(&desc[..10]);
         if let Some(existing) = self.by_handle.get_mut(&handle) {
             let old_at = existing.address;
+            let same_hosted = Arc::ptr_eq(&existing.hosted, hosted);
             existing.address = at;
             existing.key = key;
             existing.view = words;
             if old_at == at {
+                if same_hosted {
+                    // Address and texture unchanged: `by_address` already holds `(handle, hosted)`.
+                    return;
+                }
+                let prev = std::mem::replace(&mut existing.hosted, hosted.clone());
+                self.evicted_hosted.push(prev);
                 if let Some(slots) = self.by_address.get_mut(&at) {
                     if let Some((_, cur)) = slots.iter_mut().find(|(h, _)| *h == handle) {
                         if !Arc::ptr_eq(cur, hosted) {
@@ -834,6 +841,10 @@ impl Registry {
                 }
                 return;
             }
+            if !same_hosted {
+                let prev = std::mem::replace(&mut existing.hosted, hosted.clone());
+                self.evicted_hosted.push(prev);
+            }
             if let Some(slots) = self.by_address.get_mut(&old_at) {
                 if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
                     let (_, old) = slots.swap_remove(pos);
@@ -846,7 +857,7 @@ impl Registry {
             self.by_address.entry(at).or_default().push((handle, hosted.clone()));
             return;
         }
-        self.by_handle.insert(handle, Shown { address: at, key, view: words });
+        self.by_handle.insert(handle, Shown { address: at, key, view: words, hosted: hosted.clone() });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -856,7 +867,8 @@ impl Registry {
         {
             self.evicted_hosted.push(old);
         }
-        let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        let Some(Shown { address: at, hosted, .. }) = self.by_handle.remove(&handle) else { return };
+        self.evicted_hosted.push(hosted);
         if let Some(slots) = self.by_address.get_mut(&at) {
             if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
                 let (_, old) = slots.swap_remove(pos);
@@ -1984,6 +1996,7 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    hosted: Arc<Hosted>,
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2275,14 +2288,19 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let texture = find(r, view);
-        // What the slot shows: a texture of the registry, or one whose
-        // memory the title released since (`released`), which the slot
-        // shows until it is made again or its lists have finished.
+        // What the slot shows: a texture of the registry (direct O(1) from `by_handle`
+        // without searching `by_address`), or one whose memory the title released since.
         let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
+            Some(s) => (Some((s, &s.hosted)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        // Reuse the `r.entries` lookup already performed by `find(r, view)` above.
+        let found_new = match &texture.texture {
+            Ok((hosted, _)) => Some(hosted.clone()),
+            Err(Miss::Other) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
+            Err(_) => None,
+        };
+        let Some(new) = found_new else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2673,10 +2691,7 @@ pub(crate) fn slot_freed(handle: u64) {
     let showed = with_registry(|r| {
         r.written.remove(&handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
-        let shows = r.by_handle.get(&handle).and_then(|s| {
-            let slots = r.by_address.get(&s.address)?;
-            slots.iter().find(|(h, _)| *h == handle).map(|(_, hosted)| hosted.clone())
-        });
+        let shows = r.by_handle.get(&handle).map(|s| s.hosted.clone());
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
@@ -3365,7 +3380,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             host: crate::resource::host_copy_made(resource),
         }]
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if feed(address, address as usize, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -3471,7 +3486,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, address as usize, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
 /// Texture `resource` (a resource object of ours) is zeroed where the
@@ -3536,7 +3551,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    feed(memory as u64, memory as usize, vec![t], Fill::Made, &MADE_COUNTS, from);
 }
 
 /// Where one class of event counts its uploads: textures uploaded, their
@@ -3577,9 +3592,9 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(address: u64, read_at: usize, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
     let mut unmade = Vec::new();
-    let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
+    let uploaded = feed_made(address, read_at, found, fill, counts, from, &mut unmade);
     for resource in unmade {
         if crate::resource::host_copy_stated(resource) {
             #[cfg(feature = "diagnostics")]
@@ -3590,9 +3605,11 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
 }
 
 /// [`feed`] of the textures that have a host copy; `unmade` takes those that
-/// have none.
+/// have none. `read_at` is the CPU-side (window-A) pointer when it differs
+/// from the GPU-side (window-B) `address` (e.g. `video_written`).
 fn feed_made(
     address: u64,
+    read_at: usize,
     found: Vec<crate::resource::AtAddress>,
     fill: Fill,
     counts: &Counts,
@@ -3614,10 +3631,22 @@ fn feed_made(
             continue;
         }
         let key = t.resource as usize;
-        let known = with_objects(|o| {
-            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| f.layout.clone())
+        // Single `OBJECTS` lock for both `layout` and cached `footprints` (hot for
+        // ~90 Hz Bink video plane writebacks).
+        let (known_layout, cached_fp) = with_objects(|o| {
+            match o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))) {
+                Some(f) => {
+                    let fp = f
+                        .footprints
+                        .iter()
+                        .find(|(at, _)| *at == from || (*at == 0 && from == 0))
+                        .map(|&(at, ref fp)| (at, fp.clone()));
+                    (Some(f.layout.clone()), fp)
+                }
+                None => (None, None),
+            }
         });
-        let layout = known.or_else(|| {
+        let layout = known_layout.or_else(|| {
             let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
             if layout.desc.swizzle.xor() {
                 return None;
@@ -3641,9 +3670,15 @@ fn feed_made(
             Some(r) => (from, r),
             None => (0, vec![(0, layout.size)]),
         };
-        let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
-        });
+        let cached = cached_fp
+            .and_then(|(at, fp)| (at == first).then_some(fp))
+            .or_else(|| {
+                with_objects(|o| {
+                    o.fed
+                        .get(&key)
+                        .and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
+                })
+            });
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
@@ -3705,22 +3740,34 @@ fn feed_made(
         }
     };
     // Zero-copy detile fast path for synchronous Bink `video_written` planes:
-    // Bink just wrote every byte of `[address, address + size)` on this exact
-    // thread and holds the player's plane buffers alive across `video_written`.
-    // When every page is verified committed, detile directly from title memory
-    // into upload memory without copying ~3.3 MB/frame into thread-local `READ`.
-    let zero_copy_video = matches!(fill, Fill::Video { .. })
+    // Bink just wrote every byte of `[read_at, read_at + size)` (window-A) on
+    // this exact thread and holds the player's plane buffers alive across
+    // `video_written`. Check window-A against `pager::is_committed` (whose arena
+    // is window-A) as well as committed heaps, detiling directly into upload
+    // memory without copying ~3.3 MB/frame into thread-local `READ`.
+    let zero_copy_ptr: Option<usize> = if matches!(fill, Fill::Video { .. })
         && !check_on()
         && size > 0
         && runs.len() == 1
         && runs[0] == (0, size as u64)
-        && (crate::regions::in_committed_heap(address as usize, size)
-            || crate::pager::is_committed(address as usize, size));
-    let _missing = if zero_copy_video {
-        // SAFETY: Bink synchronously wrote `[address, address + size)` on this
-        // thread and keeps the plane buffers alive for the duration of
-        // `video_written`; every page was verified committed immediately above.
-        let tiled = unsafe { std::slice::from_raw_parts(address as *const u8, size) };
+    {
+        if read_at != 0
+            && (crate::regions::in_committed_heap(read_at, size) || crate::pager::is_committed(read_at, size))
+        {
+            Some(read_at)
+        } else if crate::regions::in_committed_heap(address as usize, size) {
+            Some(address as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let _missing = if let Some(ptr) = zero_copy_ptr {
+        // SAFETY: Bink synchronously wrote `[ptr, ptr + size)` on this thread
+        // and keeps the plane buffers alive for the duration of `video_written`;
+        // every page was verified committed immediately above.
+        let tiled = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
         detile_jobs(tiled);
         0
     } else {
@@ -3840,7 +3887,7 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
         }
         return;
     }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+    if feed(address, at, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
         add(VIDEO_PLANES, 1);
     }
 }
