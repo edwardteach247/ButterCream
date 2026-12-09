@@ -2886,8 +2886,8 @@ pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, 
         }
         (made_handles, all_slots, remade_count)
     });
-    for handle in made_handles {
-        told(handle);
+    if !made_handles.is_empty() {
+        crate::descriptor::stage::changed_points(&made_handles);
     }
     (all_slots, remade_count)
 }

@@ -793,6 +793,128 @@ pub(crate) fn changed(start: u64, end: u64) {
     }
 }
 
+/// Batched equivalent of calling [`changed(p, p + 1)`] for every point in
+/// `points` (used by `texevents::handle_sent_and_slots` on mip-swap bursts):
+/// acquires `CHANGES`, `RANGED`, `RANGED_ENTRIES`, `RANGED_PLACED`, and (only
+/// if any point lies in `[FRAMED_FROM, FRAMED_TO)`) `OPEN_SETS` at most once
+/// for the whole batch instead of `N` times.
+pub(crate) fn changed_points(points: &[u64]) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        let p = points[0];
+        changed(p, p.saturating_add(1));
+        return;
+    }
+    {
+        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        for &p in points {
+            let end = p.saturating_add(1);
+            if end <= p {
+                continue;
+            }
+            let seq = SEQ.fetch_add(1, SeqCst) + 1;
+            if log.len() == LOG {
+                log.pop_front();
+            }
+            log.push_back((seq, p, end));
+        }
+    }
+    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &p in points {
+            let end = p.saturating_add(1);
+            if end <= p {
+                continue;
+            }
+            let (l, s) = ranged.meeting(p, end, |i, &generation| {
+                if let Some(e) = entry_made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::Looked, looked);
+        count_n(N::Searched, searched);
+    }
+    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &p in points {
+            let end = p.saturating_add(1);
+            if end <= p {
+                continue;
+            }
+            let (l, s) = ranged.meeting(p, end, |i, &generation| {
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::LookedPlaced, looked);
+        count_n(N::Searched, searched);
+    }
+    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &p in points {
+            let end = p.saturating_add(1);
+            if end <= p {
+                continue;
+            }
+            let (l, s) = ranged.meeting(p, end, |_, kept| {
+                if !kept.met.swap(true, AcqRel) {
+                    moved_now();
+                    count(N::MetPlaced);
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::LookedPlaced, looked);
+        count_n(N::Searched, searched);
+    }
+    let framed_from = FRAMED_FROM.load(SeqCst);
+    let framed_to = FRAMED_TO.load(SeqCst);
+    let mut in_framed: Vec<u64> = Vec::new();
+    for &p in points {
+        let end = p.saturating_add(1);
+        if end > p && framed_from < end && framed_to > p {
+            in_framed.push(p);
+        } else {
+            count(N::PastFrames);
+        }
+    }
+    if in_framed.is_empty() {
+        return;
+    }
+    let Some(heap) = heap() else { return };
+    let sets: Vec<Arc<FrameSet>> =
+        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    for set in sets {
+        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        count_n(N::LookedFramed, (inner.framed.len() * in_framed.len()) as u64);
+        for f in &inner.framed {
+            if in_framed.iter().any(|&p| f.range.0 <= p && p < f.range.1)
+                && heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+            {
+                moved_now();
+                count(N::Cleared);
+            }
+        }
+    }
+}
+
 /// How often a record's staged slot as [`quick`] gives it, or as [`take`]
 /// finds it by the record's words ([`SHARED`]), may have stopped being that
 /// slot: an entry's key cleared or replaced, a slot's set owner cleared, a
@@ -996,6 +1118,14 @@ fn answers(key: u64, generation: u32) -> bool {
 struct Ranged<K, T> {
     by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
     by_start: Vec<BTreeSet<(u64, K)>>,
+    /// Bitmask of non-empty size classes `< 64` so [`meeting`] skips empty
+    /// classes in one `trailing_zeros` loop instead of scanning all 65 vec slots.
+    non_empty_mask: u64,
+    /// Conservative address envelope `[min_start, max_end)` (widened on insert,
+    /// reset when empty) so disjoint queries (e.g. mip handles vs buffer ranges)
+    /// return in O(1) without probing `near`.
+    min_start: u64,
+    max_end: u64,
     /// Per class, the blocks of 2^class bytes a range of the class touches
     /// (two at most: it is shorter than a block), each with the number of
     /// ranges that touch it. A change that touches none of them meets no
@@ -1007,7 +1137,14 @@ struct Ranged<K, T> {
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged {
+            by_id: HashMap::default(),
+            by_start: Vec::new(),
+            non_empty_mask: 0,
+            min_start: u64::MAX,
+            max_end: 0,
+            near: HashMap::default(),
+        }
     }
 }
 
@@ -1031,6 +1168,11 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             self.by_start.resize_with(class + 1, BTreeSet::new);
         }
         self.by_start[class].insert((from, id));
+        if class < 64 {
+            self.non_empty_mask |= 1u64 << class;
+        }
+        self.min_start = self.min_start.min(from);
+        self.max_end = self.max_end.max(to);
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -1044,6 +1186,13 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         let (with, from, to) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
         self.by_start[class].remove(&(from, id));
+        if class < 64 && self.by_start[class].is_empty() {
+            self.non_empty_mask &= !(1u64 << class);
+        }
+        if self.by_id.is_empty() {
+            self.min_start = u64::MAX;
+            self.max_end = 0;
+        }
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             if let Some(n) = self.near.get_mut(&(class, block)) {
@@ -1062,16 +1211,20 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// A change over more of a class's blocks than this is not asked
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
+        if self.by_id.is_empty() || end <= self.min_start || start >= self.max_end {
+            return (0, 0);
+        }
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
+        let mut visit_class = |class: usize| {
+            let starts = &self.by_start[class];
             if starts.is_empty() {
-                continue;
+                return;
             }
             // (A range that meets the change shares an address with it, so
             // a block of the class: one counted in `near`.)
             let (first, last) = Self::blocks(class, start, end);
             if last - first < FEW && (first..=last).all(|block| !self.near.contains_key(&(class, block))) {
-                continue;
+                return;
             }
             searched += 1;
             let reach = 1u64.checked_shl(class as u32).map_or(u64::MAX, |b| b - 1);
@@ -1083,6 +1236,15 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
                     f(id, with);
                 }
             }
+        };
+        let mut mask = self.non_empty_mask;
+        while mask != 0 {
+            let class = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            visit_class(class);
+        }
+        for class in 64..self.by_start.len() {
+            visit_class(class);
         }
         (looked, searched)
     }
@@ -3082,4 +3244,43 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod ranged_tests {
+    use super::Ranged;
+
+    #[test]
+    fn ranged_mask_and_envelope_match_all_overlaps() {
+        let mut r: Ranged<u32, u32> = Ranged::default();
+        assert_eq!(r.meeting(0, 100, |_, _| panic!("empty")).0, 0);
+
+        r.insert(1, 10, 0x1000, 0x1040);
+        r.insert(2, 20, 0x2000, 0x3000);
+        r.insert(3, 30, 0x10_0000, 0x10_0001);
+        assert_eq!(r.min_start, 0x1000);
+        assert_eq!(r.max_end, 0x10_0001);
+        assert_ne!(r.non_empty_mask, 0);
+
+        // Disjoint outside envelope returns immediately with zero work.
+        assert_eq!(r.meeting(0, 0x1000, |_, _| panic!("before min")), (0, 0));
+        assert_eq!(r.meeting(0x10_0001, 0x20_0000, |_, _| panic!("after max")), (0, 0));
+
+        // Exact hits inside envelope.
+        let mut hits = Vec::new();
+        r.meeting(0x1020, 0x1021, |k, &v| hits.push((k, v)));
+        assert_eq!(hits, vec![(1, 10)]);
+
+        hits.clear();
+        r.meeting(0x10_0000, 0x10_0001, |k, &v| hits.push((k, v)));
+        assert_eq!(hits, vec![(3, 30)]);
+
+        // Removal clears class bit and resets envelope once empty.
+        assert_eq!(r.remove(1), Some(10));
+        assert_eq!(r.remove(2), Some(20));
+        assert_eq!(r.remove(3), Some(30));
+        assert_eq!(r.non_empty_mask, 0);
+        assert_eq!(r.min_start, u64::MAX);
+        assert_eq!(r.max_end, 0);
+    }
 }

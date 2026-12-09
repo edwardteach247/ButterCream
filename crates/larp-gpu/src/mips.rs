@@ -226,7 +226,7 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -1634,7 +1634,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1751,6 +1751,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
+        LAST_TRIM_FRAME.store(frame, Relaxed);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
@@ -1913,14 +1914,32 @@ pub(crate) fn kept_bytes() -> u64 {
 /// Lock-free shadow of `Store::kept.len()` so `submission()` skips acquiring
 /// the global `MIPS` mutex when no textures are kept.
 static KEPT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`). Skips locking `MIPS` when this frame's DXGI budget
+/// check has already run, and uses non-blocking `try_lock` so the critical
+/// submit thread never stalls behind background `dstorage` workers.
 pub(crate) fn submission() {
     if KEPT_COUNT.load(Relaxed) == 0 {
         return;
     }
-    with_mips(|m| m.store.trim());
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+        return;
+    }
+    let Ok(mut g) = MIPS.try_lock() else {
+        return;
+    };
+    let evicted = {
+        let m = g.get_or_insert_with(Mips::default);
+        m.store.trim();
+        std::mem::take(&mut m.store.evicted)
+    };
+    drop(g);
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
