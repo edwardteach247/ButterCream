@@ -286,25 +286,26 @@ const fn warm_threshold(kind: Kind) -> u64 {
         // prewarm as soon as no single heap has strictly > 32 MiB left so a
         // full 32 MiB slot still sits ready while the next 64 MiB heap builds.
         Kind::Upload => MOST + STEP,
-        // For all 32 MiB pools, prewarm once no active heap has >= 24 MiB free
-        // (6 full 4 MiB geometry chunks of runway) so `larp-heap-warm` finishes
-        // CreateHeap (22-48 ms) before foreground allocations drain the heap.
-        _ => hs * 3 / 4,
+        // For 32 MiB card/PC pools, prewarm once no active heap has >= 16 MiB free
+        // (4 full 4 MiB geometry chunks of runway) instead of 24 MiB so pools do not
+        // speculatively hoard an extra 32 MiB empty heap after just 8 MiB of use.
+        _ => hs / 2,
     }
 }
 
 #[inline]
-const fn spare_cap_for(kind: usize, card_pressure: bool) -> usize {
+const fn spare_cap_for(kind: usize, card_pressure: bool, mid_or_low_vram: bool) -> usize {
     match kind {
         // Under VRAM budget pressure, drop all empty card spares immediately;
-        // otherwise keep up to 2 empty 32 MiB spares for bursty geometry streaming
-        // (`CardGeometry`) and 1 spare for the other segregated card pools so
-        // world/camera bursts never fall into synchronous foreground CreateHeap stalls.
-        4 => if card_pressure { 0 } else { 2 },
-        0 | 5 | 6 => if card_pressure { 0 } else { 1 },
-        // Upload (PC RAM) keeps 2 empty spares to absorb back-to-back 32 MiB
-        // upload rings (trimmed to 1 under RAM pressure via `ram_release_spare_pc`).
-        1 => 2,
+        // otherwise keep 1 spare for `CardGeometry` on <=12 GB GPUs (2 on 16+ GB),
+        // 1 spare for dynamic `Card` / `CardTransient`, and 0 for `CardPinned`
+        // (long-lived startup buffers do not need an idle 32 MiB VRAM spare).
+        4 => if card_pressure { 0 } else if mid_or_low_vram { 1 } else { 2 },
+        0 | 5 => if card_pressure { 0 } else { 1 },
+        6 => 0,
+        // Upload (64 MiB PC RAM) keeps 1 empty spare (enough for two full 32 MiB
+        // upload rings without hoarding 128 MiB of idle shared GPU/PC memory).
+        1 => 1,
         // Other PC pools keep 1 empty spare.
         _ => 1,
     }
@@ -376,7 +377,8 @@ fn start_warmer() {
                     loop {
                         let card_pressure =
                             kind.is_card() && (crate::cardmem::low_vram() || crate::cardmem::over_target());
-                        let target_spares = spare_cap_for(idx, card_pressure);
+                        let mid_or_low = kind.is_card() && crate::cardmem::mid_or_low_vram();
+                        let target_spares = spare_cap_for(idx, card_pressure, mid_or_low);
                         if target_spares == 0 {
                             break;
                         }
@@ -489,7 +491,7 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         if was_empty && len > 0 {
             pool.empty_count = pool.empty_count.saturating_sub(1);
         }
-        let target_spares = spare_cap_for(kind as usize, false);
+        let target_spares = spare_cap_for(kind as usize, false, kind.is_card() && crate::cardmem::mid_or_low_vram());
         let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
         return Ok(Some((heap, i, at, should_warm)));
     }
@@ -566,7 +568,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if is_empty {
         pool.empty_count += 1;
     }
-    let target_spares = spare_cap_for(kind as usize, false);
+    let target_spares = spare_cap_for(kind as usize, false, kind.is_card() && crate::cardmem::mid_or_low_vram());
     let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
     drop(pool);
     drop(_creating);
@@ -639,7 +641,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // so burst release waves reuse heaps instead of triggering 45 ms
         // `CreateHeap` driver locks on the next frame.
         let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
-        let spare_cap = spare_cap_for(kind, card_pressure);
+        let mid_or_low = is_card_idx(kind) && crate::cardmem::mid_or_low_vram();
+        let spare_cap = spare_cap_for(kind, card_pressure, mid_or_low);
         if now_empty && should_release_immediately(pool.empty_count, spare_cap, card_pressure) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
@@ -663,7 +666,8 @@ pub(crate) fn trim_idle(now: u64) {
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
-        let spare_cap = spare_cap_for(kind, card_pressure);
+        let mid_or_low = is_card_idx(kind) && crate::cardmem::mid_or_low_vram();
+        let spare_cap = spare_cap_for(kind, card_pressure, mid_or_low);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         if p.empty_count <= spare_cap {
@@ -1005,13 +1009,15 @@ mod tests {
         }
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
-        assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
-        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false), 2);
-        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true), 0);
-        assert_eq!(spare_cap_for(Kind::Upload as usize, false), 2);
-        for k in [Kind::Card, Kind::CardTransient, Kind::CardPinned] {
-            assert_eq!(spare_cap_for(k as usize, false), 1);
-            assert_eq!(spare_cap_for(k as usize, true), 0);
+        assert_eq!(warm_threshold(Kind::CardGeometry), 16 << 20);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, false), 2);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, true), 1);
+        assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
+        assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 1);
+        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 0);
+        for k in [Kind::Card, Kind::CardTransient] {
+            assert_eq!(spare_cap_for(k as usize, false, false), 1);
+            assert_eq!(spare_cap_for(k as usize, true, true), 0);
         }
         // RETIRE_BIT must not collide with any kind bit.
         assert_eq!(RETIRE_BIT & ((1u8 << KINDS) - 1), 0);

@@ -270,6 +270,14 @@ struct Upload {
     used: u64,
 }
 
+/// Result of reserving piece room under `PIECES` `STATE` lock: either ready
+/// immediately (all sparse chunks already present or non-sparse) or needing
+/// slow-path `sparse.span()` allocation outside `STATE`.
+enum RoomReservation {
+    Ready { slot: u32, offset: u64, span: Option<crate::sparse::Span> },
+    NeedSparse { slot: u32, first: u32, n: u32, offset: u64, sparse: Arc<crate::sparse::Sparse> },
+}
+
 /// Objects removed from `State` during [`State::settle`] to be dropped
 /// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
 #[allow(dead_code)]
@@ -485,14 +493,14 @@ impl State {
         Some(slot)
     }
 
-    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
-    /// it holds of a reserved buffer. `None` too (counted with no buffer)
-    /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    /// Result of reserving room for a piece: either ready immediately (all sparse
+    /// chunks already mapped or non-sparse buffer) or needing a slow-path sparse
+    /// chunk allocation (`sparse.span(offset, len)`) OUTSIDE `PIECES` `STATE` lock.
+    fn reserve_room(&mut self, len: u64) -> Option<RoomReservation> {
         if len > OWN {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
-            return Some((slot, 0, None));
+            return Some(RoomReservation::Ready { slot, offset: 0, span: None });
         }
         let n = (len / UNIT) as u32;
         let mut found = None;
@@ -513,20 +521,13 @@ impl State {
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
-                    add(NO_BUFFER, 1);
-                    return None;
-                }
+        match &b.sparse {
+            Some(sparse) => match sparse.try_span_present(offset, len) {
+                Some(span) => Some(RoomReservation::Ready { slot, offset, span: Some(span) }),
+                None => Some(RoomReservation::NeedSparse { slot, first, n, offset, sparse: sparse.clone() }),
             },
-            None => None,
-        };
-        Some((slot, offset, span))
+            None => Some(RoomReservation::Ready { slot, offset, span: None }),
+        }
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -720,65 +721,146 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
-    let (address, id) = {
+    let reservation = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
-        // The same object made again with no end between: its piece is
-        // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
-            add(REMADE, 1);
+        let Some(res) = s.reserve_room(plen) else {
+            add(REFUSED, 1);
+            drop(g);
+            if !settled_drop.is_empty() {
+                crate::host::reap_now(0, settled_drop);
+            }
+            return None;
+        };
+        match res {
+            RoomReservation::Ready { slot, offset, span } => {
+                // Fast path (99.5%): chunks already mapped; install in the same lock.
+                if let Some(&old) = s.by_object.get(&object) {
+                    s.release(old);
+                    add(REMADE, 1);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    let meeting = s.meeting(system, system + len.max(1));
+                    if !meeting.is_empty() {
+                        add(OVER_LIVE, 1);
+                        let twice: usize = meeting
+                            .iter()
+                            .filter_map(|a| s.pieces.get(a))
+                            .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                            .max()
+                            .unwrap_or(0);
+                        add(OVER_BYTES, twice as u64);
+                        for old in &meeting {
+                            if let Some(p) = s.pieces.get(old) {
+                                made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                            }
+                        }
+                    }
+                }
+                let address = slot_address(slot) + offset;
+                s.next_id += 1;
+                let id = s.next_id;
+                s.pieces.insert(
+                    address,
+                    Piece {
+                        id,
+                        slot,
+                        offset,
+                        len: plen,
+                        system,
+                        used: len,
+                        object,
+                        bind,
+                        kind,
+                        written: false,
+                        span,
+                        #[cfg(feature = "diagnostics")]
+                        bound: false,
+                    },
+                );
+                for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+                    s.by_system.entry(part).or_default().push(address);
+                }
+                s.by_object.insert(object, address);
+                Ok((address, id))
+            }
+            RoomReservation::NeedSparse { slot, first, n, offset, sparse } => Err((slot, first, n, offset, sparse)),
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            let meeting = s.meeting(system, system + len.max(1));
-            if !meeting.is_empty() {
-                add(OVER_LIVE, 1);
-                let twice: usize = meeting
-                    .iter()
-                    .filter_map(|a| s.pieces.get(a))
-                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                    .max()
-                    .unwrap_or(0);
-                add(OVER_BYTES, twice as u64);
-                for old in &meeting {
-                    if let Some(p) = s.pieces.get(old) {
-                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+    };
+    let (address, id) = match reservation {
+        Ok(pair) => pair,
+        Err((slot, first, n, offset, sparse)) => {
+            // Slow path (0.5%): allocate new 4 MiB sparse chunk(s) OUTSIDE `PIECES` `STATE` lock
+            // so `heaps::tiles` / `CreateHeap` never stalls `pieces::take` on the submit thread.
+            let span = sparse.span(offset, plen);
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            let Some(span) = span else {
+                if let Some(b) = s.buffers.get_mut(&slot)
+                    && let Some(free) = b.free.as_mut()
+                {
+                    give(free, first, n);
+                }
+                add(NO_BUFFER, 1);
+                add(REFUSED, 1);
+                drop(g);
+                if !settled_drop.is_empty() {
+                    crate::host::reap_now(0, settled_drop);
+                }
+                return None;
+            };
+            if let Some(&old) = s.by_object.get(&object) {
+                s.release(old);
+                add(REMADE, 1);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let meeting = s.meeting(system, system + len.max(1));
+                if !meeting.is_empty() {
+                    add(OVER_LIVE, 1);
+                    let twice: usize = meeting
+                        .iter()
+                        .filter_map(|a| s.pieces.get(a))
+                        .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                        .max()
+                        .unwrap_or(0);
+                    add(OVER_BYTES, twice as u64);
+                    for old in &meeting {
+                        if let Some(p) = s.pieces.get(old) {
+                            made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                        }
                     }
                 }
             }
+            let address = slot_address(slot) + offset;
+            s.next_id += 1;
+            let id = s.next_id;
+            s.pieces.insert(
+                address,
+                Piece {
+                    id,
+                    slot,
+                    offset,
+                    len: plen,
+                    system,
+                    used: len,
+                    object,
+                    bind,
+                    kind,
+                    written: false,
+                    span: Some(span),
+                    #[cfg(feature = "diagnostics")]
+                    bound: false,
+                },
+            );
+            for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+                s.by_system.entry(part).or_default().push(address);
+            }
+            s.by_object.insert(object, address);
+            (address, id)
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
-            add(REFUSED, 1);
-            return None;
-        };
-        let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
-        s.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
-        }
-        s.by_object.insert(object, address);
-        (address, id)
     };
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);

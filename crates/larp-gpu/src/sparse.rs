@@ -338,10 +338,37 @@ impl Sparse {
         &self.resource
     }
 
+    /// Fast path for [`Self::span`]: succeeds only when every chunk touched by
+    /// `[at, at + len)` is already allocated in the registry (zero `heaps::tiles`
+    /// / `CreateHeap` calls), allowing callers like `pieces::made` to stay under
+    /// a single lock on the 99.5% hit path and drop locks before calling [`Self::span`]
+    /// on the 0.5% new-chunk path.
+    pub(crate) fn try_span_present(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
+        if at >= self.width {
+            return None;
+        }
+        let end = (at + len.max(1)).min(self.width);
+        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let mut r = registry();
+        let entry = r.buffers.get_mut(&self.id)?;
+        for c in first..=last {
+            if !entry.chunks.contains_key(&c) {
+                return None;
+            }
+        }
+        for c in first..=last {
+            if let Some(k) = entry.chunks.get_mut(&c) {
+                k.users += 1;
+                k.idle_at = None;
+            }
+        }
+        Some(Span { sparse: self.clone(), first, last })
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
-    /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
-    /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
-    /// reached: its users' ranges lie in it).
+    /// more, and one with no memory takes a piece of a heap now (allocated outside `REGISTRY`
+    /// so `heaps::tiles` / `CreateHeap` never blocks `sparse::send` or other streaming threads).
+    /// `None` (counted, said once) where a piece cannot be had: nothing is taken.
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         if at >= self.width {
             return None;
@@ -349,46 +376,69 @@ impl Sparse {
         let end = (at + len.max(1)).min(self.width);
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
-            }
-            let heap_kind = match self.class {
-                Class::Geometry => crate::heaps::Kind::CardGeometry,
-                Class::Positions | Class::Structures => crate::heaps::Kind::Card,
-            };
-            match crate::heaps::tiles(&host.device, heap_kind, self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
-                    }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
+        let heap_kind = match self.class {
+            Class::Geometry => crate::heaps::Kind::CardGeometry,
+            Class::Positions | Class::Structures => crate::heaps::Kind::Card,
+        };
+        let mut stash: Vec<(u32, crate::heaps::Tiles)> = Vec::new();
+        loop {
+            let missing: Vec<u32> = {
+                let mut r = registry();
+                let Registry { buffers, to_map, .. } = &mut *r;
+                let Some(entry) = buffers.get_mut(&self.id) else {
+                    drop(r);
+                    drop(stash);
                     return None;
+                };
+                let mut need = Vec::new();
+                for c in first..=last {
+                    if !entry.chunks.contains_key(&c) && !stash.iter().any(|&(sc, _)| sc == c) {
+                        need.push(c);
+                    }
+                }
+                if need.is_empty() {
+                    let mut extra: Vec<crate::heaps::Tiles> = Vec::new();
+                    for c in first..=last {
+                        if let Some(k) = entry.chunks.get_mut(&c) {
+                            k.users += 1;
+                            k.idle_at = None;
+                        } else if let Some(pos) = stash.iter().position(|&(sc, _)| sc == c) {
+                            let (_, tiles) = stash.swap_remove(pos);
+                            entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                            to_map.insert((self.id, c));
+                            HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+                        }
+                    }
+                    extra.extend(stash.into_iter().map(|(_, t)| t));
+                    if !r.to_map.is_empty() {
+                        PENDING.store(true, Ordering::Release);
+                    }
+                    drop(r);
+                    drop(extra);
+                    return Some(Span { sparse: self.clone(), first, last });
+                }
+                need
+            };
+            // Allocate missing chunks completely outside `SPARSE` `REGISTRY` lock.
+            for c in missing {
+                match crate::heaps::tiles(&host.device, heap_kind, self.class.pool(), self.chunk) {
+                    Some(tiles) => stash.push((c, tiles)),
+                    None => {
+                        drop(stash);
+                        REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                bytes = self.chunk,
+                                "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                                 counted)"
+                            );
+                        });
+                        return None;
+                    }
                 }
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
-        }
-        Some(Span { sparse: self.clone(), first, last })
     }
 }
 
