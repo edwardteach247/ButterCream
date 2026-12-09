@@ -53,7 +53,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
         crate::object::S_OK
     );
     assert!(!out.is_null());
-    let shader = Arc::clone(&pipeline(out).shaders[0]);
+    let shader = Arc::clone(&pipeline(out).host.shaders()[0]);
     assert_eq!(release(out), 0);
     assert!(
         &*shader.container.get(crate::memman::Kind::Container) == container,
@@ -73,7 +73,7 @@ fn register_graphics(vertex: &[u8], pixel: &[u8]) -> Vec<Arc<Shader>> {
         crate::object::S_OK
     );
     assert!(!out.is_null());
-    let shaders = pipeline(out).shaders.clone();
+    let shaders = pipeline(out).host.shaders().to_vec();
     assert_eq!(release(out), 0);
     shaders
 }

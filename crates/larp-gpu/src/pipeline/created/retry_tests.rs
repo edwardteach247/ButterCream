@@ -110,7 +110,9 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
     assert_eq!(
         shader_index(&shaders_path).unwrap(),
         (
-            HashSet::from([existing.hash.clone(), first.hash.clone()]),
+            [CompactKey8::parse(&existing.hash), CompactKey8::parse(&first.hash)]
+                .into_iter()
+                .collect(),
             complete_prefix
         )
     );

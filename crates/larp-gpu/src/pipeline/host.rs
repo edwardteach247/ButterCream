@@ -5,7 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
@@ -17,6 +17,35 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+/// Interns an input-layout semantic name (`POSITION`, `TEXCOORD`, etc.) into a
+/// process-lifetime `&'static CStr`, avoiding ~450,000 duplicate `CString` heap
+/// allocations across the title's ~84,000 graphics pipelines.
+fn intern_semantic(name: &CStr) -> &'static CStr {
+    match name.to_bytes() {
+        b"POSITION" => return c"POSITION",
+        b"TEXCOORD" => return c"TEXCOORD",
+        b"NORMAL" => return c"NORMAL",
+        b"COLOR" => return c"COLOR",
+        b"TANGENT" => return c"TANGENT",
+        b"BINORMAL" => return c"BINORMAL",
+        b"BLENDWEIGHT" => return c"BLENDWEIGHT",
+        b"BLENDINDICES" => return c"BLENDINDICES",
+        b"PSIZE" => return c"PSIZE",
+        b"SV_Position" => return c"SV_Position",
+        _ => {}
+    }
+    static NAMES: OnceLock<std::sync::Mutex<crate::host::FastMap<&'static [u8], &'static CStr>>> = OnceLock::new();
+    let bytes = name.to_bytes();
+    let map = NAMES.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(bytes) {
+        return existing;
+    }
+    let leaked: &'static CStr = Box::leak(name.to_owned().into_boxed_c_str());
+    guard.insert(leaked.to_bytes(), leaked);
+    leaked
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -25,16 +54,21 @@ pub(crate) struct GraphicsState {
     rasterizer: D3D12_RASTERIZER_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
-    /// Input elements, their names pointing into `names`.
-    inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
-    names: Vec<CString>,
+    /// Input elements, their `SemanticName` pointing to `&'static CStr`
+    /// interned via [`intern_semantic`].
+    inputs: Box<[D3D12_INPUT_ELEMENT_DESC]>,
     strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<String>,
 }
+
+// SAFETY: `inputs[i].SemanticName` points exclusively to `&'static CStr`
+// interned via `intern_semantic`; all other fields are plain value types and
+// `GraphicsState` is immutable once interned.
+unsafe impl Send for GraphicsState {}
+unsafe impl Sync for GraphicsState {}
 
 impl Default for GraphicsState {
     fn default() -> Self {
@@ -78,8 +112,7 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
-            inputs: Vec::new(),
-            names: Vec::new(),
+            inputs: Box::new([]),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
@@ -88,7 +121,6 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
-            described: OnceLock::new(),
         }
     }
 }
@@ -100,6 +132,138 @@ impl GraphicsState {
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
     }
+
+    /// Deduplicates immutable `GraphicsState` instances across the title's
+    /// ~84,000 graphics pipelines into shared `Arc<GraphicsState>` objects.
+    pub(crate) fn intern(self) -> Arc<Self> {
+        use std::sync::atomic::Ordering;
+        INTERN_CALLS.fetch_add(1, Ordering::Relaxed);
+        let h = state_hash(&self);
+        let map = INTERNED_STATES.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = guard.entry(h).or_default();
+        for existing in bucket.iter() {
+            if state_eq(existing, &self) {
+                return Arc::clone(existing);
+            }
+        }
+        let arc = Arc::new(self);
+        bucket.push(Arc::clone(&arc));
+        INTERN_UNIQUE.fetch_add(1, Ordering::Relaxed);
+        arc
+    }
+
+    pub(crate) fn intern_stats() -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (INTERN_UNIQUE.load(Ordering::Relaxed), INTERN_CALLS.load(Ordering::Relaxed))
+    }
+}
+
+static INTERNED_STATES: OnceLock<std::sync::Mutex<crate::host::FastMap<u64, Vec<Arc<GraphicsState>>>>> =
+    OnceLock::new();
+static INTERN_UNIQUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INTERN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn state_hash(g: &GraphicsState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    g.blend.AlphaToCoverageEnable.0.hash(&mut h);
+    g.blend.IndependentBlendEnable.0.hash(&mut h);
+    for rt in &g.blend.RenderTarget {
+        rt.BlendEnable.0.hash(&mut h);
+        rt.LogicOpEnable.0.hash(&mut h);
+        rt.SrcBlend.0.hash(&mut h);
+        rt.DestBlend.0.hash(&mut h);
+        rt.BlendOp.0.hash(&mut h);
+        rt.SrcBlendAlpha.0.hash(&mut h);
+        rt.DestBlendAlpha.0.hash(&mut h);
+        rt.BlendOpAlpha.0.hash(&mut h);
+        rt.LogicOp.0.hash(&mut h);
+        rt.RenderTargetWriteMask.hash(&mut h);
+    }
+    g.sample_mask.hash(&mut h);
+    let r = &g.rasterizer;
+    r.FillMode.0.hash(&mut h);
+    r.CullMode.0.hash(&mut h);
+    r.FrontCounterClockwise.0.hash(&mut h);
+    r.DepthBias.hash(&mut h);
+    r.DepthBiasClamp.to_bits().hash(&mut h);
+    r.SlopeScaledDepthBias.to_bits().hash(&mut h);
+    r.DepthClipEnable.0.hash(&mut h);
+    r.MultisampleEnable.0.hash(&mut h);
+    r.AntialiasedLineEnable.0.hash(&mut h);
+    r.ForcedSampleCount.hash(&mut h);
+    r.ConservativeRaster.0.hash(&mut h);
+    let d = &g.depth;
+    d.DepthEnable.0.hash(&mut h);
+    d.DepthWriteMask.0.hash(&mut h);
+    d.DepthFunc.0.hash(&mut h);
+    d.StencilEnable.0.hash(&mut h);
+    d.StencilReadMask.hash(&mut h);
+    d.StencilWriteMask.hash(&mut h);
+    for f in [&d.FrontFace, &d.BackFace] {
+        f.StencilFailOp.0.hash(&mut h);
+        f.StencilDepthFailOp.0.hash(&mut h);
+        f.StencilPassOp.0.hash(&mut h);
+        f.StencilFunc.0.hash(&mut h);
+    }
+    g.depth_bounds.hash(&mut h);
+    g.inputs.len().hash(&mut h);
+    for e in g.inputs.iter() {
+        (e.SemanticName.0 as usize).hash(&mut h);
+        e.SemanticIndex.hash(&mut h);
+        e.Format.0.hash(&mut h);
+        e.InputSlot.hash(&mut h);
+        e.AlignedByteOffset.hash(&mut h);
+        e.InputSlotClass.0.hash(&mut h);
+        e.InstanceDataStepRate.hash(&mut h);
+    }
+    g.strip_cut.0.hash(&mut h);
+    g.topology.0.hash(&mut h);
+    g.targets.NumRenderTargets.hash(&mut h);
+    for f in &g.targets.RTFormats {
+        f.0.hash(&mut h);
+    }
+    g.depth_format.0.hash(&mut h);
+    g.samples.Count.hash(&mut h);
+    g.samples.Quality.hash(&mut h);
+    h.finish()
+}
+
+fn state_eq(a: &GraphicsState, b: &GraphicsState) -> bool {
+    let ra = &a.rasterizer;
+    let rb = &b.rasterizer;
+    let raster_eq = ra.FillMode == rb.FillMode
+        && ra.CullMode == rb.CullMode
+        && ra.FrontCounterClockwise == rb.FrontCounterClockwise
+        && ra.DepthBias == rb.DepthBias
+        && ra.DepthBiasClamp.to_bits() == rb.DepthBiasClamp.to_bits()
+        && ra.SlopeScaledDepthBias.to_bits() == rb.SlopeScaledDepthBias.to_bits()
+        && ra.DepthClipEnable == rb.DepthClipEnable
+        && ra.MultisampleEnable == rb.MultisampleEnable
+        && ra.AntialiasedLineEnable == rb.AntialiasedLineEnable
+        && ra.ForcedSampleCount == rb.ForcedSampleCount
+        && ra.ConservativeRaster == rb.ConservativeRaster;
+    a.sample_mask == b.sample_mask
+        && a.depth_bounds == b.depth_bounds
+        && a.strip_cut == b.strip_cut
+        && a.topology == b.topology
+        && a.depth_format == b.depth_format
+        && a.samples == b.samples
+        && a.targets == b.targets
+        && a.depth == b.depth
+        && a.blend == b.blend
+        && raster_eq
+        && a.inputs.len() == b.inputs.len()
+        && a.inputs.iter().zip(b.inputs.iter()).all(|(ea, eb)| {
+            ea.SemanticName.0 == eb.SemanticName.0
+                && ea.SemanticIndex == eb.SemanticIndex
+                && ea.Format == eb.Format
+                && ea.InputSlot == eb.InputSlot
+                && ea.AlignedByteOffset == eb.AlignedByteOffset
+                && ea.InputSlotClass == eb.InputSlotClass
+                && ea.InstanceDataStepRate == eb.InstanceDataStepRate
+        })
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -168,7 +332,6 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
-        self.described = OnceLock::new();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -203,19 +366,17 @@ impl GraphicsState {
                         layout.pInputElementDescs,
                         layout.NumElements as usize,
                     );
-                    self.names = elements
-                        .iter()
-                        .map(|e| CStr::from_ptr(e.SemanticName.0.cast()).to_owned())
-                        .collect();
                     self.inputs = elements
                         .iter()
-                        .zip(&self.names)
-                        .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
-                            SemanticName: PCSTR(name.as_ptr().cast()),
-                            Format: DXGI_FORMAT(
-                                crate::resource::pc_format(e.Format.0 as u32) as i32
-                            ),
-                            ..*e
+                        .map(|e| {
+                            let name = intern_semantic(CStr::from_ptr(e.SemanticName.0.cast()));
+                            D3D12_INPUT_ELEMENT_DESC {
+                                SemanticName: PCSTR(name.as_ptr().cast()),
+                                Format: DXGI_FORMAT(
+                                    crate::resource::pc_format(e.Format.0 as u32) as i32
+                                ),
+                                ..*e
+                            }
                         })
                         .collect();
                 }
@@ -274,43 +435,72 @@ impl GraphicsState {
         }
     }
 
-    /// Everything the state holds, as text: part of a pipeline's name in
-    /// its blob on disk and of the key a title pipeline has across runs.
-    /// Cached once the state has been read so warmup and host creation never
-    /// format the same 8 render-target blend structs twice.
-    pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.describe_raster(self.rasterizer))
+    /// Formats the state identically to the historical `describe_raster` text
+    /// into a thread-local scratch buffer (zero permanent heap retention —
+    /// reclaiming ~363 MB across ~84,000 graphics pipelines — and zero per-call
+    /// `Vec<String>` allocations) and passes `&str` to `f`.
+    pub(crate) fn with_described<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        self.with_described_raster(self.rasterizer, false, false, f)
     }
 
-    fn describe_raster(&self, raster: D3D12_RASTERIZER_DESC) -> String {
-        let inputs: Vec<String> = self
-            .inputs
-            .iter()
-            .zip(&self.names)
-            .map(|(e, name)| {
-                format!(
+    pub(crate) fn with_described_raster<R>(
+        &self,
+        raster: D3D12_RASTERIZER_DESC,
+        quad: bool,
+        dynamic_bias: bool,
+        f: impl FnOnce(&str) -> R,
+    ) -> R {
+        use std::fmt::Write;
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(String, String)> =
+                const { std::cell::RefCell::new((String::new(), String::new())) };
+        }
+        SCRATCH.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let (out, elem) = &mut *borrow;
+            out.clear();
+            let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+            let _ = write!(
+                out,
+                "{:?} {} {:?} {:?}{bounds} [",
+                self.blend, self.sample_mask, raster, self.depth
+            );
+            for (idx, e) in self.inputs.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                // SAFETY: `SemanticName` points to a `&'static CStr` interned by `intern_semantic`.
+                let name = unsafe { CStr::from_ptr(e.SemanticName.0.cast()) };
+                elem.clear();
+                let _ = write!(
+                    elem,
                     "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
-                )
-            })
-            .collect();
-        let bounds = if self.depth_bounds {
-            " depth-bounds"
-        } else {
-            ""
-        };
-        format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-            self.blend,
-            self.sample_mask,
-            raster,
-            self.depth,
-            self.strip_cut.0,
-            self.topology.0,
-            self.targets,
-            self.depth_format.0,
-            self.samples
-        )
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                );
+                let _ = write!(out, "{elem:?}");
+            }
+            let _ = write!(
+                out,
+                "] {} {} {:?} {} {:?}",
+                self.strip_cut.0,
+                self.topology.0,
+                self.targets,
+                self.depth_format.0,
+                self.samples
+            );
+            if quad {
+                out.push_str(" quad mask");
+            }
+            if dynamic_bias {
+                out.push_str(" dynamic depth bias");
+            }
+            f(out.as_str())
+        })
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -1050,22 +1240,6 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let (raster, depth_bias) = g.host_raster(dynamic);
-        let state: std::borrow::Cow<'_, str> = if depth_bias.is_none() && !quad {
-            std::borrow::Cow::Borrowed(g.describe())
-        } else {
-            let mut s = if depth_bias.is_none() {
-                g.describe().to_owned()
-            } else {
-                g.describe_raster(raster)
-            };
-            if quad {
-                s.push_str(" quad mask");
-            }
-            if depth_bias.is_some() {
-                s.push_str(" dynamic depth bias");
-            }
-            std::borrow::Cow::Owned(s)
-        };
         let flags = if depth_bias.is_some() {
             D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
         } else {
@@ -1073,12 +1247,14 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
-                &state,
-            );
+            let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                super::blobs::name(
+                    "mesh triangles",
+                    &root_blob,
+                    &[code_bytes(&code(0)), code_bytes(&code(1))],
+                    state,
+                )
+            });
             if !warming || !super::blobs::has_blob_on_disk(&name) {
                 super::blobs::label(format!("{shaders:?}"));
             }
@@ -1188,19 +1364,21 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
-                &state,
-            ),
+        let name = |gs: Option<&Vec<u8>>| {
+            g.with_described_raster(raster, quad, depth_bias.is_some(), |state| match gs {
+                Some(gs) => super::blobs::name(
+                    "graphics rectangles",
+                    &root_blob,
+                    &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
+                    state,
+                ),
+                None => super::blobs::name(
+                    "graphics",
+                    &root_blob,
+                    &[code_bytes(&code(0)), code_bytes(&code(1))],
+                    state,
+                ),
+            })
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             shadow_pipeline(name, depth_bias.is_some(), || {
@@ -1681,4 +1859,130 @@ fn root_signature(
         .entry(desc_key.clone())
         .or_insert_with(|| CachedRootSignature(sig.clone(), shared.clone()));
     Ok((sig, shared))
+}
+
+#[cfg(test)]
+mod graphics_state_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn legacy_describe(g: &GraphicsState, raster: D3D12_RASTERIZER_DESC, quad: bool, dynamic_bias: bool) -> String {
+        let names: Vec<CString> = g
+            .inputs
+            .iter()
+            .map(|e| unsafe { CStr::from_ptr(e.SemanticName.0.cast()) }.to_owned())
+            .collect();
+        let inputs: Vec<String> = g
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| {
+                format!(
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                )
+            })
+            .collect();
+        let bounds = if g.depth_bounds { " depth-bounds" } else { "" };
+        let mut s = format!(
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            g.blend,
+            g.sample_mask,
+            raster,
+            g.depth,
+            g.strip_cut.0,
+            g.topology.0,
+            g.targets,
+            g.depth_format.0,
+            g.samples
+        );
+        if quad {
+            s.push_str(" quad mask");
+        }
+        if dynamic_bias {
+            s.push_str(" dynamic depth bias");
+        }
+        s
+    }
+
+    #[test]
+    fn with_described_raster_matches_legacy_format_bit_for_bit() {
+        let mut g = GraphicsState::default();
+        let pos = intern_semantic(c"POSITION");
+        let uv = intern_semantic(c"TEXCOORD");
+        let custom = intern_semantic(c"CUSTOM_ATTR_\"X\"");
+        g.inputs = vec![
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(pos.as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                InputSlot: 0,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(uv.as_ptr().cast()),
+                SemanticIndex: 2,
+                Format: DXGI_FORMAT_R16G16_FLOAT,
+                InputSlot: 1,
+                AlignedByteOffset: 12,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 1,
+            },
+            D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(custom.as_ptr().cast()),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                InputSlot: 0,
+                AlignedByteOffset: 16,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            },
+        ]
+        .into_boxed_slice();
+        g.depth_bounds = true;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.rasterizer.DepthBias = -50;
+        g.rasterizer.SlopeScaledDepthBias = -1.5;
+
+        for (quad, dynamic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (raster, bias) = g.host_raster(dynamic);
+            let expected = legacy_describe(&g, raster, quad, bias.is_some());
+            let actual = g.with_described_raster(raster, quad, bias.is_some(), str::to_owned);
+            assert_eq!(actual, expected, "mismatch for quad={quad} dynamic={dynamic}");
+        }
+        let empty = GraphicsState::default();
+        assert_eq!(
+            empty.with_described(str::to_owned),
+            legacy_describe(&empty, empty.rasterizer, false, false)
+        );
+    }
+
+    #[test]
+    fn graphics_state_intern_deduplicates_identical_and_separates_distinct() {
+        let mut a = GraphicsState::default();
+        a.sample_mask = 0x1234_5678;
+        a.rasterizer.SlopeScaledDepthBias = -2.25;
+        let mut b = GraphicsState::default();
+        b.sample_mask = 0x1234_5678;
+        b.rasterizer.SlopeScaledDepthBias = -2.25;
+        let mut c = GraphicsState::default();
+        c.sample_mask = 0x1234_5678;
+        c.rasterizer.SlopeScaledDepthBias = 2.25;
+
+        let ia = a.intern();
+        let ib = b.intern();
+        let ic = c.intern();
+        assert!(Arc::ptr_eq(&ia, &ib));
+        assert!(!Arc::ptr_eq(&ia, &ic));
+    }
 }

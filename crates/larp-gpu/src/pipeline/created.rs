@@ -147,14 +147,71 @@ impl Record {
     }
 }
 
+/// Compact 16-byte pipeline key (32 ASCII hex digits packed inline, avoiding
+/// ~168,000 duplicate `String` heap blocks across `Noted::keys` + `Disk::keys`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CompactKey16 {
+    Hex([u8; 16]),
+    Other(Box<str>),
+}
+
+impl CompactKey16 {
+    fn parse(s: &str) -> Self {
+        if let Some(raw) = parse_hex_16(s) {
+            Self::Hex(raw)
+        } else {
+            Self::Other(s.into())
+        }
+    }
+}
+
+/// Compact 8-byte shader hash (16 ASCII hex digits packed into `u64`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CompactKey8 {
+    Hex(u64),
+    Other(Box<str>),
+}
+
+impl CompactKey8 {
+    fn parse(s: &str) -> Self {
+        if s.len() == 16
+            && let Ok(v) = u64::from_str_radix(s, 16)
+        {
+            Self::Hex(v)
+        } else {
+            Self::Other(s.into())
+        }
+    }
+}
+
+fn parse_hex_16(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (hex(b[2 * i])? << 4) | hex(b[2 * i + 1])?;
+    }
+    Some(out)
+}
+
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
 /// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
-    keys: HashSet<String>,
-    fresh: Vec<(String, Vec<u8>)>,
-    shaders: HashSet<String>,
+    keys: crate::host::FastSet<CompactKey16>,
+    fresh: Vec<(CompactKey16, Vec<u8>)>,
+    shaders: crate::host::FastSet<CompactKey8>,
     fresh_shaders: Vec<Arc<Shader>>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
@@ -164,10 +221,11 @@ struct Noted {
 
 impl Noted {
     fn note(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-        if self.keys.insert(key.to_owned()) {
-            self.fresh.push((key.to_owned(), record.body()));
+        let compact = CompactKey16::parse(key);
+        if self.keys.insert(compact.clone()) {
+            self.fresh.push((compact, record.body()));
             for shader in shaders {
-                if self.shaders.insert(shader.hash.clone()) {
+                if self.shaders.insert(CompactKey8::parse(&shader.hash)) {
                     self.fresh_shaders.push(Arc::clone(shader));
                 }
             }
@@ -236,9 +294,9 @@ pub(crate) fn waiting_used() -> bool {
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
-    keys: HashSet<String>,
+    keys: crate::host::FastSet<CompactKey16>,
     whole: u64,
-    shaders: HashSet<String>,
+    shaders: crate::host::FastSet<CompactKey8>,
     shaders_whole: u64,
     quads: HashSet<String>,
     used: HashSet<String>,
@@ -253,9 +311,9 @@ impl Disk {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut keys = HashSet::new();
+        let mut keys = crate::host::FastSet::default();
         let whole = visit_listed(&bytes, |record| {
-            keys.insert(record.key());
+            keys.insert(CompactKey16::Hex(record.key_bytes()));
         });
         drop(bytes);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
@@ -376,7 +434,10 @@ fn save_to(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders
+        .into_iter()
+        .filter(|s| !disk.shaders.contains(&CompactKey8::parse(&s.hash)))
+        .collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_used: Vec<_> = fresh_used.into_iter().filter(|key| !disk.used.contains(key)).collect();
@@ -384,7 +445,7 @@ fn save_to(
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                disk.shaders.extend(new_shaders.iter().map(|s| CompactKey8::parse(&s.hash)));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_used);
@@ -444,8 +505,8 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 
 /// Hash the saved containers in place in the read buffer. Only complete
 /// records advance the append boundary, even when a length was torn.
-fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
-    let mut shaders = HashSet::new();
+fn shader_index(path: &Path) -> io::Result<(crate::host::FastSet<CompactKey8>, u64)> {
+    let mut shaders = crate::host::FastSet::default();
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
@@ -472,7 +533,9 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
             reader.consume(count);
             left -= count;
         }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
+        let h = hash.finalize();
+        let prefix = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap());
+        shaders.insert(CompactKey8::Hex(prefix));
         whole += 4 + u64::from(len);
     }
     Ok((shaders, whole))
@@ -563,9 +626,8 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
-    /// The graphics state the title's call made of these subobjects.
-    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
-        let mut graphics = Box::new(GraphicsState::default());
+    fn graphics_raw(&self) -> Option<GraphicsState> {
+        let mut graphics = GraphicsState::default();
         for (kind, data) in self.state.as_ref()? {
             if *kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
@@ -574,8 +636,8 @@ impl Listed {
                 let mut subobject = [0u64; 3];
                 subobject[0] = u64::from(*kind);
                 // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // copies the elements and their names (`names` and
-                // `elements` live until after the call).
+                // interns the semantic names (`names` and `elements` live until
+                // after the call).
                 unsafe {
                     subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
                     graphics.read(*kind, subobject.as_ptr().cast());
@@ -596,9 +658,17 @@ impl Listed {
         Some(graphics)
     }
 
-    /// The key the title pipeline has across runs (`make::key_of`).
-    pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+    /// The interned graphics state the title's call made of these subobjects.
+    pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
+        self.graphics_raw().map(GraphicsState::intern)
+    }
+
+    /// The raw 16-byte key the title pipeline has across runs (`make::key_bytes_of`).
+    pub(crate) fn key_bytes(&self) -> [u8; 16] {
+        super::make::key_bytes_of(
+            self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
+            self.graphics_raw().as_ref(),
+        )
     }
 }
 
