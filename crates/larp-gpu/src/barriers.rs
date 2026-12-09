@@ -859,6 +859,16 @@ impl Read {
             }
         }
         let tex_idx = self.textures.len();
+        #[cfg(feature = "diagnostics")]
+        if self.copies[at].aliased_depth() {
+            if r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0 {
+                crate::poolheap::shared_depth::note_depth_barrier(0);
+            } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
+                crate::poolheap::shared_depth::note_depth_barrier(1);
+            } else if r.layout[1] == LAYOUT_UNORDERED_ACCESS {
+                crate::poolheap::shared_depth::note_depth_barrier(2);
+            }
+        }
         if self.copies[at].aliased_rt()
             && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
             && after.0 != LAYOUT_UNDEFINED
