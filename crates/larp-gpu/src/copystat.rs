@@ -372,32 +372,89 @@ fn own(size: usize, made: bool) {
 /// are ours.
 static BIG_AT: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
 static BIG_BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static BIG_PC: [[std::sync::atomic::AtomicUsize; 6]; 64] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 6] }; 64];
 const BIG: usize = 32 << 20;
+
+/// Zero-allocation stack trace capture for `>= 32 MiB` Rust allocations in
+/// `diag` builds so `big_blocks()` names their module-relative call sites.
+fn capture_big_stack(slot: usize) {
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            backtrace: *mut *mut std::ffi::c_void,
+            backtrace_hash: *mut u32,
+        ) -> u16;
+    }
+    let mut frames = [std::ptr::null_mut(); 6];
+    // SAFETY: stack buffer of 6 pointers; zero heap allocation.
+    let n = unsafe { RtlCaptureStackBackTrace(2, 6, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    for i in 0..6 {
+        BIG_PC[slot][i].store(if i < n { frames[i] as usize } else { 0 }, Relaxed);
+    }
+}
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
     if size < BIG {
         return;
     }
-    for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
+    for (idx, (place, bytes)) in BIG_AT.iter().zip(&BIG_BYTES).enumerate() {
         if made {
             if place.compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
                 bytes.store(size as u64, Relaxed);
+                capture_big_stack(idx);
                 return;
             }
         } else if place.load(Relaxed) == at as usize {
             bytes.store(0, Relaxed);
+            for pc in &BIG_PC[idx] {
+                pc.store(0, Relaxed);
+            }
             place.store(0, Relaxed);
             return;
         }
     }
 }
 
-/// The sizes of our own big blocks alive, largest first, in MB.
+/// The sizes of our own big blocks alive, largest first, in MB, with their
+/// `larp.exe` module-relative return addresses for offline PDB attribution.
 fn big_blocks() -> String {
-    let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let text: Vec<String> = sizes.iter().map(|b| format!("{:.2}", *b as f64 / (1 << 20) as f64)).collect();
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: null requests the main executable module base.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    let mut entries: Vec<(u64, [usize; 6])> = BIG_BYTES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let sz = b.load(Relaxed);
+            (sz != 0).then(|| (sz, std::array::from_fn(|j| BIG_PC[i][j].load(Relaxed))))
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let text: Vec<String> = entries
+        .iter()
+        .map(|(sz, pcs)| {
+            let frames: Vec<String> = pcs
+                .iter()
+                .copied()
+                .filter(|&pc| pc != 0)
+                .map(|pc| {
+                    if base != 0 && pc > base && pc - base < 0x1000_0000 {
+                        format!("+{:#x}", pc - base)
+                    } else {
+                        format!("{pc:#x}")
+                    }
+                })
+                .collect();
+            if frames.is_empty() {
+                format!("{:.2}", *sz as f64 / (1 << 20) as f64)
+            } else {
+                format!("{:.2} [{}]", *sz as f64 / (1 << 20) as f64, frames.join(" < "))
+            }
+        })
+        .collect();
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 

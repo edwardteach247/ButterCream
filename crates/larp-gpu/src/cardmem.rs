@@ -358,12 +358,13 @@ const LOW_VRAM_UNDER: u64 = 10 << 30;
 /// Budget at or above which high-VRAM 16/24 GB relaxed margins apply (`>= 13 GiB` DXGI budget).
 const HIGH_VRAM_FROM: u64 = 13 << 30;
 
-/// Budget under which alias-pool sharing engages (`< 10 GiB` DXGI budget, matching
-/// [`LOW_VRAM_UNDER`]). Kept off by default on 12 GB+ GPUs (~10.3-11.2 GiB Windows budget):
-/// D3D12 placed-resource aliasing in `poolheap` lets unwritten water/translucency pixels
-/// inherit stale normal/target bytes (`#8080FF` violet-blue halos along shorelines and
-/// foreground silhouettes over water on Series X). Override with `LARP_ALIAS_SHARE=1`/`textures`.
-const SHARE_UNDER: u64 = 10 << 30;
+/// Budget under which alias-pool sharing engages (`< 13 GiB` DXGI budget, matching
+/// [`HIGH_VRAM_FROM`]). Enables `poolheap` aliasing on both 8 GB and 12 GB GPUs
+/// (~750–1,000 MiB VRAM saved on 12 GB cards); `barriers.rs` auto-clears aliased
+/// render targets on `LAYOUT_UNDEFINED` / `DISCARD` acquisition so unwritten
+/// water/translucency pixels never inherit stale `#8080FF` bytes from siblings.
+/// Override with `LARP_ALIAS_SHARE=0|1|textures`.
+const SHARE_UNDER: u64 = HIGH_VRAM_FROM;
 
 fn budget_triggers_low_vram(budget: u64) -> bool {
     budget < LOW_VRAM_UNDER
@@ -474,14 +475,14 @@ mod tests {
     }
 
     #[test]
-    fn eight_gb_shares_alias_pool_while_12gb_and_16gb_stay_unshared() {
+    fn eight_and_twelve_gb_share_alias_pool_while_16gb_stays_unshared() {
         let b8 = 7_200u64 << 20;
         assert!(budget_triggers_low_vram(b8));
         assert!(budget_triggers_share(b8));
 
         let b12 = (10u64 << 30) + (716u64 << 20);
         assert!(!budget_triggers_low_vram(b12));
-        assert!(!budget_triggers_share(b12));
+        assert!(budget_triggers_share(b12));
 
         let b16 = (14u64 << 30) + (800u64 << 20);
         assert!(!budget_triggers_low_vram(b16));

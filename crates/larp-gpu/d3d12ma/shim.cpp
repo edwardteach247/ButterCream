@@ -22,15 +22,62 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+
+struct AllocInfoKey {
+    UINT64 width;
+    UINT32 height;
+    UINT32 dimension;
+    UINT16 depth_or_array;
+    UINT16 mip_levels;
+    UINT32 format;
+    UINT32 sample_count;
+    UINT32 sample_quality;
+    UINT32 layout;
+    UINT32 flags;
+
+    bool operator==(const AllocInfoKey& o) const {
+        return width == o.width && height == o.height && dimension == o.dimension &&
+               depth_or_array == o.depth_or_array && mip_levels == o.mip_levels &&
+               format == o.format && sample_count == o.sample_count &&
+               sample_quality == o.sample_quality && layout == o.layout && flags == o.flags;
+    }
+};
+
+struct AllocInfoKeyHash {
+    size_t operator()(const AllocInfoKey& k) const {
+        UINT64 h = 14695981039346656037ULL;
+        auto mix = [&](UINT64 v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(k.width);
+        mix((static_cast<UINT64>(k.height) << 32) | k.dimension);
+        mix((static_cast<UINT64>(k.depth_or_array) << 48) | (static_cast<UINT64>(k.mip_levels) << 32) | k.format);
+        mix((static_cast<UINT64>(k.sample_count) << 32) | k.sample_quality);
+        mix((static_cast<UINT64>(k.layout) << 32) | k.flags);
+        return static_cast<size_t>(h ^ (h >> 33));
+    }
+};
+
+struct AllocInfoCached {
+    D3D12_RESOURCE_ALLOCATION_INFO whole;
+    D3D12_RESOURCE_ALLOCATION_INFO small_4k;
+    bool has_small;
+};
+
+static const size_t ALLOC_INFO_CACHE_CAP = 16384;
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    SRWLOCK info_lock;
+    std::unordered_map<AllocInfoKey, AllocInfoCached, AllocInfoKeyHash> info_cache;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -68,7 +115,13 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         if (made.allocator) made.allocator->Release();
         return hr;
     }
-    *heaps = new Heaps(made);
+    Heaps* out = new Heaps();
+    out->allocator = made.allocator;
+    for (int i = 0; i < 3; ++i) out->pools[i] = made.pools[i];
+    out->block = block;
+    InitializeSRWLock(&out->info_lock);
+    out->info_cache.reserve(2048);
+    *heaps = out;
     return S_OK;
 }
 
@@ -97,6 +150,57 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     }
     desc->Alignment = 0;
     return false;
+}
+
+// Resolves `GetResourceAllocationInfo` for default alignment (and 4 KiB small
+// alignment when eligible), caching immutable device answers by exact shape
+// under a shared SRWLOCK to eliminate redundant D3D12 runtime/UMD crossings
+// across thousands of repeated streamed mip shapes.
+static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                              AllocInfoCached* out) {
+    if (asked->Alignment != 0) {
+        D3D12_RESOURCE_DESC desc = *asked;
+        out->whole = device->GetResourceAllocationInfo(0, 1, &desc);
+        if (out->whole.SizeInBytes == UINT64_MAX) return false;
+        out->small_4k = out->whole;
+        out->has_small = false;
+        return true;
+    }
+    const AllocInfoKey key = {
+        asked->Width,
+        asked->Height,
+        static_cast<UINT32>(asked->Dimension),
+        asked->DepthOrArraySize,
+        asked->MipLevels,
+        static_cast<UINT32>(asked->Format),
+        asked->SampleDesc.Count,
+        asked->SampleDesc.Quality,
+        static_cast<UINT32>(asked->Layout),
+        static_cast<UINT32>(asked->Flags),
+    };
+    AcquireSRWLockShared(&heaps->info_lock);
+    auto it = heaps->info_cache.find(key);
+    if (it != heaps->info_cache.end()) {
+        *out = it->second;
+        ReleaseSRWLockShared(&heaps->info_lock);
+        return out->whole.SizeInBytes != UINT64_MAX;
+    }
+    ReleaseSRWLockShared(&heaps->info_lock);
+
+    D3D12_RESOURCE_DESC desc = *asked;
+    AllocInfoCached computed = {};
+    computed.whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (computed.whole.SizeInBytes == UINT64_MAX) return false;
+    computed.small_4k = computed.whole;
+    computed.has_small = on_4k(device, &desc, &computed.small_4k);
+
+    AcquireSRWLockExclusive(&heaps->info_lock);
+    if (heaps->info_cache.size() < ALLOC_INFO_CACHE_CAP) {
+        heaps->info_cache.emplace(key, computed);
+    }
+    ReleaseSRWLockExclusive(&heaps->info_lock);
+    *out = computed;
+    return true;
 }
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
@@ -153,21 +257,21 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *texture = nullptr;
     *how = 0;
     *saved = 0;
+    AllocInfoCached info_set = {};
+    if (!cached_alloc_info(heaps, device, asked, &info_set)) return E_INVALIDARG;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
-        *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+    if (info_set.has_small) {
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        *bytes = info_set.small_4k.SizeInBytes;
+        if (SUCCEEDED(place(heaps, device, &desc, &info_set.small_4k, true, state, grow, texture, how))) {
             *how += 4;
-            *saved = whole.SizeInBytes - info.SizeInBytes;
+            *saved = info_set.whole.SizeInBytes - info_set.small_4k.SizeInBytes;
             return S_OK;
         }
         desc.Alignment = 0;
     }
-    *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    *bytes = info_set.whole.SizeInBytes;
+    return place(heaps, device, &desc, &info_set.whole, false, state, grow, texture, how);
 }
 
 // Allocates a D3D12MA piece for a texture of `asked` without calling `CreatePlacedResource`,
@@ -186,12 +290,15 @@ extern "C" HRESULT larp_d3d12ma_alloc(
     *out_alignment = 0;
     *out_how = 0;
     *out_saved = 0;
+    AllocInfoCached info_set = {};
+    if (!cached_alloc_info(heaps, device, asked, &info_set)) return E_INVALIDARG;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = info_set.whole;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     bool on_small = false;
-    if (allow_4k && on_4k(device, &desc, &info)) {
+    if (allow_4k && info_set.has_small) {
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        info = info_set.small_4k;
         on_small = true;
     }
     if (info.SizeInBytes > heaps->block || desc.SampleDesc.Count > 1) {
