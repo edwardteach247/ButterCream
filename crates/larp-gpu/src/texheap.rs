@@ -45,9 +45,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT, D3D12_CLEAR_VALUE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
-    D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_STATES, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -79,7 +80,12 @@ fn warmer_count() -> usize {
 }
 
 /// Pure adaptive spare-target curve combining `LARP_TEXHEAP_SPARES`, live VRAM
-/// `%` of `cardmem::Figures::target()`, and severe physical RAM pressure taper.
+/// `%` of `cardmem::Figures::target()`, and severe physical RAM pressure taper:
+/// - `< 55%` (boot & initial world streaming): `12` spares (`10 non-RTDS + 2 RTDS`)
+///   so 10-heap world-entry texture bursts hit zero synchronous 50 ms `CreateHeap` convoys.
+/// - `55–69%`: `6` spares (`4 non-RTDS + 2 RTDS`).
+/// - `70–79%`: `4` spares (`3 non-RTDS + 1 RTDS`).
+/// - `>= 80%`: `2` spares (`1 non-RTDS + 1 RTDS` — minimal steady peak VRAM).
 #[inline]
 fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
     const MIB: u64 = 1024 * 1024;
@@ -88,8 +94,9 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
         Some(v) => v.min(16),
         None => match used_pct {
             Some(pct) if pct >= 80 => 2,
-            Some(pct) if pct >= 65 => 4,
-            _ => 8,
+            Some(pct) if pct >= 70 => 4,
+            Some(pct) if pct >= 55 => 6,
+            _ => 12,
         },
     };
     match avail_ram {
@@ -625,6 +632,29 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// Pre-registers the standard non-RT/DS (`0x1044`) texture heap bucket at D3D12MA
+/// startup so background warmers mint boot spares during the menu screen rather
+/// than racing the 10-heap world-entry streaming burst.
+fn preseed_boot_spares(block: u64) {
+    if !spare_pool_enabled() {
+        return;
+    }
+    let spec = SpareSpec {
+        size: block,
+        alignment: 64 << 10,
+        flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
+    };
+    let pool = spare_pool();
+    {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 4 {
+            st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+        }
+        SPARE_NEEDED.store(true, Ordering::Relaxed);
+    }
+    pool.wake.notify_all();
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
@@ -642,10 +672,12 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    let block = block_size();
+                    preseed_boot_spares(block);
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        block_size() >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -919,11 +951,13 @@ mod tests {
         assert_eq!(super::bucket_target(rtds, 2, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 2, true), 1);
 
-        // Adaptive VRAM-aware spare target curve: 8 (<65%), 4 (65-79%), 2 (>=80%), with RAM taper.
+        // Adaptive VRAM-aware spare target curve: 12 (<55%), 6 (55-69%), 4 (70-79%), 2 (>=80%), with RAM taper.
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(super::adaptive_spare_target(None, None, Some(8 * GIB)), 8);
-        assert_eq!(super::adaptive_spare_target(None, Some(40), Some(8 * GIB)), 8);
-        assert_eq!(super::adaptive_spare_target(None, Some(65), Some(8 * GIB)), 4);
+        assert_eq!(super::adaptive_spare_target(None, None, Some(8 * GIB)), 12);
+        assert_eq!(super::adaptive_spare_target(None, Some(40), Some(8 * GIB)), 12);
+        assert_eq!(super::adaptive_spare_target(None, Some(55), Some(8 * GIB)), 6);
+        assert_eq!(super::adaptive_spare_target(None, Some(69), Some(8 * GIB)), 6);
+        assert_eq!(super::adaptive_spare_target(None, Some(70), Some(8 * GIB)), 4);
         assert_eq!(super::adaptive_spare_target(None, Some(79), Some(8 * GIB)), 4);
         assert_eq!(super::adaptive_spare_target(None, Some(80), Some(8 * GIB)), 2);
         assert_eq!(super::adaptive_spare_target(None, Some(95), Some(8 * GIB)), 2);

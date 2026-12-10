@@ -586,9 +586,129 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// Max queued mip ops drained per submission during active gameplay
+/// (`LARP_MIPS_SUB_BUDGET`, default `256`; `0` disables pacing).
+fn mips_sub_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_MIPS_SUB_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+    })
+}
+
+/// Max queued mip ops drained per frame during active gameplay
+/// (`LARP_MIPS_FRAME_BUDGET`, default `512`; `0` disables per-frame cap).
+/// Spreads 1,200–2,000-op streaming bursts smoothly across 2–4 frames instead
+/// of stalling one frame with 16 ms CPU `TextureSend` + 40 ms GPU DMA.
+fn mips_frame_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_MIPS_FRAME_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512)
+    })
+}
+
+/// Backlog safety ceiling above which pacing drains excess ops so memory
+/// cannot accumulate unboundedly during continuous fast streaming.
+const MIPS_BACKLOG_CEILING: usize = 4096;
+
+/// Pure FIFO prefix selector for [`take_paced`]. Preserves strict FIFO order,
+/// aligns cuts to `Op::Shows` transaction boundaries when possible, never
+/// delays loaded handles (`is_loaded == true`), and drains excess past
+/// `MIPS_BACKLOG_CEILING`.
+fn choose_paced_cut(
+    len: usize,
+    is_shows: impl Fn(usize) -> bool,
+    last_loaded_end: usize,
+    sent_this_frame: usize,
+    sub_budget: usize,
+    frame_budget: usize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if sub_budget == 0 {
+        return len;
+    }
+    let rem_frame = if frame_budget == 0 {
+        len
+    } else {
+        frame_budget.saturating_sub(sent_this_frame)
+    };
+    let mut want = rem_frame.min(sub_budget).max(last_loaded_end);
+    if len > MIPS_BACKLOG_CEILING {
+        want = want.max(len - MIPS_BACKLOG_CEILING);
+    }
+    if want == 0 {
+        return 0;
+    }
+    if want >= len {
+        return len;
+    }
+    // Extend slightly to finish an in-progress handle's `Op::Shows` so its
+    // uploads/copies and registry swap land in the same submission.
+    let limit = (want + 64).min(len);
+    for idx in want..limit {
+        if is_shows(idx - 1) {
+            return idx;
+        }
+    }
+    want
+}
+
+static LAST_PACED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PACED_FRAME_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What waits for the submission about to start, in order (unbounded).
+#[allow(dead_code)]
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Paced FIFO drain of queued mip ops for [`Host::mips_send`]: unbounded during
+/// boot/world-load (`world_frames_drawn() < 10`) and for loaded handles; smooths
+/// huge mid-gameplay streaming bursts across multiple frames to prevent
+/// 50–85 ms `TextureSend`/`CardWait` 0.1% low hitches.
+pub(crate) fn take_paced() -> Vec<Op> {
+    let sub_budget = mips_sub_budget();
+    if sub_budget == 0 || crate::hitch::world_frames_drawn() < 10 {
+        return take();
+    }
+    let frame = crate::frame::current();
+    if LAST_PACED_FRAME.swap(frame, Relaxed) != frame {
+        PACED_FRAME_OPS.store(0, Relaxed);
+    }
+    let sent = PACED_FRAME_OPS.load(Relaxed);
+    let frame_budget = mips_frame_budget();
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    let last_loaded_end = queued
+        .iter()
+        .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_loaded()))
+        .map_or(0, |i| i + 1);
+    let cut = choose_paced_cut(
+        queued.len(),
+        |i| matches!(queued[i], Op::Shows { .. }),
+        last_loaded_end,
+        sent,
+        sub_budget,
+        frame_budget,
+    );
+    if cut == 0 {
+        return Vec::new();
+    }
+    PACED_FRAME_OPS.fetch_add(cut, Relaxed);
+    if cut >= queued.len() {
+        std::mem::take(&mut *queued)
+    } else {
+        queued.drain(..cut).collect()
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -3068,5 +3188,34 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod paced_tests {
+    use super::{MIPS_BACKLOG_CEILING, choose_paced_cut};
+
+    #[test]
+    fn choose_paced_cut_aligns_shows_respects_frame_budget_and_bypasses_loaded() {
+        // Empty queue returns 0.
+        assert_eq!(choose_paced_cut(0, |_| false, 0, 0, 256, 512), 0);
+        // Pacing disabled (`sub_budget == 0`) drains everything.
+        assert_eq!(choose_paced_cut(1500, |_| false, 0, 512, 0, 512), 1500);
+        // Under budget drains all.
+        assert_eq!(choose_paced_cut(120, |i| i % 2 == 1, 0, 0, 256, 512), 120);
+        // Burst cuts at `Op::Shows` boundary (odd indices are `Shows`, so cut is even).
+        // `want = 256`, `is_shows(255) == true` -> exact cut 256.
+        assert_eq!(choose_paced_cut(1800, |i| i % 2 == 1, 0, 0, 256, 512), 256);
+        // If `is_shows(255) == false` and `is_shows(256) == true`, advances to 257.
+        assert_eq!(choose_paced_cut(1800, |i| i % 3 == 2, 0, 0, 256, 512), 258);
+        // Frame budget exhausted defers non-loaded ops to next frame.
+        assert_eq!(choose_paced_cut(1000, |i| i % 2 == 1, 0, 512, 256, 512), 0);
+        // Loaded handle at index 9 (`last_loaded_end = 10`) bypasses frame cap immediately.
+        assert_eq!(choose_paced_cut(1000, |i| i % 2 == 1, 10, 512, 256, 512), 10);
+        // Backlog past safety ceiling drains excess even when frame budget is full.
+        assert_eq!(
+            choose_paced_cut(MIPS_BACKLOG_CEILING + 300, |i| i % 2 == 1, 0, 512, 256, 512),
+            300
+        );
     }
 }

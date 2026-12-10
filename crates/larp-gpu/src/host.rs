@@ -8855,9 +8855,10 @@ impl Host {
             mirrors.sort_unstable();
             mirrors.dedup();
         }
-        if mirrors.len() >= 64 {
+        if mirrors.len() >= 256 {
             run_parallel_handles(&mirrors, crate::descriptor::mirror_now);
         } else {
+            let _retire_batch = (mirrors.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
             for handle in mirrors {
                 crate::descriptor::mirror_now(handle);
             }
@@ -8891,7 +8892,7 @@ impl Host {
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let t_sub = hitch_on.then(std::time::Instant::now);
-        let ops = crate::mips::take();
+        let ops = crate::mips::take_paced();
         if ops.is_empty() {
             if let (Some(t0), Some(t1)) = (t_all, t_sub)
                 && t1.duration_since(t0).as_micros() >= 4_000
@@ -9253,13 +9254,16 @@ impl Host {
         if !seen_hosted.is_empty() || !shows.is_empty() || !ops.is_empty() {
             reap_now(0, (seen_hosted, shows, ops));
         }
-        if all_slots.len() >= 32 {
+        if all_slots.len() >= 16 {
             all_slots.sort_unstable();
             all_slots.dedup();
+        }
+        if all_slots.len() >= 256 {
             run_parallel_handles(&all_slots, |slot| {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             });
         } else {
+            let _retire_batch = (all_slots.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
             for slot in all_slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
@@ -15247,8 +15251,8 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
         Pool { run_lock: Mutex::new(()), helpers: spawned, shared }
     });
 
-    let wake_helpers = if handles.len() >= 64 {
-        (handles.len() / 64).saturating_sub(1).clamp(1, pool.helpers)
+    let wake_helpers = if handles.len() >= 256 {
+        (handles.len() / 256).saturating_sub(1).clamp(1, pool.helpers)
     } else {
         0
     };
