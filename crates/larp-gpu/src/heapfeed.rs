@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -305,6 +305,58 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Persistent write-combined CPU mapping of the fed graphics heap when backed
 /// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
 static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Highest submission number that drained queued copy-queue uploads for the fed
+/// heap (`0` = none, `u64::MAX` = queued copy not yet drained by `take_for_send`).
+/// Direct ReBAR writes are only allowed when `LAST_COPY_SUB <= submissions().1`
+/// AND `!queue::ahead::is_outstanding()`, ensuring direct CPU writes never race
+/// with in-flight copy-queue DMAs or frame-ahead GPU reads (e.g. end-of-frame
+/// 2D HUD / Map passes).
+static LAST_COPY_SUB: AtomicU64 = AtomicU64::new(0);
+/// Active direct ReBAR writes in progress; Dekker-paired (`SeqCst`) with
+/// `LAST_COPY_SUB = u64::MAX` so no direct write can overlap or finish after a
+/// queued copy-queue upload starts.
+static DIRECT_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+/// 64-way address-striped locks (64 KiB granularity) serializing concurrent
+/// direct ReBAR writes to overlapping addresses (preserving the ordering
+/// contract between `material_binding` and `material_param_set` / setters).
+const DIRECT_STRIPE_SHIFT: usize = 16;
+const DIRECT_STRIPES: usize = 64;
+static DIRECT_LOCKS: [Mutex<()>; DIRECT_STRIPES] = [const { Mutex::new(()) }; DIRECT_STRIPES];
+
+#[allow(dead_code)]
+enum DirectStripeGuard {
+    One(std::sync::MutexGuard<'static, ()>),
+    Many(Vec<std::sync::MutexGuard<'static, ()>>),
+}
+
+fn lock_direct_stripes(from: usize, to: usize) -> DirectStripeGuard {
+    let first = from >> DIRECT_STRIPE_SHIFT;
+    let last = to.saturating_sub(1) >> DIRECT_STRIPE_SHIFT;
+    if first == last {
+        return DirectStripeGuard::One(
+            DIRECT_LOCKS[first & (DIRECT_STRIPES - 1)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+    if last - first + 1 >= DIRECT_STRIPES {
+        return DirectStripeGuard::Many(
+            DIRECT_LOCKS
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+                .collect(),
+        );
+    }
+    let mut stripes: Vec<usize> = (first..=last).map(|s| s & (DIRECT_STRIPES - 1)).collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    DirectStripeGuard::Many(
+        stripes
+            .into_iter()
+            .map(|s| DIRECT_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
+            .collect(),
+    )
+}
 
 /// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
 /// direct `GPU_UPLOAD` write fast path, updated alongside `feed().cards_own`.
@@ -367,14 +419,9 @@ thread_local! {
     };
 }
 
-#[inline]
-fn sfence_each() -> bool {
-    static EACH: OnceLock<bool> = OnceLock::new();
-    *EACH.get_or_init(|| std::env::var_os("LARP_HEAPFEED_SFENCE_EACH").is_some_and(|v| v == "1"))
-}
-
 /// Flushes CPU write-combining buffers for direct `GPU_UPLOAD` ReBAR writes on
-/// submission and frame-flip boundaries (replacing per-write `_mm_sfence()`).
+/// submission and frame-flip boundaries as a safety net (per-write `_mm_sfence()`
+/// already executes on the writing core inside [`written`]).
 #[inline]
 pub(crate) fn flush_wc() {
     #[cfg(target_arch = "x86_64")]
@@ -647,54 +694,70 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
-    // Fast lock-free direct write path into GPU_UPLOAD ReBAR VRAM: avoids
-    // FEED mutex contention, staging arena copies, and copy-queue waits.
+    // Safe direct write path into GPU_UPLOAD ReBAR VRAM: only runs when no
+    // frame-ahead GPU frame is still reading recycled frame-heap/transient slots
+    // (`!ahead::is_outstanding()`) and no copy-queue upload to the fed heap is
+    // queued or in flight (`LAST_COPY_SUB <= submissions().1`). Otherwise falls
+    // through seamlessly to the copy-queue path so `ahead::copy_barrier` orders
+    // writes behind in-flight GPU passes (preventing 2D HUD / Map corruption).
     let direct = DIRECT_PTR.load(Ordering::Acquire);
-    if direct != 0 && stop != 0 {
-        let from = address.max(start);
-        let to = end.min(stop);
-        if from < to {
-            let direct_write = |own: &[(usize, usize)]| {
-                if !own.iter().any(|&(a, b)| a < to && b > from) {
-                    let dst = (direct + (from - start)) as *mut u8;
-                    take(from, dst, to - from);
-                    #[cfg(target_arch = "x86_64")]
-                    if sfence_each() {
-                        // SAFETY: optional per-write WC flush (`LARP_HEAPFEED_SFENCE_EACH=1`).
+    if direct != 0
+        && stop != 0
+        && !crate::queue::ahead::is_outstanding()
+        && LAST_COPY_SUB.load(Ordering::Acquire) <= crate::host::submissions().1
+    {
+        DIRECT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let can_direct = !crate::queue::ahead::is_outstanding()
+            && LAST_COPY_SUB.load(Ordering::SeqCst) <= crate::host::submissions().1;
+        if can_direct {
+            let from = address.max(start);
+            let to = end.min(stop);
+            if from < to {
+                let _stripe = lock_direct_stripes(from, to);
+                let direct_write = |own: &[(usize, usize)]| {
+                    if !own.iter().any(|&(a, b)| a < to && b > from) {
+                        let dst = (direct + (from - start)) as *mut u8;
+                        take(from, dst, to - from);
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: architectural WC store fence on the writing core
+                        // so partial WC line-fill buffers reach PCIe/VRAM before any
+                        // other core submits GPU commands.
                         unsafe { std::arch::x86_64::_mm_sfence() };
-                    }
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (to - from) as u64);
-                } else {
-                    let pieces = outside(from, to, own);
-                    let mut kept = 0usize;
-                    for (a, b) in pieces {
-                        let dst = (direct + (a - start)) as *mut u8;
-                        take(a, dst, b - a);
-                        kept += b - a;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        count(2 * event as usize + 1, (to - from) as u64);
+                    } else {
+                        let pieces = outside(from, to, own);
+                        let mut kept = 0usize;
+                        for (a, b) in pieces {
+                            let dst = (direct + (a - start)) as *mut u8;
+                            take(a, dst, b - a);
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if kept > 0 {
+                            // SAFETY: architectural WC store fence on the writing core.
+                            unsafe { std::arch::x86_64::_mm_sfence() };
+                        }
+                        let passed = to - from;
+                        if kept < passed {
+                            count(REFUSED, 1);
+                            count(REFUSED + 1, (passed - kept) as u64);
+                        }
                     }
-                    #[cfg(target_arch = "x86_64")]
-                    if kept > 0 && sfence_each() {
-                        // SAFETY: optional per-write WC flush (`LARP_HEAPFEED_SFENCE_EACH=1`).
-                        unsafe { std::arch::x86_64::_mm_sfence() };
-                    }
-                    let passed = to - from;
-                    if kept < passed {
-                        count(REFUSED, 1);
-                        count(REFUSED + 1, (passed - kept) as u64);
-                    }
+                };
+                if let Some((len, buf)) = try_read_cards_own_inline() {
+                    direct_write(&buf[..len]);
+                } else {
+                    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+                    direct_write(&own);
                 }
-            };
-            if let Some((len, buf)) = try_read_cards_own_inline() {
-                direct_write(&buf[..len]);
-            } else {
-                let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-                direct_write(&own);
             }
+            DIRECT_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            return;
         }
-        return;
+        DIRECT_IN_FLIGHT.fetch_sub(1, Ordering::Release);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -717,6 +780,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
+            if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+                // Dekker handshake: block new direct writes and wait for any
+                // active direct write to finish + sfence before queueing DMA.
+                LAST_COPY_SUB.store(u64::MAX, Ordering::SeqCst);
+                while DIRECT_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
             let mut kept = 0;
             if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
                 match feed.queue(start, from, to, &mut made) {
@@ -1857,6 +1928,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+            LAST_COPY_SUB.store(number, Ordering::Release);
+        }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1886,5 +1960,24 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     }
     if !retired.is_empty() {
         crate::host::retire_release(0, retired);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_stripe_locks_cover_single_multi_and_full_ranges_without_deadlock() {
+        {
+            let _g1 = lock_direct_stripes(0x1000, 0x2000);
+        }
+        {
+            let _g2 = lock_direct_stripes(0xF000, 0x3_2000);
+        }
+        {
+            // Range spanning >= DIRECT_STRIPES (4 MiB) acquires all stripes in ascending order.
+            let _g3 = lock_direct_stripes(0x1_0000, 0x1_0000 + (DIRECT_STRIPES + 4) * (1 << DIRECT_STRIPE_SHIFT));
+        }
     }
 }
