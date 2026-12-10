@@ -1327,12 +1327,51 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        // Buffers have host shadow copies, not title resources the barrier can
+        // name directly: when scoped buffer barriers are enabled and every named
+        // buffer resolves to a single shadow copy, emit resource-scoped UAV
+        // barriers instead of a full-pipeline NULL UAV barrier.
+        let mut saw_buffer = false;
+        let mut need_null_uav = false;
+        let mut scoped_bufs: Vec<usize> = Vec::new();
+        let scoped_on = crate::barriers::scoped_buffer_barriers();
+        for b in barriers {
+            if b.kind != 1
+                && !b.first.is_null()
+                && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
+            {
+                saw_buffer = true;
+                if scoped_on
+                    && !need_null_uav
+                    && len > 0
+                    && let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len)
+                {
+                    use windows::core::Interface;
+                    let raw = shadow.buffer.as_raw() as usize;
+                    if !scoped_bufs.contains(&raw) {
+                        scoped_bufs.push(raw);
+                        list.hold_copy(&shadow);
+                        host.push(Barrier {
+                            kind: 2,
+                            flags: 0,
+                            first: raw as This,
+                            second: 0,
+                            last: 0,
+                        });
+                    }
+                } else {
+                    need_null_uav = true;
+                }
+            }
+        }
+        if saw_buffer {
+            if need_null_uav {
+                // Drop any partial scoped UAV barriers and fall back to NULL UAV.
+                if !scoped_bufs.is_empty() {
+                    host.retain(|b| !(b.kind == 2 && scoped_bufs.contains(&(b.first as usize))));
+                }
+                host.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }

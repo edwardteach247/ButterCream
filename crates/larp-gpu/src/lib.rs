@@ -59,6 +59,7 @@ pub mod slfg;
 pub mod mfg_unlock;
 pub mod mfg_unlocker;
 mod gbuffer;
+mod gpu_detile;
 mod rrdecode;
 pub mod postfx;
 pub mod ffx;

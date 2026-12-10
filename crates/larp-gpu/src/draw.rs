@@ -514,7 +514,26 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
+    /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
+    rect_indirect_cache: Option<RectIndirectCache>,
 }
+
+/// Cached zero-GS expanded indirect argument record on the current host list.
+struct RectIndirectCache {
+    list_id: u64,
+    epoch: u64,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    arguments: u64,
+    count: Option<u64>,
+    buffer: ID3D12Resource,
+    offset: u64,
+    dst_stride: u32,
+}
+// SAFETY: D3D12 resources are free-threaded COM objects.
+unsafe impl Send for RectIndirectCache {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -1029,6 +1048,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.rect_indirect_cache = None;
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -3647,6 +3667,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            rect_indirect_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3738,6 +3759,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *rect_indirect_cache = None;
     }
 
     /// Estimated retained allocation bytes after `clear`, including nested
@@ -4413,9 +4435,14 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read on NVIDIA (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -4526,8 +4553,8 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
-        if p.rects && self.topology != RECTANGLES {
-            // Its geometry stage would turn each triangle into a rectangle.
+        if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
+            // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
@@ -5784,6 +5811,8 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.rect_indirect_cache = None;
+        list.bump_indirect_epoch();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6644,6 +6673,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.rect_indirect_cache = None;
+        list.bump_indirect_epoch();
         if self.masked_out() {
             return;
         }
@@ -8458,18 +8489,25 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if rects {
+        // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
+        // triangle list without VB expansion; GS rectangle pipelines draw the
+        // title's 3 vertices as they are; others fall back to CPU VB expansion.
+        let rect_mode = self.rect_mode();
+        let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
+        if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
         if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+            let (count, from) = if cpu_rects {
+                (crate::indirect::expand_rect_vertices(vertices), 0)
+            } else if expand_rects {
+                (
+                    crate::indirect::expand_rect_vertices(vertices),
+                    crate::indirect::expand_rect_vertices(first),
+                )
             } else {
                 (vertices, first)
             };
@@ -8536,10 +8574,10 @@ impl State {
         });
     }
 
-    /// Whether the bound pipeline completes rectangles itself, in the
-    /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    /// How the bound pipeline completes `RECTANGLES` (`HostPipeline::rects`).
+    fn rect_mode(&self) -> crate::pipeline::host::RectMode {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -8752,16 +8790,18 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        // Indexed rectangles are drawn by the rectangle geometry stage or
+        // expanded directly for zero-GS vertex replacements (which take no VB/IB).
+        let rect_mode = self.rect_mode();
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let lost = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, !expand_rects);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -8783,8 +8823,17 @@ impl State {
             // SAFETY: an open list with everything set.
             list.mark_gpu_work();
             unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                if expand_rects {
+                    list.list.DrawInstanced(
+                        crate::indirect::expand_rect_vertices(indices),
+                        instances,
+                        crate::indirect::expand_rect_vertices(first),
+                        first_instance,
+                    )
+                } else {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                }
             };
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -8857,15 +8906,15 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return IndirectOutcome::PipelinePending;
         };
-        // Indirect rectangles (the title's tiled lighting, 256
-        // indirect draws a frame, makes their corners from the vertex
-        // number) are completed by the pipeline's geometry stage: the
-        // arguments stay the title's, three vertices a rectangle. They
-        // cannot be expanded on the CPU, which does not know their count.
-        // shortcut: in a pipeline without that stage, a rectangle with no
-        // per-vertex inputs is drawn as its first triangle (three vertices,
-        // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
+        // Indirect rectangles are completed either by a zero-GS vertex
+        // replacement (`RectMode::ExpandTriangles`, where
+        // `indirect::expand_rect_draw` scales `3 -> 6` vertices per rect) or
+        // by the pipeline's geometry stage (`RectMode::GeometryShader`).
+        let rect_mode = p.rects;
+        let expand_rects = self.topology == RECTANGLES
+            && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles
+            && matches!(kind, DRAW | INDEXED);
+        let made_rects = rect_mode == crate::pipeline::host::RectMode::None
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
@@ -8874,7 +8923,11 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                (self.topology != RECTANGLES
+                    || made_rects
+                    || rect_mode != crate::pipeline::host::RectMode::None)
+                    && !p.compute
+                    && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -8888,13 +8941,6 @@ impl State {
             return IndirectOutcome::Dropped;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(signature_raw) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature_raw(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return IndirectOutcome::Dropped;
-        };
         // Lookup + refresh arguments & optional count via `find_ref` (zero cross-core
         // `Arc<Shadow>` atomic refcount bouncing); `hold_copy` guarantees both host
         // buffers stay alive for the entire command list past `ExecuteIndirect`.
@@ -8940,11 +8986,65 @@ impl State {
         let parts = based.filter(|_| exempt.is_none()).and_then(|b| {
             host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig))
         });
-        // Keep owned scratch resource alive only on the rare clamped/split path;
+        // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
-        let (owned_bounded, bounded_raw, at) = {
-            let unclamped = parts.is_none();
-            let (owned_bounded, bounded_raw, at) = if parts.is_some() {
+        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride) = {
+            let mut ran_compute = false;
+            let (owned_bounded, bounded_raw, at, exec_kind, exec_stride) = if expand_rects {
+                let list_id = list.id();
+                let epoch = list.indirect_epoch();
+                let cached = self.rect_indirect_cache.as_ref().filter(|c| {
+                    c.list_id == list_id
+                        && c.epoch == epoch
+                        && c.kind == kind
+                        && c.stride == stride
+                        && c.max == max
+                        && c.arguments == arguments
+                        && c.count == count
+                });
+                if let Some(c) = cached {
+                    let buf = c.buffer.clone();
+                    let raw = buf.as_raw();
+                    (Some(buf), raw, c.offset, DRAW, c.dst_stride)
+                } else {
+                    // SAFETY: `args_buf_raw` and `counter_raw` stay alive via `list.hold_copy`.
+                    let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
+                        return IndirectOutcome::Dropped;
+                    };
+                    let count_arg = counter_raw.as_ref().and_then(|(raw, off)| {
+                        unsafe { ID3D12Resource::from_raw_borrowed(raw) }.map(|b| (b, *off))
+                    });
+                    let Some((buf, off, dst_stride)) = crate::indirect::expand_rect_draw(
+                        list,
+                        (args_buf, offset),
+                        count_arg,
+                        kind,
+                        stride,
+                        max,
+                    ) else {
+                        why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                        return IndirectOutcome::Dropped;
+                    };
+                    if max > 0 {
+                        ran_compute = true;
+                    }
+                    let raw = buf.as_raw();
+                    self.rect_indirect_cache = Some(RectIndirectCache {
+                        list_id,
+                        epoch,
+                        kind,
+                        stride,
+                        max,
+                        arguments,
+                        count,
+                        buffer: buf.clone(),
+                        offset: off,
+                        dst_stride,
+                    });
+                    (Some(buf), raw, off, DRAW, dst_stride)
+                }
+            } else if parts.is_some() {
+                ran_compute = true;
                 // SAFETY: `args_buf_raw` is alive via `list.hold_copy(args)` above.
                 let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
                     return IndirectOutcome::Dropped;
@@ -8954,9 +9054,9 @@ impl State {
                     return IndirectOutcome::Dropped;
                 };
                 let raw = buf.as_raw();
-                (Some(buf), raw, at)
+                (Some(buf), raw, at, kind, stride)
             } else {
-                (None, args_buf_raw, offset)
+                (None, args_buf_raw, offset, kind, stride)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -8970,18 +9070,25 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            // (A clamp, rect expansion, or check bound its own compute pipeline and root.)
+            if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (owned_bounded, bounded_raw, at)
+            (owned_bounded, bounded_raw, at, exec_kind, exec_stride)
         };
         let _keep_owned = owned_bounded;
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+        let Some(signature_raw) = matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature_raw(exec_kind, exec_stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return IndirectOutcome::Dropped;
+        };
+        let ran = match exec_kind {
+            DRAW | INDEXED => self.prepare(list, exec_kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
@@ -8989,6 +9096,10 @@ impl State {
         if !ran {
             why("prepare failed");
             return IndirectOutcome::Dropped;
+        }
+        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+            list.bump_indirect_epoch();
+            self.rect_indirect_cache = None;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -9004,8 +9115,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || expand_rects {
+                    Err("rewritten into the scratch buffer: not read".to_owned())
                 } else {
                     let buf = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
                         .expect("held indirect buffer");

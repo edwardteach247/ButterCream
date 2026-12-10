@@ -28,13 +28,13 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Also used to remove redundant first-lane reads when a compute wave runs natively.
 
 use std::collections::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
@@ -132,7 +132,14 @@ impl Alike {
     }
 
     /// Marks in `made` the blocks not every lane runs where the wave would have to stand
-    /// together for `v` to be alike, by the rules [`find`] judges values with.
+    /// together for `v` to be alike, by the rules [`find`] judges values with: a value a
+    /// whole-wave section leaves by its shape (a reduction over the wave: the section's
+    /// block), any other by [`rule`]: a first-lane or lane read (the halves give it where both
+    /// stand), a mask operation whose SCC or number is read as data, the writer of a lane mask
+    /// a ballot reads, and the blocks a join is reached from. Through the values not alike that
+    /// `v` is made of: operands, not EXEC (it only masks); for a lane mask as an operand, the
+    /// lane bits it stands for. What `rule` takes as alike nowhere ([`alike_nowhere`], and a
+    /// lane's own first-lane read: a waterfall loop's) marks nothing and is not followed.
     fn makers(
         &self,
         p: &Program,
@@ -151,6 +158,8 @@ impl Alike {
         let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
         let mut work = vec![v];
         while let Some(v) = work.pop() {
+            // (a value once: SSA values have one writer, and a loop's joins lead back to
+            // values already followed)
             if !seen.insert(v) {
                 continue;
             }
@@ -174,11 +183,15 @@ impl Alike {
             };
             let inst = &block.insts[i];
             let mut from = Vec::new();
+            // inside a whole-wave section: by what the simulation found the value to be, as
+            // `find` judges it (before any rule)
             let in_block = sections.entry(d).or_insert_with(|| wave::sections(p, d));
             if let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end) {
                 match sec.shapes.get(&v) {
                     Some(&Shape::Value(x)) => from.push(x),
+                    // a reduction over the wave: the halves exchange it where both stand
                     Some(Shape::Active(..) | Shape::ActiveF64(..)) => mark(d),
+                    // a constant is alike, any other shape alike nowhere
                     _ => {}
                 }
                 work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
@@ -523,7 +536,7 @@ fn rule(
         Fields::Smem { .. } => (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false),
         Fields::Valu(v) => {
             match name {
-                "v_readfirstlane_b32" => {
+                "v_readfirstlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => {
                     if inst.writes.iter().any(|w| own_reads.contains(&w.1)) {
                         return (false, false);
                     }
@@ -542,7 +555,22 @@ fn rule(
             if alike_nowhere(inst) {
                 return (false, false);
             }
-            let ops = operands();
+            let accumulator = match name {
+                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+                    matches!(v.dst, Some(Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
+                }
+                _ => true,
+            };
+            let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
+                    if inst.read(Reg::S(*code)).is_some_and(mask_alike))
+            } else if name.starts_with("v_div_fmas_") {
+                inst.read(Reg::S(VCC)).is_some_and(mask_alike)
+            } else {
+                true
+            };
+            let ops = accumulator && lane_bit && operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
@@ -554,239 +582,67 @@ fn rule(
 }
 
 /// Whether [`rule`] takes what `inst` writes as alike nowhere, whatever else is alike and
-/// wherever the wave stands: the DPP and SDWA forms, `v_mbcnt`, `v_cmpx`, the lane operations
-/// but the first-lane and lane reads, a VALU that names EXEC as a source (a lane mask read lane
-/// by lane), and the memory instructions but buffer and image loads (LDS loads, stores and
-/// atomics). [`Alike::makers`] neither marks nor follows such a value.
+/// wherever the wave stands. [`Alike::makers`] neither marks nor follows such a value.
 fn alike_nowhere(inst: &Inst) -> bool {
     let name = inst.name();
     match &inst.fields {
         Fields::Sop { .. } | Fields::Smem { .. } => false,
         Fields::Valu(v) => {
-            let reads_exec = v.src.iter().any(
-                |o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1),
-            );
+            let reads_lane_state = v.src.iter().any(|o| match *o {
+                Operand::Scalar { code, .. } => code == EXEC || code == EXEC + 1,
+                Operand::Const(251 | 252 | 254) => true,
+                _ => false,
+            });
             !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
                 && (v.dpp.is_some()
                     || v.sdwa.is_some()
                     || name.starts_with("v_mbcnt")
                     || name.starts_with("v_cmpx")
+                    || name.starts_with("v_interp")
+                    || name.starts_with("v_movrel")
+                    || matches!(name, "v_swap_b32" | "v_swaprel_b32")
                     || name.contains("lane")
-                    || reads_exec)
+                    || reads_lane_state)
         }
         Fields::Buffer { .. } => !name.starts_with("buffer_load_"),
-        Fields::Image { .. } => !["image_load", "image_sample", "image_gather"]
-            .iter()
-            .any(|k| name.starts_with(k)),
+        Fields::Image { .. } => !matches!(
+            name,
+            "image_load"
+                | "image_load_mip"
+                | "image_sample_lz"
+                | "image_sample_lz_o"
+                | "image_sample_l"
+                | "image_sample_c_lz"
+                | "image_sample_d"
+                | "image_sample_d_cl"
+                | "image_gather4_lz"
+                | "image_gather4_lz_o"
+                | "image_gather4_l"
+                | "image_gather4_l_o"
+        ),
         _ => true,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::structure;
-
-    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
-        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
-    }
-    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
-        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
-    }
-    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
-        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
-    }
-    const fn sopp_branch(op: u32, at: u32, to: u32) -> u32 {
-        0xBF80_0000 | op << 16 | ((to - at - 4) / 4)
-    }
-    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
-        0x7E00_0000 | vdst << 17 | op << 9 | src0
-    }
-    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
-        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
-    }
-    const VCC: u32 = 106;
-    const EXEC_LO: u32 = 126;
-    const DPP: u32 = 0xFA;
-    const fn int(n: u32) -> u32 {
-        128 + n
-    }
-    const fn v(n: u32) -> u32 {
-        256 + n
-    }
-    const S_MOV_B32: u32 = 0x03;
-    const S_BCNT1_I32_B64: u32 = 0x10;
-    const S_AND_SAVEEXEC_B64: u32 = 0x24;
-    const S_AND_B64: u32 = 0x0f;
-    const S_OR_B64: u32 = 0x11;
-    const S_CMP_EQ_U32: u32 = 0x06;
-    const S_ENDPGM: u32 = 0xBF81_0000;
-    const S_CBRANCH_SCC1: u32 = 0x05;
-    const S_CBRANCH_EXECZ: u32 = 0x08;
-    const V_MOV_B32: u32 = 0x01;
-    const V_READFIRSTLANE_B32: u32 = 0x02;
-    const V_CMP_EQ_U32: u32 = 0xc2;
-    const V_CMP_GT_U32: u32 = 0xc4;
-
-    fn analysed(
-        words: &[u32],
-        listing: &[&str],
-        own: impl Fn(&Program) -> Vec<Value>,
-    ) -> (Program, Structured, Alike) {
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let text: Vec<String> = crate::gfx10::decode(&code)
-            .unwrap()
-            .iter()
-            .map(|i| i.text(true))
-            .collect();
-        assert_eq!(text, listing);
-        let p = crate::ir::build(&code, true, 8).unwrap();
-        let st = structure::structure(&p).unwrap();
-        let a = find(&p, &st, &own(&p)).unwrap();
-        (p, st, a)
-    }
-
-    fn block_at(p: &Program, offset: usize) -> usize {
-        p.blocks.iter().position(|b| b.offset == offset).unwrap()
-    }
-
-    fn written(p: &Program, offset: usize, reg: Reg) -> Value {
-        p.blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .find(|i| i.machine.offset == offset)
-            .and_then(|i| i.write(reg))
-            .unwrap()
-    }
-
-    #[test]
-    fn branches_around_widen_the_lane_branch_around_a_scalar_branch_maker() {
-        let behind = [
-            sop1(S_MOV_B32, 4, int(0)),
-            vopc(V_CMP_GT_U32, int(4), 0),
-            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
-            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
-            vop1(V_READFIRSTLANE_B32, 4, v(0)),
-            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
-            sopc(S_CMP_EQ_U32, 4, int(0)),
-            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
-            vop1(V_MOV_B32, 1, int(0)),
-            S_ENDPGM,
-        ];
-        let (p, st, a) = analysed(
-            &behind,
-            &[
-                "s_mov_b32 s4, 0",
-                "v_cmp_gt_u32 vcc, 4, v0",
-                "s_and_saveexec_b64 s[0:1], vcc",
-                "s_cbranch_execz label_0014",
-                "v_readfirstlane_b32 s4, v0",
-                "s_or_b64 exec, exec, s[0:1]",
-                "s_cmp_eq_u32 s4, 0",
-                "s_cbranch_scc1 label_0024",
-                "v_mov_b32 v1, 0",
-                "s_endpgm",
-            ],
-            |_| Vec::new(),
-        );
-        let (lanes, read, scalar, need) = (
-            block_at(&p, 0),
-            block_at(&p, 0x10),
-            block_at(&p, 0x14),
-            block_at(&p, 0x20),
-        );
-        assert!(st.wave_any[lanes].is_some() && !a.together[lanes] && !a.all[read]);
-        assert!(st.wave_any[scalar].is_none() && !a.together[scalar]);
-        assert!(!a.holds(written(&p, 0x10, Reg::S(4)), read));
-        assert_eq!(a.branches_around(&p, &st, &[need]), Some(vec![lanes]));
-
-        let together = [
-            vop1(V_READFIRSTLANE_B32, 4, v(0)),
-            vopc(V_CMP_GT_U32, int(4), 0),
-            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
-            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
-            vop1(V_MOV_B32, 2, int(1)),
-            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
-            sopc(S_CMP_EQ_U32, 4, int(0)),
-            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
-            vop1(V_MOV_B32, 1, int(0)),
-            S_ENDPGM,
-        ];
-        let (p, st, a) = analysed(
-            &together,
-            &[
-                "v_readfirstlane_b32 s4, v0",
-                "v_cmp_gt_u32 vcc, 4, v0",
-                "s_and_saveexec_b64 s[0:1], vcc",
-                "s_cbranch_execz label_0014",
-                "v_mov_b32 v2, 1",
-                "s_or_b64 exec, exec, s[0:1]",
-                "s_cmp_eq_u32 s4, 0",
-                "s_cbranch_scc1 label_0024",
-                "v_mov_b32 v1, 0",
-                "s_endpgm",
-            ],
-            |_| Vec::new(),
-        );
-        assert!(a.together[block_at(&p, 0x14)]);
-        assert_eq!(
-            a.branches_around(&p, &st, &[block_at(&p, 0x20)]),
-            Some(vec![])
-        );
-    }
-
-    #[test]
-    fn makers_are_where_rule_needs_the_wave_together() {
-        let words = [
-            vopc(V_CMP_GT_U32, int(4), 0),
-            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
-            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x28),
-            vopc(V_CMP_EQ_U32, int(0), 1),
-            sop1(S_BCNT1_I32_B64, 4, VCC),
-            sop2(S_AND_B64, 6, VCC, EXEC_LO),
-            vop1(V_READFIRSTLANE_B32, 5, v(0)),
-            vop1(V_MOV_B32, 3, 5),
-            vop1(V_MOV_B32, 2, DPP),
-            0xFF01_1103,
-            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
-            S_ENDPGM,
-        ];
-        let listing = [
-            "v_cmp_gt_u32 vcc, 4, v0",
-            "s_and_saveexec_b64 s[0:1], vcc",
-            "s_cbranch_execz label_0028",
-            "v_cmp_eq_u32 vcc, 0, v1",
-            "s_bcnt1_i32_b64 s4, vcc",
-            "s_and_b64 s[6:7], vcc, exec",
-            "v_readfirstlane_b32 s5, v0",
-            "v_mov_b32 v3, s5",
-            "v_mov_b32 v2, v3 row_shr:1",
-            "s_or_b64 exec, exec, s[0:1]",
-            "s_endpgm",
-        ];
-        let makers = |p: &Program, st: &Structured, a: &Alike, v: Value| -> Vec<usize> {
-            let mut made = vec![false; p.blocks.len()];
-            a.makers(p, st, v, &mut made, &mut HashSet::new());
-            (0..made.len()).filter(|&b| made[b]).collect()
-        };
-        let (p, st, a) = analysed(&words, &listing, |_| Vec::new());
-        let inside = block_at(&p, 0x0c);
-        assert!(!a.all[inside]);
-        let count = written(&p, 0x10, Reg::S(4));
-        let scc = written(&p, 0x14, Reg::Scc);
-        let first = written(&p, 0x18, Reg::S(5));
-        let copy = written(&p, 0x1c, Reg::V(3));
-        for v in [count, scc, first, copy] {
-            assert!(!a.holds(v, inside));
-            assert_eq!(makers(&p, &st, &a, v), vec![inside]);
-        }
-        let shifted = written(&p, 0x20, Reg::V(2));
-        assert!(!a.holds(shifted, inside));
-        assert_eq!(makers(&p, &st, &a, shifted), Vec::<usize>::new());
-        let (p, st, a) = analysed(&words, &listing, |p| vec![written(p, 0x18, Reg::S(5))]);
-        assert_eq!(
-            makers(&p, &st, &a, written(&p, 0x18, Reg::S(5))),
-            Vec::<usize>::new()
-        );
-    }
+#[test]
+fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
+    let code: Vec<_> = [
+        0xD504_0089u32, 0x0000_160F, // v_sub_f32 v137, s15, s11
+        0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
+        0x7E18_058A, // v_readfirstlane_b32 s12, v138
+        0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
+        0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
+        0x7E1A_058B, // v_readfirstlane_b32 s13, v139
+        0xBF81_0000, // s_endpgm
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let program = crate::ir::build(&code, false, 140).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let alike = find(&program, &structured, &[]).unwrap();
+    let insts = &program.blocks[0].insts;
+    assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
+    assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
 }

@@ -81,8 +81,14 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
+        // for them then), host max wave, float bits, and whether the host GPU
+        // is NVIDIA (for `#2811` `USER_ZERO` & NVIDIA uniform handle path).
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+        hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

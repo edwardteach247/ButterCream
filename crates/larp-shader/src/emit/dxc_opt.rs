@@ -1,0 +1,923 @@
+//! Optional `IDxcOptimizer` (`dxcompiler.dll`) LLVM pass pipeline over emitted
+//! DXIL bitcode (`LARP_DXC_OPT`, default ON when `dxcompiler.dll` is present).
+//!
+//! Runs DXC's native LLVM 3.7 optimization passes (SROA, EarlyCSE, InstCombine,
+//! SimplifyCFG, GVN, LICM, ADCE, DCE) on the LLVM bitcode emitted by
+//! `Module::write()`, before wrapping in the DXBC container.
+//!
+//! Fail-closed: if `dxcompiler.dll` is absent, fails to load, rejects any
+//! module, or produces output without valid LLVM bitcode magic (`BC\xC0\xDE`),
+//! the original unoptimized bitcode is returned seamlessly and logged once.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+type Hresult = i32;
+type Object = *mut *const usize;
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+// {AE2CD79F-CC22-453F-9B6B-B124E7A5204C}
+const CLSID_DXC_OPTIMIZER: Guid = Guid(
+    0xae2c_d79f,
+    0xcc22,
+    0x453f,
+    [0x9b, 0x6b, 0xb1, 0x24, 0xe7, 0xa5, 0x20, 0x4c],
+);
+// {25740E2E-9CBA-401B-9119-4FB42F39F270}
+const IID_IDXC_OPTIMIZER: Guid = Guid(
+    0x2574_0e2e,
+    0x9cba,
+    0x401b,
+    [0x91, 0x19, 0x4f, 0xb4, 0x2f, 0x39, 0xf2, 0x70],
+);
+// {b9f54489-55b8-400c-ba3a-1675e4728b91}
+const CLSID_DXC_CONTAINER_REFLECTION: Guid = Guid(
+    0xb9f5_4489,
+    0x55b8,
+    0x400c,
+    [0xba, 0x3a, 0x16, 0x75, 0xe4, 0x72, 0x8b, 0x91],
+);
+// {d2c21b26-8350-4bdc-976a-331ce6f4c54c}
+const IID_IDXC_CONTAINER_REFLECTION: Guid = Guid(
+    0xd2c2_1b26,
+    0x8350,
+    0x4bdc,
+    [0x97, 0x6a, 0x33, 0x1c, 0xe6, 0xf4, 0xc5, 0x4c],
+);
+// {5A58797D-A72C-478D-8BA2-EFC6B0EFE88E}
+const IID_ID3D12_SHADER_REFLECTION: Guid = Guid(
+    0x5a58_797d,
+    0xa72c,
+    0x478d,
+    [0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e],
+);
+
+type CreateInstance =
+    unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
+
+unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
+    // SAFETY: caller names a valid COM vtable slot on `obj`.
+    unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
+}
+
+unsafe fn release(obj: Object) {
+    if !obj.is_null() {
+        // SAFETY: slot 2 of IUnknown is Release.
+        unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
+    }
+}
+
+/// Minimal stack-allocated read-only `IDxcBlob` wrapping our bitcode slice.
+#[repr(C)]
+struct ReadBlob {
+    vtable: *const ReadBlobVtable,
+    data: *const u8,
+    len: usize,
+}
+
+const IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+const IDXC_BLOB: [u8; 16] = [
+    0x08, 0xfb, 0xa5, 0x8b, 0x95, 0x51, 0xe2, 0x40, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02,
+];
+
+unsafe extern "system" fn blob_qi(
+    this: *mut ReadBlob,
+    iid: *const [u8; 16],
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: valid COM caller pointers.
+    unsafe {
+        if *iid == IUNKNOWN || *iid == IDXC_BLOB {
+            *out = this.cast();
+            0
+        } else {
+            *out = std::ptr::null_mut();
+            0x8000_4002_u32 as i32 // E_NOINTERFACE
+        }
+    }
+}
+unsafe extern "system" fn blob_ref(_: *mut ReadBlob) -> u32 {
+    1
+}
+unsafe extern "system" fn blob_ptr(this: *mut ReadBlob) -> *const u8 {
+    // SAFETY: `this` is our live stack blob.
+    unsafe { (*this).data }
+}
+unsafe extern "system" fn blob_len(this: *mut ReadBlob) -> usize {
+    // SAFETY: `this` is our live stack blob.
+    unsafe { (*this).len }
+}
+
+#[repr(C)]
+struct ReadBlobVtable {
+    qi: unsafe extern "system" fn(*mut ReadBlob, *const [u8; 16], *mut *mut c_void) -> Hresult,
+    add_ref: unsafe extern "system" fn(*mut ReadBlob) -> u32,
+    release: unsafe extern "system" fn(*mut ReadBlob) -> u32,
+    ptr: unsafe extern "system" fn(*mut ReadBlob) -> *const u8,
+    len: unsafe extern "system" fn(*mut ReadBlob) -> usize,
+}
+
+static READ_BLOB_VTABLE: ReadBlobVtable = ReadBlobVtable {
+    qi: blob_qi,
+    add_ref: blob_ref,
+    release: blob_ref,
+    ptr: blob_ptr,
+    len: blob_len,
+};
+
+struct Optimizer {
+    object: Object,
+    reflect: Object,
+}
+
+impl Optimizer {
+    fn create(create_fn: CreateInstance) -> Option<Self> {
+        let mut object = std::ptr::null_mut();
+        // SAFETY: valid DxcCreateInstance entrypoint from loaded dxcompiler.dll.
+        let hr = unsafe { create_fn(&CLSID_DXC_OPTIMIZER, &IID_IDXC_OPTIMIZER, &mut object) };
+        if hr < 0 || object.is_null() {
+            return None;
+        }
+        let mut reflect = std::ptr::null_mut();
+        let hr2 = unsafe {
+            create_fn(
+                &CLSID_DXC_CONTAINER_REFLECTION,
+                &IID_IDXC_CONTAINER_REFLECTION,
+                &mut reflect,
+            )
+        };
+        let reflect = if hr2 >= 0 { reflect.cast() } else { std::ptr::null_mut() };
+        Some(Self {
+            object: object.cast(),
+            reflect,
+        })
+    }
+
+    /// Queries the exact `SFI0` `FeatureInfo` bitmask for a `DXIL` part via
+    /// `IDxcContainerReflection` + `ID3D12ShaderReflection::GetRequiresFlags`.
+    fn reflect_sfi0(&self, dxil_part: &[u8]) -> Option<u64> {
+        if self.reflect.is_null() {
+            return None;
+        }
+        // Minimal 1-part unhashed DXBC container holding only the DXIL part.
+        let total = 0x20 + 4 + 8 + dxil_part.len();
+        let mut container = Vec::with_capacity(total);
+        container.extend_from_slice(b"DXBC");
+        container.extend_from_slice(&[0u8; 16]);
+        container.extend_from_slice(&1u16.to_le_bytes());
+        container.extend_from_slice(&0u16.to_le_bytes());
+        container.extend_from_slice(&(total as u32).to_le_bytes());
+        container.extend_from_slice(&1u32.to_le_bytes());
+        container.extend_from_slice(&0x24u32.to_le_bytes());
+        container.extend_from_slice(b"DXIL");
+        container.extend_from_slice(&(dxil_part.len() as u32).to_le_bytes());
+        container.extend_from_slice(dxil_part);
+
+        let mut blob = ReadBlob {
+            vtable: &READ_BLOB_VTABLE,
+            data: container.as_ptr(),
+            len: container.len(),
+        };
+        unsafe {
+            let load: unsafe extern "system" fn(Object, *mut ReadBlob) -> Hresult =
+                method(self.reflect, 3);
+            if load(self.reflect, &mut blob) < 0 {
+                return None;
+            }
+            let get_refl: unsafe extern "system" fn(
+                Object,
+                u32,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> Hresult = method(self.reflect, 8);
+            let mut shader_refl = std::ptr::null_mut();
+            let hr = get_refl(
+                self.reflect,
+                0,
+                &IID_ID3D12_SHADER_REFLECTION,
+                &mut shader_refl,
+            );
+            // Release held container reference inside IDxcContainerReflection.
+            let _ = load(self.reflect, std::ptr::null_mut());
+            if hr < 0 || shader_refl.is_null() {
+                return None;
+            }
+            let shader_refl: Object = shader_refl.cast();
+            // ID3D12ShaderReflection::GetRequiresFlags is vtable slot 21.
+            let get_req: unsafe extern "system" fn(Object) -> u64 = method(shader_refl, 21);
+            let flags = get_req(shader_refl);
+            release(shader_refl);
+            Some(flags)
+        }
+    }
+
+    fn run(&self, bitcode: &[u8], options: &[*const u16]) -> Result<Vec<u8>, i32> {
+        let mut input = ReadBlob {
+            vtable: &READ_BLOB_VTABLE,
+            data: bitcode.as_ptr(),
+            len: bitcode.len(),
+        };
+        let mut out_mod: Object = std::ptr::null_mut();
+        // SAFETY: IDxcOptimizer::RunOptimizer is vtable slot 5.
+        // Passing null for ppOutputText skips expensive LLVM IR text disassembly.
+        unsafe {
+            let run: unsafe extern "system" fn(
+                Object,
+                *mut ReadBlob,
+                *const *const u16,
+                u32,
+                *mut Object,
+                *mut Object,
+            ) -> Hresult = method(self.object, 5);
+            let hr = run(
+                self.object,
+                &mut input,
+                options.as_ptr(),
+                options.len() as u32,
+                &mut out_mod,
+                std::ptr::null_mut(),
+            );
+            if hr < 0 || out_mod.is_null() {
+                if !out_mod.is_null() {
+                    release(out_mod);
+                }
+                return Err(hr);
+            }
+            let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(out_mod, 3);
+            let len: unsafe extern "system" fn(Object) -> usize = method(out_mod, 4);
+            let n = len(out_mod);
+            let p = ptr(out_mod);
+            let out = if p.is_null() || n < 4 {
+                Err(-1)
+            } else {
+                Ok(std::slice::from_raw_parts(p, n).to_vec())
+            };
+            release(out_mod);
+            out
+        }
+    }
+
+    #[cfg(test)]
+    fn run_with_text(&self, bitcode: &[u8], options: &[*const u16]) -> Result<(Vec<u8>, String), i32> {
+        let mut input = ReadBlob {
+            vtable: &READ_BLOB_VTABLE,
+            data: bitcode.as_ptr(),
+            len: bitcode.len(),
+        };
+        let mut out_mod: Object = std::ptr::null_mut();
+        let mut out_text: Object = std::ptr::null_mut();
+        // SAFETY: IDxcOptimizer::RunOptimizer is vtable slot 5.
+        unsafe {
+            let run: unsafe extern "system" fn(
+                Object,
+                *mut ReadBlob,
+                *const *const u16,
+                u32,
+                *mut Object,
+                *mut Object,
+            ) -> Hresult = method(self.object, 5);
+            let hr = run(
+                self.object,
+                &mut input,
+                options.as_ptr(),
+                options.len() as u32,
+                &mut out_mod,
+                &mut out_text,
+            );
+            let text = if !out_text.is_null() {
+                let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(out_text, 3);
+                let len: unsafe extern "system" fn(Object) -> usize = method(out_text, 4);
+                let n = len(out_text);
+                let p = ptr(out_text);
+                let s = if p.is_null() || n == 0 {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
+                };
+                release(out_text);
+                s
+            } else {
+                String::new()
+            };
+            if hr < 0 || out_mod.is_null() {
+                if !out_mod.is_null() {
+                    release(out_mod);
+                }
+                return Err(hr);
+            }
+            let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(out_mod, 3);
+            let len: unsafe extern "system" fn(Object) -> usize = method(out_mod, 4);
+            let n = len(out_mod);
+            let p = ptr(out_mod);
+            let out = if p.is_null() || n < 4 {
+                Err(-1)
+            } else {
+                Ok((std::slice::from_raw_parts(p, n).to_vec(), text))
+            };
+            release(out_mod);
+            out
+        }
+    }
+
+    #[cfg(test)]
+    fn available_passes(&self) -> Vec<String> {
+        let mut count = 0u32;
+        let mut out = Vec::new();
+        // SAFETY: GetAvailablePassCount = slot 3, GetAvailablePass = slot 4.
+        unsafe {
+            let get_count: unsafe extern "system" fn(Object, *mut u32) -> Hresult =
+                method(self.object, 3);
+            if get_count(self.object, &mut count) < 0 {
+                return out;
+            }
+            let get_pass: unsafe extern "system" fn(Object, u32, *mut Object) -> Hresult =
+                method(self.object, 4);
+            for i in 0..count {
+                let mut pass: Object = std::ptr::null_mut();
+                if get_pass(self.object, i, &mut pass) >= 0 && !pass.is_null() {
+                    let get_name: unsafe extern "system" fn(Object, *mut *mut u16) -> Hresult =
+                        method(pass, 3);
+                    let mut name_ptr: *mut u16 = std::ptr::null_mut();
+                    if get_name(pass, &mut name_ptr) >= 0 && !name_ptr.is_null() {
+                        let mut len = 0usize;
+                        while *name_ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        out.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                            name_ptr, len,
+                        )));
+                    }
+                    release(pass);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Optimizer {
+    fn drop(&mut self) {
+        // SAFETY: we own one COM reference each.
+        unsafe {
+            release(self.reflect);
+            release(self.object);
+        }
+    }
+}
+
+/// Safe DXIL-preserving LLVM 3.7 pass list executed by `IDxcOptimizer`.
+/// Preserves DXIL metadata (`dx.entryPoints`, `dx.resources`, `dx.viewIdState`)
+/// and never introduces illegal DXIL types or calls.
+const PASS_NAMES: &[&str] = &[
+    "-opt-mod-passes",
+    "-hlsl-dxilload",
+    "-early-cse",
+    "-instcombine",
+    "-reassociate",
+    "-loop-simplify",
+    "-licm",
+    "-gvn",
+    "-simplifycfg",
+    "-instcombine",
+    "-dse",
+    "-adce",
+    "-bdce",
+    "-dce",
+    "-globaldce",
+    "-loop-simplify",
+    "-hlsl-dxilfinalize",
+    "-hlsl-dxilemit",
+];
+
+struct EncodedPasses {
+    _storage: Vec<Vec<u16>>,
+    ptrs: Vec<*const u16>,
+}
+
+// SAFETY: `_storage` is immutable once built inside `OnceLock` and `ptrs`
+// exclusively point into `_storage`.
+unsafe impl Sync for EncodedPasses {}
+unsafe impl Send for EncodedPasses {}
+
+fn encoded_passes() -> &'static EncodedPasses {
+    static PASSES: OnceLock<EncodedPasses> = OnceLock::new();
+    PASSES.get_or_init(|| {
+        let storage: Vec<Vec<u16>> = PASS_NAMES
+            .iter()
+            .map(|s| s.encode_utf16().chain([0]).collect())
+            .collect();
+        let ptrs: Vec<*const u16> = storage.iter().map(|w| w.as_ptr()).collect();
+        EncodedPasses { _storage: storage, ptrs }
+    })
+}
+
+/// Locates `dxcompiler.dll`: `LARP_DXC_DLL` -> exe folder -> Windows Kits 10 SDK -> system PATH.
+pub fn default_dll_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("LARP_DXC_DLL").filter(|v| !v.is_empty()) {
+        return Some(p.into());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("dxcompiler.dll");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(kits) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path().join(r"x64\dxcompiler.dll"))
+            .filter(|p| p.is_file())
+            .collect();
+        versions.sort();
+        if let Some(newest) = versions.pop() {
+            return Some(newest);
+        }
+    }
+    None
+}
+
+fn load_create_instance() -> Option<CreateInstance> {
+    static CREATE: OnceLock<Option<CreateInstance>> = OnceLock::new();
+    *CREATE.get_or_init(|| {
+        let path = default_dll_path();
+        let name: Vec<u16> = path
+            .as_deref()
+            .map_or_else(|| "dxcompiler.dll".into(), |p| p.as_os_str().to_owned())
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: NUL-terminated path passed to LoadLibraryW; leaked for process lifetime.
+        unsafe {
+            let module = LoadLibraryW(name.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())?;
+            Some(std::mem::transmute::<_, CreateInstance>(sym))
+        }
+    })
+}
+
+/// Whether `LARP_DXC_OPT` is enabled (default ON; `0` / `off` / `false` disables).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DXC_OPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Whether `IDxcOptimizer` is both enabled and backed by a loadable `dxcompiler.dll`.
+pub fn active() -> bool {
+    enabled() && load_create_instance().is_some()
+}
+
+static STATS_OK: AtomicU64 = AtomicU64::new(0);
+static STATS_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static TLS_OPT: RefCell<Option<Option<Optimizer>>> = const { RefCell::new(None) };
+}
+
+/// Runs `IDxcOptimizer` over raw LLVM 3.7 DXIL `bitcode` when `LARP_DXC_OPT` is on
+/// and `dxcompiler.dll` is available. Returns `Some((optimized_bitcode, reflected_sfi0))`
+/// on success, or `None` when disabled/unavailable/failed (fail-closed fallback).
+pub(crate) fn optimize_with_sfi0(bitcode: &[u8], dxil_header: &[u8; 24]) -> Option<(Vec<u8>, Option<u64>)> {
+    if !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
+        return None;
+    }
+    let create_fn = load_create_instance()?;
+    let passes = encoded_passes();
+    let res = TLS_OPT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let opt = slot.get_or_insert_with(|| Optimizer::create(create_fn));
+        let Some(opt) = opt.as_ref() else {
+            return Err(-2);
+        };
+        let out = opt.run(bitcode, &passes.ptrs)?;
+        if !out.starts_with(b"BC\xC0\xDE") {
+            return Err(-3);
+        }
+        let mut dxil_part = Vec::with_capacity(24 + out.len());
+        dxil_part.extend_from_slice(&dxil_header[..4]);
+        dxil_part.extend_from_slice(&(((24 + out.len()) / 4) as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&dxil_header[8..20]);
+        dxil_part.extend_from_slice(&(out.len() as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&out);
+        let sfi0 = opt.reflect_sfi0(&dxil_part);
+        Ok((out, sfi0))
+    });
+    match res {
+        Ok(pair) => {
+            STATS_OK.fetch_add(1, Ordering::Relaxed);
+            Some(pair)
+        }
+        Err(hr) => {
+            STATS_FALLBACK.fetch_add(1, Ordering::Relaxed);
+            if !LOGGED_FALLBACK.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "larp-shader: IDxcOptimizer fallback on a module (hr={hr:#x}); using built-in DXIL optimizer"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Counters `(optimized, fallbacks)` for diagnostics/testing.
+pub fn stats() -> (u64, u64) {
+    (
+        STATS_OK.load(Ordering::Relaxed),
+        STATS_FALLBACK.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn disassemble_dxil(dxil: &[u8]) -> Option<String> {
+    #[repr(C)]
+    struct DxcBuffer {
+        ptr: *const c_void,
+        size: usize,
+        encoding: u32,
+    }
+    const CLSID_DXC_COMPILER: Guid = Guid(
+        0x73e2_2d93,
+        0xe6ce,
+        0x47f3,
+        [0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0],
+    );
+    const IID_IDXC_COMPILER3: Guid = Guid(
+        0x228b_4687,
+        0x5a6a,
+        0x4730,
+        [0x90, 0x0c, 0x97, 0x02, 0xb2, 0x20, 0x3f, 0x54],
+    );
+    const IID_IDXC_OP_RESULT: Guid = Guid(
+        0xcedb_484a,
+        0xd4e9,
+        0x445a,
+        [0xb9, 0x91, 0xca, 0x21, 0xca, 0x15, 0x7d, 0xc2],
+    );
+    let create_fn = load_create_instance()?;
+    unsafe {
+        let mut compiler = std::ptr::null_mut();
+        if create_fn(&CLSID_DXC_COMPILER, &IID_IDXC_COMPILER3, &mut compiler) < 0
+            || compiler.is_null()
+        {
+            return None;
+        }
+        let compiler: Object = compiler.cast();
+        let buf = DxcBuffer {
+            ptr: dxil.as_ptr().cast(),
+            size: dxil.len(),
+            encoding: 0,
+        };
+        let disasm: unsafe extern "system" fn(
+            Object,
+            *const DxcBuffer,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = method(compiler, 4);
+        let mut res = std::ptr::null_mut();
+        let hr = disasm(compiler, &buf, &IID_IDXC_OP_RESULT, &mut res);
+        release(compiler);
+        if hr < 0 || res.is_null() {
+            return None;
+        }
+        let res: Object = res.cast();
+        let get_result: unsafe extern "system" fn(Object, *mut Object) -> Hresult = method(res, 4);
+        let mut blob: Object = std::ptr::null_mut();
+        let hr2 = get_result(res, &mut blob);
+        release(res);
+        if hr2 < 0 || blob.is_null() {
+            return None;
+        }
+        let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(blob, 3);
+        let len: unsafe extern "system" fn(Object) -> usize = method(blob, 4);
+        let n = len(blob);
+        let p = ptr(blob);
+        let out = if p.is_null() || n == 0 {
+            None
+        } else {
+            Some(String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned())
+        };
+        release(blob);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dxbc::{Container, FourCC};
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    #[test]
+    fn dxc_optimizer_runs_and_passes_dxil_validator() {
+        let Some(create_fn) = load_create_instance() else {
+            eprintln!("skipping dxc_opt test: dxcompiler.dll not found");
+            return;
+        };
+        let opt = Optimizer::create(create_fn).expect("create IDxcOptimizer");
+        let avail = opt.available_passes();
+        assert!(!avail.is_empty(), "IDxcOptimizer reported 0 available passes");
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let c = s.entry;
+        let a = s.m.i32(42);
+        let b = s.m.i32(10);
+        let sum = s.m.bin(c, crate::emit::bitcode::Bin::Add, a, b);
+        let zero = s.m.i32(0);
+        let _dead = s.m.bin(c, crate::emit::bitcode::Bin::Add, sum, zero);
+        s.m.terminate(c, crate::emit::bitcode::Term::Ret);
+        let mut container = s.finish();
+        assert!(STATS_OK.load(Ordering::Relaxed) >= 1, "expected IDxcOptimizer to run");
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut container).expect("IDxcOptimizer output failed dxil.dll validation!");
+        }
+
+        // 2. Shader with surviving i64 arithmetic: IDxcOptimizer + reflect_sfi0 must keep INT64 valid!
+        let mut s2 = Shader::new(false);
+        s2.threads = Some([64, 1, 1]);
+        let c2 = s2.entry;
+        let h_srv = s2.root_srv_handle(0);
+        let h_uav = s2.root_uav_handle(1);
+        let zero = s2.m.i32(0);
+        let undef = s2.m.undef(s2.t.i32);
+        let four = s2.m.i32(4);
+        let mask1 = s2.m.i8(1);
+        let i32t = s2.t.i32;
+        let i64t = s2.m.int(64);
+        let res_i32 = s2.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let ld = s2.op(c2, "rawBufferLoad.i32", crate::emit::bitcode::Attr::ReadOnly, res_i32, 139, &[h_srv, zero, undef, mask1, four]);
+        let x32 = s2.m.extract(c2, ld, 0);
+        let x64 = s2.m.cast(c2, crate::emit::bitcode::Cast::ZExt, x32, i64t);
+        let mul_k = s2.m.int_const(i64t, 0x1_0000_0003);
+        let prod64 = s2.m.bin(c2, crate::emit::bitcode::Bin::Mul, x64, mul_k);
+        let sh32 = s2.m.int_const(i64t, 32);
+        let hi64 = s2.m.bin(c2, crate::emit::bitcode::Bin::LShr, prod64, sh32);
+        let out32 = s2.m.cast(c2, crate::emit::bitcode::Cast::Trunc, hi64, i32t);
+        let voidt = s2.t.void;
+        s2.op(c2, "rawBufferStore.i32", crate::emit::bitcode::Attr::NoUnwind, voidt, 140, &[h_uav, zero, undef, out32, undef, undef, undef, mask1, four]);
+        s2.m.terminate(c2, crate::emit::bitcode::Term::Ret);
+        s2.flags = 0x10 | crate::emit::shader::flags::INT64;
+        let mut c_survive = s2.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut c_survive).expect("surviving i64 shader failed dxil.dll validation");
+        }
+
+        // 3. Shader with eliminable i64 (zext + shl 2 + trunc): IDxcOptimizer narrows to i32 AND drops INT64 cleanly!
+        let mut s3 = Shader::new(false);
+        s3.threads = Some([64, 1, 1]);
+        let c3 = s3.entry;
+        let h_srv3 = s3.root_srv_handle(0);
+        let h_uav3 = s3.root_uav_handle(1);
+        let zero3 = s3.m.i32(0);
+        let undef3 = s3.m.undef(s3.t.i32);
+        let four3 = s3.m.i32(4);
+        let mask3 = s3.m.i8(1);
+        let i32t3 = s3.t.i32;
+        let i64t3 = s3.m.int(64);
+        let res_i32_3 = s3.m.named_struct("dx.types.ResRet.i32", vec![i32t3; 5]);
+        let ld3 = s3.op(c3, "rawBufferLoad.i32", crate::emit::bitcode::Attr::ReadOnly, res_i32_3, 139, &[h_srv3, zero3, undef3, mask3, four3]);
+        let x32_3 = s3.m.extract(c3, ld3, 0);
+        let x64_3 = s3.m.cast(c3, crate::emit::bitcode::Cast::ZExt, x32_3, i64t3);
+        let sh2 = s3.m.int_const(i64t3, 2);
+        let shifted64 = s3.m.bin(c3, crate::emit::bitcode::Bin::Shl, x64_3, sh2);
+        let out32_3 = s3.m.cast(c3, crate::emit::bitcode::Cast::Trunc, shifted64, i32t3);
+        let voidt3 = s3.t.void;
+        s3.op(c3, "rawBufferStore.i32", crate::emit::bitcode::Attr::NoUnwind, voidt3, 140, &[h_uav3, zero3, undef3, out32_3, undef3, undef3, undef3, mask3, four3]);
+        s3.m.terminate(c3, crate::emit::bitcode::Term::Ret);
+        s3.flags = 0x10 | crate::emit::shader::flags::INT64;
+        let mut c_elim = s3.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut c_elim).expect("eliminated i64 shader failed dxil.dll validation");
+        }
+
+        // 4. Native SM 6.2/6.6 `half` shader: test bitcast i16 <-> half, fadd/fmul/fdiv half,
+        //    dx.op.unary.f16 / binary.f16 / tertiary.f16, fptrunc, fpext through IDxcOptimizer + dxil.dll!
+        let mut s4 = Shader::new(false);
+        s4.threads = Some([64, 1, 1]);
+        let c4 = s4.entry;
+        let h_srv4 = s4.root_srv_handle(0);
+        let h_uav4 = s4.root_uav_handle(1);
+        let zero4 = s4.m.i32(0);
+        let undef4 = s4.m.undef(s4.t.i32);
+        let four4 = s4.m.i32(4);
+        let mask4 = s4.m.i8(1);
+        let i32t4 = s4.t.i32;
+        let i16t4 = s4.m.int(16);
+        let f16t4 = s4.m.half();
+        let f32t4 = s4.t.f32;
+        let res_i32_4 = s4.m.named_struct("dx.types.ResRet.i32", vec![i32t4; 5]);
+        let ld4 = s4.op(c4, "rawBufferLoad.i32", crate::emit::bitcode::Attr::ReadOnly, res_i32_4, 139, &[h_srv4, zero4, undef4, mask4, four4]);
+        let raw32 = s4.m.extract(c4, ld4, 0);
+        let lo16 = s4.m.cast(c4, crate::emit::bitcode::Cast::Trunc, raw32, i16t4);
+        let ha = s4.m.cast(c4, crate::emit::bitcode::Cast::Bitcast, lo16, f16t4);
+        let k16 = s4.m.i32(16);
+        let hi32 = s4.m.bin(c4, crate::emit::bitcode::Bin::LShr, raw32, k16);
+        let hi16 = s4.m.cast(c4, crate::emit::bitcode::Cast::Trunc, hi32, i16t4);
+        let hb = s4.m.cast(c4, crate::emit::bitcode::Cast::Bitcast, hi16, f16t4);
+        let one_h = s4.m.f16(0x3C00);
+        let fma_h = s4.op(c4, "tertiary.f16", crate::emit::bitcode::Attr::ReadNone, f16t4, 46, &[ha, hb, one_h]);
+        let max_h = s4.op(c4, "binary.f16", crate::emit::bitcode::Attr::ReadNone, f16t4, 35, &[fma_h, hb]);
+        let sat_h = s4.op(c4, "unary.f16", crate::emit::bitcode::Attr::ReadNone, f16t4, 7, &[max_h]);
+        let f32_v = s4.m.cast(c4, crate::emit::bitcode::Cast::FpExt, sat_h, f32t4);
+        let back_h = s4.m.cast(c4, crate::emit::bitcode::Cast::FpTrunc, f32_v, f16t4);
+        let sum_h = s4.m.bin(c4, crate::emit::bitcode::Bin::Add, back_h, ha);
+        let out_i16 = s4.m.cast(c4, crate::emit::bitcode::Cast::Bitcast, sum_h, i16t4);
+        let out_i32 = s4.m.cast(c4, crate::emit::bitcode::Cast::ZExt, out_i16, i32t4);
+        let voidt4 = s4.t.void;
+        s4.op(c4, "rawBufferStore.i32", crate::emit::bitcode::Attr::NoUnwind, voidt4, 140, &[h_uav4, zero4, undef4, out_i32, undef4, undef4, undef4, mask4, four4]);
+        s4.m.terminate(c4, crate::emit::bitcode::Term::Ret);
+        s4.flags = 0x10;
+        let mut c_half = s4.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut c_half).expect("native half shader failed dxil.dll validation");
+        }
+        if let Some(ir) = disassemble_dxil(&c_half) {
+            assert!(ir.contains("dx.op.tertiary.f16"), "expected tertiary.f16:\n{ir}");
+            assert!(ir.contains("fadd fast half") || ir.contains("fadd half"), "expected native fadd half:\n{ir}");
+        }
+    }
+
+    #[test]
+    #[ignore = "inspect IDxcOptimizer IR reduction and flags on real shaders"]
+    fn inspect_dxc_opt_effect() {
+        let create_fn = load_create_instance().expect("dxcompiler.dll");
+        let opt = Optimizer::create(create_fn).expect("create IDxcOptimizer");
+        let mut avail = opt.available_passes();
+        avail.sort();
+        eprintln!("ALL {} PASSES: {:?}", avail.len(), avail);
+
+        let scratch = PathBuf::from(
+            std::env::var_os("LARP_DXC_TEST_DXIL")
+                .expect("set LARP_DXC_TEST_DXIL to a .dxil file path"),
+        );
+        let data = std::fs::read(&scratch).expect("read LARP_DXC_TEST_DXIL");
+        let c = Container::parse(&data).expect("parse container");
+        let dxil_part = c.part(FourCC::DXIL).expect("DXIL").data;
+        let bc = &dxil_part[24..];
+        let passes = encoded_passes();
+        let new_bc = opt.run(bc, &passes.ptrs).expect("opt.run");
+        let mut new_dxil = Vec::with_capacity(24 + new_bc.len());
+        new_dxil.extend_from_slice(&dxil_part[..4]);
+        new_dxil.extend((((24 + new_bc.len()) / 4) as u32).to_le_bytes());
+        new_dxil.extend_from_slice(&dxil_part[8..20]);
+        new_dxil.extend((new_bc.len() as u32).to_le_bytes());
+        new_dxil.extend_from_slice(&new_bc);
+        let mut owned_parts: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        for p in &c.parts {
+            if p.fourcc == FourCC::DXIL {
+                owned_parts.push((p.fourcc.0, new_dxil.clone()));
+            } else {
+                owned_parts.push((p.fourcc.0, p.data.to_vec()));
+            }
+        }
+        let refs: Vec<(&[u8; 4], &[u8])> = owned_parts.iter().map(|(cc, d)| (cc, d.as_slice())).collect();
+        let rebuilt = crate::emit::container::build(&refs);
+        let out_path = scratch.with_file_name("test_1bb_opt.dxil");
+        std::fs::write(&out_path, &rebuilt).expect("write test_1bb_opt.dxil");
+        eprintln!("Wrote {} ({} -> {} bytes)", out_path.display(), data.len(), rebuilt.len());
+    }
+
+    #[test]
+    #[ignore = "read-only stress test against local shader cache"]
+    fn corpus_validate_real_shaders() {
+        let create_fn = load_create_instance().expect("dxcompiler.dll");
+        let opt = Optimizer::create(create_fn).expect("create IDxcOptimizer");
+        let mut v = Validator::load(Validator::default_path().as_deref()).expect("dxil.dll");
+        let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
+        let root = PathBuf::from(local).join(r"larp\cache\shaders");
+        let passes = encoded_passes();
+        let mut tested = 0usize;
+        let mut orig_valid = 0usize;
+        let mut opt_ok = 0usize;
+        let mut opt_valid = 0usize;
+        let mut opt_fail = 0usize;
+        let mut val_fail = 0usize;
+        let mut in_bytes = 0usize;
+        let mut out_bytes = 0usize;
+        let mut in_lines = 0usize;
+        let mut out_lines = 0usize;
+        let t0 = std::time::Instant::now();
+        let mut first_errors: Vec<String> = Vec::new();
+
+        'outer: for sub in std::fs::read_dir(&root).expect("read shaders dir").flatten() {
+            let Ok(files) = std::fs::read_dir(sub.path()) else { continue };
+            for f in files.flatten() {
+                if tested >= 300 {
+                    break 'outer;
+                }
+                let Ok(data) = std::fs::read(f.path()) else { continue };
+                if data.len() < 16 || &data[0..4] != b"VSH1" {
+                    continue;
+                }
+                let dxil_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+                if 12 + dxil_len > data.len() {
+                    continue;
+                }
+                let container_bytes = &data[12..12 + dxil_len];
+                let Ok(c) = Container::parse(container_bytes) else { continue };
+                let Some(dxil_part) = c.part(FourCC::DXIL).map(|p| p.data) else { continue };
+                if dxil_part.len() < 28 || &dxil_part[24..28] != b"BC\xc0\xde" {
+                    continue;
+                }
+                let mut orig_copy = container_bytes.to_vec();
+                if v.validate(&mut orig_copy).is_err() {
+                    continue;
+                }
+                orig_valid += 1;
+                tested += 1;
+                let bc = &dxil_part[24..];
+                in_bytes += bc.len();
+                if tested <= 50 {
+                    if let Ok((_, txt)) = opt.run_with_text(bc, &[]) {
+                        if tested == 1 {
+                            eprintln!("SAMPLE IN TXT (len={}): {:?}", txt.len(), &txt[..txt.len().min(300)]);
+                        }
+                        in_lines += txt.lines().filter(|l| l.starts_with("  ") && !l.trim_start().starts_with(';')).count();
+                    }
+                }
+                let res = if tested <= 50 {
+                    opt.run_with_text(bc, &passes.ptrs).map(|(b, txt)| {
+                        if tested == 1 {
+                            eprintln!("SAMPLE OUT TXT (len={}): {:?}", txt.len(), &txt[..txt.len().min(300)]);
+                        }
+                        out_lines += txt.lines().filter(|l| l.starts_with("  ") && !l.trim_start().starts_with(';')).count();
+                        b
+                    })
+                } else {
+                    opt.run(bc, &passes.ptrs)
+                };
+                match res {
+                    Ok(new_bc) => {
+                        opt_ok += 1;
+                        out_bytes += new_bc.len();
+                        let mut new_dxil = Vec::with_capacity(24 + new_bc.len());
+                        new_dxil.extend_from_slice(&dxil_part[..4]);
+                        new_dxil.extend((((24 + new_bc.len()) / 4) as u32).to_le_bytes());
+                        new_dxil.extend_from_slice(&dxil_part[8..20]);
+                        new_dxil.extend((new_bc.len() as u32).to_le_bytes());
+                        new_dxil.extend_from_slice(&new_bc);
+                        let mut owned_parts: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+                        for p in &c.parts {
+                            if p.fourcc == FourCC::DXIL {
+                                owned_parts.push((p.fourcc.0, new_dxil.clone()));
+                            } else {
+                                owned_parts.push((p.fourcc.0, p.data.to_vec()));
+                            }
+                        }
+                        let refs: Vec<(&[u8; 4], &[u8])> = owned_parts
+                            .iter()
+                            .map(|(cc, d)| (cc, d.as_slice()))
+                            .collect();
+                        let mut rebuilt = crate::emit::container::build(&refs);
+                        match v.validate(&mut rebuilt) {
+                            Ok(()) => opt_valid += 1,
+                            Err(e) => {
+                                val_fail += 1;
+                                if first_errors.len() < 10 {
+                                    first_errors.push(format!("{}: {}", f.file_name().to_string_lossy(), e.trim()));
+                                }
+                            }
+                        }
+                    }
+                    Err(hr) => {
+                        opt_fail += 1;
+                        if first_errors.len() < 10 {
+                            first_errors.push(format!("{}: opt hr={hr:#x}", f.file_name().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+        }
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "CORPUS: tested={tested} orig_valid={orig_valid} opt_ok={opt_ok} opt_valid={opt_valid} opt_fail={opt_fail} val_fail={val_fail} in={in_bytes}B out={out_bytes}B ({:.1}%) ir_insts(first 50): {in_lines} -> {out_lines} ({:.1}%) elapsed={:.2}s ({:.2} ms/shader)",
+            (out_bytes as f64 / in_bytes.max(1) as f64) * 100.0,
+            (out_lines as f64 / in_lines.max(1) as f64) * 100.0,
+            elapsed.as_secs_f64(),
+            elapsed.as_secs_f64() * 1000.0 / tested.max(1) as f64
+        );
+        for err in &first_errors {
+            eprintln!("  ERR: {err}");
+        }
+        assert_eq!(val_fail, 0, "IDxcOptimizer produced DXIL rejected by dxil.dll!");
+    }
+}

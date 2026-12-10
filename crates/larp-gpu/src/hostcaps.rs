@@ -69,6 +69,7 @@ pub(crate) fn cpu_visible_vram_enabled() -> bool {
 /// `SFI0` feature bits of a DXIL container the layer checks against the card.
 const SFI0_STENCIL_REF: u64 = 0x200;
 const SFI0_BARYCENTRICS: u64 = 0x2_0000;
+const SFI0_NATIVE_16BIT: u64 = 0x4_0000;
 const SFI0_RAYTRACING_1_1: u64 = 0x10_0000;
 
 /// What the layer asks of the card, as the card reports it (less what
@@ -96,6 +97,8 @@ pub(crate) struct Caps {
     pub(crate) wave_ops: bool,
     /// Typed unordered-access loads of the additional formats.
     pub(crate) typed_uav_loads: bool,
+    /// SM 6.2+ native 16-bit shader ops (`half` / `i16`).
+    pub(crate) native_16bit: bool,
 }
 
 impl Caps {
@@ -115,6 +118,7 @@ impl Caps {
             binding_tier3: true,
             wave_ops: true,
             typed_uav_loads: true,
+            native_16bit: true,
         }
     }
 
@@ -127,6 +131,7 @@ impl Caps {
             stencil_ref: false,
             upload_heaps: false,
             heap_tier: 1,
+            native_16bit: false,
             ..self
         }
     }
@@ -147,6 +152,11 @@ impl Caps {
         if features & SFI0_STENCIL_REF != 0 && !self.stencil_ref {
             return Some(
                 "its program writes the stencil reference (SV_StencilRef), which the host GPU lacks",
+            );
+        }
+        if features & SFI0_NATIVE_16BIT != 0 && !self.native_16bit {
+            return Some(
+                "its program uses SM 6.2 native 16-bit shader ops, which the host GPU lacks",
             );
         }
         None
@@ -209,6 +219,11 @@ impl Caps {
             D3D12_FEATURE_D3D12_OPTIONS3,
             D3D12_FEATURE_DATA_D3D12_OPTIONS3::default(),
         );
+        let o4 = ask(
+            device,
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS4::default(),
+        );
         let o5 = ask(
             device,
             D3D12_FEATURE_D3D12_OPTIONS5,
@@ -238,6 +253,7 @@ impl Caps {
             binding_tier3: o.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
             wave_ops: o1.WaveOps.as_bool(),
             typed_uav_loads: o.TypedUAVLoadAdditionalFormats.as_bool(),
+            native_16bit: o4.Native16BitShaderOpsSupported.as_bool(),
         }
     }
 

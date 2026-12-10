@@ -2718,6 +2718,10 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped whenever a GPU command on this list may write or synchronize
+    /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
+    /// `draw::State`'s cached zero-GS indirect argument expansion.
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -7429,11 +7433,6 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude or list behind,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
-        self.prelude_list_of(crate::allocators::DIRECT)
-    }
-
-    #[track_caller]
     fn prelude_list_of(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         self.closed_list(kind)
@@ -7503,6 +7502,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8921,7 +8921,7 @@ impl Host {
         }
         let needs_compute_wait = ops.iter().any(|op| match op {
             Op::Copy { .. } => true,
-            Op::Upload { into, .. } => into.ready(),
+            Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
         if needs_compute_wait {
@@ -8949,6 +8949,40 @@ impl Host {
         let mut barrier_calls: u32 = 0;
         let ops_len = ops.len();
         let mut t_encode: Option<std::time::Instant> = None;
+        // Pre-dispatch any GPU compute detiling ops into a single pooled VRAM staging
+        // buffer ahead of the `CopyTextureRegion` waves.
+        let mut gpu_batches: Vec<(usize, &crate::gpu_detile::Batch)> = Vec::new();
+        let mut gpu_scratch_need = 0u64;
+        for (idx, op) in ops.iter().enumerate() {
+            if let Op::GpuDetile { batch, .. } = op {
+                gpu_scratch_need = gpu_scratch_need.next_multiple_of(crate::gpu_detile::SCRATCH_ALIGN);
+                gpu_scratch_need = gpu_scratch_need.saturating_add(batch.dst_total);
+                gpu_batches.push((idx, batch));
+            }
+        }
+        let mut gpu_scratch: Option<(ID3D12Resource, u64)> = None;
+        let mut gpu_op_offsets: FastMap<usize, u64> = FastMap::default();
+        if !gpu_batches.is_empty()
+            && let Some((scratch, scratch_size, scratch_state)) =
+                crate::gpu_detile::take_scratch(&self.device, gpu_scratch_need, finished())
+        {
+            let batch_refs: Vec<&crate::gpu_detile::Batch> = gpu_batches.iter().map(|&(_, b)| b).collect();
+            // SAFETY: `list` is open; `scratch` and all `batch.src_buffer`s are retained in `buffers`.
+            if let Some(offsets) = unsafe {
+                crate::gpu_detile::record_dispatches(&self.device, &list, &scratch, scratch_state, &batch_refs)
+            } {
+                for (&(idx, _), off) in gpu_batches.iter().zip(offsets) {
+                    gpu_op_offsets.insert(idx, off);
+                }
+                if seen_buffers.insert(scratch.as_raw() as usize) {
+                    buffers.push(scratch.clone());
+                }
+                gpu_scratch = Some((scratch, scratch_size));
+            } else {
+                crate::gpu_detile::return_scratch(scratch, scratch_size, scratch_state, finished());
+            }
+        }
+        let gpu_scratch_ref = gpu_scratch.as_ref().map(|(b, _)| b);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -8965,6 +8999,8 @@ impl Host {
                 let flush_wave = |list: &ID3D12GraphicsCommandList,
                                   seen: &[Seen],
                                   ops: &[Op],
+                                  gpu_scratch_ref: Option<&ID3D12Resource>,
+                                  gpu_op_offsets: &FastMap<usize, u64>,
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
                                   wave: &mut Vec<(usize, Option<usize>, usize)>,
                                   role: &mut [u8],
@@ -8986,6 +9022,27 @@ impl Host {
                                     };
                                     let from = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                            Op::GpuDetile { batch, .. } => {
+                                let (Some(scratch), Some(&slice_off)) =
+                                    (gpu_scratch_ref, gpu_op_offsets.get(&op_idx))
+                                else {
+                                    continue;
+                                };
+                                for &(subresource, mut footprint) in &batch.copies {
+                                    footprint.Offset += slice_off;
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(scratch),
                                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                     };
@@ -9033,7 +9090,27 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                            }
+                            move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            role[dst] = 2;
+                            wave.push((idx, None, dst));
+                        }
+                        Op::GpuDetile { into, batch } => {
+                            if seen_buffers.insert(batch.src_buffer.as_raw() as usize) {
+                                buffers.push(batch.src_buffer.clone());
+                            }
+                            if !gpu_op_offsets.contains_key(&idx) {
+                                continue;
+                            }
+                            let Some(dst) = find(&mut seen, &mut seen_idx, into, &mut created) else {
+                                continue;
+                            };
+                            if role.len() < seen.len() {
+                                role.resize(seen.len(), 0);
+                            }
+                            if role[dst] == 1 {
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                             }
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             role[dst] = 2;
@@ -9050,7 +9127,7 @@ impl Host {
                                 role.resize(seen.len(), 0);
                             }
                             if src == dst || role[src] == 2 || role[dst] == 1 {
-                                flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                                flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                             }
                             move_to(&mut seen, src, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, dst, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -9068,7 +9145,7 @@ impl Host {
                     }
                 }
                 if !wave.is_empty() {
-                    flush_wave(&list, &seen, &ops, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
+                    flush_wave(&list, &seen, &ops, gpu_scratch_ref, &gpu_op_offsets, &mut barriers, &mut wave, &mut role, &mut waves, &mut barrier_calls);
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -9110,15 +9187,23 @@ impl Host {
                 loaded_show_handles.push(*handle);
             }
         }
-        // Batched registry update + slot collection (1 `REGISTRY` lock instead of 2*N),
-        // and only acquire `MIPS.lock()` (`sent_many`) when at least one shown handle
-        // is a loaded texture (99%+ of gameplay mip swaps have zero loaded handles,
-        // eliminating 4-11 ms submit-thread stalls behind streaming `MIPS.lock()` holders).
+        // Batched registry update + slot collection (1 `REGISTRY` lock instead of 2*N).
+        // Defer `crate::mips::sent_many` onto the off-thread reaper so the submit thread
+        // never stalls behind streaming workers holding `MIPS.lock()` (`Unsent` owns its
+        // upload buffer, so any concurrent `level_image()` before the reaper runs stays valid).
+        struct DeferredSent(Vec<u64>);
+        impl Drop for DeferredSent {
+            fn drop(&mut self) {
+                if !self.0.is_empty() {
+                    crate::mips::sent_many(&self.0);
+                }
+            }
+        }
         let (mut all_slots, remade_count, t_reg) = if !shows.is_empty() {
             let res = crate::texevents::handle_sent_and_slots(&shows);
             let t_reg = hitch_on.then(std::time::Instant::now);
             if !loaded_show_handles.is_empty() {
-                crate::mips::sent_many(&loaded_show_handles);
+                reap_now(0, DeferredSent(loaded_show_handles));
             }
             (res.0, res.1, t_reg)
         } else {
@@ -9131,6 +9216,9 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         if !batched {
             self.card_sent(crate::queues::GRAPHICS);
+        }
+        if let Some((scratch, scratch_size)) = gpu_scratch {
+            crate::gpu_detile::return_scratch(scratch, scratch_size, D3D12_RESOURCE_STATE_COPY_SOURCE, number);
         }
         // Until this submission has finished (it is counted started).
         if !buffers.is_empty() {
@@ -9772,16 +9860,31 @@ impl Host {
                     } else {
                         crate::cardzones::layer(list, false, NAME);
                     }
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first — scoped to the
+                    // compared shadow buffers instead of a global `UAV(NULL)` flush.
+                    let mut pre_uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    let mut seen_uavs: Vec<usize> = Vec::new();
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let key = r.shadow.buffer.as_raw() as usize;
+                        if !seen_uavs.contains(&key) {
+                            seen_uavs.push(key);
+                            pre_uavs.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if !pre_uavs.is_empty() {
+                        list.ResourceBarrier(&pre_uavs);
+                        for mut b in pre_uavs {
+                            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                        }
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -9799,17 +9902,19 @@ impl Host {
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
                     // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
+                    // to slots in the PC's memory. Scoped strictly to `work.differs`.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        let mut differs_uav = D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
+                                    pResource: std::mem::ManuallyDrop::new(Some(work.differs.0.clone())),
                                 }),
                             },
-                        }]);
+                        };
+                        list.ResourceBarrier(std::slice::from_ref(&differs_uav));
+                        std::mem::ManuallyDrop::drop(&mut (*differs_uav.Anonymous.UAV).pResource);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -12609,6 +12714,7 @@ impl HostList {
         }
         self.dirty.store(false, Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.indirect_epoch.store(0, Ordering::Relaxed);
         *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if self.has_twins.swap(false, Ordering::Relaxed) {
@@ -13259,23 +13365,45 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn mark_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
+        self.bump_indirect_epoch();
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
+        self.bump_indirect_epoch();
     }
 
     /// Tracks a title barrier call while the list can still be folded.
-    pub(crate) fn note_barriers(&self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+    pub(crate) fn note_barriers(
+        &self,
+        globals: &[crate::barriers::Global],
+        buffers: &[crate::barriers::Buffer],
+        textures: &[crate::barriers::Texture],
+    ) {
+        self.bump_indirect_epoch();
         if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, textures));
+                .push(crate::barriers::Batch::new(globals, buffers, textures));
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
+    }
+
+    /// Bumps the list's indirect-argument invalidation epoch when a GPU
+    /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
+    /// indirect argument buffers.
+    #[inline(always)]
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current indirect-argument invalidation epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -13364,6 +13492,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.bump_indirect_epoch();
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -13651,7 +13780,7 @@ impl HostList {
 
     /// Opens the fallback copy-back list when the final fence group has no open title list.
     pub(crate) fn open_behind(&self) -> Option<SubmissionTail<'_>> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list_of(self.alloc_kind))).as_ref()?;
         if let Err(e) = self.open_side(LEASE_BEHIND, list) {
             fail(format_args!("a host list of texture copies back did not open ({e})"));
         }
@@ -17943,11 +18072,11 @@ mod submission_coalesce_tests {
         use PreludeWork::{Fills, Sync, TitleBarriers};
 
         let narrower = Global { sync: [0, 0], access: [0, 0] };
-        let full = || Batch::new(&[FULL], &[]);
+        let full = || Batch::new(&[FULL], &[], &[]);
         let mut prelude = Vec::new();
         queue_prelude(&mut prelude, false, vec![1]);
         queue_barriers(&mut prelude, vec![full(), full()]);
-        queue_barriers(&mut prelude, vec![Batch::new(&[narrower], &[]), full()]);
+        queue_barriers(&mut prelude, vec![Batch::new(&[narrower], &[], &[]), full()]);
         queue_prelude(&mut prelude, true, vec![2]);
         queue_barriers(&mut prelude, vec![full()]);
         assert!(matches!(

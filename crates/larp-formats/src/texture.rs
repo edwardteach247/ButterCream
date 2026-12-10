@@ -587,6 +587,12 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
 
+    /// Precomputed per-axis intra-block byte-offset patterns (`[x, y, z]`),
+    /// empty for linear or unsupported layouts.
+    pub fn patterns(&self) -> [&[u32]; 3] {
+        [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
+    }
+
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
@@ -871,10 +877,20 @@ fn copy_uniform_unchecked<const N: usize, const DETILE: bool>(
 ) {
     if DETILE {
         // SAFETY: Bounds verified once per row by caller; `src` and `dst` do not overlap.
+        // Unroll 4x so sequential writes to write-combined D3D12 upload memory coalesce
+        // cleanly into full 64B/128B write-combining bursts with minimal loop overhead.
         unsafe {
             let tiled_base = src.as_ptr().add(tiled_row);
             let mut lin = dst.as_mut_ptr().add(linear_row);
-            for &off in offsets {
+            let mut chunks = offsets.chunks_exact(4);
+            for c in &mut chunks {
+                std::ptr::copy_nonoverlapping(tiled_base.add(c[0] as usize), lin, N);
+                std::ptr::copy_nonoverlapping(tiled_base.add(c[1] as usize), lin.add(N), N);
+                std::ptr::copy_nonoverlapping(tiled_base.add(c[2] as usize), lin.add(2 * N), N);
+                std::ptr::copy_nonoverlapping(tiled_base.add(c[3] as usize), lin.add(3 * N), N);
+                lin = lin.add(4 * N);
+            }
+            for &off in chunks.remainder() {
                 std::ptr::copy_nonoverlapping(tiled_base.add(off as usize), lin, N);
                 lin = lin.add(N);
             }

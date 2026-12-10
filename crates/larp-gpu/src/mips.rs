@@ -566,6 +566,9 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Raw tiled levels packed in upload memory for GPU compute detiling (`crate::gpu_detile`)
+    /// into a transient VRAM staging buffer followed by `CopyTextureRegion` into `into`.
+    GpuDetile { into: Arc<Hosted>, batch: crate::gpu_detile::Batch },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1139,7 +1142,7 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
@@ -1150,7 +1153,7 @@ pub fn landed(into: Destination, ok: bool) {
             // off the critical submit thread in `Host::mips_send`.
             let _ = hosted.texture(crate::texevents::Maker::Thread);
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             (id, d, shape, new, origin)
         }
     };
@@ -1340,6 +1343,7 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    allow_gpu: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1401,6 +1405,68 @@ fn detile(
     }
     if parts.is_empty() {
         return d;
+    }
+    if allow_gpu && crate::gpu_detile::eligible(layout, total, bytes.len(), cpu, hashes) {
+        let (pat_y_off, pat_z_off, tiled_base) = crate::gpu_detile::pattern_header(layout);
+        let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+        let mut jobs = Vec::with_capacity(parts.len());
+        let mut copies = Vec::with_capacity(parts.len());
+        let mut done = Vec::with_capacity(parts.len());
+        let mut counted = 0u64;
+        let mut all_ok = true;
+        'gpu_slices: for slice in slices {
+            let relocated_layout;
+            let (r, in_layout) = if whole {
+                (layout, slice)
+            } else {
+                relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+                (&relocated_layout, 0)
+            };
+            for &(level, s, sub, f, rows, _) in parts.iter().filter(|p| p.1 == slice) {
+                let Some(job) = crate::gpu_detile::build_job(
+                    r,
+                    level - shift,
+                    in_layout,
+                    bytes.len(),
+                    &f,
+                    rows,
+                    pat_y_off,
+                    pat_z_off,
+                    tiled_base,
+                ) else {
+                    all_ok = false;
+                    break 'gpu_slices;
+                };
+                jobs.push(job);
+                copies.push((sub, f));
+                done.push((level, s));
+                counted += u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            }
+        }
+        if all_ok && !jobs.is_empty() {
+            let pack_len = u64::from(tiled_base) + bytes.len().next_multiple_of(4) as u64;
+            let Some((buffer, at, data)) = crate::texevents::upload_memory(pack_len) else {
+                add(NO_UPLOAD, 1);
+                return d;
+            };
+            // SAFETY: `upload_memory(pack_len)` returned at least `pack_len` writable bytes.
+            unsafe {
+                crate::gpu_detile::write_upload_pack(layout, bytes, data);
+            }
+            d.done = done;
+            add(count, counted);
+            d.upload = Some(Op::GpuDetile {
+                into: hosted.clone(),
+                batch: crate::gpu_detile::Batch {
+                    src_buffer: buffer,
+                    src_offset: at,
+                    dst_total: total,
+                    jobs,
+                    copies,
+                },
+            });
+            return d;
+        }
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -2163,7 +2229,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // in parallel with CPU detiling so `Host::mips_send` finds it ready.
             crate::texevents::prewarm_texture(hosted.clone());
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2458,9 +2524,8 @@ pub(crate) fn sent_many(handles: &[u64]) {
         }
         out
     });
-    if !unsent.is_empty() {
-        crate::host::reap_now(0, unsent);
-    }
+    // Called off the submit thread via `reap_now`; drop `unsent` directly outside `MIPS`.
+    drop(unsent);
 }
 
 /// A reader's plain image of title level `level` of loaded handle
