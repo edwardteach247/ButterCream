@@ -326,6 +326,31 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a list's batch of dynamic slot allocations under a single
+/// `SHADER_HEAPS` read lock.
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached_heap = 0usize;
+    let mut cached_host: Option<&host::HostHeap> = None;
+    for &(heap, first, n) in items {
+        if heap != cached_heap {
+            cached_heap = heap;
+            cached_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live (removed when dropped) while `heaps` is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+        }
+        if let Some(host) = cached_host {
+            host.release(first, n);
+        }
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

@@ -856,9 +856,11 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Packed index geometries served from [`CachedDecodes`] without re-running [`DECODE`].
+const C_DECODED_CACHED: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1005,6 +1007,9 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Persistent decoded 16-bit index buffers for an updatable BLAS's packed (format 53)
+    /// geometries, reused across `PERFORM_UPDATE` refits (and preserved across compaction copies).
+    decoded: Option<Arc<CachedDecodes>>,
 }
 
 impl Structure {
@@ -1796,6 +1801,162 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.len != SLAB).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+// ---- cached decoded packed index buffers for updatable BLASes ----
+
+/// Slab size for persistent decoded 16-bit index buffers of updatable (`ALLOW_UPDATE`) BLASes.
+/// Active dynamic BLASes hold ~500k triangles total (~3–4 MiB decoded), so 2 MiB slabs avoid
+/// fragmentation while eliminating ~685 redundant packed-index compute dispatches per frame.
+const DECODE_SLAB: u64 = 2 << 20;
+const DECODE_SLAB_OWN: u64 = DECODE_SLAB / 2;
+
+struct DecodeSlab {
+    resource: ID3D12Resource,
+    gpu: u64,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    len: u64,
+    free: Runs,
+    used: u64,
+}
+
+struct DecodeSlabs {
+    by_id: BTreeMap<u64, DecodeSlab>,
+    next: u64,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    entries: u64,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    used_bytes: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for DecodeSlabs {}
+
+static DECODE_SLABS: Mutex<DecodeSlabs> =
+    Mutex::new(DecodeSlabs { by_id: BTreeMap::new(), next: 0, entries: 0, used_bytes: 0 });
+
+fn decode_slabs() -> std::sync::MutexGuard<'static, DecodeSlabs> {
+    DECODE_SLABS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One geometry's cached decoded index buffer inside a [`CachedDecodes`] slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedDecodeEntry {
+    geom: usize,
+    source: u64,
+    bias: u64,
+    triangles: u32,
+    swap: bool,
+    gpu: u64,
+}
+
+#[inline]
+fn cached_decodes_match(entries: &[CachedDecodeEntry], decodes: &[(usize, (u64, u64), u32, bool)]) -> bool {
+    entries.len() == decodes.len()
+        && entries.iter().zip(decodes).all(|(e, &(geom, (source, bias), triangles, swap))| {
+            e.geom == geom
+                && e.source == source
+                && e.bias == bias
+                && e.triangles == triangles
+                && e.swap == swap
+        })
+}
+
+/// Persistent decoded 16-bit index buffers for one updatable BLAS's packed (format 53)
+/// geometries, occupying `[at, at + len)` of a [`DecodeSlab`] resting in
+/// `NON_PIXEL_SHADER_RESOURCE` between batches. Returned to the slab when the last holder
+/// (`Structure`, compacted copies, and any in-flight `HostList`) drops it.
+struct CachedDecodes {
+    slab: u64,
+    at: u64,
+    len: u64,
+    resource: ID3D12Resource,
+    entries: Vec<CachedDecodeEntry>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; `entries` is immutable after construction.
+unsafe impl Send for CachedDecodes {}
+// SAFETY: as above.
+unsafe impl Sync for CachedDecodes {}
+
+impl CachedDecodes {
+    fn take(decodes: &[(usize, (u64, u64), u32, bool)]) -> Option<Arc<Self>> {
+        let total: u64 = decodes.iter().map(|d| decoded_indices(d.2)).sum();
+        if total == 0 {
+            return None;
+        }
+        let len = total.max(256).next_multiple_of(256);
+        let try_existing = |s: &mut DecodeSlabs| -> Option<(u64, u64, ID3D12Resource, u64)> {
+            if len > DECODE_SLAB_OWN {
+                return None;
+            }
+            let (id, at) = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?;
+            let b = s.by_id.get_mut(&id)?;
+            b.used += len;
+            let (resource, base_gpu) = (b.resource.clone(), b.gpu + at);
+            s.entries += 1;
+            s.used_bytes += len;
+            Some((id, at, resource, base_gpu))
+        };
+        let (slab, at, resource, base_gpu) = if let Some(got) = try_existing(&mut decode_slabs()) {
+            got
+        } else {
+            let whole = if len > DECODE_SLAB_OWN { len } else { DECODE_SLAB };
+            let resource = buffer_in(
+                crate::heaps::Kind::CardPinned,
+                whole,
+                D3D12_RESOURCE_STATE_COMMON,
+                "ray tracing cached decoded indices",
+            )?;
+            crate::host::name(&resource, || "host ray tracing: cached decoded indices".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            let mut free = Runs::new(whole);
+            let at = free.take(len)?;
+            let mut s = decode_slabs();
+            let id = s.next;
+            s.next += 1;
+            let lease_res = resource.clone();
+            s.by_id.insert(id, DecodeSlab { resource, gpu, len: whole, free, used: len });
+            s.entries += 1;
+            s.used_bytes += len;
+            (id, at, lease_res, gpu + at)
+        };
+        let mut off = 0u64;
+        let mut entries = Vec::with_capacity(decodes.len());
+        for &(geom, (source, bias), triangles, swap) in decodes {
+            entries.push(CachedDecodeEntry { geom, source, bias, triangles, swap, gpu: base_gpu + off });
+            off += decoded_indices(triangles);
+        }
+        Some(Arc::new(Self { slab, at, len, resource, entries }))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn decode_slab_counts() -> (u64, u64, usize, u64) {
+    let s = decode_slabs();
+    (s.entries, s.used_bytes, s.by_id.len(), s.by_id.values().map(|b| b.len).sum())
+}
+
+impl Drop for CachedDecodes {
+    fn drop(&mut self) {
+        let emptied = {
+            let mut s = decode_slabs();
+            s.entries -= 1;
+            s.used_bytes -= self.len;
+            match s.by_id.get_mut(&self.slab) {
+                Some(b) => {
+                    b.free.give(self.at, self.len);
+                    b.used -= self.len;
+                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+                }
+                None => None,
+            }
+        };
+        if let Some(b) = emptied {
+            crate::host::retire(b.resource);
+        }
+    }
 }
 
 // ---- the title's structure memory ----
@@ -2725,6 +2886,7 @@ fn reuse(dest: u64, hit: cache::Hit) {
             compactable,
             compacted,
             updated: None,
+            decoded: None,
         },
     );
     #[cfg(feature = "diagnostics")]
@@ -2804,6 +2966,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let decoded = from.decoded.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -2879,6 +3042,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                decoded,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3736,6 +3900,129 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         return false;
     }
     l.mark_gpu_work();
+    let mut passes = false;
+    // Persistent decoded-index cache for updatable (`ALLOW_UPDATE`) BLASes on both the
+    // graphics queue and `buildq`'s dedicated compute queue (strictly fence-serialized by
+    // `buildq::boundary` / `buildq::reader`). Decode slabs start in `COMMON` and end every
+    // list in `NON_PIXEL_SHADER_RESOURCE` (which decays back to `COMMON` at ExecuteCommandLists).
+    let mut job_decoded: Vec<Option<Arc<CachedDecodes>>> = vec![None; jobs.len()];
+    if !rehydrate {
+        let slab_key = |res: &ID3D12Resource| (res.as_raw() as usize) ^ 0x5DEC_0DE0;
+        if jobs.iter().any(|j| !j.top && !j.decodes.is_empty() && (j.flags & 0x20 != 0)) {
+            let m = map_read();
+            if let Some(m) = m.as_ref() {
+                let mut rebuilt_in_batch: Vec<u64> = Vec::new();
+                for (k, job) in jobs.iter_mut().enumerate() {
+                    if job.top {
+                        continue;
+                    }
+                    if job.flags & 0x20 == 0 {
+                        rebuilt_in_batch.push(job.dest);
+                        continue;
+                    }
+                    if job.decodes.is_empty() || rebuilt_in_batch.contains(&job.dest) {
+                        continue;
+                    }
+                    if let Some(s) = m.get(&job.dest)
+                        && !s.top
+                        && s.updatable
+                        && let Some(cached) = &s.decoded
+                        && cached_decodes_match(&cached.entries, &job.decodes)
+                    {
+                        for entry in &cached.entries {
+                            job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
+                        }
+                        l.keep(&cached.resource);
+                        if l.first(Arc::as_ptr(cached) as usize) {
+                            l.hold(Box::new(cached.clone()));
+                        }
+                        job_decoded[k] = Some(cached.clone());
+                        C[C_DECODED_CACHED].fetch_add(cached.entries.len() as u64, Ordering::Relaxed);
+                        job.decodes.clear();
+                    }
+                }
+            }
+        }
+        let mut populate_indices: Vec<usize> = Vec::new();
+        for (k, job) in jobs.iter_mut().enumerate() {
+            if !job.top && !job.decodes.is_empty() && (job.flags & 0x1 != 0)
+                && let Some(cached) = CachedDecodes::take(&job.decodes)
+            {
+                for entry in &cached.entries {
+                    job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
+                }
+                l.keep(&cached.resource);
+                if l.first(Arc::as_ptr(&cached) as usize) {
+                    l.hold(Box::new(cached.clone()));
+                }
+                job_decoded[k] = Some(cached);
+                populate_indices.push(k);
+                job.decodes.clear();
+            }
+        }
+        if !populate_indices.is_empty() {
+            let mut slab_ptrs: Vec<*mut core::ffi::c_void> = Vec::with_capacity(populate_indices.len().min(8));
+            let mut slab_res: Vec<ID3D12Resource> = Vec::with_capacity(populate_indices.len().min(8));
+            for &k in &populate_indices {
+                if let Some(cached) = &job_decoded[k] {
+                    let raw = cached.resource.as_raw();
+                    if !slab_ptrs.contains(&raw) {
+                        slab_ptrs.push(raw);
+                        slab_res.push(cached.resource.clone());
+                    }
+                }
+            }
+            let to_uav: Vec<D3D12_RESOURCE_BARRIER> = slab_res
+                .iter()
+                .map(|r| {
+                    let before = if l.first(slab_key(r)) {
+                        D3D12_RESOURCE_STATE_COMMON
+                    } else {
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    };
+                    transition(r, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                })
+                .collect();
+            // SAFETY: open list; decode slabs start every list in COMMON and transition to
+            // NON_PIXEL_SHADER_RESOURCE after first read or populate on this list.
+            unsafe { l.list.ResourceBarrier(&to_uav) };
+            ready.decode.bind(l);
+            for &k in &populate_indices {
+                if let Some(cached) = &job_decoded[k] {
+                    for entry in &cached.entries {
+                        l.mark_gpu_work();
+                        // SAFETY: open list; source copy is held by list and decode slab is in UAV state.
+                        unsafe {
+                            let constants = [entry.triangles, u32::from(entry.swap), entry.bias as u32, 0];
+                            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                            l.list.SetComputeRootShaderResourceView(1, entry.source);
+                            l.list.SetComputeRootUnorderedAccessView(2, entry.gpu);
+                            l.list.Dispatch(entry.triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                        }
+                        C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let to_srv: Vec<D3D12_RESOURCE_BARRIER> = slab_res
+                .iter()
+                .map(|r| {
+                    transition(
+                        r,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )
+                })
+                .collect();
+            // SAFETY: open list; decode slabs are in UNORDERED_ACCESS.
+            unsafe { l.list.ResourceBarrier(&to_srv) };
+            passes = true;
+        }
+        // Mark any read-only cached decode slabs as promoted to NON_PIXEL_SHADER_RESOURCE
+        // on this list so a later `record_jobs` populate on the same list transitions properly.
+        for cached in job_decoded.iter().flatten() {
+            l.first(slab_key(&cached.resource));
+        }
+    }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3745,7 +4032,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
         })
         .sum();
-    let mut passes = false;
     let mut written: Vec<(ID3D12Resource, RecycledRtIo)> = Vec::new();
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
@@ -4122,6 +4408,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let decoded = job_decoded[k].clone().or_else(|| {
+                if updating { m.get(&job.dest).and_then(|s| s.decoded.clone()) } else { None }
+            });
             put(
                 m,
                 job.dest,
@@ -4139,6 +4428,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
                     compactable,
                     compacted,
                     updated,
+                    decoded,
                 },
             );
             descs.push((
@@ -4187,7 +4477,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
                             index_format: t.IndexFormat.0 as u32,
                             indices: t.IndexCount,
                             transform: t.Transform3x4 != 0,
-                            packed: job.decodes.iter().any(|x| x.0 == g),
+                            packed: job.decodes.iter().any(|x| x.0 == g)
+                                || job_decoded[k]
+                                    .as_ref()
+                                    .is_some_and(|c| c.entries.iter().any(|e| e.geom == g)),
                             quantised: job.positions.iter().any(|x| x.0 == g),
                             opaque: d.Flags.0 & 1 != 0,
                             source: job.sources[g],
@@ -4457,9 +4750,14 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
+    let mut last_vb = u64::MAX;
+    let mut last_ib = u64::MAX;
+    let mut last_tf = u64::MAX;
+    let mut last_uav = u64::MAX;
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
+        let uav = copies.gpu + range.at;
         let mut first = 0u32;
         for (g, d) in job.geometries.iter().enumerate() {
             let triangles = triangles_of(d);
@@ -4471,11 +4769,11 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 _ => 0,
             };
             // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
-            // pool's)
+            // pool's; use constant `copies.gpu` for absent transforms so root SRV 3 stays bound)
             let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+            let (tf, tbias) = if t.Transform3x4 != 0 { align(t.Transform3x4) } else { (copies.gpu, 0) };
             let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,
@@ -4499,10 +4797,22 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // call's decode buffer), the pool as long as the process.
             unsafe {
                 l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                if vb != last_vb {
+                    l.list.SetComputeRootShaderResourceView(1, vb);
+                    last_vb = vb;
+                }
+                if ib != last_ib {
+                    l.list.SetComputeRootShaderResourceView(2, ib);
+                    last_ib = ib;
+                }
+                if tf != last_tf {
+                    l.list.SetComputeRootShaderResourceView(3, tf);
+                    last_tf = tf;
+                }
+                if uav != last_uav {
+                    l.list.SetComputeRootUnorderedAccessView(4, uav);
+                    last_uav = uav;
+                }
                 l.list.Dispatch(groups, 1, 1);
             }
             first += triangles;
@@ -5648,7 +5958,7 @@ pub(crate) fn report(frames: f64) {
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
-         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
+         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (cached {:.2}), quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
@@ -5666,6 +5976,7 @@ pub(crate) fn report(frames: f64) {
         per(C_COPIES),
         per(C_IN_PLACE),
         per(C_DECODED),
+        per(C_DECODED_CACHED),
         per(C_POSITIONS),
         per(C_POSITION_VERTICES),
         per(C_UPDATE_WITHOUT),
@@ -5694,6 +6005,7 @@ pub(crate) fn report(frames: f64) {
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
+        let (dec_entries, dec_used, dec_slabs, dec_cap) = decode_slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         let sub_hit = SUBSET_STATS[0].swap(0, Ordering::Relaxed);
         let sub_none = SUBSET_STATS[1].swap(0, Ordering::Relaxed);
@@ -5715,7 +6027,7 @@ pub(crate) fn report(frames: f64) {
              in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
-             structure ended with its memory {:.2} (must be 0); tlas_subset hit={sub_hit} fb_none={sub_none} fb_miss={sub_miss} avg_blas={:.1}; tops=[{}]",
+             structure ended with its memory {:.2} (must be 0); cached decode slices {dec_entries} ({:.2}/{:.2} MB in {dec_slabs} slabs); tlas_subset hit={sub_hit} fb_none={sub_none} fb_miss={sub_miss} avg_blas={:.1}; tops=[{}]",
             mb(leased),
             mb(slab_bytes),
             per(C_SLABS_MADE),
@@ -5724,6 +6036,8 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+            mb(dec_used),
+            mb(dec_cap),
             if sub_hit > 0 { sub_ent as f64 / sub_hit as f64 } else { 0.0 },
             top_detail.join(", "),
         );
@@ -5949,7 +6263,35 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::{live_parts, live_subset_indices};
+    use super::{CachedDecodeEntry, Runs, cached_decodes_match, live_parts, live_subset_indices};
+
+    #[test]
+    fn cached_decodes_match_checks_geometry_source_count_and_swap() {
+        let entries = [
+            CachedDecodeEntry { geom: 0, source: 0x1000, bias: 4, triangles: 120, swap: false, gpu: 0x9000 },
+            CachedDecodeEntry { geom: 2, source: 0x2000, bias: 8, triangles: 64, swap: true, gpu: 0x9400 },
+        ];
+        let exact = [(0, (0x1000, 4), 120, false), (2, (0x2000, 8), 64, true)];
+        assert!(cached_decodes_match(&entries, &exact));
+        assert!(!cached_decodes_match(&entries, &exact[..1]));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 120, false), (2, (0x2000, 8), 64, false)]));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 121, false), (2, (0x2000, 8), 64, true)]));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1010, 4), 120, false), (2, (0x2000, 8), 64, true)]));
+    }
+
+    #[test]
+    fn runs_coalesces_adjacent_decode_slab_frees() {
+        let mut r = Runs::new(2048);
+        let a = r.take(512).unwrap();
+        let b = r.take(512).unwrap();
+        let c = r.take(1024).unwrap();
+        assert_eq!((a, b, c), (0, 512, 1024));
+        assert_eq!(r.take(256), None);
+        r.give(a, 512);
+        r.give(c, 1024);
+        r.give(b, 512);
+        assert_eq!(r.take(2048), Some(0));
+    }
 
     #[test]
     fn live_subset_indices_matches_sorted_subset_and_rejects_missing() {

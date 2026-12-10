@@ -2031,6 +2031,7 @@ impl HostHeap {
     /// and returns `(view, entry, buffer_copy_watched)` reusing both the record
     /// words already loaded under the stripe lock (no second `read_record`) and
     /// the host shadow already resolved during view creation.
+    #[cfg(feature = "diagnostics")]
     #[allow(clippy::type_complexity)]
     pub(crate) fn mirror_for_pass(
         &self,

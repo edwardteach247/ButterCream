@@ -672,7 +672,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         };
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_into(&mut reap);
                 states.push(state);
             }
             if !_uploads.is_empty() {

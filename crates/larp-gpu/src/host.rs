@@ -4284,6 +4284,7 @@ impl Deferred {
 /// Send wrapper for COM `IUnknown` references held by a finished `HostList`
 /// (`Deferred::kept`). D3D12 COM `Release()` is free-threaded, matching
 /// `unsafe impl Send for HostList`.
+#[derive(Default)]
 struct SendKept(#[allow(dead_code)] Vec<windows::core::IUnknown>);
 // SAFETY: D3D12 COM objects stored in `Deferred::kept` (pipelines, root
 // signatures, descriptor heaps, resources) are free-threaded interfaces whose
@@ -4299,7 +4300,7 @@ pub(crate) struct DeferredReap {
     upload_bytes: usize,
     uploads: Vec<ID3D12Resource>,
     held: Vec<Box<dyn std::any::Any + Send>>,
-    kept: Vec<SendKept>,
+    kept: SendKept,
     shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     spans: Vec<std::sync::Arc<HeapPassSpans>>,
     textures: Vec<std::sync::Arc<crate::resource::HostTexture>>,
@@ -4309,10 +4310,14 @@ impl DeferredReap {
     pub(crate) fn is_empty(&self) -> bool {
         self.uploads.is_empty()
             && self.held.is_empty()
-            && self.kept.is_empty()
+            && self.kept.0.is_empty()
             && self.shadows.is_empty()
             && self.spans.is_empty()
             && self.textures.is_empty()
+    }
+
+    pub(crate) fn push_resource(&mut self, res: ID3D12Resource) {
+        self.uploads.push(res);
     }
 
     pub(crate) fn upload_bytes(&self) -> usize {
@@ -4363,21 +4368,22 @@ impl Deferred {
             fed_reads,
             ends_at_write,
         } = self;
-        ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         if !uploads.is_empty() {
+            ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+            ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
             reap.upload_bytes = reap.upload_bytes.saturating_add(*upload_bytes as usize);
             reap.uploads.extend(uploads.drain(..));
             uploads.reuse();
+            *upload_bytes = 0;
         }
         if !held.is_empty() {
             reap.held.extend(held.drain(..));
             held.reuse();
         }
         copies.reuse();
-        *upload_bytes = 0;
         if !kept.is_empty() {
-            reap.kept.push(SendKept(std::mem::take(kept)));
+            reap.kept.0.extend(kept.drain(..));
+            kept.reuse();
         }
         kept_ids.reuse();
         if !copies_held.is_empty() {
