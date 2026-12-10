@@ -916,18 +916,22 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// its high bits in [`SHAPE_INDEX`].
 #[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for chunk in shape.1.chunks_exact(2) {
-        let w = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
-        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h0 = u64::from(shape.0).wrapping_mul(K0);
+    let mut h1 = K1;
+    let r = &shape.1;
+    let d = &shape.2;
+    for i in 0..7 {
+        let w0 = u64::from(r[i * 2]) | (u64::from(r[i * 2 + 1]) << 32);
+        let w1 = u64::from(d[i * 2]) | (u64::from(d[i * 2 + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K0);
+        h1 = (h1 ^ w1).wrapping_mul(K1);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 29;
     }
-    for chunk in shape.2.chunks_exact(2) {
-        let w = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
-        h = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
-    }
-    h
+    let h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K0);
+    h ^ (h >> 29)
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the

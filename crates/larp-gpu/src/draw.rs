@@ -1073,8 +1073,12 @@ impl State {
         self.table_slots.iter_mut().flatten().for_each(|s| {
             if s.dirty {
                 s.built.made = false;
+                s.built.slot_chunk = 0;
+                s.built.slot_mask = 0;
                 for alt in s.alts.iter_mut().flatten() {
                     alt.made = false;
+                    alt.slot_chunk = 0;
+                    alt.slot_mask = 0;
                 }
             }
         });
@@ -1209,6 +1213,12 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
+    /// Cached materialized copy of `words` with `bytes[0..64]` entries marked in
+    /// `slot_mask` replaced by single-slot SRVs for `every_slot`/`slot_bits` binds.
+    slot_chunk: usize,
+    slot_offset: u64,
+    slot_mask: u64,
+    slot_words: Vec<u32>,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1357,6 +1367,8 @@ impl PersistentBuilt {
         for &i in &self.touched {
             if let Some(b) = self.slots[i as usize].as_mut() {
                 b.made = false;
+                b.slot_chunk = 0;
+                b.slot_mask = 0;
             }
         }
     }
@@ -1480,6 +1492,10 @@ impl Built {
         self.in_touched = false;
         self.last_used_gen = 0;
         self.prior = false;
+        self.layout_hdr = 0;
+        self.slot_chunk = 0;
+        self.slot_offset = 0;
+        self.slot_mask = 0;
         self.owed = 0;
         self.owing_lo = 0;
         self.owing_hi = 0;
@@ -1491,6 +1507,7 @@ impl Built {
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+        reuse_built_vec(&mut self.slot_words);
     }
 
     /// Releases only oversized outlier capacities without clearing active
@@ -1502,6 +1519,8 @@ impl Built {
                 *v = Vec::new();
             }
         }
+        self.slot_chunk = 0;
+        self.slot_mask = 0;
         trim(&mut self.entries);
         trim(&mut self.owing);
         trim(&mut self.at);
@@ -1510,6 +1529,7 @@ impl Built {
         trim(&mut self.records);
         trim(&mut self.before_bytes);
         trim(&mut self.found);
+        trim(&mut self.slot_words);
     }
 
     fn retained_bytes(&self) -> usize {
@@ -1521,6 +1541,7 @@ impl Built {
             + retained_vec_bytes(&self.records)
             + retained_vec_bytes(&self.before_bytes)
             + retained_vec_bytes(&self.found)
+            + retained_vec_bytes(&self.slot_words)
     }
 }
 
@@ -1632,6 +1653,8 @@ struct Placed {
 #[derive(Clone, Copy)]
 enum Source {
     Table(At),
+    /// Materialized `slot_words` copy of a table's list (`Built::slot_chunk`).
+    SlotTable(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
 }
@@ -7068,13 +7091,51 @@ impl State {
                     let owed = b.owed;
                     let len = b.words.len();
                     let simple = (!needs_slot_views || b.bytes.is_empty()) && table_plan.half_dwords.is_empty();
-                    let placed_if_simple = (simple && reach as usize <= len).then_some(Placed {
-                        slot,
-                        source: Source::Table(at),
-                        len,
-                        chunk: b.chunk,
-                        offset: b.offset,
-                    });
+                    let placed_if_simple = if simple && reach as usize <= len {
+                        Some(Placed {
+                            slot,
+                            source: Source::Table(at),
+                            len,
+                            chunk: b.chunk,
+                            offset: b.offset,
+                        })
+                    } else if needs_slot_views
+                        && !b.bytes.is_empty()
+                        && b.bytes.len() <= 64
+                        && b.slot_chunk != 0
+                        && table_plan.half_dwords.is_empty()
+                        && reach as usize <= len
+                    {
+                        let mut need_mask = 0u64;
+                        for (bi, &k) in b.bytes.iter().enumerate() {
+                            let slot_bit =
+                                table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            if (table_plan.every_slot || slot_bit) && reads.has(u32::from(k)) {
+                                need_mask |= 1u64 << bi;
+                            }
+                        }
+                        if need_mask == 0 {
+                            Some(Placed {
+                                slot,
+                                source: Source::Table(at),
+                                len,
+                                chunk: b.chunk,
+                                offset: b.offset,
+                            })
+                        } else if (need_mask & !b.slot_mask) == 0 {
+                            Some(Placed {
+                                slot,
+                                source: Source::SlotTable(at),
+                                len,
+                                chunk: b.slot_chunk,
+                                offset: b.slot_offset,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     Some((owed, placed_if_simple))
                 } else {
                     None
@@ -7167,8 +7228,10 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             viewed.clear();
-            if needs_slot_views && !built.bytes.is_empty() {
-                for &k in &built.bytes {
+            let mut viewed_mask = 0u64;
+            let bytes_len = built.bytes.len();
+            if needs_slot_views && bytes_len > 0 {
+                for (bi, &k) in built.bytes.iter().enumerate() {
                     let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     if (table_plan.every_slot || slot_bit) && reads.has(u32::from(k)) {
                         if let Some(entry_idx) = built.at.get(k as usize).and_then(|&v| usize::from(v).checked_sub(1))
@@ -7176,6 +7239,9 @@ impl State {
                         {
                             let raw = built.records.get(entry_idx).copied().unwrap_or(NO_RECORD);
                             viewed.push((u32::from(k), entry_kind(e), raw));
+                            if bi < 64 {
+                                viewed_mask |= 1u64 << bi;
+                            }
                         }
                     }
                 }
@@ -7188,6 +7254,20 @@ impl State {
                     all_same_chunk = false;
                 }
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: c, offset: built.offset });
+            } else if twins.is_empty()
+                && !viewed.is_empty()
+                && reach as usize <= len
+                && bytes_len <= 64
+                && built.slot_chunk != 0
+                && (viewed_mask & !built.slot_mask) == 0
+            {
+                let c = built.slot_chunk;
+                if first_chunk == 0 {
+                    first_chunk = c;
+                } else if c != first_chunk {
+                    all_same_chunk = false;
+                }
+                starts.push(Placed { slot, source: Source::SlotTable(at), len, chunk: c, offset: built.slot_offset });
             } else {
                 if reach > built.count {
                     once!(
@@ -7236,8 +7316,25 @@ impl State {
                         *w = word;
                     }
                 }
-                all_same_chunk = false;
-                starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                if twins.is_empty() && !viewed.is_empty() && reach as usize <= len && bytes_len <= 64 {
+                    let (chunk, offset) = self.put(list, heap_key, host, &words[start..start + len])?;
+                    let b = self.built_existing_mut(compute, at);
+                    b.slot_words.clear();
+                    b.slot_words.extend_from_slice(&words[start..start + len]);
+                    b.slot_chunk = chunk;
+                    b.slot_offset = offset;
+                    b.slot_mask = viewed_mask;
+                    words.truncate(start);
+                    if first_chunk == 0 {
+                        first_chunk = chunk;
+                    } else if chunk != first_chunk {
+                        all_same_chunk = false;
+                    }
+                    starts.push(Placed { slot, source: Source::SlotTable(at), len, chunk, offset });
+                } else {
+                    all_same_chunk = false;
+                    starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                }
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -7247,6 +7344,7 @@ impl State {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+                        Source::SlotTable(at) => self.built_ref(compute, at).slot_words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
@@ -7294,6 +7392,7 @@ impl State {
                     {
                         let from: &[u32] = match p.source {
                             Source::Table(table) => &self.built_ref(compute, table).words,
+                            Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
                             Source::Own(start) => &words[start..start + p.len],
                         };
                         // SAFETY: room for `away` words at `to`, of the list's
@@ -7302,10 +7401,18 @@ impl State {
                         unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
                     }
                     (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
-                    if let Source::Table(table) = p.source {
-                        let built = self.built_existing_mut(compute, table);
-                        (built.chunk, built.offset) = (p.chunk, p.offset);
-                        crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                    match p.source {
+                        Source::Table(table) => {
+                            let built = self.built_existing_mut(compute, table);
+                            (built.chunk, built.offset) = (p.chunk, p.offset);
+                            crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        }
+                        Source::SlotTable(table) => {
+                            let built = self.built_existing_mut(compute, table);
+                            (built.slot_chunk, built.slot_offset) = (p.chunk, p.offset);
+                            crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                        }
+                        Source::Own(_) => {}
                     }
                     at += p.len;
                 }
@@ -7320,6 +7427,7 @@ impl State {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
@@ -7410,6 +7518,8 @@ impl State {
                 && built.counts.moved == now.moved
                 && tablefill::matches_transient_fast(layout, built.layout_hdr, built.count, &built.entries);
             built.made = false;
+            built.slot_chunk = 0;
+            built.slot_mask = 0;
             built.found.clear();
             if from_before {
                 let count = built.count;
@@ -7460,7 +7570,12 @@ impl State {
                             .get(next_bytes)
                             .map_or(u32::MAX, |&s| u32::from(s));
                     }
-                    let same_record = (all_in_heap || in_range.is_some()) && built.records[i] == record;
+                    let same_record = (all_in_heap || in_range.is_some())
+                        && {
+                            let prev = built.records[i];
+                            ((prev[0] ^ record[0]) | (prev[1] ^ record[1]) | (prev[2] ^ record[2]) | (prev[3] ^ record[3]))
+                                == 0
+                        };
                     let own = Own::of(old);
                     let carries = match own {
                         Own::None => true,
@@ -7568,7 +7683,8 @@ impl State {
                 }
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                    (now, count, layout, tablefill::layout_header(layout), true);
                 tablefill::add(N::BuiltTransient, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7654,7 +7770,8 @@ impl State {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list.id(), self.live.serial(), heap_key, writes);
-                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
+                    (now, count, layout, tablefill::layout_header(layout), true);
                 tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
                 tablefill::add(N::Entries, built.entries.len() as u64);
                 tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7665,6 +7782,8 @@ impl State {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
+            built.slot_chunk = 0;
+            built.slot_mask = 0;
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
             for (i, e) in built.entries.iter_mut().enumerate() {
