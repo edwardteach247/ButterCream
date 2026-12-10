@@ -25,3 +25,6 @@
 /saves/
 /runs/
 nvidia-profile-backup.txt
+
+# Internal engineering handoff notes (keep out of git)
+*[Hh][Aa][Nn][Dd][Oo][Ff][Ff]*.md
