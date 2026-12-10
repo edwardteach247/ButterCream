@@ -181,6 +181,18 @@ pub(crate) fn cached_figures() -> Option<Figures> {
     })
 }
 
+/// Current VRAM usage as a percentage of [`Figures::target`] (`0..=u32::MAX`),
+/// lock-free via [`cached_figures`] so callers (e.g. `texheap` adaptive spare
+/// sizing) never issue a DXGI syscall under a subsystem mutex.
+pub(crate) fn used_target_percent() -> Option<u32> {
+    let f = cached_figures()?;
+    let target = f.target();
+    if target == 0 {
+        return Some(100);
+    }
+    Some(((f.used.saturating_mul(100)) / target).min(u64::from(u32::MAX)) as u32)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -221,8 +233,11 @@ fn look() -> (Option<Figures>, u64) {
     if let Some(f) = out.0 {
         if f.used > f.target() {
             crate::texheap::request_trim(f.used - f.target());
-        } else if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
-            crate::texheap::notify_headroom();
+        } else {
+            crate::texheap::maybe_trim_to_adaptive();
+            if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
+                crate::texheap::notify_headroom();
+            }
         }
     }
     out

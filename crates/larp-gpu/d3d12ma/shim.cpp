@@ -224,11 +224,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
-            | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+        // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
+        // `STRATEGY_MIN_MEMORY` (which linearly walks `prevListIndex` under the
+        // exclusive pool mutex, causing 35-51 ms `create_tex` lock-convoy hitches).
+        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
@@ -307,13 +309,14 @@ extern "C" HRESULT larp_d3d12ma_alloc(
     const int target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[on_small ? 2 : target];
-    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
-        | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+    // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
+    // `STRATEGY_MIN_MEMORY` to eliminate exclusive pool-mutex streaming hitches.
+    in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
     UINT32 how = 0;
     if (FAILED(hr) && !grow) {
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
         hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
         how = 1;
     }

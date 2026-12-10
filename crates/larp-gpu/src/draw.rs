@@ -485,6 +485,10 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: (usize, Vec<u32>),
+    /// Per-submission memo of single-slot SRVs created by [`State::view_entry`]
+    /// for fed-heap `built.bytes` entries (`(heap_key, raw_record) -> (slot, last_list_id)`),
+    /// eliminating duplicate `CreateShaderResourceView` calls across draws in the same list.
+    byte_views: crate::host::FastMap<(usize, [u64; 4]), (u32, u64)>,
     /// `HostList::id()` on which this state has already held the single fed-heap
     /// `Shadow` via `bytes_word_from` / `table_constants`, avoiding repeat `hold_copy` calls.
     fed_held_list: u64,
@@ -940,7 +944,7 @@ struct ListScratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
-    viewed: Vec<(u32, ResourceType)>,
+    viewed: Vec<(u32, ResourceType, [u64; 4])>,
     twins: Vec<(u32, View, View)>,
     twin_kinds: Vec<Option<ResourceType>>,
 }
@@ -1069,13 +1073,14 @@ impl State {
         self.table_slots.iter_mut().flatten().for_each(|s| {
             if s.dirty {
                 s.built.made = false;
-                if let Some(alt) = s.alt.as_mut() {
+                for alt in s.alts.iter_mut().flatten() {
                     alt.made = false;
                 }
             }
         });
         self.persistent.invalidate_all();
         self.singles.1.clear();
+        self.byte_views.clear();
         self.list_views.clear();
         self.last_list_view = (0, 0, 0);
         self.tables_gone = true;
@@ -1262,11 +1267,11 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
-    /// Secondary MRU built table for this root slot so passes that alternate
-    /// between two transient layouts (A -> B -> A) hit incremental carry builds
-    /// instead of rebuilding from scratch on every draw.
-    alt: Option<Box<Built>>,
-    /// Cached `size_of::<Built>() + built.retained_bytes() + alt_bytes` computed
+    /// Secondary MRU built tables for this root slot so passes that cycle
+    /// across up to three transient layouts (A -> B -> C -> A) hit incremental
+    /// carry builds instead of rebuilding from scratch on every draw.
+    alts: [Option<Box<Built>>; 2],
+    /// Cached `size_of::<Built>() + built.retained_bytes() + alts_bytes` computed
     /// during `SlotTable::forget()` while hot in L1; `usize::MAX` means dirty.
     cached_bytes: usize,
 }
@@ -1278,7 +1283,7 @@ impl Default for SlotTable {
             table: 0,
             described: Described::None,
             built: Box::default(),
-            alt: None,
+            alts: [None, None],
             cached_bytes: usize::MAX,
         }
     }
@@ -1527,7 +1532,7 @@ impl SlotTable {
             self.described = Described::None;
             self.built.reuse();
             let mut bytes = std::mem::size_of::<Built>() + self.built.retained_bytes();
-            if let Some(alt) = self.alt.as_mut() {
+            for alt in self.alts.iter_mut().flatten() {
                 alt.reuse();
                 bytes += std::mem::size_of::<Built>() + alt.retained_bytes();
             }
@@ -2500,13 +2505,12 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
-        // Wake all helpers on burst (>= 2048 slot) sweeps, and ramp quickly
-        // (~384 slots per helper) so streaming bursts of 1k-6k slots engage
-        // all available cores instead of leaving helpers idle.
-        let wake_helpers = if slots.len() >= 2048 {
+        // Scale helper wake count gently (~1024 slots per helper) so medium sweeps
+        // avoid waking cold threads while large bursts (>= 4096 slots) engage all cores.
+        let wake_helpers = if slots.len() >= 4096 {
             self.helpers
         } else {
-            (slots.len() / 384).clamp(1, self.helpers)
+            (slots.len() / 1024).clamp(1, self.helpers)
         };
         if wake_helpers == 0 {
             for (k, &index) in slots.iter().enumerate() {
@@ -3685,6 +3689,7 @@ impl State {
             built_pool_bytes,
             lent,
             singles,
+            byte_views,
             fed_held_list,
             list_views,
             last_list_view,
@@ -3770,6 +3775,7 @@ impl State {
         }
         singles.0 = 0;
         singles.1.reuse();
+        byte_views.reuse();
         *fed_held_list = 0;
         list_views.reuse();
         *last_list_view = (0, 0, 0);
@@ -3814,6 +3820,7 @@ impl State {
             + self.persistent.retained_bytes()
             + retained_vec_bytes(&self.built_pool)
             + retained_vec_bytes(&self.singles.1)
+            + retained_map_bytes(&self.byte_views)
             + retained_vec_bytes(&self.list_views)
             + retained_vec_bytes(&self.upload_blocks)
             + retained_vec_bytes(&self.scratch.values)
@@ -3841,12 +3848,11 @@ impl State {
             bytes += if slot.cached_bytes != usize::MAX {
                 slot.cached_bytes
             } else {
-                std::mem::size_of::<Built>()
-                    + slot.built.retained_bytes()
-                    + slot
-                        .alt
-                        .as_ref()
-                        .map_or(0, |a| std::mem::size_of::<Built>() + a.retained_bytes())
+                let mut sz = std::mem::size_of::<Built>() + slot.built.retained_bytes();
+                for alt in slot.alts.iter().flatten() {
+                    sz += std::mem::size_of::<Built>() + alt.retained_bytes();
+                }
+                sz
             };
         }
         bytes += self.built_pool_bytes;
@@ -4098,17 +4104,16 @@ impl State {
         at.cached_bytes = usize::MAX;
         if let Some(layout) = crate::tablefill::noted(handle) {
             if at.built.made && at.built.layout != 0 && at.built.layout != layout {
-                if let Some(mut alt) = at.alt.take() {
-                    if alt.made && alt.layout == layout {
-                        let prev = std::mem::replace(&mut at.built, alt);
-                        at.alt = Some(prev);
-                    } else {
-                        alt.made = false;
-                        alt.prior = false;
-                        let prev = std::mem::replace(&mut at.built, alt);
-                        at.alt = Some(prev);
-                    }
-                } else {
+                if at.alts[0].as_ref().is_some_and(|a| a.made && a.layout == layout) {
+                    let hit = at.alts[0].take().unwrap();
+                    let prev = std::mem::replace(&mut at.built, hit);
+                    at.alts[0] = Some(prev);
+                } else if at.alts[1].as_ref().is_some_and(|a| a.made && a.layout == layout) {
+                    let hit = at.alts[1].take().unwrap();
+                    let prev = std::mem::replace(&mut at.built, hit);
+                    let older = at.alts[0].replace(prev);
+                    at.alts[1] = older;
+                } else if at.alts[0].is_none() {
                     let fresh = self
                         .built_pool
                         .pop()
@@ -4119,7 +4124,27 @@ impl State {
                         })
                         .unwrap_or_default();
                     let prev = std::mem::replace(&mut at.built, fresh);
-                    at.alt = Some(prev);
+                    at.alts[0] = Some(prev);
+                } else if at.alts[1].is_none() {
+                    let fresh = self
+                        .built_pool
+                        .pop()
+                        .map(|b| {
+                            let sz = std::mem::size_of::<Built>() + b.retained_bytes();
+                            self.built_pool_bytes = self.built_pool_bytes.saturating_sub(sz);
+                            b
+                        })
+                        .unwrap_or_default();
+                    let prev = std::mem::replace(&mut at.built, fresh);
+                    let older = at.alts[0].replace(prev);
+                    at.alts[1] = older;
+                } else {
+                    let mut victim = at.alts[1].take().unwrap();
+                    victim.made = false;
+                    victim.prior = false;
+                    let prev = std::mem::replace(&mut at.built, victim);
+                    let older = at.alts[0].replace(prev);
+                    at.alts[1] = older;
                 }
             }
             // (Whether the list of the fill before stands: a build from it.)
@@ -5555,10 +5580,11 @@ impl State {
         let par_len = if crate::perf_flags::diag_checks() { named } else { slots.len() };
         #[cfg(not(feature = "diagnostics"))]
         let par_len = slots.len();
-        // Fan out across helper threads on burst sweeps (>= 512 slots);
-        // small steady updates (< 512 slots) finish serially with zero wakeup tail.
+        // Fan out across helper threads only on large burst sweeps (>= 2048 slots);
+        // smaller updates finish in < 1 ms serially on the MMCSS submit thread,
+        // eliminating 6-7 ms OS condvar wakeup tail stalls on 600-slot sweeps.
         let mut t_pool = t_collect;
-        let serial_start = if par_len >= 512 && heap_pass_parallel_enabled() {
+        let serial_start = if par_len >= 2048 && heap_pass_parallel_enabled() {
             let mut results = std::mem::take(&mut picks.results_scratch);
             results.clear();
             results.resize_with(par_len, || None);
@@ -7148,7 +7174,8 @@ impl State {
                         if let Some(entry_idx) = built.at.get(k as usize).and_then(|&v| usize::from(v).checked_sub(1))
                             && let Some(&e) = built.entries.get(entry_idx)
                         {
-                            viewed.push((u32::from(k), entry_kind(e)));
+                            let raw = built.records.get(entry_idx).copied().unwrap_or(NO_RECORD);
+                            viewed.push((u32::from(k), entry_kind(e), raw));
                         }
                     }
                 }
@@ -7203,8 +7230,8 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind) in viewed.iter() {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                for &(k, kind, raw) in viewed.iter() {
+                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, raw)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
@@ -8329,15 +8356,49 @@ impl State {
         heap_key: usize,
         handle: u64,
         kind: ResourceType,
+        raw: [u64; 4],
     ) -> Option<u32> {
-        let Some(view) = crate::descriptor::view(handle) else {
+        let list_id = list.id();
+        let cacheable = raw != NO_RECORD && kind != ResourceType::Uav;
+        if cacheable && let Some(&(index, held_list)) = self.byte_views.get(&(heap_key, raw)) {
+            if held_list == list_id {
+                return Some(index);
+            }
+            // Mid-list cut onto a new `HostList`: the single slot & held resource still
+            // stand for this submission, so only re-note readability on the new host list.
+            let view = match crate::descriptor::parse_raw_record(raw) {
+                crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::view_from_record(&r),
+                _ => crate::descriptor::view(handle),
+            };
+            if let Some(view) = view {
+                let steady = readable(list, kind, &view, None);
+                if matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
+                    if let Some(entry) = self.byte_views.get_mut(&(heap_key, raw)) {
+                        entry.1 = list_id;
+                    }
+                }
+                return Some(index);
+            }
+        }
+        let view = if raw != NO_RECORD {
+            match crate::descriptor::parse_raw_record(raw) {
+                crate::descriptor::ParsedRecord::Staged(r) => crate::descriptor::view_from_record(&r),
+                _ => crate::descriptor::view(handle),
+            }
+        } else {
+            crate::descriptor::view(handle)
+        };
+        let Some(view) = view else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        let steady = readable(list, kind, &view, None);
+        if cacheable && matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
+            self.byte_views.insert((heap_key, raw), (index, list_id));
+        }
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         Some(index)
     }

@@ -53,42 +53,58 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
-/// Target number of pre-allocated spare 64 MiB texture heaps kept ready off-thread
-/// (`LARP_TEXHEAP_SPARES`, default 5; set 0 to disable). Eliminates synchronous
-/// 13-65 ms WDDM `CreateHeap(64 MiB)` stalls inside D3D12MA's pool mutex during
-/// scene transitions and 1440p streaming bursts without pushing VRAM past budget
-/// (still strictly gated by `cardmem::may_grow(BLOCK + PREWARM_HEADROOM)`).
-fn spare_target() -> usize {
-    static TARGET: OnceLock<usize> = OnceLock::new();
-    *TARGET.get_or_init(|| {
-        // Keep 6 spares (4 non-RTDS + 2 RTDS = 192 MiB on 32 MiB blocks) so
-        // 2-heap RTDS bursts at scene transitions do not hit synchronous
-        // 35-50 ms WDDM CreateHeap fallbacks (still strictly budget-gated).
-        let default = 6;
+/// Explicit user override for spare texture heap count (`LARP_TEXHEAP_SPARES`,
+/// `0` disables). When unset, [`adaptive_spare_target`] scales automatically by
+/// live VRAM headroom: 8 spares (6 non-RTDS + 2 RTDS) below 65% of VRAM target
+/// to absorb initial world-streaming bursts with zero 50 ms `CreateHeap` misses,
+/// tapering off-thread to 4 spares (65–79%) and 2 spares (>= 80%) to reclaim
+/// 64–128 MiB peak VRAM under steady 1440p gameplay.
+fn spare_target_env() -> Option<usize> {
+    static ENV: OnceLock<Option<usize>> = OnceLock::new();
+    *ENV.get_or_init(|| {
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(default)
-            .min(16)
+            .map(|v| v.min(16))
     })
 }
 
-/// Tapers the spare texture heap target only under severe host physical RAM
-/// pressure (`< 512 MiB` -> 0, `< 1 GiB` -> 2). Because `D3D12_HEAP_TYPE_DEFAULT`
-/// lives in GPU VRAM (already guarded by `cardmem::may_grow`), tapering to `1`
-/// at `< 2 GiB` allowed the Windows file cache (`LARP_FILES_BUFFERED=1`) to
-/// collapse the pool to a single spare that RTDS (`0x1084`) could hold while
-/// starving non-RTDS (`0x1044`) into 83 ms 12-thread `CreateHeap` freezes.
-fn effective_spare_target(base: usize) -> usize {
+fn spare_pool_enabled() -> bool {
+    spare_target_env() != Some(0)
+}
+
+#[inline]
+fn warmer_count() -> usize {
+    if crate::cpus::usable() >= 8 { 3 } else { 1 }
+}
+
+/// Pure adaptive spare-target curve combining `LARP_TEXHEAP_SPARES`, live VRAM
+/// `%` of `cardmem::Figures::target()`, and severe physical RAM pressure taper.
+#[inline]
+fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
     const MIB: u64 = 1024 * 1024;
-    if base == 0 {
-        return 0;
-    }
-    match crate::host::available_physical_ram() {
+    let base = match env_override {
+        Some(0) => return 0,
+        Some(v) => v.min(16),
+        None => match used_pct {
+            Some(pct) if pct >= 80 => 2,
+            Some(pct) if pct >= 65 => 4,
+            _ => 8,
+        },
+    };
+    match avail_ram {
         Some(avail) if avail < 512 * MIB => 0,
         Some(avail) if avail < 1024 * MIB => base.min(2),
         _ => base,
     }
+}
+
+fn effective_spare_target() -> usize {
+    adaptive_spare_target(
+        spare_target_env(),
+        crate::cardmem::used_target_percent(),
+        crate::host::available_physical_ram(),
+    )
 }
 
 /// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
@@ -207,6 +223,23 @@ pub(crate) fn request_trim(excess: u64) {
     }
 }
 
+/// Lock-free check called from `cardmem::look()`: wakes `larp-texheap-warm` to
+/// asynchronously drop excess idle spares whenever the adaptive VRAM curve
+/// tapers down (e.g. crossing 65% or 80% of VRAM target).
+pub(crate) fn maybe_trim_to_adaptive() {
+    let bytes = SPARE_BYTES.load(Ordering::Relaxed);
+    if bytes == 0 {
+        return;
+    }
+    let cap_bytes = (effective_spare_target() as u64).saturating_mul(block_size());
+    if bytes > cap_bytes
+        && let Some(pool) = SPARE_POOL.get()
+    {
+        let _guard = pool.state.try_lock();
+        pool.wake.notify_all();
+    }
+}
+
 /// Called from `cardmem::look()` when VRAM headroom opens back up below
 /// `target() - block_size()` so trimmed spares refill proactively *before*
 /// the next streaming burst rather than waiting for a synchronous miss.
@@ -216,7 +249,7 @@ pub(crate) fn notify_headroom() {
     }
     if let Some(pool) = SPARE_POOL.get() {
         if let Ok(st) = pool.state.try_lock()
-            && st.warming_workers < 2
+            && st.warming_workers < warmer_count()
         {
             drop(st);
             pool.wake.notify_all();
@@ -230,8 +263,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
             state: Mutex::new(SpareState { buckets: Vec::new(), garbage: Vec::new(), warming_workers: 0 }),
             wake: Condvar::new(),
         });
-        let base_target = spare_target();
-        let warmers = if crate::cpus::usable() >= 8 { 2 } else { 1 };
+        let warmers = warmer_count();
         for worker_idx in 0..warmers {
             let worker_pool = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
@@ -279,7 +311,34 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                         continue;
                                     }
                                 }
-                                let effective = effective_spare_target(base_target);
+                                let effective = effective_spare_target();
+                                let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
+                                if total_heaps > effective {
+                                    let drop_n = total_heaps - effective;
+                                    let mut to_drop = Vec::with_capacity(drop_n);
+                                    let mut dropped_bytes = 0u64;
+                                    for _ in 0..drop_n {
+                                        if let Some(b) = st.buckets.iter_mut().max_by_key(|b| b.heaps.len())
+                                            && let Some(h) = b.heaps.pop()
+                                        {
+                                            dropped_bytes += b.spec.size;
+                                            to_drop.push(h);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if dropped_bytes > 0 {
+                                        let _ = SPARE_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                            Some(cur.saturating_sub(dropped_bytes))
+                                        });
+                                    }
+                                    if !to_drop.is_empty() {
+                                        drop(st);
+                                        drop(to_drop);
+                                        st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        continue;
+                                    }
+                                }
                                 let total_planned: usize =
                                     st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
@@ -338,7 +397,7 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 b.in_flight = b.in_flight.saturating_sub(1);
                             }
                             if let Some(h) = made_heap {
-                                let effective = effective_spare_target(base_target);
+                                let effective = effective_spare_target();
                                 let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                                 if TRIM_EXCESS.load(Ordering::Acquire) == 0
                                     && total_heaps < effective
@@ -375,10 +434,9 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     if heap.is_null() {
         return 0;
     }
-    let target = spare_target();
     let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
         | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
-    if target == 0 || size != block_size() || (flags & tex_flags) == 0 || crate::host::host().is_none() {
+    if !spare_pool_enabled() || size != block_size() || (flags & tex_flags) == 0 || crate::host::host().is_none() {
         return 0;
     }
     let Some(pool) = SPARE_POOL.get() else {
@@ -387,7 +445,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     // SAFETY: D3D12MA transfers its single COM ownership reference to us when we return 1.
     let heap = unsafe { ID3D12Heap::from_raw(heap) };
     let spec = SpareSpec { size, alignment, flags };
-    let effective = effective_spare_target(target);
+    let effective = effective_spare_target();
     let under_target = TRIM_EXCESS.load(Ordering::Acquire) == 0 && crate::cardmem::may_grow(0);
     let wake_for_garbage = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -420,15 +478,14 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
 /// the background prewarmer to mint the next spare outside D3D12MA's pool lock.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32) -> *mut c_void {
-    let target = spare_target();
     let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
         | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
-    if target == 0 || size != block_size() || (flags & tex_flags) == 0 {
+    if !spare_pool_enabled() || size != block_size() || (flags & tex_flags) == 0 {
         return std::ptr::null_mut();
     }
     let spec = SpareSpec { size, alignment, flags };
     let pool = spare_pool();
-    let popped = {
+    let (popped, target) = {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let idx = match st.buckets.iter().position(|b| b.spec == spec) {
             Some(i) => i,
@@ -447,7 +504,7 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
                 Some(cur.saturating_sub(spec.size))
             });
         }
-        let effective = effective_spare_target(target);
+        let effective = effective_spare_target();
         let total_planned: usize = st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
         let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
         let cap = bucket_target(spec, effective, has_rtds);
@@ -456,12 +513,12 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         if need_more {
             SPARE_NEEDED.store(true, Ordering::Relaxed);
         }
-        let need_wake = need_more && st.warming_workers < 2;
+        let need_wake = need_more && st.warming_workers < warmer_count();
         drop(st);
         if need_wake {
             pool.wake.notify_all();
         }
-        popped
+        (popped, effective)
     };
     match popped {
         Some(heap) => {
@@ -857,5 +914,22 @@ mod tests {
         assert_eq!(super::bucket_target(non_rtds, 5, true), 4);
         assert_eq!(super::bucket_target(rtds, 4, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 4, true), 3);
+        assert_eq!(super::bucket_target(rtds, 8, true), 2);
+        assert_eq!(super::bucket_target(non_rtds, 8, true), 6);
+        assert_eq!(super::bucket_target(rtds, 2, true), 1);
+        assert_eq!(super::bucket_target(non_rtds, 2, true), 1);
+
+        // Adaptive VRAM-aware spare target curve: 8 (<65%), 4 (65-79%), 2 (>=80%), with RAM taper.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(super::adaptive_spare_target(None, None, Some(8 * GIB)), 8);
+        assert_eq!(super::adaptive_spare_target(None, Some(40), Some(8 * GIB)), 8);
+        assert_eq!(super::adaptive_spare_target(None, Some(65), Some(8 * GIB)), 4);
+        assert_eq!(super::adaptive_spare_target(None, Some(79), Some(8 * GIB)), 4);
+        assert_eq!(super::adaptive_spare_target(None, Some(80), Some(8 * GIB)), 2);
+        assert_eq!(super::adaptive_spare_target(None, Some(95), Some(8 * GIB)), 2);
+        assert_eq!(super::adaptive_spare_target(Some(0), Some(20), Some(8 * GIB)), 0);
+        assert_eq!(super::adaptive_spare_target(Some(6), Some(90), Some(8 * GIB)), 6);
+        assert_eq!(super::adaptive_spare_target(None, Some(20), Some(768 << 20)), 2);
+        assert_eq!(super::adaptive_spare_target(None, Some(20), Some(256 << 20)), 0);
     }
 }
