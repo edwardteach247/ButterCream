@@ -1113,6 +1113,31 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
 
 /// (`LARP_VIEW_SHAPES`) Names a placed buffer view of per-frame memory using an
 /// epoch-guarded ring slot until its shape recurs across multiple frames.
+/// Takes a lazy view constructor so the 99.7% TLS/index hit path never builds
+/// a 128-byte `View::Placed`.
+#[inline]
+fn named_words_lazy(shape: &Shape, address: u64, make_view: impl FnOnce() -> View) -> Option<[u32; 2]> {
+    let h = shape_hash(shape);
+    match shape_known(shape, h) {
+        Some(Some(n)) => return Some(placed_words(n, address)),
+        Some(None) => return None,
+        None => {}
+    }
+    named_words_cold(shape, h, address, make_view())
+}
+
+#[cold]
+#[inline(never)]
+fn named_words_cold(shape: &Shape, h: u64, address: u64, view: View) -> Option<[u32; 2]> {
+    if !stage::per_frame(&view) || setnames::recurring(h) {
+        return shape_insert_missed(shape, h).map(|n| placed_words(n, address));
+    }
+    if let Some(name) = setnames::name(&view) {
+        return Some(placed_words(setnames::FRAMED_SHAPE, name));
+    }
+    shape_insert_missed(shape, h).map(|n| placed_words(n, address))
+}
+
 fn named_words(view: &View, shape: &Shape, address: u64) -> Option<[u32; 2]> {
     let h = shape_hash(shape);
     match shape_known(shape, h) {
@@ -1557,10 +1582,15 @@ impl Views {
 /// skipping redundant normalization, mip-handle checks, and `Shape` copying on
 /// the ~460k/sec `create_placed_srv` buffer fast path.
 #[inline]
-fn words_for_placed_buffer(view: &View, shape: &Shape, address: u64) -> [u32; 2] {
+fn words_for_placed_buffer_srv_lazy(
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    shape: &Shape,
+    address: u64,
+) -> [u32; 2] {
     if setnames::on()
         && address >> PLACED_ADDRESS_BITS == 0
-        && let Some(words) = named_words(view, shape, address)
+        && let Some(words) = named_words_lazy(shape, address, || View::Placed(false, *resource, *desc))
     {
         #[cfg(feature = "diagnostics")]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1573,7 +1603,10 @@ fn words_for_placed_buffer(view: &View, shape: &Shape, address: u64) -> [u32; 2]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return placed_words(shape, address);
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(View::Placed(false, *resource, *desc))
 }
 
 /// Record words for an already-normalized placed view (skipping duplicate
@@ -2422,20 +2455,20 @@ pub(crate) extern "system" fn create_placed_srv(
             ];
             let shape: Shape = (false, resource, rest);
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            let view = View::Placed(false, resource, desc);
-            let [i, generation] = words_for_placed_buffer(&view, &shape, address);
-            let carried = stage::carry(&view, i, generation);
+            let [i, generation] = words_for_placed_buffer_srv_lazy(&resource, &desc, &shape, address);
+            let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&resource, &desc, i, generation);
             write_words(handle, i, generation, Some(carried));
             if let Some((heap, index)) = shader_slot(handle)
                 && let Some(Some(host)) = heap.host.get()
             {
-                host.mirror_written_buffer(
+                host.mirror_written_buffer_srv_fast(
                     index,
                     handle,
                     i,
                     generation,
-                    &view,
-                    false,
+                    &resource,
+                    &desc,
+                    precomputed_stride,
                     stage::is_carried_bytes(&carried),
                 );
                 return;

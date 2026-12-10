@@ -1046,16 +1046,19 @@ pub(crate) fn filled(system: usize, len: usize) {
 
 /// The streaming allocator takes the memory `[system, system + len)` back
 /// (`crate::pager`): the pieces whose system copies meet it are released.
-pub(crate) fn released(system: usize, len: usize) {
+pub(crate) fn released(system: usize, len: usize) -> bool {
     if RANGE[1].load(Relaxed) == 0 {
-        return;
+        return false;
     }
     let mut g = state();
-    let Some(s) = g.as_mut() else { return };
+    let Some(s) = g.as_mut() else { return false };
+    let mut any = false;
     for address in s.meeting(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+        any = true;
     }
+    any
 }
 
 /// Records diagnostic attribution when a piece address is answered.
