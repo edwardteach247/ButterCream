@@ -327,14 +327,30 @@ impl Shader {
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.dxil`), by the hash crash reports name it with. Optional
+                // `LARP_SHADER_SAVE_HASH=h1,h2,...` restricts saving to matching shader hashes.
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    static SAVE_FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+                    let filter = SAVE_FILTER.get_or_init(|| {
+                        std::env::var("LARP_SHADER_SAVE_HASH").ok().map(|s| {
+                            s.split(',')
+                                .map(|h| h.trim().to_ascii_lowercase())
+                                .filter(|h| !h.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    let allow = match filter {
+                        Some(list) if !list.is_empty() => list.iter().any(|h| h.eq_ignore_ascii_case(&self.hash)),
+                        _ => true,
+                    };
+                    if allow {
+                        let dir = std::path::PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        }
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the

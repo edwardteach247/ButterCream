@@ -185,8 +185,15 @@ pub(crate) fn ram_trim_free(keep: usize) -> u64 {
 fn free(pooled: Arc<Pooled>) {
     if let Some(r) = resetter() {
         let kind = pooled.kind;
-        r.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
-        r.wake.notify_one();
+        let was_empty = {
+            let mut q = r.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let empty = q[0].is_empty() && q[1].is_empty() && q[2].is_empty();
+            q[kind].push(pooled);
+            empty
+        };
+        if was_empty {
+            r.wake.notify_one();
+        }
         return;
     }
     reset_now(&pooled);
@@ -258,7 +265,9 @@ fn open_with<T>(
             Ok(p)
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
-    COUNTS[LISTS].fetch_add(1, Relaxed);
+    if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+        COUNTS[LISTS].fetch_add(1, Relaxed);
+    }
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
@@ -273,7 +282,9 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
+        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+            COUNTS[USED].fetch_add(1, Relaxed);
+        }
     }
     true
 }

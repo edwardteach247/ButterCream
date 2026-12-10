@@ -307,13 +307,19 @@ fn retire(q: &Queue) {
         let n = running.iter().take_while(|r| r.0 <= done).count();
         running.drain(..n).collect()
     };
+    if ran.is_empty() {
+        return;
+    }
+    let mut reap = crate::host::DeferredReap::default();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     for (_, IdleList(list)) in ran {
-        list.release();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        list.release_into(&mut reap);
         if idle.len() < IDLE_MOST {
             idle.push(IdleList(list));
         }
     }
+    drop(idle);
+    reap.flush();
 }
 
 /// Fallback if a synchronous submission ever carries RT build boundaries.
