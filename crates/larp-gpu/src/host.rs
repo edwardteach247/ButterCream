@@ -152,6 +152,18 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// True if the copy queue's fence has reached `target` (used by `crate::heapfeed`
+/// to resume direct ReBAR writes immediately after copy-queue DMA finishes).
+#[inline]
+pub(crate) fn copy_completed_at_least(target: u64) -> bool {
+    if target == 0 {
+        return true;
+    }
+    let Some(host) = host() else { return false };
+    // SAFETY: plain query on a live fence.
+    unsafe { host.copy_fence.GetCompletedValue() >= target }
+}
+
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
@@ -324,7 +336,7 @@ fn copies_are_disjoint(copies: &[CopyRef<'_>]) -> bool {
     if copies.len() < 16 {
         return false;
     }
-    let mut ends = [(0usize, 0u64); 8];
+    let mut ends = [(0usize, 0u64); 32];
     let mut used = 0usize;
     for c in copies {
         let Some(end) = c.at.checked_add(c.len) else {
@@ -7784,7 +7796,7 @@ impl Host {
         } else {
             None
         };
-        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, ..)| q.len());
         let total = pieces.len() + non_pieces;
         if total > 0 {
             let split_for_tiles = !pieces.is_empty()
@@ -7802,17 +7814,8 @@ impl Host {
                         len: send.len,
                     });
                 }
-                if let Some((ref queued, ref buffer)) = heap {
-                    for q in queued {
-                        copies.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        });
-                    }
+                if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
@@ -7857,22 +7860,16 @@ impl Host {
                         len: send.len,
                     });
                 }
-                if let Some((ref queued, ref buffer)) = heap {
-                    for q in queued {
-                        copies.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        });
-                    }
+                if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
             }
-            self.signal_copies();
+            let copy_fence_val = self.signal_copies();
+            if let Some((_, _, _, copy_gen)) = &heap {
+                crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+            }
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -7889,11 +7886,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _arenas, _buffer, _gen)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
+                    if let Some(buf) = q.own_buffer {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(buf);
                     }
                 }
             }
@@ -7932,7 +7929,7 @@ impl Host {
         } else {
             None
         };
-        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, ..)| q.len());
         let total = pieces.len() + non_pieces;
         if total > 0 {
             // If `pieces` are waiting behind uncompleted graphics tile mappings,
@@ -7951,8 +7948,8 @@ impl Host {
                         len: send.len,
                     });
                 }
-                if let Some((ref queued, ref buffer)) = heap {
-                    copies.extend(queued.iter().map(|q| q.copy_to(buffer)));
+                if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
@@ -7997,11 +7994,15 @@ impl Host {
                         len: send.len,
                     });
                 }
-                if let Some((ref queued, ref buffer)) = heap {
-                    copies.extend(queued.iter().map(|q| q.copy_to(buffer)));
+                if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
+                    copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                 }
                 self.copy_send_refs(number, &copies);
                 drop(copies);
+            }
+            if let Some((_, _, _, copy_gen)) = &heap {
+                let copy_fence_val = self.signal_copies();
+                crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
             }
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8019,11 +8020,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _arenas, _buffer, _gen)) = heap {
                 for q in queued {
-                    if q.arena.is_none() {
+                    if let Some(buf) = q.own_buffer {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(buf);
                     }
                 }
             }
@@ -8403,19 +8404,31 @@ impl Host {
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
             return;
         }
-        let (copies, mut runs) = if let Some((heap_start, compacted)) = &compacted {
-            let mut runs = copy_runs(&compacted[..*heap_start]);
-            if runs.is_empty() {
-                runs.push(Vec::new());
-            }
-            runs[0].extend(*heap_start..compacted.len());
-            (compacted.as_slice(), runs)
-        } else {
-            (copies, copy_runs(copies))
-        };
+        let (copies, mut runs, direct_heap_tail): (&[CopyRef<'_>], Vec<Vec<usize>>, &[CopyRef<'_>]) =
+            if let Some((heap_start, compacted)) = &compacted {
+                // `compacted[*heap_start..]` is already disjoint from `compacted[..*heap_start]`,
+                // sorted by destination offset, and coalesced by `compact_heap_copies`:
+                // emit it straight into the first list in O(N) without re-sorting in `emit_run`.
+                let mut runs = copy_runs(&compacted[..*heap_start]);
+                if runs.is_empty() {
+                    runs.push(Vec::new());
+                }
+                (compacted.as_slice(), runs, &compacted[*heap_start..])
+            } else {
+                (copies, copy_runs(copies), &[])
+            };
         if runs.is_empty() {
             return;
         }
+        let emit_direct = |list: &ID3D12GraphicsCommandList,
+                           tail: &[CopyRef<'_>],
+                           local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
+            for copy in tail {
+                list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
+                local[2 * copy.class as usize] += 1;
+                local[2 * copy.class as usize + 1] += copy.len;
+            }
+        };
         let emit_run = |list: &ID3D12GraphicsCommandList,
                         run: &mut [usize],
                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
@@ -8488,6 +8501,9 @@ impl Host {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, run, &mut local);
+                            if r_idx == 0 && !direct_heap_tail.is_empty() {
+                                emit_direct(&list, direct_heap_tail, &mut local);
+                            }
                         }
                         list.Close()?;
                         crate::heapfeed::flush_wc();
@@ -8511,7 +8527,7 @@ impl Host {
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
-        for run in &mut runs {
+        for (r_idx, run) in runs.iter_mut().enumerate() {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -8521,6 +8537,9 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, run, &mut local);
+                    if r_idx == 0 && !direct_heap_tail.is_empty() {
+                        emit_direct(&list, direct_heap_tail, &mut local);
+                    }
                     list.Close()?;
                     crate::heapfeed::flush_wc();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8553,7 +8572,7 @@ impl Host {
     /// Signals `copy_fence` behind any copy-queue lists submitted since the
     /// last signal. Called both right after [`Self::early_copy_kick`] (so DMA
     /// can complete and signal the fence during CPU prep) and in [`Self::behind_copies`].
-    fn signal_copies(&self) {
+    pub(crate) fn signal_copies(&self) -> u64 {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -8562,6 +8581,9 @@ impl Host {
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+            value
+        } else {
+            self.copy_sent.load(Ordering::Acquire)
         }
     }
 

@@ -183,6 +183,103 @@ impl Staging {
         }
     }
 
+    /// Returns the underlying upload buffer of `arena` without cloning COM refcounts.
+    #[inline]
+    pub(crate) fn arena_buffer(&self, arena: usize) -> Option<&ID3D12Resource> {
+        self.arenas.get(arena)?.as_ref().map(|a| &a.buffer)
+    }
+
+    /// Returns a writable pointer to `offset` inside `arena`'s persistent mapping.
+    #[inline]
+    pub(crate) fn arena_data(&self, arena: usize, offset: u64) -> Option<*mut u8> {
+        let a = self.arenas.get(arena)?.as_ref()?;
+        // SAFETY: caller ensures `offset` lies within this arena's `ARENA` mapping.
+        Some(unsafe { a.data.add(offset as usize) })
+    }
+
+    /// Extends the tail piece of the current arena contiguously in place when
+    /// `a.used == expected_end` and `extra` fits, avoiding a new `Queued` entry,
+    /// `waiting` count increment, COM clone, and separate `CopyBufferRegion`.
+    #[inline]
+    pub(crate) fn try_extend(&mut self, arena: usize, expected_end: u64, extra: u64) -> Option<*mut u8> {
+        if self.current != Some(arena) {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena)?.as_mut()?;
+        if a.used != expected_end || a.used.checked_add(extra).is_none_or(|end| end > ARENA) {
+            return None;
+        }
+        a.used += extra;
+        a.usage.idle_since = None;
+        // SAFETY: `expected_end + extra <= ARENA`.
+        Some(unsafe { a.data.add(expected_end as usize) })
+    }
+
+    /// Like [`Staging::cut_from`], but avoids cloning `ID3D12Resource` on arena
+    /// cuts (returns `own_buffer: None` for arena slices; `Some(buffer)` only
+    /// for rare `> ARENA_PIECE_MOST` dedicated buffers) and leaves `a.used` at
+    /// `offset + len` (starting each fresh cut 16-byte aligned) so contiguous
+    /// follow-up writes can coalesce via [`Staging::try_extend`].
+    pub(crate) fn cut_ref_from(
+        &mut self,
+        len: u64,
+        made: &mut Option<Made>,
+    ) -> Result<(Option<ID3D12Resource>, u64, *mut u8, Option<usize>), Want> {
+        let (name, made_cb) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made: made_cb };
+        if len > ARENA_PIECE_MOST {
+            return match made.take() {
+                Some(m) if m.own && m.len >= len => Ok((Some(m.buffer), 0, m.data, None)),
+                Some(m) => {
+                    *made = Some(m);
+                    Err(want(true))
+                }
+                None => Err(want(true)),
+            };
+        }
+        let has_room_aligned = |s: &Self| {
+            s.current.is_some_and(|i| {
+                let a = s.arenas[i].as_ref().unwrap();
+                a.used.next_multiple_of(16).saturating_add(len) <= ARENA
+            })
+        };
+        if !has_room_aligned(self) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            if let Some(i) = free {
+                self.arenas[i].as_mut().unwrap().used = 0;
+                self.current = Some(i);
+            } else {
+                let Some(m) = made.take() else {
+                    return Err(want(false));
+                };
+                if m.own {
+                    *made = Some(m);
+                    return Err(want(false));
+                }
+                let arena = Some(Arena { buffer: m.buffer, data: m.data, used: 0, usage: Usage::default() });
+                let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+                if i == self.arenas.len() {
+                    self.arenas.push(arena);
+                } else {
+                    self.arenas[i] = arena;
+                }
+                self.current = Some(i);
+            }
+        }
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = a.used.next_multiple_of(16);
+        a.used = at + len;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
+        // SAFETY: `at + len <= ARENA`.
+        Ok((None, at, unsafe { a.data.add(at as usize) }, Some(i)))
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }

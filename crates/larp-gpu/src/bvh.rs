@@ -31,15 +31,23 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+/// not readable. Uses VEH-protected `read_title_known` (zero kernel syscalls
+/// for committed stack/heap/image/piece memory, automatic `ReadProcessMemory`
+/// fallback on fault).
+#[inline]
+fn read_known<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    crate::host::read_title_known(at as *const u8, bytes).then_some(v)
+}
+
+#[cfg(feature = "diagnostics")]
+fn read<T: Copy + Default>(at: u64) -> Option<T> {
+    read_known(at)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -56,7 +64,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read_known::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
@@ -70,7 +78,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         }
         let read_ok = RECORDS.with_borrow_mut(|records| {
             records.resize(rec_len, 0);
-            if crate::host::read_into((ib + 12) as *const u8, records) {
+            if crate::host::read_title_known((ib + 12) as *const u8, records) {
                 for r in records.chunks_exact(16) {
                     let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                     let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
@@ -198,12 +206,44 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
+/// Cached vtable entries (`+0x48` size, `+0xC0` owns) for the title's BVH arena
+/// object so `handed_out` / `in_arena` avoid repeated pointer-chasing reads once
+/// the arena singleton is initialized (invalidates automatically if the pointer changes).
+static ARENA_CACHE_OBJ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARENA_CACHE_SIZE_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARENA_CACHE_OWNS_FN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
+#[inline]
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
     let global = ARENA.load(Ordering::Acquire) as u64;
-    let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    let arena = read_known::<u64>(global).filter(|&a| a != 0)?;
+    if ARENA_CACHE_OBJ.load(Ordering::Acquire) == arena {
+        let cached = match slot {
+            0x48 => ARENA_CACHE_SIZE_FN.load(Ordering::Relaxed),
+            0xC0 => ARENA_CACHE_OWNS_FN.load(Ordering::Relaxed),
+            _ => 0,
+        };
+        if cached != 0 {
+            return Some((arena, cached));
+        }
+    }
+    let vtable = read_known::<u64>(arena)?;
+    let entry = read_known::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    if slot == 0x48 {
+        if let Some(owns) = read_known::<u64>(vtable + 0xC0).filter(|&f| f != 0) {
+            ARENA_CACHE_SIZE_FN.store(entry, Ordering::Relaxed);
+            ARENA_CACHE_OWNS_FN.store(owns, Ordering::Relaxed);
+            ARENA_CACHE_OBJ.store(arena, Ordering::Release);
+        }
+    } else if slot == 0xC0 {
+        if let Some(sz) = read_known::<u64>(vtable + 0x48).filter(|&f| f != 0) {
+            ARENA_CACHE_SIZE_FN.store(sz, Ordering::Relaxed);
+            ARENA_CACHE_OWNS_FN.store(entry, Ordering::Relaxed);
+            ARENA_CACHE_OBJ.store(arena, Ordering::Release);
+        }
+    }
     Some((arena, entry))
 }
 

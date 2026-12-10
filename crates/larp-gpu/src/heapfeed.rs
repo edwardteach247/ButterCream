@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +183,12 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+/// A copy queued: `len` bytes from `offset` of arena `arena` (cloned once per
+/// arena in [`take_for_send`] to avoid per-copy COM `AddRef`/`Release`), or
+/// `own_buffer` when `arena` is `None` (`> ARENA_PIECE_MOST`), to offset `at`
+/// of the card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) own_buffer: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
@@ -195,11 +196,20 @@ pub(crate) struct Queued {
 }
 
 impl Queued {
-    pub(crate) fn copy_to<'a>(&'a self, buffer: &'a ID3D12Resource) -> CopyRef<'a> {
+    #[inline]
+    pub(crate) fn copy_to<'a>(
+        &'a self,
+        buffer: &'a ID3D12Resource,
+        arenas: &'a [Option<ID3D12Resource>],
+    ) -> CopyRef<'a> {
+        let from = match self.arena {
+            Some(i) => arenas[i].as_ref().expect("queued arena buffer cloned in take_for_send"),
+            None => self.own_buffer.as_ref().expect("queued own buffer"),
+        };
         CopyRef {
             class: CopyClass::Heap,
             to: buffer,
-            from: &self.buffer,
+            from,
             offset: self.offset,
             at: self.at,
             len: self.len,
@@ -305,17 +315,51 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Persistent write-combined CPU mapping of the fed graphics heap when backed
 /// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
 static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
-/// Highest submission number that drained queued copy-queue uploads for the fed
-/// heap (`0` = none, `u64::MAX` = queued copy not yet drained by `take_for_send`).
-/// Direct ReBAR writes are only allowed when `LAST_COPY_SUB <= submissions().1`
-/// AND `!queue::ahead::is_outstanding()`, ensuring direct CPU writes never race
-/// with in-flight copy-queue DMAs or frame-ahead GPU reads (e.g. end-of-frame
-/// 2D HUD / Map passes).
-static LAST_COPY_SUB: AtomicU64 = AtomicU64::new(0);
+/// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
+/// (`0` = no DMA in flight, `u64::MAX` = queued or in-flight copy not yet
+/// signaled). Direct ReBAR writes are allowed whenever `!ahead::is_outstanding()`
+/// AND `copy_dma_idle()`, so direct writes resume within ~0.2 ms of copy-queue
+/// DMA completion instead of waiting ~30 ms for the graphics queue's submission
+/// fence while preserving strict ordering against in-flight copy DMAs and
+/// frame-ahead GPU reads (e.g. end-of-frame 2D HUD / Map passes).
+static LAST_COPY_FENCE: AtomicU64 = AtomicU64::new(0);
+/// Monotonic generation bumped under `FEED` whenever a fallback copy is queued
+/// while `DIRECT_PTR != 0`, preventing an older [`copy_signaled`] from clearing
+/// `LAST_COPY_FENCE = u64::MAX` after a newer copy was queued.
+static COPY_GEN: AtomicU64 = AtomicU64::new(0);
 /// Active direct ReBAR writes in progress; Dekker-paired (`SeqCst`) with
-/// `LAST_COPY_SUB = u64::MAX` so no direct write can overlap or finish after a
-/// queued copy-queue upload starts.
+/// `LAST_COPY_FENCE = u64::MAX` so no direct write can overlap or finish after
+/// a queued copy-queue upload starts.
 static DIRECT_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn copy_dma_idle() -> bool {
+    let target = LAST_COPY_FENCE.load(Ordering::Acquire);
+    if target == 0 {
+        return true;
+    }
+    if target == u64::MAX {
+        return false;
+    }
+    if crate::host::copy_completed_at_least(target) {
+        let _ = LAST_COPY_FENCE.compare_exchange(target, 0, Ordering::Release, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Records the copy-queue fence value signaled behind the fed-heap batch drained
+/// by [`take_for_send`] with generation `copy_gen`, allowing direct ReBAR writes
+/// to resume as soon as the copy queue retires `fence_val` (typically <0.2 ms).
+pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
+    if DIRECT_PTR.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let feed = feed();
+    if feed.queued.is_empty() && COPY_GEN.load(Ordering::Relaxed) == copy_gen {
+        LAST_COPY_FENCE.store(fence_val, Ordering::Release);
+    }
+}
 /// 64-way address-striped locks (64 KiB granularity) serializing concurrent
 /// direct ReBAR writes to overlapping addresses (preserving the ordering
 /// contract between `material_binding` and `material_param_set` / setters).
@@ -490,8 +534,53 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        let at = (from - start) as u64;
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        // Coalesce with the tail queued arena entry when this write overwrites a
+        // sub-range of it, touches its end, or overlaps its tail: zero new
+        // `Queued` entry, zero staging `waiting` bump, and fewer `CopyBufferRegion`
+        // commands on the copy queue.
+        if let Some(last) = self.queued.last_mut()
+            && let Some(arena) = last.arena
+            && at >= last.at
+            && at <= last.at + last.len
+        {
+            let new_end = at + len;
+            let old_end = last.at + last.len;
+            if new_end <= old_end {
+                if let Some(data) = self.staging.arena_data(arena, last.offset + (at - last.at)) {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut self.model {
+                        let beside = &mut model[from - start..to - start];
+                        take(from, beside.as_mut_ptr(), to - from);
+                        // SAFETY: `data` is mapped upload memory of `to - from` bytes, apart from `model`.
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                        return Ok(());
+                    }
+                    take(from, data, to - from);
+                    return Ok(());
+                }
+            } else {
+                let extra = new_end - old_end;
+                if self.staging.try_extend(arena, last.offset + last.len, extra).is_some()
+                    && let Some(data) = self.staging.arena_data(arena, last.offset + (at - last.at))
+                {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut self.model {
+                        let beside = &mut model[from - start..to - start];
+                        take(from, beside.as_mut_ptr(), to - from);
+                        // SAFETY: `data` is mapped upload memory of `to - from` bytes, apart from `model`.
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+                        last.len += extra;
+                        return Ok(());
+                    }
+                    take(from, data, to - from);
+                    last.len += extra;
+                    return Ok(());
+                }
+            }
+        }
+        let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -501,12 +590,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { own_buffer, offset, arena, at, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { own_buffer, offset, arena, at, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -696,19 +785,21 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     // Safe direct write path into GPU_UPLOAD ReBAR VRAM: only runs when no
     // frame-ahead GPU frame is still reading recycled frame-heap/transient slots
-    // (`!ahead::is_outstanding()`) and no copy-queue upload to the fed heap is
-    // queued or in flight (`LAST_COPY_SUB <= submissions().1`). Otherwise falls
-    // through seamlessly to the copy-queue path so `ahead::copy_barrier` orders
-    // writes behind in-flight GPU passes (preventing 2D HUD / Map corruption).
+    // (`!ahead::is_outstanding()`) and no copy-queue DMA to the fed heap is
+    // queued or in flight (`copy_dma_idle()`). Otherwise falls through
+    // seamlessly to the copy-queue path so `ahead::copy_barrier` orders writes
+    // behind in-flight GPU passes (preventing 2D HUD / Map corruption).
     let direct = DIRECT_PTR.load(Ordering::Acquire);
     if direct != 0
         && stop != 0
         && !crate::queue::ahead::is_outstanding()
-        && LAST_COPY_SUB.load(Ordering::Acquire) <= crate::host::submissions().1
+        && copy_dma_idle()
     {
         DIRECT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let fence_target = LAST_COPY_FENCE.load(Ordering::SeqCst);
         let can_direct = !crate::queue::ahead::is_outstanding()
-            && LAST_COPY_SUB.load(Ordering::SeqCst) <= crate::host::submissions().1;
+            && (fence_target == 0
+                || (fence_target != u64::MAX && crate::host::copy_completed_at_least(fence_target)));
         if can_direct {
             let from = address.max(start);
             let to = end.min(stop);
@@ -781,9 +872,11 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
             if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
-                // Dekker handshake: block new direct writes and wait for any
-                // active direct write to finish + sfence before queueing DMA.
-                LAST_COPY_SUB.store(u64::MAX, Ordering::SeqCst);
+                // Dekker handshake: bump generation, block new direct writes,
+                // and wait for any active direct write to finish + sfence before
+                // queueing copy-queue DMA.
+                COPY_GEN.fetch_add(1, Ordering::Relaxed);
+                LAST_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
                 while DIRECT_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
                     std::hint::spin_loop();
                 }
@@ -1871,7 +1964,12 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    let same_src = match (q.arena, r.arena) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => q.own_buffer == r.own_buffer,
+                        _ => false,
+                    };
+                    counts[4] += u64::from(same_src && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1917,27 +2015,43 @@ pub(crate) fn queued() -> bool {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send_refs` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+/// Returns `(queued, arena_buffers, card_buffer, copy_gen)`; callers must call
+/// [`copy_signaled`] with `copy_gen` and the signaled copy-queue fence value.
+pub(crate) fn take_for_send(
+    number: u64,
+) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource, u64)> {
+    let (queued, arenas, buffer, copy_gen) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
+        let mut arenas: Vec<Option<ID3D12Resource>> = Vec::new();
         for q in &queued {
             feed.staging.taken(q.arena, number);
+            if let Some(i) = q.arena {
+                if arenas.len() <= i {
+                    arenas.resize(i + 1, None);
+                }
+                if arenas[i].is_none() {
+                    arenas[i] = feed.staging.arena_buffer(i).cloned();
+                }
+            }
         }
-        if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
-            LAST_COPY_SUB.store(number, Ordering::Release);
-        }
+        let copy_gen = if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+            LAST_COPY_FENCE.store(u64::MAX, Ordering::Release);
+            COPY_GEN.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, arenas, heap.shadow.buffer.clone(), copy_gen)
     };
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    Some((queued, arenas, buffer, copy_gen))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1945,17 +2059,20 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else {
+    let Some((queued, arenas, buffer, copy_gen)) = take_for_send(number) else {
         return;
     };
-    let copies: Vec<CopyRef<'_>> = queued.iter().map(|q| q.copy_to(&buffer)).collect();
+    let copies: Vec<CopyRef<'_>> = queued.iter().map(|q| q.copy_to(&buffer, &arenas)).collect();
     host.copy_send_refs(number, &copies);
+    drop(copies);
+    let copy_fence_val = host.signal_copies();
+    copy_signaled(copy_gen, copy_fence_val);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     let mut retired = Vec::new();
     for q in queued {
-        if q.arena.is_none() {
-            retired.push(q.buffer);
+        if let Some(buf) = q.own_buffer {
+            retired.push(buf);
         }
     }
     if !retired.is_empty() {
