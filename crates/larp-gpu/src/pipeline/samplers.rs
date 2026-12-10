@@ -7,25 +7,31 @@
 //! whatever the places are then: the pipeline samples through other samplers,
 //! with no error. The pipeline workers' order differs from run to run, so a
 //! first start was right and the next ones showed blocky shadows and dark
-//! skin (larp #1554, #1607, #1858).
+//! skin (larpcity/larp #1858, #3431; gamingwithhomie/larp #1554, #1607).
 //!
-//! So the title's samplers ([`TITLE`]) are made right after the device, in
-//! the table's order, and kept ([`prime`]). The places are part of a blob's
-//! name ([`places`]): blobs written before this are not read.
+//! So the title's 27 static samplers ([`TITLE`]) are made right after the
+//! device, in the table's order, and kept ([`prime`]). The places are part of
+//! a blob's name ([`places`]): blobs written before this are not read.
+//! Only VODKA's own blob names change: the serialized root signatures stay
+//! byte for byte the same, so the driver's own shader cache still serves
+//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
+//! are as before.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
 type Words = [u32; 10];
 
-/// Every static sampler of the title's shaders and of `shaders/replace`.
+/// Every static sampler of the title's shaders and of `shaders/replace`
+/// (25 from larpcity/larp #1858 + 2 pixel-shader samplers from #3431).
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -51,25 +57,34 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    // #3431: remaining two pixel-shader static samplers (linear mirror, point clamp/clamp/wrap)
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
-/// Keep the root signatures alive so the driver keeps their sampler slots.
-struct Primed {
+/// Part of the name of every blob with static samplers ([`places`]). Bumped
+/// when a release must pass over earlier blobs with static samplers on native
+/// Windows NVIDIA without touching serialized root signatures or the driver's
+/// own shader cache.
+const GENERATION: u32 = 1;
+
+/// The samplers made, by place, and their root signatures: kept, so that the
+/// driver keeps the places.
+struct Made {
+    samplers: Vec<Words>,
     _roots: Vec<ID3D12RootSignature>,
-    complete: bool,
 }
 
-// SAFETY: D3D12 objects are free-threaded; these are only held after startup.
-unsafe impl Send for Primed {}
-unsafe impl Sync for Primed {}
+// SAFETY: D3D12 objects are free-threaded; these are only held.
+unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
-static PRIMED: OnceLock<Primed> = OnceLock::new();
+static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || crate::vendor::vendor() != crate::vendor::NVIDIA {
+    if crate::host::on_wine() || !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -77,41 +92,86 @@ pub(crate) fn prime(device: &ID3D12Device) {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    sampler = ?w,
-                    "static samplers: initialization incomplete; disk blobs with static samplers are disabled"
-                );
-                let _ = PRIMED.set(Primed { _roots: roots, complete: false });
+                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = PRIMED.set(Primed { _roots: roots, complete: true });
+    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
 }
 
-/// What a disk blob's name takes besides its root signature: the stable
-/// sampler places, empty where they do not matter. `None` means the sampler
-/// order cannot be reproduced on another run, so skip disk caching entirely.
-pub(crate) fn places(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
-    let Some(primed) = PRIMED.get().filter(|_| !samplers.is_empty()) else {
-        return Some(Vec::new());
+/// What the name of a blob takes besides its root signature: the places of
+/// its samplers. Empty without samplers and where the order does not matter.
+/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
+/// name: a later run never reads the blob. Call before the root signature is
+/// made.
+pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+        return Vec::new();
     };
-    primed.complete.then(|| title_places(samplers)).flatten()
+    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    let Made { samplers: list, _roots: roots } = &mut *made;
+    places_in(
+        list,
+        samplers,
+        run,
+        |w| match root_with(device, w) {
+            Ok(root) => roots.push(root),
+            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
+        },
+    )
 }
 
-fn title_places(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
-    let mut name = b"sampler places".to_vec();
+fn places_in(
+    made: &mut Vec<Words>,
+    samplers: &[StaticSampler],
+    run: impl Fn() -> u128,
+    mut unlisted: impl FnMut(&Words),
+) -> Vec<u8> {
+    let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
         let w = words(s);
-        let Some(place) = TITLE.iter().position(|known| *known == w) else {
-            tracing::debug!(sampler = ?w, "static samplers: unknown order; skipping disk blob for its pipeline");
-            return None;
-        };
-        name.extend((place as u32).to_le_bytes());
+        let place = made.iter().position(|m| *m == w).unwrap_or_else(|| {
+            tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
+            unlisted(&w);
+            made.push(w);
+            made.len() - 1
+        });
+        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
     }
-    Some(name)
+    encode(&places)
+}
+
+fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let mut name = b"sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
+    for &(place, run) in places {
+        name.extend(place.to_le_bytes());
+        if let Some(run) = run {
+            name.extend(run.to_le_bytes());
+        }
+    }
+    name
+}
+
+fn run() -> u128 {
+    static RUN: OnceLock<u128> = OnceLock::new();
+    *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
+}
+
+fn nvidia(device: &ID3D12Device) -> bool {
+    // SAFETY: plain calls on live objects.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10de)
+    }
 }
 
 fn words(s: &StaticSampler) -> Words {
@@ -130,7 +190,6 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
-/// A root signature with the one static sampler `w`.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
@@ -183,25 +242,44 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_sampler_disables_the_pipeline_disk_key() {
-        let mut other = TITLE[0];
-        other[4] = 0.25f32.to_bits();
-        assert!(title_places(&[sampler(&TITLE[0]), sampler(&other)]).is_none());
-    }
+    fn places_lookup_encodes_title_and_unlisted_with_generation() {
+        use std::cell::Cell;
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let tag = |places: &[u32]| {
+            let mut bytes = b"sampler places".to_vec();
+            bytes.extend(GENERATION.to_le_bytes());
+            places.iter().for_each(|p| bytes.extend(p.to_le_bytes()));
+            bytes
+        };
+        let run_id = 0x0123_4567_89ab_cdef_0011_2233_4455_6677u128;
+        let runs = Cell::new(0);
+        let run = || {
+            runs.set(runs.get() + 1);
+            run_id
+        };
+        let made_now = Cell::new(0);
+        let mut made = TITLE.to_vec();
 
-    /// Needs an NVIDIA card: every listed sampler is accepted and has its
-    /// index as its place; a pipeline with an unlisted sampler is uncached.
-    #[test]
-    #[ignore = "needs an NVIDIA card"]
-    fn places_are_the_lists() {
-        crate::host::host().expect("a device");
         for (i, w) in TITLE.iter().enumerate() {
-            let name = places(&[sampler(w)]).expect("stable sampler order");
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            assert_eq!(now, tag(&[i as u32]));
         }
+        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        assert_eq!(two, tag(&[3, 5]));
+        assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
+
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        assert!(places(&[sampler(&other)]).is_none());
-        assert_eq!(places(&[]), Some(Vec::new()));
+        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+            assert_eq!(*w, other);
+            made_now.set(made_now.get() + 1);
+        });
+        let mut own = tag(&[2, TITLE.len() as u32]);
+        own.extend(run_id.to_le_bytes());
+        assert_eq!(first, own);
+        assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
+        assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
+        assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
     }
 }

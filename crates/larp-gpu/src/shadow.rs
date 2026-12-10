@@ -4727,6 +4727,42 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Resolves the single existing backing host [`Shadow`] covering the entire
+/// `[address, address + len)` range WITHOUT creating a new shadow or mutating
+/// tables, for scoped `D3D12_BUFFER_BARRIER` emission (`crate::barriers`).
+/// Returns `None` if the range is untracked, spans multiple buffers, or may
+/// alias another inner registered buffer (caller falls back to a global barrier).
+pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    if let Some(b) = kept_bounded(address, end)
+        && b.from <= address
+        && end <= b.until
+        && end <= b.end
+    {
+        return Some(b.copy);
+    }
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(Arc::clone(fed));
+    }
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address);
+    }
+    let map = buffers();
+    let (key, from, until) = holding_span(&map, address, end)?;
+    if from > address || end > until {
+        return None;
+    }
+    let entry = &map[&key];
+    let shadow = entry.shadow.as_ref()?;
+    if entry.object.as_ref().is_some_and(|o| !o.in_class()) {
+        return None;
+    }
+    Some(Arc::clone(shadow))
+}
+
 /// Like [`find`], returning the non-overlapping validity span `[from, until)`
 /// and buffer `end` when backed by a registered buffer entry so `draw::Memo`
 /// can hit across differing offsets inside the same buffer.

@@ -74,20 +74,20 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_COMPUTE_QUEUE=compute`: host queue [`COMPUTE`] is a true
-/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (and the title's compute lists use
-/// compute allocators/lists); unset or `direct` (default) keeps it as a second
-/// direct queue. Disabled when `LARP_ONE_QUEUE=1`.
+/// `LARP_COMPUTE_QUEUE=compute` (default ON when `!one()`): host queue
+/// [`COMPUTE`] is a true `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (and the
+/// title's compute lists use compute allocators/lists); `direct`/`0`/`off`
+/// falls back to a second direct queue. Disabled when `LARP_ONE_QUEUE=1`.
 pub(crate) fn compute_queue() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let text = std::env::var("LARP_COMPUTE_QUEUE").unwrap_or_default();
         let on = match text.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "direct" | "off" => false,
-            "compute" | "1" => !one(),
+            "0" | "direct" | "off" => false,
+            "" | "compute" | "1" | "on" => !one(),
             other => {
-                tracing::warn!("host queues: LARP_COMPUTE_QUEUE={other} is not compute or direct; using direct");
-                false
+                tracing::warn!("host queues: LARP_COMPUTE_QUEUE={other} is not compute or direct; using compute");
+                !one()
             }
         };
         if on {

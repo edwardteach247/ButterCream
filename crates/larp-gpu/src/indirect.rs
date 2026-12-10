@@ -53,7 +53,9 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
+    // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
+    // 16-byte DRAW expansion.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -100,6 +102,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedMax(budget[8], given.x, was);
         }
         eff_count = 0;
+    }
+    // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
+    // rectangle-list indirect argument expansion (3 vertices/rect -> 6
+    // triangle-list vertices/rect). No budget atomics or group sync.
+    if ((has_count & 48u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint vcount = (src_args[src_at] / 3u) * 6u;
+            uint icount = src_args[src_at + 1u];
+            uint svert = (src_args[src_at + 2u] / 3u) * 6u;
+            if ((has_count & 32u) != 0) {
+                uint dst_at = id.x * 4u;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 4u];
+            } else {
+                uint dst_at = id.x * stride_words;
+                dst_args[dst_at] = vcount;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = svert;
+                dst_args[dst_at + 3u] = src_args[src_at + 3u];
+                for (uint off = 4u; off < stride_words; off += 1u) {
+                    dst_args[dst_at + off] = src_args[src_at + off];
+                }
+            }
+        }
+        return;
     }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
@@ -431,6 +465,46 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Zero-GS `TOPO(19)` indirect `DRAW` expansion (`3 -> 6` vertices per rect).
+const RECT_EXPAND_DRAW: u32 = 16;
+/// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
+const RECT_EXPAND_INDEXED: u32 = 32;
+
+/// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
+/// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
+/// rectangle, 2 triangles).
+pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
+    (count / 3).saturating_mul(6)
+}
+
+/// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
+/// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
+/// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
+/// followed by a scoped buffer barrier (`clamp_after`). Returns the scratch
+/// buffer, byte offset, and resulting `DRAW` record stride.
+pub(crate) fn expand_rect_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    kind: u32,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    let (how, dst_stride) = match kind {
+        0 => (RECT_EXPAND_DRAW, stride),
+        1 => (RECT_EXPAND_INDEXED, 16),
+        _ => return None,
+    };
+    let spec = (kind, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1, dst_stride));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -738,5 +812,63 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_rect_vertices_scales_three_to_six() {
+        assert_eq!(expand_rect_vertices(0), 0);
+        assert_eq!(expand_rect_vertices(1), 0);
+        assert_eq!(expand_rect_vertices(2), 0);
+        assert_eq!(expand_rect_vertices(3), 6);
+        assert_eq!(expand_rect_vertices(6), 12);
+        assert_eq!(expand_rect_vertices(9), 18);
+        assert_eq!(expand_rect_vertices(300), 600);
+        assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn validate_layout_accepts_draw_and_indexed_rect_expand() {
+        assert_eq!(validate_layout((0, 16, 4), 0, None), Some(64));
+        assert_eq!(validate_layout((1, 20, 4), 4, Some(8)), Some(80));
+        assert_eq!(validate_layout((0, 12, 1), 0, None), None);
+        assert_eq!(validate_layout((1, 16, 1), 0, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 2, None), None);
+        assert_eq!(validate_layout((0, 16, 1), 0, Some(2)), None);
+    }
+
+    #[test]
+    fn indirect_clamp_source_compiles_with_rect_expand() {
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static HLSL source and entry strings live through the call.
+        let res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                s!("clamp"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = res {
+            let msg = errors.map(|b| {
+                // SAFETY: valid D3DBlob memory.
+                let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
+                String::from_utf8_lossy(slice).into_owned()
+            });
+            panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
+        }
+        assert!(code.is_some());
     }
 }

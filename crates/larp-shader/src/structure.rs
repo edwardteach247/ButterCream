@@ -148,7 +148,7 @@ pub struct Meets {
 
 const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
 const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
-const ITE_MAX_LEN: usize = 1 << 19; // 524288 slots (8 MiB)
+const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
 
 #[inline]
 fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
@@ -864,7 +864,6 @@ struct PhiJoin {
     id: Value,
     derived: bool,
     args: Vec<Key>,
-    forward: Vec<(Bool, Bool)>,
 }
 
 struct SopMasks {
@@ -1425,63 +1424,15 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        let born = self.index[block];
-        let same_back = |a: Key, o: Key| -> bool {
-            if a == o {
-                return true;
-            }
-            let Some(&site) = self.defs.get(&a.0) else {
-                return false;
-            };
-            if self.defs.get(&o.0) != Some(&site) {
-                return false;
-            }
-            if p.wave64 && (self.defs.get(&a.1) != Some(&site) || self.defs.get(&o.1) != Some(&site)) {
-                return false;
-            }
-            let inst = &p.blocks[site.0].insts[site.1];
-            if !inst.name().contains("_wrexec_") {
-                return false;
-            }
-            let Fields::Sop {
-                dst: Some(Operand::Scalar { code, .. }),
-                ..
-            } = &inst.fields
-            else {
-                return false;
-            };
-            let is_pair = |key: Key, reg: u8| {
-                inst.write(Reg::S(reg)) == Some(key.0)
-                    && (!p.wave64 || inst.write(Reg::S(reg + 1)) == Some(key.1))
-            };
-            (is_pair(a, *code) && is_pair(o, EXEC)) || (is_pair(a, EXEC) && is_pair(o, *code))
-        };
-        let mut back_indices = Vec::new();
-        for n in 0..args.len() {
-            let (q, _) = self.incoming[block][n];
-            if self.index[q] >= self.index[block] {
-                back_indices.push(n);
-            }
-        }
-        if let Some(pj) = self.phi_joins.iter_mut().find(|pj| {
-            pj.block == block
-                && pj.forward == forward
-                && pj.args.len() == args.len()
-                && back_indices.iter().all(|&n| same_back(args[n], pj.args[n]))
-        }) {
-            pj.derived |= derived;
-            let atom = self.b.atom(Atom::Phi(pj.id), born);
-            return Some((atom, pj.derived));
-        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
                 id,
                 derived,
                 args,
-                forward,
             });
         }
+        let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
     }
 
