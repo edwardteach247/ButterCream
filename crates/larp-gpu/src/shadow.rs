@@ -143,6 +143,24 @@ pub(crate) struct Shadow {
     /// copies (kept separate from `self.data`, which remains null so no
     /// readback/refresh path ever reads WC VRAM).
     fed_direct: *mut u8,
+    /// When [`Shadow::uploaded_copy`] (`bufobj`) is backed by a `GPU_UPLOAD`
+    /// ReBAR heap (standalone or `DIRECT_SLABS`), its persistent WC CPU mapping
+    /// at `self.base` so safe updates write directly to VRAM with zero staging
+    /// buffer allocation or copy-queue traffic.
+    direct: *mut u8,
+    /// Highest submission number that referenced this `direct` buffer object;
+    /// direct CPU writes run only when `last_sub <= submissions().1` and
+    /// `queued_copies == 0` (race-free even under `LARP_FRAME_AHEAD=1`).
+    last_sub: AtomicU64,
+    /// Highest submission number that queued a copy-queue upload (`OWNED_SENDS`)
+    /// into this `direct` shadow; direct CPU writes must wait until this copy
+    /// completes (`last_copy_sub <= submissions().1`) so a newer direct write is
+    /// never overwritten by an in-flight copy-queue DMA.
+    last_copy_sub: AtomicU64,
+    /// Number of queued staging/copy-queue uploads currently pending in
+    /// `OWNED_SENDS` for this `direct` shadow (prevents newer direct writes from
+    /// being overwritten by an older queued copy).
+    queued_copies: std::sync::atomic::AtomicU32,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2122,6 +2140,21 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Whether this `bufobj` shadow has a direct ReBAR `GPU_UPLOAD` CPU mapping.
+    #[inline]
+    pub(crate) fn has_direct(&self) -> bool {
+        !self.direct.is_null()
+    }
+
+    /// Stamps the latest submission number that references this `direct` buffer
+    /// object so concurrent updates fall back to queued copies while in flight.
+    #[inline]
+    pub(crate) fn note_submitted(&self, number: u64) {
+        if !self.direct.is_null() {
+            self.last_sub.fetch_max(number, Ordering::Release);
+        }
+    }
+
     /// Base byte offset of this shadow inside `self.buffer` (`0` for standalone
     /// buffers, `1536`-byte aligned for slab sub-allocations).
     #[inline]
@@ -2358,6 +2391,10 @@ impl Shadow {
             pieces: false,
             fed: false,
             fed_direct: std::ptr::null_mut(),
+            direct: std::ptr::null_mut(),
+            last_sub: AtomicU64::new(0),
+            last_copy_sub: AtomicU64::new(0),
+            queued_copies: std::sync::atomic::AtomicU32::new(0),
             lines: None,
             uploaded: None,
             readback: None,
@@ -2617,15 +2654,31 @@ impl Shadow {
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
+    /// apart from the copies of memory the GPU owns. When ReBAR `GPU_UPLOAD`
+    /// is available (`LARP_BUFOBJ_DIRECT`, default ON), backs the buffer in
+    /// CPU-visible VRAM so non-in-flight uploads write directly without
+    /// staging copies or copy-queue waits.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let sub = if len > 0 && len <= slab::MAX_LEN && slab::enabled() {
-            slab::alloc(len, false)
+        let direct_sub = if len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+            slab::alloc_direct(len)
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, gpu, lease, _virgin)) = sub {
+        let (mut shadow, tracked_size) = if let Some((buffer, direct, gpu, lease, _virgin)) = direct_sub {
+            let slot_len = lease.len;
+            let base = lease.base;
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.base = base;
+            shadow.slot_len = slot_len;
+            shadow.slab = Some(lease);
+            shadow.direct = direct;
+            (shadow, slot_len)
+        } else if len > 0
+            && len <= slab::MAX_LEN
+            && slab::enabled()
+            && let Some((buffer, gpu, lease, _virgin)) = slab::alloc(len, false)
+        {
             let slot_len = lease.len;
             let base = lease.base;
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -2635,11 +2688,20 @@ impl Shadow {
             (shadow, slot_len)
         } else {
             let size = len.next_multiple_of(1 << 16);
-            let buffer = host()?.placed_uav_buffer(crate::hostmem::Pool::Copies, size)?;
-            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size)
+            if let Some((buffer, direct)) = host()?.placed_uav_buffer_direct(crate::hostmem::Pool::Copies, size) {
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (GPU_UPLOAD direct)"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+                shadow.direct = direct;
+                (shadow, size)
+            } else {
+                let buffer = host()?.placed_uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size)
+            }
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -4575,12 +4637,90 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Set whenever a direct ReBAR `GPU_UPLOAD` write updates a `bufobj` shadow;
+/// flushed once with `_mm_sfence()` ahead of `ExecuteCommandLists`.
+static BUFOBJ_DIRECT_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Flushes CPU write-combining buffers after direct `bufobj` ReBAR uploads.
+#[inline]
+pub(crate) fn flush_direct_bufobj_wc() {
+    if BUFOBJ_DIRECT_WRITTEN.load(Ordering::Relaxed)
+        && BUFOBJ_DIRECT_WRITTEN.swap(false, Ordering::AcqRel)
+    {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: architectural WC store fence before GPU submit.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
+
+/// Direct ReBAR `GPU_UPLOAD` write of a `bufobj` shadow when no in-flight GPU
+/// submission references it and no older copy-queue upload is pending.
+fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
+    let len = shadow.len as usize;
+    let total = if matches!(why, Upload::First) {
+        if shadow.slot_len != 0 {
+            shadow.slot_len as usize
+        } else {
+            shadow.len.next_multiple_of(256) as usize
+        }
+    } else {
+        len
+    };
+    // SAFETY: `shadow.direct` is a persistent `GPU_UPLOAD` mapping of at least
+    // `slot_len` (slab) or `len.next_multiple_of(64 KiB)` (standalone) bytes.
+    let full = unsafe { std::slice::from_raw_parts_mut(shadow.direct, total) };
+    let (into, tail) = full.split_at_mut(len);
+    if let Some(object) = &shadow.uploaded {
+        let sent_why = match why {
+            Upload::First => crate::bufobj::Sent::First,
+            Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut beside = vec![0u8; len];
+            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                beside.fill(0);
+            }
+            into.copy_from_slice(&beside);
+            crate::bufobj::sent(object, sent_why, &beside);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            crate::bufobj::sent(object, sent_why, into);
+        }
+    } else if !crate::host::read_title(shadow.start as *const u8, into) {
+        into.fill(0);
+    }
+    if !tail.is_empty() {
+        tail.fill(0);
+    }
+    BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if !shadow.direct.is_null()
+        && shadow.queued_copies.load(Ordering::Acquire) == 0
+        && shadow.last_copy_sub.load(Ordering::Acquire) <= crate::host::submissions().1
+        && (matches!(why, Upload::First)
+            || !crate::queue::ahead::is_outstanding()
+            || shadow.last_sub.load(Ordering::Acquire) <= crate::host::submissions().1)
+    {
+        direct_bufobj_upload(shadow, why);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
+                if !shadow.direct.is_null() {
+                    shadow.queued_copies.fetch_add(1, Ordering::Release);
+                }
                 owned_upload_held(sends, piece, shadow, why, shadow.len);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
@@ -4701,6 +4841,11 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        if send.copy.has_direct() {
+            send.copy.last_copy_sub.fetch_max(number, Ordering::AcqRel);
+            send.copy.note_submitted(number);
+            send.copy.queued_copies.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     sends
 }
@@ -6099,6 +6244,7 @@ mod slab {
 
     pub(super) struct Lease {
         slab: usize,
+        direct: bool,
         pub(super) base: u64,
         pub(super) len: u64,
     }
@@ -6109,7 +6255,11 @@ mod slab {
                 return;
             }
             let drop_buf = {
-                let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pool = if self.direct {
+                    DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner())
+                } else {
+                    SLABS.lock().unwrap_or_else(|e| e.into_inner())
+                };
                 let Some(Some(s)) = pool.get_mut(self.slab) else {
                     return;
                 };
@@ -6128,6 +6278,7 @@ mod slab {
 
     struct Slab {
         buffer: ID3D12Resource,
+        data: *mut u8,
         gpu: u64,
         /// Bump frontier of guaranteed-zeroed virgin memory `[virgin, SLAB_BYTES)`.
         virgin: u64,
@@ -6135,7 +6286,7 @@ mod slab {
         free: BTreeMap<u64, u64>,
         free_bytes: u64,
     }
-    // SAFETY: D3D12 resources are free-threaded.
+    // SAFETY: D3D12 resources are free-threaded; `data` is a persistent WC mapping.
     unsafe impl Send for Slab {}
 
     impl Slab {
@@ -6187,25 +6338,40 @@ mod slab {
 
     static SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
     static CREATING: Mutex<()> = Mutex::new(());
+    static DIRECT_SLABS: Mutex<Vec<Option<Slab>>> = Mutex::new(Vec::new());
+    static DIRECT_CREATING: Mutex<()> = Mutex::new(());
 
     fn try_alloc_locked(
         pool: &mut [Option<Slab>],
         slot: u64,
         prefer_virgin: bool,
-    ) -> Option<(ID3D12Resource, u64, Lease, bool)> {
+        direct: bool,
+    ) -> Option<(ID3D12Resource, *mut u8, u64, Lease, bool)> {
         if prefer_virgin {
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
                     && let Some(base) = s.alloc_virgin(slot)
                 {
-                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, true));
+                    let ptr = if s.data.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
+                        unsafe { s.data.add(base as usize) }
+                    };
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
                     && let Some(base) = s.alloc_free(slot)
                 {
-                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, false));
+                    let ptr = if s.data.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
+                        unsafe { s.data.add(base as usize) }
+                    };
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
                 }
             }
         } else {
@@ -6213,14 +6379,26 @@ mod slab {
                 if let Some(s) = entry
                     && let Some(base) = s.alloc_free(slot)
                 {
-                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, false));
+                    let ptr = if s.data.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
+                        unsafe { s.data.add(base as usize) }
+                    };
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, false));
                 }
             }
             for (i, entry) in pool.iter_mut().enumerate() {
                 if let Some(s) = entry
                     && let Some(base) = s.alloc_virgin(slot)
                 {
-                    return Some((s.buffer.clone(), s.gpu + base, Lease { slab: i, base, len: slot }, true));
+                    let ptr = if s.data.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        // SAFETY: `base + slot <= SLAB_BYTES` within the mapped slab.
+                        unsafe { s.data.add(base as usize) }
+                    };
+                    return Some((s.buffer.clone(), ptr, s.gpu + base, Lease { slab: i, direct, base, len: slot }, true));
                 }
             }
         }
@@ -6234,16 +6412,16 @@ mod slab {
         }
         {
             let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = try_alloc_locked(&mut pool, slot, prefer_virgin) {
-                return Some(hit);
+            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, false) {
+                return Some((b, g, l, v));
             }
         }
         // Single-flight slab creation outside `SLABS` lock.
         let _creating = CREATING.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut pool = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = try_alloc_locked(&mut pool, slot, prefer_virgin) {
-                return Some(hit);
+            if let Some((b, _, g, l, v)) = try_alloc_locked(&mut pool, slot, prefer_virgin, false) {
+                return Some((b, g, l, v));
             }
         }
         let host = crate::host::host()?;
@@ -6256,6 +6434,7 @@ mod slab {
             Some(i) => {
                 pool[i] = Some(Slab {
                     buffer: buffer.clone(),
+                    data: std::ptr::null_mut(),
                     gpu,
                     virgin: slot,
                     free: BTreeMap::new(),
@@ -6267,6 +6446,7 @@ mod slab {
                 let i = pool.len();
                 pool.push(Some(Slab {
                     buffer: buffer.clone(),
+                    data: std::ptr::null_mut(),
                     gpu,
                     virgin: slot,
                     free: BTreeMap::new(),
@@ -6275,7 +6455,62 @@ mod slab {
                 i
             }
         };
-        Some((buffer, gpu, Lease { slab: idx, base: 0, len: slot }, true))
+        Some((buffer, gpu, Lease { slab: idx, direct: false, base: 0, len: slot }, true))
+    }
+
+    /// Allocates a slice inside a 4 MiB ReBAR `GPU_UPLOAD` small-buffer slab
+    /// for `Shadow::uploaded_copy` (`bufobj`). Returns `None` when ReBAR is
+    /// unavailable or `LARP_BUFOBJ_DIRECT=0`.
+    pub(super) fn alloc_direct(len: u64) -> Option<(ID3D12Resource, *mut u8, u64, Lease, bool)> {
+        let slot = len.max(1).next_multiple_of(ALIGN);
+        if slot > MAX_LEN {
+            return None;
+        }
+        {
+            let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, true) {
+                return Some(hit);
+            }
+        }
+        let _creating = DIRECT_CREATING.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = try_alloc_locked(&mut pool, slot, false, true) {
+                return Some(hit);
+            }
+        }
+        let host = crate::host::host()?;
+        let (buffer, data) = host.uav_buffer_direct(crate::hostmem::Pool::Copies, SLAB_BYTES)?;
+        crate::host::name(&buffer, || "shadow direct GPU_UPLOAD slab (4 MiB)".into());
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut pool = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = match pool.iter().position(Option::is_none) {
+            Some(i) => {
+                pool[i] = Some(Slab {
+                    buffer: buffer.clone(),
+                    data,
+                    gpu,
+                    virgin: slot,
+                    free: BTreeMap::new(),
+                    free_bytes: 0,
+                });
+                i
+            }
+            None => {
+                let i = pool.len();
+                pool.push(Some(Slab {
+                    buffer: buffer.clone(),
+                    data,
+                    gpu,
+                    virgin: slot,
+                    free: BTreeMap::new(),
+                    free_bytes: 0,
+                }));
+                i
+            }
+        };
+        Some((buffer, data, gpu, Lease { slab: idx, direct: true, base: 0, len: slot }, true))
     }
 
     #[cfg(test)]

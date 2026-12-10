@@ -1069,6 +1069,9 @@ impl State {
         self.table_slots.iter_mut().flatten().for_each(|s| {
             if s.dirty {
                 s.built.made = false;
+                if let Some(alt) = s.alt.as_mut() {
+                    alt.made = false;
+                }
             }
         });
         self.persistent.invalidate_all();
@@ -1259,9 +1262,12 @@ struct SlotTable {
     table: u64,
     described: Described,
     built: Box<Built>,
-    /// Cached `size_of::<Built>() + built.retained_bytes()` computed during
-    /// `SlotTable::forget()` while `built` is hot in L1; `usize::MAX` means
-    /// uncached/dirty (compute live in `State::retained_bytes()`).
+    /// Secondary MRU built table for this root slot so passes that alternate
+    /// between two transient layouts (A -> B -> A) hit incremental carry builds
+    /// instead of rebuilding from scratch on every draw.
+    alt: Option<Box<Built>>,
+    /// Cached `size_of::<Built>() + built.retained_bytes() + alt_bytes` computed
+    /// during `SlotTable::forget()` while hot in L1; `usize::MAX` means dirty.
     cached_bytes: usize,
 }
 
@@ -1272,6 +1278,7 @@ impl Default for SlotTable {
             table: 0,
             described: Described::None,
             built: Box::default(),
+            alt: None,
             cached_bytes: usize::MAX,
         }
     }
@@ -1519,7 +1526,12 @@ impl SlotTable {
             self.table = 0;
             self.described = Described::None;
             self.built.reuse();
-            self.cached_bytes = std::mem::size_of::<Built>() + self.built.retained_bytes();
+            let mut bytes = std::mem::size_of::<Built>() + self.built.retained_bytes();
+            if let Some(alt) = self.alt.as_mut() {
+                alt.reuse();
+                bytes += std::mem::size_of::<Built>() + alt.retained_bytes();
+            }
+            self.cached_bytes = bytes;
         }
     }
 }
@@ -1648,10 +1660,11 @@ struct Seen {
     /// fixed for the lifetime of `live` (`descriptor::stage::Live`).
     is_texture: Bits,
     /// Buffer views ready for a read, for unordered access; texture views
-    /// ready for a read.
+    /// ready for a read (until a texture write, or for the whole list).
     read: Bits,
     write: Bits,
     texture: Bits,
+    texture_perm: Bits,
     /// Buffer views of a copy whose card buffer is the layer's, held by the
     /// list: ready for a read, for any use (the fed heap's, whose shader
     /// writes stay in it).
@@ -1684,13 +1697,17 @@ enum Steady {
     Held { writes: bool },
     Object,
     Texture,
+    /// Staged texture/TLAS view that requires zero per-draw list work for the
+    /// lifetime of the list (e.g., streamed mip/registry textures whose
+    /// `TextureUse` is immutable while staged).
+    ListTexture,
 }
 
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
             Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
-            Steady::Held { .. } => Lasts::List,
+            Steady::Held { .. } | Steady::ListTexture => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
     }
@@ -1709,6 +1726,7 @@ impl Seen {
         self.read.clear();
         self.write.clear();
         self.texture.clear();
+        self.texture_perm.clear();
         self.owned_read.clear();
         self.owned_write.clear();
         self.object_read.clear();
@@ -1746,11 +1764,14 @@ impl Seen {
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Counts)
+            if kind != ResourceType::Srv {
+                return None;
+            }
+            if self.texture_perm.test(n) {
+                return Some(Lasts::List);
+            }
+            self.textures_now(list);
+            self.texture.test(n).then_some(Lasts::Counts)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
@@ -1792,6 +1813,9 @@ impl Seen {
             Steady::Texture => {
                 self.textures_now(list);
                 self.texture.set(n);
+            }
+            Steady::ListTexture => {
+                self.texture_perm.set(n);
             }
         }
     }
@@ -3198,6 +3222,7 @@ impl Picks {
         let mut all_ptrs = crate::host::FastSet::default();
         #[cfg(feature = "diagnostics")]
         all_ptrs.reserve(n);
+        let mut direct_bufobjs = Vec::new();
         let mut total_bytes = 0u64;
         for span in self.spans.values() {
             let Some((from, to)) = span.ends.bounds() else {
@@ -3211,6 +3236,9 @@ impl Picks {
             all_ptrs.insert(ptr);
             if shadow.only_held() {
                 only_held_ptrs.insert(ptr);
+                if shadow.has_direct() {
+                    direct_bufobjs.push(shadow.clone());
+                }
                 if let Some(object) = shadow.uploaded_object() {
                     uploaded.push(object.clone());
                 }
@@ -3221,6 +3249,7 @@ impl Picks {
         let built = std::sync::Arc::new(crate::host::HeapPassSpans {
             all,
             uploaded,
+            direct_bufobjs,
             refresh,
             only_held_ptrs,
             #[cfg(feature = "diagnostics")]
@@ -3801,6 +3830,7 @@ impl State {
             &self.seen.read,
             &self.seen.write,
             &self.seen.texture,
+            &self.seen.texture_perm,
             &self.seen.owned_read,
             &self.seen.owned_write,
             &self.seen.object_read,
@@ -3811,7 +3841,12 @@ impl State {
             bytes += if slot.cached_bytes != usize::MAX {
                 slot.cached_bytes
             } else {
-                std::mem::size_of::<Built>() + slot.built.retained_bytes()
+                std::mem::size_of::<Built>()
+                    + slot.built.retained_bytes()
+                    + slot
+                        .alt
+                        .as_ref()
+                        .map_or(0, |a| std::mem::size_of::<Built>() + a.retained_bytes())
             };
         }
         bytes += self.built_pool_bytes;
@@ -4062,6 +4097,31 @@ impl State {
         at.dirty = true;
         at.cached_bytes = usize::MAX;
         if let Some(layout) = crate::tablefill::noted(handle) {
+            if at.built.made && at.built.layout != 0 && at.built.layout != layout {
+                if let Some(mut alt) = at.alt.take() {
+                    if alt.made && alt.layout == layout {
+                        let prev = std::mem::replace(&mut at.built, alt);
+                        at.alt = Some(prev);
+                    } else {
+                        alt.made = false;
+                        alt.prior = false;
+                        let prev = std::mem::replace(&mut at.built, alt);
+                        at.alt = Some(prev);
+                    }
+                } else {
+                    let fresh = self
+                        .built_pool
+                        .pop()
+                        .map(|b| {
+                            let sz = std::mem::size_of::<Built>() + b.retained_bytes();
+                            self.built_pool_bytes = self.built_pool_bytes.saturating_sub(sz);
+                            b
+                        })
+                        .unwrap_or_default();
+                    let prev = std::mem::replace(&mut at.built, fresh);
+                    at.alt = Some(prev);
+                }
+            }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
@@ -8135,7 +8195,7 @@ impl State {
                                     self.seen.made_ready(list, n, steady);
                                     let satisfied = match steady {
                                         Steady::Any => !texture || kind == ResourceType::Srv,
-                                        Steady::Texture => texture && kind == ResourceType::Srv,
+                                        Steady::Texture | Steady::ListTexture => texture && kind == ResourceType::Srv,
                                         Steady::Held { writes } => !texture && (kind != ResourceType::Uav || writes),
                                         Steady::Object | Steady::Read => !texture && kind != ResourceType::Uav,
                                     };
@@ -9744,13 +9804,19 @@ fn readable(
                     list.uses(this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
-                const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                // of the list is written (`HostList::texture_writes`, which
+                // also increments on `DEPTH_WRITE` via `targets_used`).
+                // Pure read-only textures (no RT/DS/UAV flags and no own rest)
+                // remain steady even when resolved from a placed view.
+                const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
+                if alias.is_none()
+                    && !side.cast
+                    && (placed.is_none() || (copy.flags() & RT_DS_UAV == 0 && copy.rest().is_none()))
+                {
                     steady = Some(Steady::Texture);
                 }
+            } else if alias.is_none() && kept.is_some() {
+                steady = Some(Steady::ListTexture);
             }
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
@@ -9799,6 +9865,14 @@ fn readable(
                     }
                 }
             }
+        }
+        (View::Placed(false, resource, _), ResourceType::Srv)
+            if resource[0] != 1 && placed.is_none() && kept.is_some() =>
+        {
+            // Streamed mip / registry placed textures resolved by `TextureUse`
+            // without a host-written alias require zero per-draw list work
+            // while their staged view stands (invalidation bumps `stage::moved`).
+            steady = Some(Steady::ListTexture);
         }
         _ => {}
     }

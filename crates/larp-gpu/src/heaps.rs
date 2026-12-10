@@ -50,7 +50,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, Once, OnceLock};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -76,7 +76,7 @@ const IDLE_MS: u64 = 5_000;
 /// excess empty heaps even within the idle hysteresis window.
 const BURST_SLACK: usize = 1;
 
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 #[inline]
 const fn heap_size(kind: Kind) -> u64 {
@@ -93,7 +93,7 @@ const fn heap_size_idx(kind: usize) -> u64 {
 
 #[inline]
 const fn is_card_idx(kind: usize) -> bool {
-    matches!(kind, 0 | 4 | 5 | 6)
+    matches!(kind, 0 | 4 | 5 | 6 | 7)
 }
 
 #[inline]
@@ -131,6 +131,9 @@ pub(crate) enum Kind {
     /// `HostList::indirect_scratch`, permanent empty TLAS): packed densely without
     /// pinning dynamic sparse or transient heaps.
     CardPinned = 6,
+    /// ReBAR CPU-visible device-local buffers (`D3D12_HEAP_TYPE_GPU_UPLOAD`) for
+    /// CPU-written / GPU-read uploaded buffer objects (`Shadow::uploaded_copy`).
+    CardUpload = 7,
 }
 
 impl Kind {
@@ -185,12 +188,14 @@ static POOLS: [Mutex<Pool>; KINDS] = [
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
     Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
 /// recording threads hitting an empty pool never creates 16 concurrent heaps
 /// at once.
 static CREATING: [Mutex<()>; KINDS] = [
+    Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
     Mutex::new(()),
@@ -228,6 +233,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
+            Kind::CardUpload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -249,9 +255,9 @@ fn prewarm_enabled() -> bool {
     })
 }
 
-/// Bit 7 of `WARM_MASK` signals off-thread `DestroyHeap` retirement work.
-const RETIRE_BIT: u8 = 1u8 << 7;
-static WARM_MASK: AtomicU8 = AtomicU8::new(0);
+/// Bit 15 of `WARM_MASK` signals off-thread `DestroyHeap` retirement work.
+const RETIRE_BIT: u16 = 1u16 << 15;
+static WARM_MASK: AtomicU16 = AtomicU16::new(0);
 static WARM_LOCK: Mutex<()> = Mutex::new(());
 static WARM_WAKE: Condvar = Condvar::new();
 
@@ -274,6 +280,7 @@ fn kind_from_index(i: usize) -> Option<Kind> {
         4 => Some(Kind::CardGeometry),
         5 => Some(Kind::CardTransient),
         6 => Some(Kind::CardPinned),
+        7 => Some(Kind::CardUpload),
         _ => None,
     }
 }
@@ -302,7 +309,7 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, mid_or_low_vram: bool) 
         // (long-lived startup buffers do not need an idle 32 MiB VRAM spare).
         4 => if card_pressure { 0 } else if mid_or_low_vram { 1 } else { 2 },
         0 | 5 => if card_pressure { 0 } else { 1 },
-        6 => 0,
+        6 | 7 => 0,
         // Upload (64 MiB PC RAM) keeps 1 empty spare (enough for two full 32 MiB
         // upload rings without hoarding 128 MiB of idle shared GPU/PC memory).
         1 => 1,
@@ -367,7 +374,7 @@ fn start_warmer() {
                 }
                 let Some(host) = crate::host::host() else { continue };
                 for idx in 0..KINDS {
-                    if mask & (1u8 << idx) == 0 {
+                    if mask & (1u16 << idx) == 0 {
                         continue;
                     }
                     let Some(kind) = kind_from_index(idx) else { continue };
@@ -449,7 +456,7 @@ fn request_warm(kind: Kind) {
         return;
     }
     start_warmer();
-    let bit = 1u8 << (kind as u8);
+    let bit = 1u16 << (kind as u16);
     if WARM_MASK.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
         let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         WARM_WAKE.notify_one();
@@ -1002,7 +1009,7 @@ mod tests {
         }
         assert!(kind_from_index(KINDS).is_none());
         // All card pools are 32 MiB (exact multiples of 4 MiB geometry chunks).
-        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned] {
+        for k in [Kind::Card, Kind::CardGeometry, Kind::CardTransient, Kind::CardPinned, Kind::CardUpload] {
             assert!(k.is_card());
             assert_eq!(heap_size(k), 32 << 20);
             assert_eq!(heap_size(k) % (4 << 20), 0);
@@ -1015,12 +1022,13 @@ mod tests {
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
         assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 0);
+        assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, false), 0);
         for k in [Kind::Card, Kind::CardTransient] {
             assert_eq!(spare_cap_for(k as usize, false, false), 1);
             assert_eq!(spare_cap_for(k as usize, true, true), 0);
         }
         // RETIRE_BIT must not collide with any kind bit.
-        assert_eq!(RETIRE_BIT & ((1u8 << KINDS) - 1), 0);
+        assert_eq!(RETIRE_BIT & ((1u16 << KINDS) - 1), 0);
     }
 
     #[test]

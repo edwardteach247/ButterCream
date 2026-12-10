@@ -1,7 +1,8 @@
-//! `LARP_FRAME_AHEAD=1|verify` (opt-in, off by default): lets the title's render
-//! thread advance up to 1 frame ahead of GPU completion once frame N-1's present
-//! fence signal is in the late-submission line with zero flights ahead of it that
-//! still write back to title memory ("strict" release point).
+//! `LARP_FRAME_AHEAD=1|verify|0` (default ON = `1`; `0`/`off` disables): lets
+//! the title's render thread advance up to 1 frame ahead of GPU completion once
+//! frame N-1's present fence signal is in the late-submission line with zero
+//! flights ahead of it that still write back to title memory ("strict" release
+//! point).
 //!
 //! GPU-side `ID3D12CommandQueue::Wait` barriers guard the first copy-queue send
 //! and first cross-queue send after a release so frame N+1 never overwrites GPU
@@ -9,11 +10,12 @@
 //! Any of the 5 must-be-zero hazard checks automatically falls back to the title's
 //! normal fence wait for the rest of the run.
 //!
-//! When unset/0, no title hook is placed and every check is a single relaxed read.
+//! When disabled (`LARP_FRAME_AHEAD=0|off`), no title hook is placed and every
+//! check is a single relaxed read.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,12 +32,12 @@ pub fn mode() -> u8 {
     match SWITCH.load(Relaxed) {
         0 => {
             let m = match std::env::var("LARP_FRAME_AHEAD").as_deref().map(str::trim) {
-                Err(_) | Ok("" | "0" | "off") => OFF,
+                Ok("0" | "off" | "false") => OFF,
                 Ok("verify") => VERIFY,
-                Ok("1" | "on") => ONE,
+                Err(_) | Ok("" | "1" | "on" | "true") => ONE,
                 Ok(other) => {
-                    tracing::warn!("frame ahead (LARP_FRAME_AHEAD): `{other}` is not verify or 1; off");
-                    OFF
+                    tracing::warn!("frame ahead (LARP_FRAME_AHEAD): `{other}` is not 0, verify, or 1; defaulting to 1");
+                    ONE
                 }
             };
             SWITCH.store(m + 1, Relaxed);
@@ -193,15 +195,31 @@ static PRESENTS_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
 static LANDED: AtomicU64 = AtomicU64::new(0);
 static LANDED_KNOWN: AtomicBool = AtomicBool::new(false);
+/// Latched once actual 3D world rendering has started (`draws >= 256` and
+/// startup pipeline prewarm drained). Keeps `LARP_FRAME_AHEAD=1` off during
+/// `Game Init` / 144 FPS menu prewarm where frame-ahead gives 0 FPS benefit
+/// and can race title global descriptor table setup (`0x31f50`).
+static WORLD_READY: AtomicBool = AtomicBool::new(false);
+
+/// Called once per presented frame with that frame's draw count.
+#[inline]
+pub(crate) fn note_frame_draws(draws: u64) {
+    if draws >= 256
+        && !WORLD_READY.load(Relaxed)
+        && crate::pipeline::making() == 0
+    {
+        WORLD_READY.store(true, Release);
+    }
+}
 
 fn outstanding() -> Option<(u64, [u64; 2])> {
-    let v = RELEASED.load(Relaxed);
+    let v = RELEASED.load(Acquire);
     if v == 0 {
         return None;
     }
     match present_value() {
         Some(now) if reached(now, v) => {
-            let _ = RELEASED.compare_exchange(v, 0, Relaxed, Relaxed);
+            let _ = RELEASED.compare_exchange(v, 0, Release, Relaxed);
             None
         }
         _ => Some((v, RELEASED_TARGETS.each_ref().map(|t| t.load(Relaxed)))),
@@ -369,6 +387,9 @@ fn evaluate() {
 }
 
 fn try_release(value: u64, take: bool) -> bool {
+    if !WORLD_READY.load(Acquire) || crate::pipeline::making() > 0 {
+        return false;
+    }
     let fence = present();
     if fence == 0 || crate::host::ahead_strict(fence, value) != Some(true) {
         return false;
@@ -395,26 +416,40 @@ fn try_release(value: u64, take: bool) -> bool {
     for (t, v) in RELEASED_TARGETS.iter().zip(targets) {
         t.store(v, Relaxed);
     }
-    RELEASED.store(value, Relaxed);
+    RELEASED.store(value, Release);
     PRESENTS_SINCE.store(0, Relaxed);
     take
 }
 
-pub(crate) fn copy_barrier(completed: [u64; 2]) -> Option<[u64; 2]> {
-    let (value, targets) = outstanding()?;
-    if COPY_BARRIER_FOR.load(Relaxed) == value {
-        return None;
-    }
-    COPY_BARRIER_FOR.store(value, Relaxed);
-    if !completed.iter().zip(targets).any(|(&c, t)| c < t) {
-        return None;
-    }
-    (mode() == ONE).then_some(targets)
+/// True while a frame-ahead early release is currently in flight (GPU has not
+/// yet completed the released frame). Matches the exact guard used by
+/// [`copy_barrier`].
+#[inline]
+pub(crate) fn is_outstanding() -> bool {
+    outstanding().is_some()
 }
 
-pub(crate) fn copy_sent(completed: [u64; 2]) {
+pub(crate) fn copy_barrier(completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
+    let Some((value, targets)) = outstanding() else {
+        return (None, None);
+    };
+    if COPY_BARRIER_FOR.load(Acquire) == value {
+        return (Some(value), None);
+    }
+    COPY_BARRIER_FOR.store(value, Release);
+    if !completed.iter().zip(targets).any(|(&c, t)| c < t) {
+        return (Some(value), None);
+    }
+    (Some(value), (mode() == ONE).then_some(targets))
+}
+
+pub(crate) fn copy_sent(completed: [u64; 2], seen: Option<u64>) {
+    let Some(seen_value) = seen else { return };
     let Some((value, targets)) = outstanding() else { return };
-    if COPY_BARRIER_FOR.load(Relaxed) != value && completed.iter().zip(targets).any(|(&c, t)| c < t) {
+    if value == seen_value
+        && COPY_BARRIER_FOR.load(Acquire) != value
+        && completed.iter().zip(targets).any(|(&c, t)| c < t)
+    {
         hazard(Z_COPY, format_args!("copy-queue send after release of {value:#x} without GPU barrier"));
     }
 }

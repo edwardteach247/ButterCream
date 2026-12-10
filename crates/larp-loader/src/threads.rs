@@ -244,6 +244,12 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     if EXITING.load(Ordering::SeqCst) {
         return; // our exit watchdog, or threads ending with the process
     }
+    // Populate direct inline TEB TLS slots on both attach and detach: pre-existing
+    // host/ThreadPool threads (created before `tls::redirect`) never saw
+    // `DLL_THREAD_ATTACH` after the slots were allocated, yet their exit still
+    // delivers `DLL_THREAD_DETACH` to the title's TLS callbacks (zero locks,
+    // zero heap, zero Rust std TLS access; idempotent 6-instruction TEB write).
+    crate::tls::init_current_thread();
     // A snapshot: title code may map and attach another DLL from here.
     let notify: Vec<_> = images()
         .iter()

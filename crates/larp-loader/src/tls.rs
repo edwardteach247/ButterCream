@@ -3,11 +3,24 @@
 //! An exe always gets TLS index 0, so title code reaches its thread-local
 //! block as `mov r64, gs:[0x58]` (the thread's TLS array) followed by
 //! `[r64]`, without reading `_tls_index`. Mapped as a DLL, the image gets
-//! another index. Every such load is turned into a call to a thunk that
-//! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
-//! code does read, and adds to the array pointer) is set to 0.
+//! another index.
+//!
+//! Fast path (`LARP_TLS_DIRECT`, default ON): allocate two Win32 dynamic TLS
+//! slots `(slot_block, slot_ptr)` in `TEB->TlsSlots[0..64]` (`gs:[0x1480 + s*8]`),
+//! runtime-verified on the current thread before patching. Each thread stores
+//! its static TLS block pointer `tls_array[index]` in `TlsSlots[slot_block]`
+//! and `&TEB->TlsSlots[slot_block]` in `TlsSlots[slot_ptr]` (initialized here
+//! and at the top of `.CRT$XLAV` `threads::on_thread(DLL_THREAD_ATTACH)`).
+//! Every 9-byte `mov r64, gs:[0x58]` in the title is then rewritten in place to
+//! `mov r64, gs:[0x1480 + slot_ptr * 8]` — identical 9-byte length, zero calls,
+//! zero rets, zero thunk pages, zero BTB/RSB overhead.
+//!
+//! Fallback (`LARP_TLS_DIRECT=0` or if `< 64` TEB slots are unavailable / TEB
+//! self-check fails): turn each load into a call to a per-register thunk that
+//! yields `&array[index]`. In both modes the image's `_tls_index` is set to 0.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
@@ -16,25 +29,156 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     VirtualAlloc, VirtualProtect,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, TLS_OUT_OF_INDEXES, TlsAlloc, TlsFree, TlsGetValue, TlsSetValue,
+};
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
+/// Offset of `TEB::TlsSlots[0]` on x86-64 Windows (`64` inline pointer slots).
+#[cfg(target_arch = "x86_64")]
+const TEB_TLS_SLOTS_OFFSET: usize = 0x1480;
+#[cfg(target_arch = "x86_64")]
+const TEB_INLINE_TLS_SLOTS: u32 = 64;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
-static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Direct TEB `TlsSlots` slot holding the thread's title static TLS block pointer.
+static DIRECT_BLOCK_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Direct TEB `TlsSlots` slot holding `&TEB->TlsSlots[DIRECT_BLOCK_SLOT]`.
+static DIRECT_PTR_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The slot of the thread's TLS array that holds the title's static TLS
 /// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
 /// reads once its loads are redirected. `None` before the image is mapped,
 /// or if it has no static TLS.
 pub fn title_tls_index() -> Option<u32> {
-    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    let index = TITLE_INDEX.load(Ordering::Relaxed);
     (index != u32::MAX).then_some(index)
 }
+
+fn direct_tls_enabled() -> bool {
+    !matches!(
+        std::env::var("LARP_TLS_DIRECT").ok().as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+/// Allocates two inline `TEB->TlsSlots` indices (`< 64`) and verifies the exact
+/// x86-64 TEB layout (`gs:[0x30]` = `TEB::Self`, `gs:[0x1480 + s*8]` = `TlsSlots[s]`)
+/// on the calling thread before patching any title code.
+#[cfg(target_arch = "x86_64")]
+fn allocate_direct_slots() -> Option<(u32, u32)> {
+    // SAFETY: Win32 TLS slot allocation.
+    let slot_block = unsafe { TlsAlloc() };
+    if slot_block == TLS_OUT_OF_INDEXES || slot_block >= TEB_INLINE_TLS_SLOTS {
+        if slot_block != TLS_OUT_OF_INDEXES {
+            // SAFETY: freeing a valid allocated TLS slot.
+            unsafe { TlsFree(slot_block) };
+        }
+        return None;
+    }
+    // SAFETY: Win32 TLS slot allocation.
+    let slot_ptr = unsafe { TlsAlloc() };
+    if slot_ptr == TLS_OUT_OF_INDEXES || slot_ptr >= TEB_INLINE_TLS_SLOTS {
+        // SAFETY: freeing valid allocated TLS slots.
+        unsafe {
+            TlsFree(slot_block);
+            if slot_ptr != TLS_OUT_OF_INDEXES {
+                TlsFree(slot_ptr);
+            }
+        }
+        return None;
+    }
+
+    const SENTINEL: usize = 0x5A17_C0DE_BEEF_F00D;
+    let block_off = TEB_TLS_SLOTS_OFFSET + (slot_block as usize) * 8;
+    let ptr_off = TEB_TLS_SLOTS_OFFSET + (slot_ptr as usize) * 8;
+
+    let ok = unsafe {
+        if TlsSetValue(slot_block, SENTINEL as *mut c_void) == 0 {
+            false
+        } else {
+            let teb: usize;
+            std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+            let via_api = TlsGetValue(slot_block) as usize;
+            let via_teb = if teb != 0 {
+                ((teb + block_off) as *const usize).read()
+            } else {
+                0
+            };
+            let ptr_target = teb.wrapping_add(block_off);
+            let set_ptr = TlsSetValue(slot_ptr, ptr_target as *mut c_void) != 0;
+            let ptr_via_teb = if teb != 0 && set_ptr {
+                ((teb + ptr_off) as *const usize).read()
+            } else {
+                0
+            };
+            let deref_ok = ptr_via_teb == ptr_target && (ptr_via_teb as *const usize).read() == SENTINEL;
+            let _ = TlsSetValue(slot_block, std::ptr::null_mut());
+            let _ = TlsSetValue(slot_ptr, std::ptr::null_mut());
+            via_api == SENTINEL && via_teb == SENTINEL && deref_ok
+        }
+    };
+
+    if !ok {
+        // SAFETY: freeing valid allocated TLS slots on self-check mismatch.
+        unsafe {
+            TlsFree(slot_block);
+            TlsFree(slot_ptr);
+        }
+        return None;
+    }
+    Some((slot_block, slot_ptr))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn allocate_direct_slots() -> Option<(u32, u32)> {
+    None
+}
+
+/// Populates the calling thread's direct inline TEB slots for the title's
+/// static TLS block. Pure TEB/register writes: safe inside `.CRT$XLAV`
+/// `DLL_THREAD_ATTACH` before Rust std TLS is initialized.
+#[cfg(target_arch = "x86_64")]
+pub fn init_current_thread() {
+    let slot_ptr = DIRECT_PTR_SLOT.load(Ordering::Acquire);
+    if slot_ptr == u32::MAX {
+        return;
+    }
+    let slot_block = DIRECT_BLOCK_SLOT.load(Ordering::Relaxed);
+    let index = TITLE_INDEX.load(Ordering::Relaxed);
+    if slot_block == u32::MAX || index == u32::MAX {
+        return;
+    }
+    // SAFETY: reads TEB::Self (`gs:[0x30]`), TEB::ThreadLocalStoragePointer (`gs:[0x58]`),
+    // and writes our exclusively owned Win32 `TlsAlloc()` slots in `TEB->TlsSlots`.
+    unsafe {
+        let teb: usize;
+        let tls_array: usize;
+        std::arch::asm!(
+            "mov {teb}, gs:[0x30]",
+            "mov {arr}, gs:[0x58]",
+            teb = out(reg) teb,
+            arr = out(reg) tls_array,
+            options(nostack, readonly, preserves_flags)
+        );
+        if teb == 0 || tls_array == 0 {
+            return;
+        }
+        let title_block = ((tls_array + (index as usize) * 8) as *const usize).read();
+        let block_slot_addr = teb + TEB_TLS_SLOTS_OFFSET + (slot_block as usize) * 8;
+        let ptr_slot_addr = teb + TEB_TLS_SLOTS_OFFSET + (slot_ptr as usize) * 8;
+        (block_slot_addr as *mut usize).write(title_block);
+        (ptr_slot_addr as *mut usize).write(block_slot_addr);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn init_current_thread() {}
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
@@ -50,11 +194,33 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
-    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+    TITLE_INDEX.store(index, Ordering::Release);
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    let direct_disp = if direct_tls_enabled()
+        && let Some((slot_block, slot_ptr)) = allocate_direct_slots()
+    {
+        DIRECT_BLOCK_SLOT.store(slot_block, Ordering::Relaxed);
+        DIRECT_PTR_SLOT.store(slot_ptr, Ordering::Release);
+        init_current_thread();
+        #[cfg(target_arch = "x86_64")]
+        {
+            Some((TEB_TLS_SLOTS_OFFSET + (slot_ptr as usize) * 8) as u32)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (slot_block, slot_ptr);
+            None
+        }
+    } else {
+        None
+    };
+    let thunks = if direct_disp.is_none() {
+        Some(thunks(near(base, info.size_of_image as usize)?, index)?)
+    } else {
+        None
+    };
     let mut patched = 0;
     for section in info
         .sections
@@ -73,7 +239,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        patched += match direct_disp {
+            Some(disp) => patch_direct(code, disp),
+            None => patch(code, start, thunks.unwrap()),
+        };
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
@@ -82,8 +251,44 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::debug!(index, patched, "static TLS: redirected");
+    if let Some(disp) = direct_disp {
+        tracing::info!(
+            index,
+            patched,
+            gs_offset = format_args!("{disp:#x}"),
+            "static TLS: inline TEB direct redirect (LARP_TLS_DIRECT=1, 0 call thunks)"
+        );
+    } else {
+        tracing::debug!(index, patched, "static TLS: redirected via call thunks");
+    }
     Ok(patched)
+}
+
+/// Rewrites each `mov r64, gs:[0x58]` in `code` in place to
+/// `mov r64, gs:[disp32]` (same 9 bytes: zero calls, zero thunks).
+fn patch_direct(code: &mut [u8], disp32: u32) -> usize {
+    let disp = disp32.to_le_bytes();
+    let mut count = 0;
+    let mut i = 0;
+    while i + LOAD_LEN <= code.len() {
+        let c = &code[i..i + LOAD_LEN];
+        let rex = c[1];
+        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+        if c[0] == 0x65
+            && (rex == 0x48 || rex == 0x4C)
+            && c[2] == 0x8B
+            && c[3] & 0xC7 == 0x04
+            && c[4..] == [0x25, 0x58, 0, 0, 0]
+            && reg != 4
+        {
+            code[i + 5..i + 9].copy_from_slice(&disp);
+            count += 1;
+            i += LOAD_LEN;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
@@ -188,4 +393,40 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
         }
     }
     bail!("no free page near the image")
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_teb_tls_slots_self_check_and_patch_encoding() {
+        let (slot_block, slot_ptr) = allocate_direct_slots().expect("Windows x64 TEB inline TLS slots available");
+        assert!(slot_block < TEB_INLINE_TLS_SLOTS);
+        assert!(slot_ptr < TEB_INLINE_TLS_SLOTS);
+        assert_ne!(slot_block, slot_ptr);
+        let disp = (TEB_TLS_SLOTS_OFFSET + (slot_ptr as usize) * 8) as u32;
+
+        // Build `mov r, gs:[0x58]` for all 16 GPRs; reg=4 (rsp) must be skipped.
+        let mut code = Vec::new();
+        for reg in 0..16u8 {
+            let (r, low) = (reg >> 3, reg & 7);
+            code.extend([0x65, 0x48 | (r << 2), 0x8B, (low << 3) | 4, 0x25, 0x58, 0, 0, 0]);
+        }
+        let n = patch_direct(&mut code, disp);
+        assert_eq!(n, 15, "all 15 non-RSP GPRs must be patched in place");
+        for reg in 0..16u8 {
+            let insn = &code[usize::from(reg) * 9..(usize::from(reg) + 1) * 9];
+            let got_disp = u32::from_le_bytes([insn[5], insn[6], insn[7], insn[8]]);
+            if reg == 4 {
+                assert_eq!(got_disp, 0x58, "RSP load must remain untouched");
+            } else {
+                assert_eq!(got_disp, disp, "reg {reg} must point at TEB TlsSlots[slot_ptr]");
+            }
+        }
+        unsafe {
+            TlsFree(slot_block);
+            TlsFree(slot_ptr);
+        }
+    }
 }

@@ -284,6 +284,18 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
             crate::hitch::flush_csv_now();
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(600));
+                #[allow(unexpected_cfgs)]
+                #[cfg(larp_pgo_gen)]
+                {
+                    unsafe extern "C" {
+                        fn __llvm_profile_write_file() -> i32;
+                    }
+                    // SAFETY: linked by compiler-rt under `-C profile-generate`.
+                    // On Windows, `std::process::exit` calls `ExitProcess` and skips
+                    // CRT `atexit()`, so flush PGO counters explicitly first.
+                    let rc = unsafe { __llvm_profile_write_file() };
+                    tracing::info!(rc, "bench_ipc: flushed LLVM PGO counters before exit");
+                }
                 std::process::exit(0);
             });
         }
