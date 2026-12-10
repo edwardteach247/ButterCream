@@ -1,0 +1,118 @@
+<#
+.SYNOPSIS
+    2-Stage Fat-LTO + LLVM Profile-Guided Optimization (PGO) build pipeline for ButterCreme-FullNative.
+.DESCRIPTION
+    Stage 1 compiles an instrumented release binary (`lto=false`, `codegen-units=16`, `--cfg larp_pgo_gen`)
+    so `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before `std::process::exit(0)` on
+    Windows. Training runs execute `tour-city maxfps144`, `tour-city 1440p`, and `tour-standard 1440p`
+    against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files into
+    `merged.profdata`. Stage 2 compiles the final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO +
+    `x86-64-v3` release binary.
+.EXAMPLE
+    .\scripts\build-pgo.ps1
+.EXAMPLE
+    .\scripts\build-pgo.ps1 -SkipTrain
+#>
+[CmdletBinding()]
+param(
+    [string]$PgoDir = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-data',
+    [string]$TrainOutRoot = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-train-runs',
+    [string]$CacheDir = 'C:\projects\GTAVI CL\runs\fullnative-cache',
+    [switch]$SkipTrain,
+    [switch]$AlsoBuildDiagAndTracy
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$sep = [char]0x1f
+
+Push-Location -LiteralPath $repoRoot
+try {
+    $sysroot = (& rustc --print sysroot).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $sysroot) {
+        throw 'Failed to query rustc sysroot.'
+    }
+    $profdata = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe'
+    if (-not (Test-Path -LiteralPath $profdata -PathType Leaf)) {
+        throw "llvm-profdata.exe not found at '$profdata'. Run: rustup component add llvm-tools"
+    }
+
+    New-Item -ItemType Directory -Path $PgoDir -Force | Out-Null
+    $merged = Join-Path $PgoDir 'merged.profdata'
+
+    if (-not $SkipTrain) {
+        $busy = Get-Process -Name larp,nsys,wpr,tracy-capture,cargo,rustc,link -ErrorAction SilentlyContinue
+        if ($busy) {
+            throw "Refusing to start PGO training while host is busy: $($busy.Name -join ', ')"
+        }
+
+        Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
+        Remove-Item -Path $merged -ErrorAction SilentlyContinue
+
+        Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=false, cgu=16)...'
+        $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '--cfg', 'larp_pgo_gen') -join $sep)
+        & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp
+        if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
+
+        # Remove any build-script / proc-macro profraw files produced during cargo build.
+        Remove-Item -Path (Join-Path $PgoDir '*.profraw') -ErrorAction SilentlyContinue
+
+        $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
+        $benchScript = Join-Path $repoRoot 'scripts\bench\buttercreme-bench.ps1'
+
+        Write-Host '[build-pgo] Training 1/3: tour-city maxfps (144 Hz)...'
+        & $benchScript -Tour city -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-city-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
+            LARP_CACHE_DIR    = $CacheDir
+            LARP_FRAME_RATE   = '144'
+            LLVM_PROFILE_FILE = $profPat
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Training tour 1 failed (exit $LASTEXITCODE)." }
+
+        Write-Host '[build-pgo] Training 2/3: tour-city 1440p...'
+        & $benchScript -Tour city -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-city-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
+            LARP_CACHE_DIR    = $CacheDir
+            LLVM_PROFILE_FILE = $profPat
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
+
+        Write-Host '[build-pgo] Training 3/3: tour-standard 1440p...'
+        & $benchScript -Tour standard -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-std-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
+            LARP_CACHE_DIR    = $CacheDir
+            LLVM_PROFILE_FILE = $profPat
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Training tour 3 failed (exit $LASTEXITCODE)." }
+
+        $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
+        if ($raws.Count -eq 0) {
+            throw "No valid >1MB .profraw files produced in '$PgoDir'."
+        }
+
+        Write-Host "[build-pgo] Merging $($raws.Count) .profraw files -> $merged..."
+        & $profdata merge -o $merged ($raws | ForEach-Object { $_.FullName })
+        if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed (exit $LASTEXITCODE)." }
+        & $profdata show $merged
+    } elseif (-not (Test-Path -LiteralPath $merged -PathType Leaf)) {
+        throw "-SkipTrain requested, but '$merged' does not exist."
+    }
+
+    Write-Host "[build-pgo] Stage 2: building final Fat-LTO + LLVM PGO release binary using $merged..."
+    $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3') -join $sep)
+    & cargo build --release -p larp
+    if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
+
+    if ($AlsoBuildDiagAndTracy) {
+        [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+        Write-Host '[build-pgo] Building Fat-LTO diag binary...'
+        & cargo build --profile diag -p larp --features diagnostics
+        if ($LASTEXITCODE -ne 0) { throw "diag build failed (exit $LASTEXITCODE)." }
+
+        Write-Host '[build-pgo] Building Fat-LTO tracy binary...'
+        & cargo build --profile tracy -p larp --features tracy
+        if ($LASTEXITCODE -ne 0) { throw "tracy build failed (exit $LASTEXITCODE)." }
+    }
+
+    Write-Host '[build-pgo] Done!'
+} finally {
+    [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+    Pop-Location
+}

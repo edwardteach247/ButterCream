@@ -2641,8 +2641,10 @@ pub(crate) struct HostList {
     gpu_work: std::sync::atomic::AtomicU8,
     /// What the last depth copy made equal when `gpu_work` is `GPU_TWIN_SYNCED`.
     synced_twin: Mutex<Option<TwinSync>>,
+    has_synced_twin: std::sync::atomic::AtomicBool,
     /// Title barriers recorded while the list is still foldable into a prelude.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    has_barriers: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -5019,6 +5021,8 @@ pub(crate) struct HeapPassSpans {
     /// Uploaded buffer objects (`only_held && uploaded_object().is_some()`), scanned only
     /// when `bufobj::any_open_lock()` is true.
     pub(crate) uploaded: Vec<std::sync::Arc<crate::bufobj::Object>>,
+    /// Direct ReBAR `GPU_UPLOAD` `bufobj` shadows stamped with `this_submission` on submit.
+    pub(crate) direct_bufobjs: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Non-owned shadows (`!only_held`) requiring `Step::Refresh` on submission.
     pub(crate) refresh: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Pointer set of `only_held` shadows for O(1) `Touch::names` / `meet` queries.
@@ -5518,6 +5522,10 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 #[allow(clippy::type_complexity)]
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
+/// Lock-free empty-state guard so all 8 recording threads skip `IN_AIR.read()`
+/// SRWLOCK atomic RMW traffic whenever no flights are declaring writes in the air.
+static IN_AIR_WRITTEN_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IN_AIR_BY_COPY_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
@@ -5526,11 +5534,17 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    IN_AIR_WRITTEN_NONEMPTY.store(!now.0.is_empty(), Ordering::Release);
+    IN_AIR_BY_COPY_NONEMPTY.store(!now.1.is_empty(), Ordering::Release);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
+#[inline]
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if !IN_AIR_WRITTEN_NONEMPTY.load(Ordering::Acquire) {
+        return false;
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -5538,7 +5552,11 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// is all written through the host copy `copy` (its shaders write that
 /// copy's buffer; a texture read-back, or another copy over the same bytes,
 /// lands in title memory only, so `copy`'s card side would not hold it).
+#[inline]
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+    if !IN_AIR_BY_COPY_NONEMPTY.load(Ordering::Acquire) {
+        return true;
+    }
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
@@ -7478,7 +7496,9 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
+                has_synced_twin: std::sync::atomic::AtomicBool::new(false),
                 barrier_batches: Mutex::default(),
+                has_barriers: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_card_reads: std::sync::atomic::AtomicBool::new(false),
@@ -8282,7 +8302,8 @@ impl Host {
         // still be reading buffers, put a GPU-side wait on the copy queue before DMA.
         if crate::queue::ahead::on() {
             let completed = ahead_completed();
-            if let Some(targets) = crate::queue::ahead::copy_barrier(completed) {
+            let (seen, barrier) = crate::queue::ahead::copy_barrier(completed);
+            if let Some(targets) = barrier {
                 for (queue, &target) in targets.iter().enumerate() {
                     if target > completed[queue] {
                         // SAFETY: our copy queue and host queue's fence at an already-signalled value.
@@ -8292,7 +8313,7 @@ impl Host {
                     }
                 }
             }
-            crate::queue::ahead::copy_sent(completed);
+            crate::queue::ahead::copy_sent(completed, seen);
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let compacted = if crate::perf_flags::heap_copy_compact() {
@@ -10807,6 +10828,7 @@ impl Host {
     ) -> windows::core::Result<()> {
         use crate::queues::{COMPUTE, GRAPHICS};
         crate::heapfeed::flush_wc();
+        crate::shadow::flush_direct_bufobj_wc();
         if queue != COMPUTE || !crate::queues::compute_queue() {
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -11631,6 +11653,19 @@ impl Host {
                 }
             }
             let was_untouched = list.untouched();
+            {
+                let deferred = list.deferred();
+                for shadow in deferred.copies_held.values() {
+                    if shadow.has_direct() {
+                        shadow.note_submitted(this_submission);
+                    }
+                }
+                for spans in &deferred.held_spans {
+                    for shadow in &spans.direct_bufobjs {
+                        shadow.note_submitted(this_submission);
+                    }
+                }
+            }
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
@@ -12715,8 +12750,12 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
-        *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_synced_twin.swap(false, Ordering::Relaxed) {
+            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if self.has_barriers.swap(false, Ordering::Relaxed) {
+            self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if self.has_twins.swap(false, Ordering::Relaxed) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -13084,6 +13123,7 @@ impl HostList {
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && sync.is_some() {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+            self.has_synced_twin.store(true, Ordering::Relaxed);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
@@ -13388,6 +13428,7 @@ impl HostList {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(crate::barriers::Batch::new(globals, buffers, textures));
+            self.has_barriers.store(true, Ordering::Relaxed);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }
@@ -15816,6 +15857,7 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
+            crate::queue::ahead::note_frame_draws(draws_delta);
             self.samples.push((t_ms, dt_us, draws_delta));
         }
         #[cfg(feature = "diagnostics")]
@@ -17087,6 +17129,105 @@ impl Host {
             }
         }
         self.shared_buffer(pool, size)
+    }
+
+    /// Whether `Shadow::uploaded_copy` (`bufobj`) backs buffers directly in
+    /// ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (`LARP_BUFOBJ_DIRECT`, default ON;
+    /// `0`/`false`/`off` disables).
+    fn bufobj_direct_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_BUFOBJ_DIRECT").ok().as_deref(),
+                Some("0" | "false" | "off")
+            )
+        })
+    }
+
+    /// ReBAR `GPU_UPLOAD` UAV buffer placed in `crate::heaps::Kind::CardUpload`
+    /// when `<= 32 MiB` (falling back to committed `GPU_UPLOAD`), persistently
+    /// CPU-mapped for direct `bufobj` writes. Returns `None` when ReBAR is
+    /// unavailable or `LARP_BUFOBJ_DIRECT=0`.
+    #[track_caller]
+    pub(crate) fn placed_uav_buffer_direct(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !Self::bufobj_direct_enabled() || !self.gpu_upload_supported() {
+            return None;
+        }
+        if Self::placed_shadows_enabled()
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::CardUpload,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: placed in a `GPU_UPLOAD` heap.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() && !data.is_null() {
+                crate::made::at("card buffer (placed GPU_UPLOAD)", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                note_buffer("unordered access placed (GPU_UPLOAD)", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
+        }
+        self.uav_buffer_direct(pool, size)
+    }
+
+    /// Committed `D3D12_HEAP_TYPE_GPU_UPLOAD` UAV buffer, persistently mapped
+    /// for direct ReBAR CPU writes (`Shadow::uploaded_copy` slabs & large buffers).
+    #[track_caller]
+    pub(crate) fn uav_buffer_direct(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !Self::bufobj_direct_enabled() || !self.gpu_upload_supported() {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: committed GPU_UPLOAD buffer + persistent map.
+        let made = unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) if !data.is_null() => {
+                let b = buffer?;
+                crate::made::at("card buffer (GPU_UPLOAD direct)", size);
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                crate::hostmem::committed(pool, &heap, &b);
+                note_buffer("unordered access (GPU_UPLOAD direct)", &b, size);
+                Some((b, data.cast()))
+            }
+            _ => None,
+        }
     }
 
     /// A device-local UAV buffer placed in `crate::heaps::Kind::Card` when

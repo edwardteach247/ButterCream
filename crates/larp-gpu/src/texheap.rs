@@ -61,11 +61,10 @@ use windows::core::{HRESULT, Interface};
 fn spare_target() -> usize {
     static TARGET: OnceLock<usize> = OnceLock::new();
     *TARGET.get_or_init(|| {
-        // On 32 MiB blocks (<= 12 GB GPUs), with `poolheap` now owning alias-pool
-        // RTDS textures, 5 spares (4 non-RTDS + 1 RTDS = 160 MiB) absorbs streaming
-        // bursts without synchronous CreateHeap fallbacks while reclaiming 160 MiB
-        // of idle VRAM + WC commit compared to 10 spares (320 MiB).
-        let default = if block_size() <= BLOCK_LOW_VRAM { 5 } else { 6 };
+        // Keep 6 spares (4 non-RTDS + 2 RTDS = 192 MiB on 32 MiB blocks) so
+        // 2-heap RTDS bursts at scene transitions do not hit synchronous
+        // 35-50 ms WDDM CreateHeap fallbacks (still strictly budget-gated).
+        let default = 6;
         std::env::var("LARP_TEXHEAP_SPARES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())

@@ -2,6 +2,7 @@
 //! `src/texheap.rs`. Only a Windows target has D3D12.
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

@@ -93,6 +93,77 @@ struct Allocator {
     kind: u32,
 }
 
+/// Zero-overhead single-threaded cell for [`List::state`].
+///
+/// D3D12 command lists are strictly single-threaded during recording (and only
+/// touched by `detach`/`tables_done` after `Close()`). Replacing `Mutex` with
+/// `UnsafeCell` eliminates ~100k+ uncontended `SRWLOCK` acquire/release pairs
+/// per frame across root setters, pipelines, and draws. Debug builds keep an
+/// atomic borrow flag to catch any accidental aliasing.
+struct StateCell {
+    inner: std::cell::UnsafeCell<crate::draw::State>,
+    #[cfg(debug_assertions)]
+    borrowed: std::sync::atomic::AtomicBool,
+}
+
+impl Default for StateCell {
+    fn default() -> Self {
+        Self {
+            inner: std::cell::UnsafeCell::new(crate::draw::State::default()),
+            #[cfg(debug_assertions)]
+            borrowed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+struct StateGuard<'a>(&'a StateCell);
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = crate::draw::State;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: exclusive per-list recording ownership guaranteed by D3D12 contract.
+        unsafe { &*self.0.inner.get() }
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: exclusive per-list recording ownership guaranteed by D3D12 contract.
+        unsafe { &mut *self.0.inner.get() }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StateGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.borrowed.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl StateCell {
+    #[inline(always)]
+    fn new(state: crate::draw::State) -> Self {
+        Self {
+            inner: std::cell::UnsafeCell::new(state),
+            #[cfg(debug_assertions)]
+            borrowed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[inline(always)]
+    fn borrow_mut(&self) -> StateGuard<'_> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.borrowed.swap(true, std::sync::atomic::Ordering::Acquire),
+            "List::state borrowed concurrently"
+        );
+        StateGuard(self)
+    }
+}
+
 /// The layout the title's inlined code reads.
 #[repr(C)]
 struct List {
@@ -117,7 +188,7 @@ struct List {
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     has_uploads: std::sync::atomic::AtomicBool,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: StateCell,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -160,7 +231,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.borrow_mut();
     if crate::rt::buildq::trace_needs_cut(list) && guard.traces_structures() {
         drop(guard);
         if !rt_trace_cut(this) {
@@ -168,7 +239,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
         }
         let Some(after) = ensure_host(this) else { return };
         list = after;
-        guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard = state.borrow_mut();
     }
     f(list, &mut guard);
     drop(guard);
@@ -185,7 +256,7 @@ pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostLis
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.borrow_mut();
     f(list, &mut guard);
     drop(guard);
     #[cfg(feature = "diagnostics")]
@@ -204,7 +275,7 @@ fn with_state_only(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     let list = unsafe { &*this.cast::<List>() };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    let mut guard = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = list.state.borrow_mut();
     f(&mut guard);
     drop(guard);
     #[cfg(feature = "diagnostics")]
@@ -283,7 +354,7 @@ fn split_here(list: &mut List) -> bool {
         list.earlier.push(Part { waits, host: done });
     }
     if let Some(host) = list.host.as_ref() {
-        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        list.state.borrow_mut().replay(host);
         crate::query::take_over(host, open);
     }
     true
@@ -300,7 +371,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.borrow_mut().tables_done();
         }
     }
 }
@@ -398,7 +469,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let host = ensure_host_slot(&mut list.host, list.kind)?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.borrow_mut();
     Some(f(host, &mut state))
 }
 
@@ -742,10 +813,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.borrow_mut().replay(host);
         crate::query::take_over(host, open);
     }
 }
@@ -845,10 +913,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.borrow_mut().replay(host);
         crate::query::take_over(host, open);
     }
     write(WRITE_ENDED);
@@ -931,7 +996,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Vec::new()
         };
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.borrow_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -1032,7 +1097,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Vec::new()
         };
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(&mut *list.state.borrow_mut(), spare);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -1141,7 +1206,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            StateCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
