@@ -459,6 +459,10 @@ pub(crate) struct Hosted {
     /// Initial D3D12 resource state before first drain (`COPY_DEST` for a fresh
     /// texture, or the parked state for a texture recycled via `LARP_TEX_MAKE=recycle`).
     first_state: std::sync::atomic::AtomicU32,
+    /// True if the title created a resource object directly referencing this
+    /// loaded handle (`crate::mips::object_at`), requiring its upload to drain
+    /// without mip pacing.
+    urgent: AtomicBool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -525,6 +529,7 @@ impl Hosted {
             entries: Default::default(),
             rest: SHADER_READ,
             first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            urgent: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -556,6 +561,18 @@ impl Hosted {
     #[inline]
     pub(crate) fn is_loaded(&self) -> bool {
         self.kind == MIP_HANDLE && self.rest != SHADER_READ
+    }
+
+    /// Marks this texture urgent so `crate::mips::take_paced` drains its upload
+    /// immediately (used only when a loaded handle backs a title resource object).
+    #[inline]
+    pub(crate) fn mark_urgent(&self) {
+        self.urgent.store(true, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn is_urgent(&self) -> bool {
+        self.urgent.load(Relaxed)
     }
 
     /// The state the texture starts in before its first drain (`COPY_DEST` for a
@@ -798,6 +815,17 @@ struct Registry {
 }
 
 impl Registry {
+    /// Defers `old` to `larp-reaper` ONLY when we hold the final `Arc` reference
+    /// (so dropping it could trigger `Hosted::drop` / D3D12 COM `Release`). When
+    /// other owners still hold it (the 99% case during slot mirrors), dropping
+    /// inline is a single atomic decrement with zero `Vec` or `REAPER` mutex cost.
+    #[inline]
+    fn evict_hosted(&mut self, old: Arc<Hosted>) {
+        if Arc::strong_count(&old) == 1 {
+            self.evicted_hosted.push(old);
+        }
+    }
+
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
@@ -808,7 +836,7 @@ impl Registry {
         if !self.lingering.is_empty()
             && let Some((_, old)) = self.lingering.remove(&handle)
         {
-            self.evicted_hosted.push(old);
+            self.evict_hosted(old);
         }
         let at = address(desc);
         let key = crate::resource::placed_desc_key(resource);
@@ -826,12 +854,12 @@ impl Registry {
                     return;
                 }
                 let prev = std::mem::replace(&mut existing.hosted, hosted.clone());
-                self.evicted_hosted.push(prev);
+                self.evict_hosted(prev);
                 if let Some(slots) = self.by_address.get_mut(&at) {
                     if let Some((_, cur)) = slots.iter_mut().find(|(h, _)| *h == handle) {
                         if !Arc::ptr_eq(cur, hosted) {
                             let old = std::mem::replace(cur, hosted.clone());
-                            self.evicted_hosted.push(old);
+                            self.evict_hosted(old);
                         }
                     } else {
                         slots.push((handle, hosted.clone()));
@@ -843,16 +871,19 @@ impl Registry {
             }
             if !same_hosted {
                 let prev = std::mem::replace(&mut existing.hosted, hosted.clone());
-                self.evicted_hosted.push(prev);
+                self.evict_hosted(prev);
             }
+            let mut removed_old = None;
             if let Some(slots) = self.by_address.get_mut(&old_at) {
                 if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
-                    let (_, old) = slots.swap_remove(pos);
-                    self.evicted_hosted.push(old);
+                    removed_old = Some(slots.swap_remove(pos).1);
                 }
                 if slots.is_empty() {
                     self.by_address.remove(&old_at);
                 }
+            }
+            if let Some(old) = removed_old {
+                self.evict_hosted(old);
             }
             self.by_address.entry(at).or_default().push((handle, hosted.clone()));
             return;
@@ -865,18 +896,21 @@ impl Registry {
         if !self.lingering.is_empty()
             && let Some((_, old)) = self.lingering.remove(&handle)
         {
-            self.evicted_hosted.push(old);
+            self.evict_hosted(old);
         }
         let Some(Shown { address: at, hosted, .. }) = self.by_handle.remove(&handle) else { return };
-        self.evicted_hosted.push(hosted);
+        self.evict_hosted(hosted);
+        let mut removed_old = None;
         if let Some(slots) = self.by_address.get_mut(&at) {
             if let Some(pos) = slots.iter().position(|(h, _)| *h == handle) {
-                let (_, old) = slots.swap_remove(pos);
-                self.evicted_hosted.push(old);
+                removed_old = Some(slots.swap_remove(pos).1);
             }
             if slots.is_empty() {
                 self.by_address.remove(&at);
             }
+        }
+        if let Some(old) = removed_old {
+            self.evict_hosted(old);
         }
     }
 
@@ -2589,7 +2623,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
                 && let Some((_, old)) = r.lingering.remove(handle)
             {
-                r.evicted_hosted.push(old);
+                r.evict_hosted(old);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to

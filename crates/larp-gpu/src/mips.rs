@@ -614,16 +614,16 @@ fn mips_frame_budget() -> usize {
 
 /// Backlog safety ceiling above which pacing drains excess ops so memory
 /// cannot accumulate unboundedly during continuous fast streaming.
-const MIPS_BACKLOG_CEILING: usize = 4096;
+const MIPS_BACKLOG_CEILING: usize = 8192;
 
 /// Pure FIFO prefix selector for [`take_paced`]. Preserves strict FIFO order,
 /// aligns cuts to `Op::Shows` transaction boundaries when possible, never
-/// delays loaded handles (`is_loaded == true`), and drains excess past
-/// `MIPS_BACKLOG_CEILING`.
+/// delays urgent object-backed handles (`last_urgent_end`), and drains excess
+/// past `MIPS_BACKLOG_CEILING`.
 fn choose_paced_cut(
     len: usize,
     is_shows: impl Fn(usize) -> bool,
-    last_loaded_end: usize,
+    last_urgent_end: usize,
     sent_this_frame: usize,
     sub_budget: usize,
     frame_budget: usize,
@@ -639,7 +639,7 @@ fn choose_paced_cut(
     } else {
         frame_budget.saturating_sub(sent_this_frame)
     };
-    let mut want = rem_frame.min(sub_budget).max(last_loaded_end);
+    let mut want = rem_frame.min(sub_budget).max(last_urgent_end);
     if len > MIPS_BACKLOG_CEILING {
         want = want.max(len - MIPS_BACKLOG_CEILING);
     }
@@ -688,14 +688,19 @@ pub(crate) fn take_paced() -> Vec<Op> {
     if queued.is_empty() {
         return Vec::new();
     }
-    let last_loaded_end = queued
+    // Normal loaded handles already defer visibility safely through
+    // `texevents::hold` and serve `level_image` from `Loading::unsent`, so only
+    // loaded handles explicitly wrapped in a title resource object (`object_at`
+    // -> `Hosted::mark_urgent`) bypass pacing. Previously checking `is_loaded()`
+    // allowed one loaded texture at index 4000 to dump an entire 4000-op burst.
+    let last_urgent_end = queued
         .iter()
-        .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_loaded()))
+        .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()))
         .map_or(0, |i| i + 1);
     let cut = choose_paced_cut(
         queued.len(),
         |i| matches!(queued[i], Op::Shows { .. }),
-        last_loaded_end,
+        last_urgent_end,
         sent,
         sub_budget,
         frame_budget,
@@ -2498,6 +2503,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
         }
+        hosted.mark_urgent();
         Ok(hosted)
     });
     let hosted = match hosted {
@@ -3208,10 +3214,12 @@ mod paced_tests {
         assert_eq!(choose_paced_cut(1800, |i| i % 2 == 1, 0, 0, 256, 512), 256);
         // If `is_shows(255) == false` and `is_shows(256) == true`, advances to 257.
         assert_eq!(choose_paced_cut(1800, |i| i % 3 == 2, 0, 0, 256, 512), 258);
-        // Frame budget exhausted defers non-loaded ops to next frame.
+        // Frame budget exhausted defers non-urgent ops to next frame.
         assert_eq!(choose_paced_cut(1000, |i| i % 2 == 1, 0, 512, 256, 512), 0);
-        // Loaded handle at index 9 (`last_loaded_end = 10`) bypasses frame cap immediately.
+        // Urgent object-backed handle at index 9 (`last_urgent_end = 10`) bypasses frame cap immediately.
         assert_eq!(choose_paced_cut(1000, |i| i % 2 == 1, 10, 512, 256, 512), 10);
+        // 4,500-op streaming burst stays paced under the 8192 safety ceiling.
+        assert_eq!(choose_paced_cut(4500, |i| i % 2 == 1, 0, 0, 256, 512), 256);
         // Backlog past safety ceiling drains excess even when frame budget is full.
         assert_eq!(
             choose_paced_cut(MIPS_BACKLOG_CEILING + 300, |i| i % 2 == 1, 0, 512, 256, 512),
