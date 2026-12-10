@@ -2487,6 +2487,39 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// [`PLACED_TABLE`], and its record carries that ([`named`]; its host view
 /// is made at its first use). Zero words for any other view, or one not
 /// made (no staging region yet, no slot free, refused).
+/// Fused fast path of [`carry`] for placed buffer SRVs (`unordered == false`,
+/// `resource[0] == BUFFER`): resolves fed-heap byte views directly from
+/// `(resource, desc)` without constructing `View::Placed` or running `range()`,
+/// and returns `(carried_words, precomputed_stride_and_kind)` so the caller's
+/// host-slot mirror avoids re-parsing the descriptor.
+pub(crate) fn carry_placed_buffer_srv(
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    let kind = generation >> KIND_SHIFT;
+    let guard = super::bound::guard();
+    if kind != PLACED && (kind != 0 || guard == super::bound::Guard::Off) {
+        return ([0; 5], None);
+    }
+    if let Ok((at, len, stride_val)) = super::host::fed_bytes_with_stride(resource, desc)
+        && !crate::pieces::holds(at, 1)
+    {
+        if kind == PLACED || guard == super::bound::Guard::On {
+            ways::add(Way::Bytes);
+            if kind == 0 {
+                super::bound::add(super::bound::C::GuardBytes);
+            }
+            return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val));
+        }
+        super::bound::add(super::bound::C::GuardBytesWould);
+        return ([0; 5], Some(stride_val));
+    }
+    let view = View::Placed(false, *resource, *desc);
+    (carry(&view, i, generation), None)
+}
+
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
     let entry = |place: u64| {

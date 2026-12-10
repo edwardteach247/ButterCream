@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
-const MADE_STRIPES: usize = 256;
+const MADE_STRIPES: usize = 1024;
 const KEPT_STRIPES: usize = 256;
 
 #[repr(align(64))]
@@ -2149,6 +2149,98 @@ impl HostHeap {
         let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
     }
 
+    /// Specialized fast path of [`HostHeap::mirror_written_buffer`] for
+    /// placed buffer SRVs (`unordered == false, resource[0] == 1`): avoids
+    /// constructing `View::Placed` and re-parsing format/stride/null-kind on
+    /// the 21k/frame fed-heap path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mirror_written_buffer_srv_fast(
+        &self,
+        index: u32,
+        handle: u64,
+        i: u32,
+        generation: u32,
+        resource: &[u32; 14],
+        desc: &[u32; 16],
+        precomputed_stride: Option<u32>,
+        in_fed_heap: bool,
+    ) {
+        let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
+            if index >= self.count {
+                DEVICE_WRITES[1].fetch_add(1, Relaxed);
+            }
+        }
+        if self.sampler || index >= self.count {
+            let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false);
+            return;
+        }
+        let wanted = NULL_KIND_BUF_SRV;
+        let (stride_and_kind, ahead) = if let Some(s) = precomputed_stride {
+            let ahead = if !in_fed_heap && crate::bufahead::on() {
+                let view = View::Placed(false, *resource, *desc);
+                ahead_range(&view).filter(|&(address, len)| !self.in_heap_view(address, len))
+            } else {
+                None
+            };
+            (Some(s), ahead)
+        } else {
+            let view = View::Placed(false, *resource, *desc);
+            let ahead = if !in_fed_heap && crate::bufahead::on() {
+                ahead_range(&view).filter(|&(address, len)| !self.in_heap_view(address, len))
+            } else {
+                None
+            };
+            (view_stride_and_kind(&view), ahead)
+        };
+        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let was_reg_tex = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        if !was_reg_tex {
+            let [tag, ri, rgen] = super::read_words::<3>(handle);
+            if tag == VIEW_TAG && ri == i && rgen == generation {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if prev_made == key {
+                    return;
+                }
+                self.note_buffer_known(index, stride_and_kind, true);
+                if prev_made != 0 {
+                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if crate::perf_flags::opt_view_mirror()
+                    && prev_made == 0
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                {
+                    self.set_shift(index, 0);
+                } else {
+                    let view = View::Placed(false, *resource, *desc);
+                    null_for(&view, self.cpu(index));
+                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                    self.set_shift(index, 0);
+                    self.keep(index, None);
+                }
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(index, 0);
+                drop(guard);
+                if let Some((address, len)) = ahead {
+                    crate::bufahead::written(address, len);
+                }
+                return;
+            }
+        }
+        drop(guard);
+        let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -3322,7 +3414,7 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 #[inline]
-pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+pub(super) fn fed_bytes_with_stride(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32, u32), NotFed> {
     // D3D12_SHADER_RESOURCE_VIEW_DESC::Anonymous.Buffer layout:
     // [0]=Format, [4..6]=FirstElement, [6]=NumElements, [7]=StructureByteStride, [8]=Flags.
     let format = crate::resource::pc_format(desc[0]);
@@ -3349,10 +3441,14 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
         && read >= start
         && read.saturating_add(bytes) <= end
     {
-        Ok((read, len))
+        Ok((read, len, if stride > 0 { stride } else { 1 }))
     } else {
         Err(NotFed::Outside)
     }
+}
+
+pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {
+    fed_bytes_with_stride(resource, desc).map(|(at, len, _)| (at, len))
 }
 
 /// Required byte-offset alignment for `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`:

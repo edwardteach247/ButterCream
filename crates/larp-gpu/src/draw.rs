@@ -7122,7 +7122,7 @@ impl State {
                                 chunk: b.chunk,
                                 offset: b.offset,
                             })
-                        } else if (need_mask & !b.slot_mask) == 0 {
+                        } else if need_mask == b.slot_mask {
                             Some(Placed {
                                 slot,
                                 source: Source::SlotTable(at),
@@ -7549,18 +7549,20 @@ impl State {
                 built.owed = 0;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
-                let n_entries = built.entries.len();
-                debug_assert_eq!(built.records.len(), n_entries);
+                let n_entries = built.entries.len().min(built.records.len());
+                debug_assert_eq!(built.records.len(), built.entries.len());
                 for i in 0..n_entries {
                     let old = built.entries[i];
                     let k = old & tablefill::INDEX;
                     let slot = k as TableSlot;
-                    let in_range = if all_in_heap { Some(first + k) } else { title(k) };
-                    let record = if all_in_heap || in_range.is_some() {
+                    let (in_range, record) = if all_in_heap {
                         // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-                        unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
+                        (Some(first + k), unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                    } else if let Some(t_idx) = title(k) {
+                        // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
+                        (Some(t_idx), unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
                     } else {
-                        NO_RECORD
+                        (None, NO_RECORD)
                     };
                     let was_bytes = k == next_bytes_slot;
                     if was_bytes {
@@ -7570,12 +7572,11 @@ impl State {
                             .get(next_bytes)
                             .map_or(u32::MAX, |&s| u32::from(s));
                     }
-                    let same_record = (all_in_heap || in_range.is_some())
-                        && {
-                            let prev = built.records[i];
-                            ((prev[0] ^ record[0]) | (prev[1] ^ record[1]) | (prev[2] ^ record[2]) | (prev[3] ^ record[3]))
-                                == 0
-                        };
+                    let same_record = in_range.is_some() && {
+                        let prev = built.records[i];
+                        ((prev[0] ^ record[0]) | (prev[1] ^ record[1]) | (prev[2] ^ record[2]) | (prev[3] ^ record[3]))
+                            == 0
+                    };
                     let own = Own::of(old);
                     let carries = match own {
                         Own::None => true,
@@ -7587,7 +7588,10 @@ impl State {
                         if crate::perf_flags::diag_checks() {
                             self.carry_checked(list, in_range, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
                         }
-                        if counts_clean && (old & OWED) == 0 && !was_bytes {
+                        if counts_clean && (old & OWED) == 0 {
+                            if was_bytes {
+                                built.bytes.push(slot);
+                            }
                             carried += 1;
                             continue;
                         }

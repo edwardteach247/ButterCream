@@ -373,12 +373,31 @@ struct Block {
     committed: u32,
 }
 
-/// A small page: whether it holds GPU chunks, and which of its 16 slots are
-/// handed out.
+/// A small page: whether it holds GPU chunks, whether any freed slot on this
+/// page ever backed a `crate::pieces` system copy (requiring decommit on free),
+/// and which of its 16 slots are handed out.
 #[derive(Clone, Copy, Debug)]
 struct Small {
     gpu: bool,
+    had_piece: bool,
     used: u16,
+}
+
+/// Highest buddy order eligible for the committed-block recycle cache
+/// (orders 0..=5 => 64 KiB..=2 MiB).
+const RECYCLE_MAX_ORDER: usize = 5;
+
+/// Cap in bytes for the committed-block recycle cache (`LARP_PAGER_RECYCLE_MB`,
+/// default 32 MiB; `0` disables caching and decommits every block immediately).
+fn recycle_cap_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_PAGER_RECYCLE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+            .saturating_mul(1 << 20)
+    })
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -478,6 +497,13 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Bounded cache of recently freed full-order committed blocks (`order <=
+    /// RECYCLE_MAX_ORDER`) that never held a `crate::pieces` system copy.
+    /// Reusing these avoids `VirtualFree(MEM_DECOMMIT)` cross-core TLB
+    /// shootdowns and `VirtualAlloc(MEM_COMMIT)` + demand-zero page faults.
+    recycled: [Vec<u32>; RECYCLE_MAX_ORDER + 1],
+    recycled_bytes: usize,
+    recycle_cap: usize,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -499,6 +525,9 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            recycled: std::array::from_fn(|_| Vec::new()),
+            recycled_bytes: 0,
+            recycle_cap: recycle_cap_bytes(),
             counted: 0,
         }
     }
@@ -548,18 +577,47 @@ impl State {
         written
     }
 
+    /// Decommits and returns all cached committed blocks back to the buddy
+    /// allocator (called when buddy VA space or host commit runs low).
+    fn drain_recycled(&mut self) {
+        if self.recycled_bytes == 0 {
+            return;
+        }
+        for order in 0..=RECYCLE_MAX_ORDER {
+            let pages = 1u32 << order;
+            while let Some(page) = self.recycled[order].pop() {
+                let address = self.address(page);
+                Self::decommit(address, pages);
+                self.buddy.give(page, order);
+            }
+        }
+        self.recycled_bytes = 0;
+    }
+
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
-    fn give(&mut self, page: u32, order: usize, committed: u32) {
+    /// committed, goes back to the free ones and its pages to the system
+    /// (or into the bounded committed recycle cache when `had_pieces` is false
+    /// and the full buddy order is committed), unless a storage read still
+    /// writes it: then it rests as it is.
+    fn give(&mut self, page: u32, order: usize, committed: u32, had_pieces: bool) {
         let address = self.address(page);
         if Self::written(address, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
-        } else {
-            Self::decommit(address, committed);
-            self.buddy.give(page, order);
+            return;
         }
+        let block_bytes = committed as usize * PAGE;
+        if !had_pieces
+            && order <= RECYCLE_MAX_ORDER
+            && committed == (1u32 << order)
+            && self.recycled_bytes.saturating_add(block_bytes) <= self.recycle_cap
+        {
+            self.recycled[order].push(page);
+            self.recycled_bytes += block_bytes;
+            return;
+        }
+        Self::decommit(address, committed);
+        self.buddy.give(page, order);
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
@@ -634,16 +692,37 @@ impl State {
     /// (a multiple of 64 KiB).
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
-        self.settle();
-        let Some(page) = self.buddy.take(order) else {
-            add(REFUSED_ROOM, 1);
-            return None;
-        };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
+        self.settle();
+        if order <= RECYCLE_MAX_ORDER
+            && committed == (1u32 << order)
+            && let Some(page) = self.recycled[order].pop()
+        {
+            self.recycled_bytes -= committed as usize * PAGE;
+            self.blocks.insert(page, Block { order: order as u8, kind, committed });
+            self.counted += round64k(bytes);
+            return Some(self.address(page));
+        }
+        let page = match self.buddy.take(order) {
+            Some(page) => page,
+            None => {
+                self.drain_recycled();
+                match self.buddy.take(order) {
+                    Some(page) => page,
+                    None => {
+                        add(REFUSED_ROOM, 1);
+                        return None;
+                    }
+                }
+            }
+        };
         if !self.commit(page, committed) {
-            self.buddy.give(page, order);
-            add(REFUSED_ROOM, 1);
-            return None;
+            self.drain_recycled();
+            if !self.commit(page, committed) {
+                self.buddy.give(page, order);
+                add(REFUSED_ROOM, 1);
+                return None;
+            }
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
@@ -667,13 +746,14 @@ impl State {
             ));
             return None;
         }
-        self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
+        // Release any pieces/RT structures BEFORE `give` so we know whether
+        // the block ever backed a `crate::pieces` system copy (which must
+        // decommit immediately so stale `expand_rects` reads fault cleanly).
+        let had_pieces = crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
+        self.blocks.remove(&page);
+        self.give(page, b.order as usize, b.committed, had_pieces);
+        self.counted = self.counted.saturating_sub(round64k(bytes));
         Some(b)
     }
 
@@ -718,18 +798,36 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
-            add(REFUSED_ROOM, 1);
-            return None;
+        let page = if let Some(page) = self.recycled[0].pop() {
+            self.recycled_bytes -= PAGE;
+            page
+        } else {
+            let page = match self.buddy.take(0) {
+                Some(page) => page,
+                None => {
+                    self.drain_recycled();
+                    match self.buddy.take(0) {
+                        Some(page) => page,
+                        None => {
+                            add(REFUSED_ROOM, 1);
+                            return None;
+                        }
+                    }
+                }
+            };
+            if !self.commit(page, 1) {
+                self.drain_recycled();
+                if !self.commit(page, 1) {
+                    self.buddy.give(page, 0);
+                    add(REFUSED_ROOM, 1);
+                    return None;
+                }
+            }
+            page
         };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            add(REFUSED_ROOM, 1);
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, had_piece: false, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -756,7 +854,7 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, had_piece: false, used: u16::MAX });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -780,7 +878,9 @@ impl State {
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
         // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
+        if crate::pieces::released(address, (n as usize) << 12) {
+            s.had_piece = true;
+        }
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
@@ -788,7 +888,7 @@ impl State {
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
-        self.give(page, 0, 1);
+        self.give(page, 0, 1, s.had_piece);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
@@ -1148,7 +1248,7 @@ mod tests {
         // Live 4-page block at page 8 with only first 3 pages committed (192 KiB).
         st.blocks.insert(8, Block { order: 2, kind: Kind::Gpu, committed: 3 });
         // Live small page at page 20 (64 KiB).
-        st.small.insert(20, Small { gpu: true, used: 0x000F });
+        st.small.insert(20, Small { gpu: true, had_piece: false, used: 0x000F });
 
         let p = |page: usize| base + page * PAGE;
         // Inside committed portion of block.
@@ -1163,5 +1263,49 @@ mod tests {
         assert!(!st.range_committed(p(20), p(21) + 4096));
         // Unallocated page.
         assert!(!st.range_committed(p(0), p(0) + 4096));
+    }
+
+    #[test]
+    fn committed_recycle_cache_reuses_non_piece_blocks_and_decommits_pieces() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        let pages = 32u32;
+        let len = pages as usize * PAGE;
+        // SAFETY: test-owned reservation freed at end of test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, pages);
+        st.recycle_cap = 4 * PAGE;
+
+        // Allocate a 64 KiB block (order 0), free without pieces -> cached committed.
+        let a1 = st.block(PAGE as u64, Kind::Cpu).expect("alloc a1");
+        assert_eq!(st.recycled_bytes, 0);
+        st.unblock(a1, PAGE as u64, Kind::Cpu, "test").expect("unblock a1");
+        assert_eq!(st.recycled_bytes, PAGE);
+        assert_eq!(st.recycled[0].len(), 1);
+        // Must not report live committed while sitting in recycle cache.
+        assert!(!st.range_committed(a1, a1 + PAGE));
+
+        // Re-allocating order 0 pops directly from recycle cache (same page, zero commit).
+        let a2 = st.block(PAGE as u64, Kind::Cpu).expect("alloc a2");
+        assert_eq!(a2, a1);
+        assert_eq!(st.recycled_bytes, 0);
+        assert!(st.range_committed(a2, a2 + PAGE));
+
+        // Free with `had_pieces = true` -> bypasses recycle cache and decommits immediately.
+        let page2 = st.page_of(a2).unwrap();
+        st.blocks.remove(&page2);
+        st.give(page2, 0, 1, true);
+        assert_eq!(st.recycled_bytes, 0);
+
+        // Allocate order 0, recycle it, then drain_recycled returns it cleanly to buddy.
+        let a3 = st.block(PAGE as u64, Kind::Gpu).expect("alloc a3");
+        st.unblock(a3, PAGE as u64, Kind::Gpu, "test").expect("unblock a3");
+        assert_eq!(st.recycled_bytes, PAGE);
+        st.drain_recycled();
+        assert_eq!(st.recycled_bytes, 0);
+        assert!(st.recycled[0].is_empty());
+
+        // SAFETY: matching reservation from VirtualAlloc above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
