@@ -7259,7 +7259,7 @@ impl State {
                 && reach as usize <= len
                 && bytes_len <= 64
                 && built.slot_chunk != 0
-                && (viewed_mask & !built.slot_mask) == 0
+                && viewed_mask == built.slot_mask
             {
                 let c = built.slot_chunk;
                 if first_chunk == 0 {

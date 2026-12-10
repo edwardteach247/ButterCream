@@ -4197,6 +4197,10 @@ struct Deferred {
     /// Shared `Picks::cached_spans()` snapshots held alive for the list's lifetime
     /// with 1 `Arc::clone` instead of ~6,400 per-shadow clones/drops per frame.
     held_spans: Vec<std::sync::Arc<HeapPassSpans>>,
+    /// True while this list holds a `HeapPassSpans` with non-empty `direct_bufobjs`
+    /// that has not yet been stamped in `Host::submit` (counted in
+    /// `shadow::HEAP_PASS_UNSUBMITTED`).
+    heap_pass_unsubmitted: bool,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4326,6 +4330,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held_spans,
+            heap_pass_unsubmitted,
             held,
             staged_directories,
             refreshed,
@@ -4365,11 +4370,16 @@ impl Deferred {
         kept_ids.reuse();
         if !copies_held.is_empty() {
             for (_, shadow) in copies_held.drain() {
+                shadow.note_unheld();
                 if std::sync::Arc::strong_count(&shadow) == 1 {
                     reap.shadows.push(shadow);
                 }
             }
             copies_held.reuse();
+        }
+        if *heap_pass_unsubmitted {
+            *heap_pass_unsubmitted = false;
+            crate::shadow::note_heap_pass_submitted();
         }
         if !held_spans.is_empty() {
             for span in held_spans.drain(..) {
@@ -4470,6 +4480,13 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        for shadow in self.copies_held.values() {
+            shadow.note_unheld();
+        }
+        if self.heap_pass_unsubmitted {
+            self.heap_pass_unsubmitted = false;
+            crate::shadow::note_heap_pass_submitted();
+        }
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -11658,7 +11675,7 @@ impl Host {
             }
             let was_untouched = list.untouched();
             {
-                let deferred = list.deferred();
+                let mut deferred = list.deferred();
                 for shadow in deferred.copies_held.values() {
                     if shadow.has_direct() {
                         shadow.note_submitted(this_submission);
@@ -11668,6 +11685,10 @@ impl Host {
                     for shadow in &spans.direct_bufobjs {
                         shadow.note_submitted(this_submission);
                     }
+                }
+                if deferred.heap_pass_unsubmitted {
+                    deferred.heap_pass_unsubmitted = false;
+                    crate::shadow::note_heap_pass_submitted();
                 }
             }
             list.run_deferred(&mut batch);
@@ -13741,6 +13762,10 @@ impl HostList {
             if !spans.all.is_empty()
                 && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
             {
+                if !spans.direct_bufobjs.is_empty() && !deferred.heap_pass_unsubmitted {
+                    deferred.heap_pass_unsubmitted = true;
+                    crate::shadow::note_heap_pass_recorded();
+                }
                 deferred.held_spans.push(std::sync::Arc::clone(spans));
             }
             for (shadow, from, to) in &spans.refresh {
@@ -14294,6 +14319,7 @@ impl HostList {
             let mut deferred = self.deferred();
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
+                    shadow.note_held();
                     v.insert(shadow.clone());
                     true
                 }
