@@ -69,12 +69,21 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 /// Idle hysteresis before releasing empty heaps above `spare_cap` (ms).
 /// Absorbs per-frame upload/scratch release waves while returning idle VRAM/RAM
-/// promptly (5 s instead of 15 s) so streaming bursts do not hoard hundreds of
-/// MiB of empty heaps.
-const IDLE_MS: u64 = 5_000;
+/// promptly (2.5 s) so streaming bursts do not hoard hundreds of MiB of empty heaps.
+const IDLE_MS: u64 = 2_500;
 /// Hard burst headroom above `spare_cap` before `put_back` immediately sheds
 /// excess empty heaps even within the idle hysteresis window.
 const BURST_SLACK: usize = 1;
+
+#[inline]
+const fn burst_slack_for(kind: usize) -> usize {
+    match kind {
+        // Long-lived pinned and ReBAR buffer-object heaps do not churn frame-to-frame;
+        // shed empty heaps immediately rather than hoarding 32 MiB VRAM spares.
+        6 | 7 => 0,
+        _ => BURST_SLACK,
+    }
+}
 
 const KINDS: usize = 8;
 
@@ -592,11 +601,11 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 }
 
 #[inline]
-const fn should_release_immediately(empty_count: usize, spare_cap: usize, card_pressure: bool) -> bool {
+const fn should_release_immediately(kind: usize, empty_count: usize, spare_cap: usize, card_pressure: bool) -> bool {
     if card_pressure {
         empty_count > spare_cap
     } else {
-        empty_count > spare_cap + BURST_SLACK
+        empty_count > spare_cap + burst_slack_for(kind)
     }
 }
 
@@ -650,7 +659,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
         let mid_or_low = is_card_idx(kind) && crate::cardmem::mid_or_low_vram();
         let spare_cap = spare_cap_for(kind, card_pressure, mid_or_low);
-        if now_empty && should_release_immediately(pool.empty_count, spare_cap, card_pressure) {
+        if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure) {
             pool.total_free -= hs;
             pool.empty_count -= 1;
             pool.heaps[heap].take()
@@ -1035,14 +1044,18 @@ mod tests {
     fn idle_hysteresis_retains_burst_slack_and_respects_vram_pressure() {
         // Without pressure, Upload (spare_cap=2) absorbs up to 2 + BURST_SLACK empties
         // without immediate DestroyHeap thrash, and sheds immediately once above ceiling.
-        assert!(!should_release_immediately(2, 2, false));
-        assert!(!should_release_immediately(3, 2, false));
-        assert!(!should_release_immediately(2 + BURST_SLACK, 2, false));
-        assert!(should_release_immediately(2 + BURST_SLACK + 1, 2, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 2, 2, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 3, 2, false));
+        assert!(!should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK, 2, false));
+        assert!(should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK + 1, 2, false));
+
+        // CardPinned / CardUpload shed empty heaps immediately even without VRAM pressure.
+        assert!(should_release_immediately(Kind::CardPinned as usize, 1, 0, false));
+        assert!(should_release_immediately(Kind::CardUpload as usize, 1, 0, false));
 
         // Under VRAM pressure, card pools shed immediately whenever empty_count > spare_cap (0).
-        assert!(!should_release_immediately(0, 0, true));
-        assert!(should_release_immediately(1, 0, true));
+        assert!(!should_release_immediately(Kind::Card as usize, 0, 0, true));
+        assert!(should_release_immediately(Kind::Card as usize, 1, 0, true));
 
         // Idle expiration holds for IDLE_MS unless under card pressure.
         assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS - 1, false));

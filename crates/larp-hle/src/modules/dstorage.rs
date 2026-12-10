@@ -1313,7 +1313,7 @@ fn below_normal() {
 }
 
 /// Bounded 16-shard in-memory LRU/FIFO cache for hot zlib-only file chunks
-/// (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `256` MiB, `0` disables).
+/// (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `128` MiB, `0` disables).
 const ZLIB_CACHE_SHARDS: usize = 16;
 const ZLIB_CACHE_MAX_ENTRY: usize = 2 << 20;
 
@@ -1394,7 +1394,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
         let mb = std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256)
+            .unwrap_or(128)
             .min(2048);
         tracing::info!(
             mb,
