@@ -261,6 +261,7 @@ pub(crate) fn behind<'a>(
         to.extend(there);
         from.extend(back);
     }
+    tail.ensure_open();
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
