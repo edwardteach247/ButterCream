@@ -541,8 +541,8 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         let prewarm_hosted = std::mem::take(&mut m.prewarm_hosted);
         (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted)
     };
-    for h in prewarm_hosted {
-        crate::texevents::prewarm_texture(h);
+    if !prewarm_hosted.is_empty() {
+        crate::texevents::prewarm_textures(prewarm_hosted);
     }
     for handle in released_handles {
         crate::texevents::handle_released(handle);
