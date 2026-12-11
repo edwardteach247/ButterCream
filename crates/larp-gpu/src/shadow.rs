@@ -162,11 +162,22 @@ pub(crate) struct Shadow {
     /// `last_sub <= submissions().1`, `queued_copies == 0`, and
     /// `last_copy_sub <= submissions().1`.
     last_sub: AtomicU64,
-    /// Highest submission number that queued a copy-queue upload (`OWNED_SENDS`)
-    /// into this `direct` shadow; direct CPU writes must wait until this copy
-    /// completes (`last_copy_sub <= submissions().1`) so a newer direct write is
-    /// never overwritten by an in-flight copy-queue DMA.
+    /// Highest submission number that queued a graphics-queue upload (`PreBatch`
+    /// for slabs/readbacks) into this `direct` shadow; direct CPU writes must
+    /// wait until this submission completes (`last_copy_sub <= submissions().1`).
     last_copy_sub: AtomicU64,
+    /// Copy-queue fence value signaled behind the latest copy-queue DMA for a
+    /// standalone `direct` shadow (`0` = idle, `u64::MAX` = drained from
+    /// `OWNED_SENDS` and not yet signaled). Lets direct writes resume within
+    /// `<0.2 ms` of copy-queue completion instead of waiting ~20-30 ms for a
+    /// graphics submission fence.
+    last_copy_fence: AtomicU64,
+    /// True once this `direct` shadow has been placed in a descriptor-heap
+    /// `HeapPassSpans::direct_bufobjs` list. Shadows never placed in a heap
+    /// (`VB`/`IB`/`CBV`/root views/direct-bound taken rings) are fully guarded
+    /// by `held_lists` + `last_sub` and do not need the global
+    /// `HEAP_PASS_UNSUBMITTED` gate.
+    in_heap_spans: AtomicBool,
     /// Number of queued staging/copy-queue uploads currently pending in
     /// `OWNED_SENDS` for this `direct` shadow (prevents newer direct writes from
     /// being overwritten by an older queued copy).
@@ -378,6 +389,29 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
+const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 3072 << 20;
+
+/// Effective ReBAR `GPU_UPLOAD` budget for loose windows (`LARP_WINDOWS_BAR_MB`
+/// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`, and
+/// `3072 MiB` on `>=16 GiB` cards).
+fn window_mapped_limit() -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(bytes) = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    }) {
+        return bytes;
+    }
+    if crate::cardmem::low_vram() {
+        WINDOW_MAPPED_MOST_LOW_VRAM
+    } else if !crate::cardmem::mid_or_low_vram() {
+        WINDOW_MAPPED_MOST_HIGH_VRAM
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -441,11 +475,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    let most = if crate::cardmem::low_vram() {
-        WINDOW_MAPPED_MOST_LOW_VRAM
-    } else {
-        WINDOW_MAPPED_MOST
-    };
+    let most = window_mapped_limit();
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -2242,6 +2272,48 @@ impl Shadow {
         }
     }
 
+    /// Marks this `direct` shadow as present in at least one descriptor-heap
+    /// `HeapPassSpans::direct_bufobjs` list (`SeqCst` paired with
+    /// `HEAP_PASS_UNSUBMITTED`).
+    #[inline]
+    pub(crate) fn mark_in_heap_spans(&self) {
+        if !self.in_heap_spans.load(Ordering::Relaxed) {
+            self.in_heap_spans.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_in_heap_spans(&self) -> bool {
+        self.in_heap_spans.load(Ordering::Acquire)
+    }
+
+    /// Records the copy-queue fence value signaled behind a standalone copy-queue
+    /// upload of this `direct` shadow so direct writes resume once DMA finishes.
+    #[inline]
+    pub(crate) fn note_copy_fence(&self, fence_val: u64) {
+        if !self.direct.is_null() {
+            self.last_copy_fence.store(fence_val, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn copy_dma_idle(&self) -> bool {
+        let target = self.last_copy_fence.load(Ordering::Acquire);
+        if target == 0 {
+            return true;
+        }
+        if target == u64::MAX {
+            return false;
+        }
+        if crate::host::copy_completed_at_least(target) {
+            let _ = self
+                .last_copy_fence
+                .compare_exchange(target, 0, Ordering::Release, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// Base byte offset of this shadow inside `self.buffer` (`0` for standalone
     /// buffers, `1536`-byte aligned for slab sub-allocations).
     #[inline]
@@ -2484,6 +2556,8 @@ impl Shadow {
             held_lists: AtomicU32::new(0),
             last_sub: AtomicU64::new(0),
             last_copy_sub: AtomicU64::new(0),
+            last_copy_fence: AtomicU64::new(0),
+            in_heap_spans: AtomicBool::new(false),
             queued_copies: AtomicU32::new(0),
             lines: None,
             uploaded: None,
@@ -2526,7 +2600,20 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed.
-    fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+    /// Whether `wcheap` taken ring buffers (only ~27 buffers / ~6.6 MB VRAM,
+    /// `9.0` lock closes / `4.6 MB` per frame) use ReBAR `GPU_UPLOAD` direct
+    /// backing (`LARP_TAKEN_DIRECT`, default ON; `0`/`false`/`off` disables).
+    fn taken_direct_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_TAKEN_DIRECT").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off")
+            )
+        })
+    }
+
+    fn owned_copy(start: u64, len: u64, window: bool, taken_ring: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken {
@@ -2541,7 +2628,19 @@ impl Shadow {
             }
             buffer
         });
-        let sub = if pooled.is_none()
+        let direct_taken = if taken
+            && taken_ring
+            && pooled.is_none()
+            && !window
+            && readback.is_none()
+            && Self::taken_direct_enabled()
+        {
+            host()?.placed_uav_buffer_direct(crate::hostmem::Pool::Copies, size)
+        } else {
+            None
+        };
+        let sub = if direct_taken.is_none()
+            && pooled.is_none()
             && !window
             && readback.is_none()
             && len > 0
@@ -2559,7 +2658,17 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, gpu, lease, virgin)) = sub {
+        let (mut shadow, tracked_size) = if let Some((buffer, direct)) = direct_taken {
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x}, taken ring (GPU_UPLOAD direct)")
+            });
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.direct = direct;
+            *shadow.direct_ready.get_mut() = false;
+            (shadow, size)
+        } else if let Some((buffer, gpu, lease, virgin)) = sub {
             let slot_len = lease.len;
             let base = lease.base;
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -4116,6 +4225,9 @@ struct Entry<S = Arc<Shadow>> {
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
+    /// A taken ring member (`crate::wcheap::taken_rings_making`) written by the
+    /// CPU under lock before GPU use; eligible for `GPU_UPLOAD` direct backing.
+    taken_ring: bool,
     /// Of such a buffer: title memory holds bytes the CPU wrote (initial
     /// data, a write lock closed) that go up to the copy once it is made.
     upload: bool,
@@ -4265,6 +4377,23 @@ pub(crate) fn kept_report(frames: f64) {
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
     );
+    let d = |k: usize| DIRECT_STATS[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    let dmb = |k: usize| DIRECT_STATS[k].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    tracing::debug!(
+        "  direct GPU_UPLOAD writes per frame: bufobj {:.1} ({:.2} MB), taken ring {:.1} ({:.2} MB); \
+         copy-queue fallbacks by first blocker: queued_copies {:.1}, copy_dma_busy {:.1}, last_copy_sub {:.1}, \
+         held_lists {:.1}, heap_or_ahead {:.1}, last_sub {:.1}",
+        d(0),
+        dmb(1),
+        d(2),
+        dmb(3),
+        d(4),
+        d(5),
+        d(6),
+        d(7),
+        d(8),
+        d(9),
+    );
 }
 
 /// Monotonic generation bumped whenever the shadow buffer table opens for mutation.
@@ -4402,8 +4531,9 @@ pub(crate) enum Registered {
     /// Mirrored, as any title memory.
     Mirrored,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
-    /// with whether it has bytes the CPU wrote (initial data).
-    Taken(bool),
+    /// with whether it has bytes the CPU wrote (initial data) and whether it
+    /// belongs to one of the CPU-written taken rings.
+    Taken { initial_data: bool, ring: bool },
     /// A buffer object of `crate::bufobj`.
     Uploaded(Arc<crate::bufobj::Object>),
 }
@@ -4441,7 +4571,7 @@ pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     let end = start + len;
     let take = match class {
-        Registered::Taken(data) => Some(data),
+        Registered::Taken { initial_data, .. } => Some(initial_data),
         _ => None,
     };
     let uploaded = matches!(class, Registered::Uploaded(_));
@@ -4483,15 +4613,15 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 stale.extend(gone);
             }
         }
-        let (taken, upload, object) = match class {
-            Registered::Mirrored => (false, false, None),
-            Registered::Taken(data) => (true, data, None),
-            Registered::Uploaded(object) => (false, false, Some(object)),
+        let (taken, taken_ring, upload, object) = match class {
+            Registered::Mirrored => (false, false, false, None),
+            Registered::Taken { initial_data, ring } => (true, ring, initial_data, None),
+            Registered::Uploaded(object) => (false, false, false, Some(object)),
         };
         insert_entry(
             &mut map,
             (start, resource),
-            Entry { end, shadow: None, taken, upload, object },
+            Entry { end, shadow: None, taken, taken_ring, upload, object },
             &mut told,
             &mut stale,
         );
@@ -4556,6 +4686,32 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     match shadow {
         Some(shadow) => {
             owned_upload(&shadow, Upload::Written);
+            crate::bufobj::Closed::Sent
+        }
+        None => crate::bufobj::Closed::BeforeUse,
+    }
+}
+
+/// Submission-time upload of a buffer object used under an open write lock
+/// (`Host::submit` `open_uses`): stamps `note_submitted(this_submission)` and
+/// forces the copy-queue path whenever an earlier submission may still read it
+/// (even under `LARP_DIRECT_HEAP_TRUST=1`).
+pub(crate) fn object_written_at_submit(
+    object: &Arc<crate::bufobj::Object>,
+    this_submission: u64,
+) -> crate::bufobj::Closed {
+    let start = object.start as u64;
+    let shadow = {
+        let map = buffers();
+        map.range((start, 0)..=(start, usize::MAX))
+            .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+            .and_then(|(_, e)| e.shadow.clone())
+            .filter(|s| s.uploaded.is_some())
+    };
+    match shadow {
+        Some(shadow) => {
+            owned_upload(&shadow, Upload::Written);
+            shadow.note_submitted(this_submission);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4788,27 +4944,75 @@ pub(crate) fn flush_direct_bufobj_wc() {
     }
 }
 
-/// Pure predicate deciding whether a `direct` ReBAR `bufobj` shadow is safe to
-/// update in-place from the CPU without racing any recorded list, in-flight GPU
-/// read, pending copy-queue upload, or in-flight copy-queue DMA.
+/// Diagnostics counters for direct `GPU_UPLOAD` writes vs copy-queue fallbacks:
+/// [0]=bufobj_direct_n, [1]=bufobj_direct_bytes, [2]=taken_direct_n, [3]=taken_direct_bytes,
+/// [4]=fb_queued_copies, [5]=fb_copy_dma_busy, [6]=fb_last_copy_sub,
+/// [7]=fb_held_lists, [8]=fb_heap_pass_unsubmitted, [9]=fb_last_sub.
+#[cfg(feature = "diagnostics")]
+static DIRECT_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `LARP_DIRECT_HEAP_TRUST` (default ON; `0`/`false`/`off` disables):
+/// For `direct` `GPU_UPLOAD` shadows that only appear passively in the global
+/// bindless descriptor heap (`HeapPassSpans::direct_bufobjs`, not explicitly
+/// bound via `copies_held`), trust the title's own GPU ring synchronization
+/// whenever `!ahead::is_outstanding()` (identical to `heapfeed.rs`) instead
+/// of blocking on the global `HEAP_PASS_UNSUBMITTED` counter and stamping
+/// `last_sub` across all ~2,600 idle heap descriptors every submission.
 #[inline]
+pub(crate) fn direct_heap_trust() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DIRECT_HEAP_TRUST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        )
+    })
+}
+
+/// Pure predicate deciding whether a `direct` ReBAR `bufobj` / taken-ring shadow
+/// is safe to update in-place from the CPU without racing any recorded list,
+/// in-flight GPU read, pending copy-queue upload, or in-flight copy-queue DMA.
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn can_direct_bufobj_write(
     queued_copies: u32,
+    copy_dma_idle: bool,
     last_copy_sub: u64,
     held_lists: u32,
-    heap_pass_unsubmitted: u32,
+    heap_blocked: bool,
     last_sub: u64,
     completed_sub: u64,
 ) -> bool {
     queued_copies == 0
+        && copy_dma_idle
         && last_copy_sub <= completed_sub
         && held_lists == 0
-        && heap_pass_unsubmitted == 0
+        && !heap_blocked
         && last_sub <= completed_sub
 }
 
-/// Direct ReBAR `GPU_UPLOAD` write of a `bufobj` shadow when no recorded list,
-/// in-flight GPU submission, or copy-queue upload references it.
+/// Zero-initializes a freshly allocated `direct` ReBAR `taken_ring` shadow that
+/// has no initial CPU bytes (`!first`) before publishing `direct_ready = true`.
+fn direct_zero_init(shadow: &Arc<Shadow>) {
+    let total = if shadow.slot_len != 0 {
+        shadow.slot_len as usize
+    } else {
+        shadow.host_shape().0 as usize
+    };
+    // SAFETY: `shadow.direct` is a persistent `GPU_UPLOAD` mapping of `total` bytes.
+    unsafe {
+        std::ptr::write_bytes(shadow.direct, 0, total);
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: flush WC buffers after zero-init before GPU submit.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
+}
+
+/// Direct ReBAR `GPU_UPLOAD` write of a `bufobj` or `taken_ring` shadow when no
+/// recorded list, in-flight GPU submission, or copy-queue upload references it.
 fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     let len = shadow.len as usize;
     let total = if matches!(why, Upload::First) {
@@ -4837,6 +5041,8 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
             into.copy_from_slice(&beside);
             crate::bufobj::sent(object, sent_why, &beside);
+            DIRECT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            DIRECT_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         }
         #[cfg(not(feature = "diagnostics"))]
         {
@@ -4845,8 +5051,20 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
             crate::bufobj::sent(object, sent_why, into);
         }
-    } else if !crate::host::read_title(shadow.start as *const u8, into) {
-        into.fill(0);
+    } else {
+        if !crate::host::read_title(shadow.start as *const u8, into) {
+            into.fill(0);
+        }
+        if !matches!(why, Upload::Readback) {
+            let i = why as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(len as u64, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            DIRECT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            DIRECT_STATS[3].fetch_add(len as u64, Ordering::Relaxed);
+        }
     }
     if !tail.is_empty() {
         tail.fill(0);
@@ -4868,20 +5086,47 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             .then(|| shadow.direct_lock.lock().unwrap_or_else(|e| e.into_inner()));
         if direct_guard.is_some() {
             let done = crate::host::submissions().1;
+            let queued = shadow.queued_copies.load(Ordering::Acquire);
+            let dma_idle = shadow.copy_dma_idle();
+            let last_copy = shadow.last_copy_sub.load(Ordering::Acquire);
+            let held = shadow.held_lists.load(Ordering::Acquire);
+            let in_heap = shadow.is_in_heap_spans();
+            let heap_blocked = if in_heap {
+                if direct_heap_trust() {
+                    crate::queue::ahead::is_outstanding()
+                } else {
+                    HEAP_PASS_UNSUBMITTED.load(Ordering::Acquire) != 0
+                }
+            } else {
+                false
+            };
+            let last_sub = shadow.last_sub.load(Ordering::Acquire);
             if matches!(why, Upload::First)
                 || can_direct_bufobj_write(
-                    shadow.queued_copies.load(Ordering::Acquire),
-                    shadow.last_copy_sub.load(Ordering::Acquire),
-                    shadow.held_lists.load(Ordering::Acquire),
-                    HEAP_PASS_UNSUBMITTED.load(Ordering::Acquire),
-                    shadow.last_sub.load(Ordering::Acquire),
-                    done,
+                    queued, dma_idle, last_copy, held, heap_blocked, last_sub, done,
                 )
             {
                 direct_bufobj_upload(shadow, why);
                 drop(direct_guard);
                 drop(made);
                 return;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let idx = if queued != 0 {
+                    4
+                } else if !dma_idle {
+                    5
+                } else if last_copy > done {
+                    6
+                } else if held != 0 {
+                    7
+                } else if heap_blocked {
+                    8
+                } else {
+                    9
+                };
+                DIRECT_STATS[idx].fetch_add(1, Ordering::Relaxed);
             }
         }
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5013,10 +5258,18 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
         if send.copy.has_direct() {
-            send.copy.last_copy_sub.fetch_max(number, Ordering::AcqRel);
-            send.copy.note_submitted(number);
+            if send.copy.is_slab() || send.copy.readback().is_some() {
+                // Slab/readback fallback copies run on the graphics queue (`PreBatch`).
+                send.copy.last_copy_sub.fetch_max(number, Ordering::AcqRel);
+                send.copy.note_submitted(number);
+            } else {
+                // Standalone fallback copies run on `copy_queue`: block direct
+                // writes until `note_copy_fence` publishes the signaled copy
+                // fence value and `copy_completed_at_least` reports completion.
+                send.copy.last_copy_fence.store(u64::MAX, Ordering::SeqCst);
+            }
             let prev = send.copy.queued_copies.fetch_sub(1, Ordering::AcqRel);
-            debug_assert!(prev > 0, "direct bufobj shadow queued_copies underflow");
+            debug_assert!(prev > 0, "direct shadow queued_copies underflow");
         }
     }
     sends
@@ -5535,7 +5788,7 @@ enum Plan {
     Uploaded(Arc<crate::bufobj::Object>),
     /// Memory the GPU owns (`crate::regions::owned`): a copy in the card's
     /// memory and nothing else ([`Shadow::owned_copy`]).
-    Owned,
+    Owned { taken_ring: bool },
     /// The title's graphics heap while it is fed (`crate::heapfeed`): the
     /// fed heap's copy, which the heap's title buffer `[.0, .1)` is made
     /// and filled as if it is not yet ([`fed_for`]).
@@ -5549,6 +5802,7 @@ enum Plan {
 struct Seen {
     end: u64,
     taken: bool,
+    taken_ring: bool,
     object: Option<Arc<crate::bufobj::Object>>,
     in_class: bool,
 }
@@ -5558,6 +5812,7 @@ impl Seen {
         Seen {
             end: entry.end,
             taken: entry.taken,
+            taken_ring: entry.taken_ring,
             object: entry.object.clone(),
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
         }
@@ -5566,6 +5821,7 @@ impl Seen {
     fn holds(&self, entry: &Entry) -> bool {
         entry.end == self.end
             && entry.taken == self.taken
+            && entry.taken_ring == self.taken_ring
             && match (&entry.object, &self.object) {
                 (None, None) => true,
                 (Some(now), Some(then)) => Arc::ptr_eq(now, then) && now.in_class() == self.in_class,
@@ -5744,6 +6000,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
+                        if shadow.has_direct() && !shadow.direct_ready.load(Ordering::Acquire) {
+                            let shadow = shadow.clone();
+                            drop(map);
+                            shadow.wait_direct_ready();
+                            return Some(shadow);
+                        }
                         let is_fed = entry.object.is_none() && shadow.fed;
                         #[cfg(feature = "diagnostics")]
                         if is_fed {
@@ -5773,7 +6035,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
-                _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
+                _ if crate::regions::owned(key.0 as usize, bytes as usize) => {
+                    Plan::Owned { taken_ring: entry.taken_ring }
+                }
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
                 // copy. While the card buffer is not yet made, the heap's own
@@ -5799,7 +6063,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            Plan::Owned { taken_ring } => Arc::new(Shadow::owned_copy(key.0, bytes, false, taken_ring)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
@@ -5847,7 +6111,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // under `copy.direct_lock` so `queued_copies` never underflows and
             // no concurrent `Upload::Written` can be clobbered by `Upload::First`.
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let direct_first = first && copy.has_direct();
+            let direct_init = copy.has_direct();
+            let direct_first = first && direct_init;
             let first_len = if copy.is_slab() {
                 copy.slot_len
             } else if copy.uploaded.is_some() {
@@ -5873,12 +6138,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None
             };
             let old = {
-                let direct_first_guard = if direct_first {
+                let direct_first_guard = if direct_init {
                     Some(copy.direct_lock.lock().unwrap_or_else(|e| e.into_inner()))
                 } else {
                     None
                 };
-                if !first && copy.needs_zero {
+                if !first && !direct_init && copy.needs_zero {
                     if let Some(zero) = slab::zero_buf() {
                         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
                         s.sends.push(OwnedSend {
@@ -5908,7 +6173,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 entry.shadow = Some(copy.clone());
                 drop(map);
                 if let Some(guard) = direct_first_guard {
-                    direct_bufobj_upload(&copy, Upload::First);
+                    if direct_first {
+                        direct_bufobj_upload(&copy, Upload::First);
+                    } else {
+                        direct_zero_init(&copy);
+                    }
                     copy.direct_ready.store(true, Ordering::Release);
                     drop(guard);
                 } else {
@@ -6147,7 +6416,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        let shadow = Arc::new(Shadow::owned_copy(start, len, true, false)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
@@ -6202,11 +6471,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
 pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
     let Some(host) = host() else { return false };
     if copy.window {
-        let most = if crate::cardmem::low_vram() {
-            WINDOW_MAPPED_MOST_LOW_VRAM
-        } else {
-            WINDOW_MAPPED_MOST
-        };
+        let most = window_mapped_limit();
         MAPPED[0].load(Ordering::Relaxed) + bytes <= most
     } else {
         let most = if crate::cardmem::low_vram() { CARD_MOST_LOW_VRAM } else { CARD_MOST };
@@ -6940,20 +7205,22 @@ mod cold_skip_and_dirty4k_tests {
     fn direct_bufobj_write_blocks_on_any_in_flight_or_recorded_hazard() {
         use super::can_direct_bufobj_write;
         // Completely idle shadow: safe for direct CPU ReBAR write.
-        assert!(can_direct_bufobj_write(0, 10, 0, 0, 10, 10));
-        assert!(can_direct_bufobj_write(0, 0, 0, 0, 0, 0));
+        assert!(can_direct_bufobj_write(0, true, 10, 0, false, 10, 10));
+        assert!(can_direct_bufobj_write(0, true, 0, 0, false, 0, 0));
         // Queued copy-queue upload pending in OWNED_SENDS.
-        assert!(!can_direct_bufobj_write(1, 10, 0, 0, 10, 10));
-        // Copy-queue upload submitted in submission 11, GPU only finished 10.
-        assert!(!can_direct_bufobj_write(0, 11, 0, 0, 10, 10));
+        assert!(!can_direct_bufobj_write(1, true, 10, 0, false, 10, 10));
+        // Standalone copy-queue DMA still in flight (copy_dma_idle == false).
+        assert!(!can_direct_bufobj_write(0, false, 10, 0, false, 10, 10));
+        // Graphics-queue PreBatch upload submitted in submission 11, GPU only finished 10.
+        assert!(!can_direct_bufobj_write(0, true, 11, 0, false, 10, 10));
         // Command list recorded a reference in copies_held (not yet retired).
-        assert!(!can_direct_bufobj_write(0, 10, 1, 0, 10, 10));
-        // Unsubmitted heap-pass command list may dynamically index this bufobj.
-        assert!(!can_direct_bufobj_write(0, 10, 0, 1, 10, 10));
-        // GPU still executing submission 11 that reads this bufobj (even if frame-ahead is idle!).
-        assert!(!can_direct_bufobj_write(0, 10, 0, 0, 11, 10));
-        // Once submission 11 completes and no list holds it, direct write is safe again.
-        assert!(can_direct_bufobj_write(0, 11, 0, 0, 11, 11));
+        assert!(!can_direct_bufobj_write(0, true, 10, 1, false, 10, 10));
+        // Heap-indexed shadow blocked when frame-ahead is outstanding (or conservative mode unsubmitted).
+        assert!(!can_direct_bufobj_write(0, true, 10, 0, true, 10, 10));
+        // GPU still executing submission 11 that explicitly reads this shadow.
+        assert!(!can_direct_bufobj_write(0, true, 10, 0, false, 11, 10));
+        // Once submission 11 completes and copy DMA is idle, direct write is safe again.
+        assert!(can_direct_bufobj_write(0, true, 11, 0, false, 11, 11));
     }
 
     #[test]
@@ -7012,7 +7279,7 @@ mod retire_and_carded_tests {
     }
 
     fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
-        Entry { end, shadow, taken: false, upload: false, object: None }
+        Entry { end, shadow, taken: false, taken_ring: false, upload: false, object: None }
     }
 
     #[test]
