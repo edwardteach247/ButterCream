@@ -318,7 +318,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
             }
         });
         let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
-        host.execute_late(taken, order, queue, [0; 2]);
+        crate::queue::enqueue_execute_late(host, taken, order, queue, [0; 2]);
         if tracked {
             PENDING.fetch_sub(1, Relaxed);
         }

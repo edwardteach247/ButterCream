@@ -223,12 +223,22 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,
+    // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
+    crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: image bytes verified by `check` above; no title thread runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
+    // Opt-in RtBvhHeap expansion (P6D: LARP_RT_BVH_HEAP_MB=501..=1536, default OFF).
+    // SAFETY: mapped image; single-threaded before title entry.
+    unsafe { larp_loader::rt_bvh_heap::apply_asked(image.base(), image.info().size_of_image as usize) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::tintfix::install(&hash, image.base());
+    crate::effects::install(image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -238,6 +248,7 @@ pub fn run(
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
@@ -282,6 +293,23 @@ pub fn run(
     if let Some(original_exe) = original_for_zrox {
         crate::zrox_load::install(&image, &original_exe, zrox_res, title_dir)?;
         drop(original_exe);
+    }
+    // Surgical native-Rust recompilation of verified 1.0.2.1 hot title functions
+    // (installed AFTER `joinwake::install` and `zrox_load::install`, before `spawn_main`;
+    // `LARP_RECOMP=0` or per-module `LARP_RECOMP_<MOD>=0` disables).
+    #[cfg(windows)]
+    if build.is_some() {
+        // SAFETY: mapped title image, all earlier prologue-checking hooks already installed,
+        // no title thread running yet; `cbv_min_align = 1` because `hooks::constant_uploads`
+        // already patches CBV alignment at the 6 callers.
+        unsafe {
+            larp_recomp::apply_asked(
+                image.base(),
+                image.info().size_of_image as usize,
+                1,
+                Some(larp_hle::rootsize::learned),
+            );
+        }
     }
     let late = LateDlls {
         host: resolver.host.clone(),

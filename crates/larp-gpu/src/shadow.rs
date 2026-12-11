@@ -376,7 +376,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
-const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
@@ -473,18 +473,39 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    if !CARD_ANY_DIRTY.swap(false, Ordering::AcqRel) {
-        return Vec::new();
-    }
+/// Registers `shadow` in `carded` while pruning any previously dropped entries.
+fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
+    carded.retain(|weak| weak.strong_count() > 0);
+    carded.push(Arc::downgrade(shadow));
+}
+
+fn card_dirty_from<T>(
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    mut take_dirty: impl FnMut(&T) -> Vec<(usize, usize)>,
+) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
+        let ranges = take_dirty(&shadow);
+        if !ranges.is_empty() {
+            out.push((shadow, joined(ranges)));
+        }
+        true
+    });
+    out
+}
+
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_ANY_DIRTY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    card_dirty_from(&CARDED, |shadow| {
+        shadow
             .card
             .as_ref()
             .map(|c| {
@@ -495,13 +516,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
                 ranges
             })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
-        }
-        true
-    });
-    out
+            .unwrap_or_default()
+    })
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -717,21 +733,53 @@ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut V
 /// card changed in some bytes and not others (floats whose high byte
 /// stays) is a run every few bytes ([`STORED`] counts them). The bytes
 /// stored.
-fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+fn store_runs(
+    start: usize,
+    bytes: &[u8],
+    runs: &[(usize, usize)],
+    failed: &mut Vec<(usize, usize)>,
+) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
     };
+    let mut stored = 0;
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+                stored += n;
+            } else {
+                failed.push((a, n));
+            }
         }
     });
-    let stored: usize = runs.iter().map(|&(_, n)| n).sum();
     #[cfg(feature = "diagnostics")]
     for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
+}
+
+/// A relay's reference (`held`, the stretch of the copy's reference that
+/// starts at offset `from` of the merged stretch) takes what the card wrote
+/// (`now`), except where a run of the merge could not be stored (`failed`,
+/// offsets in the merged stretch, in order): there it keeps what it held, so
+/// the next merge retries storing those runs.
+fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize)]) {
+    let end = from + held.len();
+    let mut at = from;
+    for &(a, n) in failed {
+        let (a, b) = (a.max(from), (a + n).min(end));
+        if a >= b {
+            continue;
+        }
+        if at < a {
+            held[at - from..a - from].copy_from_slice(&now[at - from..a - from]);
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        held[at - from..].copy_from_slice(&now[at - from..]);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,
@@ -799,7 +847,7 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
 /// of those the largest one and the next ones up to `KEPT` bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    const KEPT: usize = 128 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -2523,7 +2571,11 @@ impl Shadow {
         } else {
             let buffer = match pooled {
                 Some(buffer) => buffer,
-                None => host()?.owned_title_buffer(size, None)?,
+                None => {
+                    let h = host()?;
+                    crate::copyheaps::buffer(size, |heap, offset| h.owned_title_buffer(size, Some((heap, offset))))
+                        .or_else(|| h.owned_title_buffer(size, None))?
+                }
             };
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
             // SAFETY: a live buffer.
@@ -2740,7 +2792,9 @@ impl Shadow {
                 *shadow.direct_ready.get_mut() = false;
                 (shadow, size)
             } else {
-                let buffer = host()?.placed_uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                let h = host()?;
+                let buffer = crate::copyheaps::buffer(size, |heap, offset| h.uav_buffer_from(heap, offset, size))
+                    .or_else(|| h.placed_uav_buffer(crate::hostmem::Pool::Copies, size))?;
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2993,8 +3047,9 @@ impl Shadow {
                 let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
-                // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                // Only the runs the GPU changed ([`merge_piece`]). The last
+                // landing of the range: a run not stored stays in the copy alone.
+                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -3087,8 +3142,10 @@ impl Shadow {
         }
         let mut runs = Vec::new();
         merge_piece(now, held, title, 0, &mut runs);
-        held.copy_from_slice(now);
-        store_runs(start + at, title, &runs)
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        take_stored(held, now, 0, &failed);
+        stored
     }
 
     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted
@@ -3933,7 +3990,8 @@ impl Shadow {
             let mut runs = Vec::new();
             merge_piece(gpu, old, title, 0, &mut runs);
             old.copy_from_slice(title);
-            written = store_runs(start + at, title, &runs);
+            // The last landing: a run not stored stays in the copy alone.
+            written = store_runs(start + at, title, &runs, &mut Vec::new());
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
@@ -3996,21 +4054,30 @@ impl Shadow {
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let mut runs = Vec::new();
-        for (a, b) in outside(at, at + n, skip) {
+        let parts = outside(at, at + n, skip);
+        for &(a, b) in &parts {
             let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
-            held[a..b].copy_from_slice(&gpu[a..b]);
-        }
-        if !mapped && !runs.is_empty() {
-            let id = self.id;
-            race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
         }
         if !mapped {
+            // Title memory that is not mapped: the CPU's side keeps what
+            // the card wrote, as before; `title` is scratch then.
+            for &(a, b) in &parts {
+                held[a - at..b - at].copy_from_slice(&gpu[a - at..b - at]);
+            }
+            if !runs.is_empty() {
+                let id = self.id;
+                race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
+            }
             return 0;
         }
-        store_runs(start + at, title, &runs)
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        for &(a, b) in &parts {
+            let (a, b) = (a - at, b - at);
+            take_stored(&mut held[a..b], &gpu[a..b], a, &failed);
+        }
+        stored
     }
 }
 
@@ -4043,9 +4110,9 @@ impl Shadow {
     }
 }
 
-struct Entry {
+struct Entry<S = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -4421,9 +4488,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
-            told = told.max(old.end);
-        }
+        insert_entry(
+            &mut map,
+            (start, resource),
+            Entry { end, shadow: None, taken, upload, object },
+            &mut told,
+            &mut stale,
+        );
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4951,14 +5022,50 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
-pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+fn insert_entry<S>(
+    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    key: (u64, usize),
+    entry: Entry<S>,
+    told: &mut u64,
+    stale: &mut Vec<S>,
+) {
+    if let Some(old) = map.insert(key, entry) {
+        *told = (*told).max(old.end);
+        stale.extend(old.shadow);
     }
+}
+
+fn unregister_from<'a, S: 'a>(
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    resource: usize,
+    start: u64,
+    on_change: impl FnOnce(u64, u64),
+    retire: impl FnOnce(S),
+) {
+    let gone = {
+        let mut map = lock();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            on_change(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        retire(shadow);
+    }
+}
+
+/// The title released it; lists that still hold its copy keep it alive, and
+/// any copy still stored in the table is retired outside `BUFFERS.write()`.
+pub(crate) fn unregister(resource: usize, start: u64) {
+    unregister_from(
+        buffers_mut,
+        resource,
+        start,
+        crate::descriptor::stage::changed,
+        |shadow| crate::host::retire_release(0, shadow),
+    );
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5697,6 +5804,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        // Register carded copies before publishing `entry.shadow` so concurrent
+        // `card_dirty` sweeps cannot miss dirty ranges written right after `drop(map)`.
+        if copy.card.is_some() {
+            note_carded_in(&CARDED, &copy);
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -5808,9 +5920,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             if let Some(old) = old {
                 crate::host::retire_release(0, old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             crate::cardmem::placeline::note(&copy);
@@ -6110,25 +6219,33 @@ pub(crate) fn place_can_move(copy: &Arc<Shadow>, bytes: u64) -> bool {
 pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
     let (start, len) = (copy.start, copy.len);
     if copy.window {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.get(&(start, len)).is_some_and(|s| Arc::ptr_eq(s, copy)) {
-            return false;
-        }
-        map.remove(&(start, len));
-        crate::descriptor::stage::changed(start, start + len);
+        let old = {
+            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            if !map.get(&(start, len)).is_some_and(|s| Arc::ptr_eq(s, copy)) {
+                return false;
+            }
+            let old = map.remove(&(start, len));
+            crate::descriptor::stage::changed(start, start + len);
+            old
+        };
+        drop(old);
         return true;
     }
-    let mut map = buffers_mut();
-    let Some(entry) = map
-        .range_mut((start, 0)..=(start, usize::MAX))
-        .map(|(_, e)| e)
-        .find(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
-    else {
-        return false;
+    let old = {
+        let mut map = buffers_mut();
+        let Some(entry) = map
+            .range_mut((start, 0)..=(start, usize::MAX))
+            .map(|(_, e)| e)
+            .find(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
+        else {
+            return false;
+        };
+        let end = entry.end;
+        let old = entry.shadow.take();
+        crate::descriptor::stage::changed(start, end);
+        old
     };
-    let end = entry.end;
-    entry.shadow = None;
-    crate::descriptor::stage::changed(start, end);
+    drop(old);
     true
 }
 
@@ -6310,6 +6427,9 @@ fn select_element_grid(origin: u64, heap_bytes: u64, offset: u64, element: u64) 
     }
     let line = 1u64 << 16;
     let abs_offset = origin.checked_add(offset)?;
+    if abs_offset >= heap_bytes {
+        return None;
+    }
     // Prefer back-steps into the front pad (`from < origin`): valid for ANY `offset >= 0`.
     let back_lines = origin / line;
     for k in 1..=back_lines {
@@ -6832,5 +6952,144 @@ mod cold_skip_and_dirty4k_tests {
         assert!(!can_direct_bufobj_write(0, 10, 0, 0, 11, 10));
         // Once submission 11 completes and no list holds it, direct write is safe again.
         assert!(can_direct_bufobj_write(0, 11, 0, 0, 11, 11));
+    }
+
+    #[test]
+    fn a_reference_keeps_its_bytes_where_the_store_failed() {
+        let now: Vec<u8> = (0..32).map(|i| 100 + i).collect();
+        let mut held = vec![0u8; 32];
+        super::take_stored(&mut held, &now, 0, &[(4, 4), (20, 2)]);
+        for (i, &b) in held.iter().enumerate() {
+            let failed = (4..8).contains(&i) || (20..22).contains(&i);
+            assert_eq!(b, if failed { 0 } else { now[i] }, "byte {i}");
+        }
+        let mut held = vec![0u8; 10];
+        super::take_stored(&mut held, &now[6..16], 6, &[(4, 4), (14, 8)]);
+        assert_eq!(held, [0, 0, 108, 109, 110, 111, 112, 113, 0, 0]);
+        let mut held = vec![0u8; 32];
+        super::take_stored(&mut held, &now, 0, &[]);
+        assert_eq!(held, now);
+    }
+
+    #[test]
+    fn a_store_into_memory_not_there_is_reported() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let bytes = [7u8; 64];
+        // SAFETY: memory of the test's own, reserved and then committed in part.
+        unsafe {
+            let region = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!region.is_null());
+            assert!(!VirtualAlloc(region, 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let at = region.cast::<u8>();
+            assert!(crate::host::write_mapped(at, bytes.as_ptr(), 64));
+            assert_eq!(std::slice::from_raw_parts(at, 64), &bytes);
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &[0u8; 32]);
+            assert!(!crate::host::write_mapped(at.add(0x1000 - 32), bytes.as_ptr(), 64));
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &bytes[..32]);
+            assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
+            assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod retire_and_carded_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, RwLock, Weak};
+
+    use super::{Entry, card_dirty_from, insert_entry, note_carded_in, unregister_from};
+
+    struct TrackDrop(Arc<AtomicBool>);
+    impl Drop for TrackDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
+        Entry { end, shadow, taken: false, upload: false, object: None }
+    }
+
+    #[test]
+    fn unregister_retires_shadow_after_releasing_buffers_lock() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let table = RwLock::new(BTreeMap::from([(
+            (0x1000, 0x2000),
+            test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))),
+        )]));
+
+        let mut changed_range = None;
+        let mut retired = None;
+        unregister_from(
+            || table.write().unwrap(),
+            0x2000,
+            0x1000,
+            |start, end| {
+                assert!(table.try_read().is_err());
+                assert!(!dropped.load(Ordering::SeqCst));
+                changed_range = Some((start, end));
+            },
+            |shadow| {
+                assert!(table.try_write().is_ok());
+                assert!(!dropped.load(Ordering::SeqCst));
+                retired = Some(shadow);
+            },
+        );
+
+        assert_eq!(changed_range, Some((0x1000, 0x1400)));
+        assert!(retired.is_some());
+        assert!(table.read().unwrap().is_empty());
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(retired);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn insert_entry_collects_replaced_shadow_for_retirement() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut map = BTreeMap::from([(
+            (0x4000, 0x5000),
+            test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))),
+        )]);
+        let mut told = 0x4400;
+        let mut stale = Vec::new();
+        insert_entry(&mut map, (0x4000, 0x5000), test_entry(0x4400, None), &mut told, &mut stale);
+        assert_eq!(told, 0x4800);
+        assert_eq!(stale.len(), 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(stale);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[derive(Default)]
+    struct MockCard {
+        dirty: Mutex<Vec<(usize, usize)>>,
+    }
+
+    fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *card.dirty.lock().unwrap())
+    }
+
+    #[test]
+    fn note_carded_and_card_dirty_prune_dropped_losers_and_coalesce_ranges() {
+        let carded: Mutex<Vec<Weak<MockCard>>> = Mutex::new(Vec::new());
+        let loser = Arc::new(MockCard::default());
+        note_carded_in(&carded, &loser);
+        drop(loser);
+        let winner = Arc::new(MockCard::default());
+        note_carded_in(&carded, &winner);
+        assert_eq!(carded.lock().unwrap().len(), 1);
+        winner.dirty.lock().unwrap().extend([(64, 128), (0, 64), (256, 512)]);
+        let dirty = card_dirty_from(&carded, take_mock_dirty);
+        assert_eq!(dirty.len(), 1);
+        assert!(Arc::ptr_eq(&dirty[0].0, &winner));
+        assert_eq!(dirty[0].1, vec![(0, 128), (256, 512)]);
+        drop(dirty);
+        drop(winner);
+        assert!(card_dirty_from(&carded, take_mock_dirty).is_empty());
+        assert!(carded.lock().unwrap().is_empty());
     }
 }

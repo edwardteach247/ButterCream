@@ -276,9 +276,11 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window or taskbar menu, Task Manager
+    // "End task" sending standalone WM_CLOSE); a console title never sees one.
+    if (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+        || message == wm::WM_CLOSE
+    {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }

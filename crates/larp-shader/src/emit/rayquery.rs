@@ -38,6 +38,18 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
+/// Iteration cap on opaque `RayQuery::Proceed` loops (`S4`, ReVIctory):
+/// `LARP_RQ_PROCEED_CAP` (default `512`; `0` = uncapped).
+fn rq_proceed_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_RQ_PROCEED_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(512)
+    })
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -124,6 +136,7 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let tmin = self.traced_tmin(tmin);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -138,8 +151,26 @@ impl<'a> Lower<'a> {
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        // Cap Proceed iterations via LARP_RQ_PROCEED_CAP (S4, default 512) to prevent GPU TDRs.
+        let cap = rq_proceed_cap();
+        if cap > 0 {
+            let (cont, abort_blk) = (self.s.m.new_block(), self.s.m.new_block());
+            let zero_i = self.s.m.i32(0);
+            let one_i = self.s.m.i32(1);
+            let cap_v = self.s.m.i32(cap);
+            let iter = self.s.m.phi(walk, i32t);
+            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::CondBr(more, cont, done));
+            let next = self.s.m.bin(cont, Bin::Add, iter, one_i);
+            let under = self.s.m.cmp(cont, pred::IULT, next, cap_v);
+            self.s.m.terminate(cont, Term::CondBr(under, walk, abort_blk));
+            self.s.m.set_phi(iter, vec![(zero_i, trace), (next, cont)]);
+            self.s.op(abort_blk, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+            self.s.m.terminate(abort_blk, Term::Br(done));
+        } else {
+            let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        }
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -207,6 +238,17 @@ impl<'a> Lower<'a> {
         valid
     }
 
+    /// Clamps negative or subnormal `tmin` to `+0.0f` (`S4`, GIMZZY `traced_tmin`)
+    /// so DXR `TraceRayInline` never rejects a console ray with `tmin = -0.0` or denormal.
+    fn traced_tmin(&mut self, tmin: V) -> V {
+        let c = self.cur;
+        let bits = self.s.m.cast(c, Cast::Bitcast, tmin, self.s.t.i32);
+        let least = self.s.m.i32(0x0080_0000);
+        let low = self.s.m.cmp(c, pred::SLT, bits, least);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, low, zero, tmin)
+    }
+
     /// The root parameter slot and table dword of the structure view the scalar load at
     /// `offset` reads (as `Self::view_address` takes it).
     fn rtas_view(&mut self, offset: usize) -> Result<(u8, u32), Why> {
@@ -236,6 +278,7 @@ impl<'a> Lower<'a> {
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let tmin = self.traced_tmin(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,

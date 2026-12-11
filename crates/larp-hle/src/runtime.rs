@@ -203,11 +203,22 @@ pub fn title() -> Title {
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
     };
+    // Raise process priority to ABOVE_NORMAL so background desktop apps cannot
+    // preempt frame-pacing / recording threads (`LARP_PROCESS_PRIORITY=normal|0` opts out).
+    let keep_normal = std::env::var("LARP_PROCESS_PRIORITY").ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "normal" | "off" | "false")
+    });
+    if !keep_normal {
+        // SAFETY: raises the current process's base priority class.
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
+    }
     // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
     // still applies the EXECUTION_SPEED opt-out cleanly.
     for flag in [

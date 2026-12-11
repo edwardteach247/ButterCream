@@ -50,13 +50,25 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
+fn default_cache_mb(adapter_vram: u64) -> u64 {
+    // Keep 48 MiB on <=12 GB GPUs (saves 144 MiB VRAM vs 192 MiB) and 128 MiB on 16+ GB GPUs.
+    if adapter_vram > 0 && adapter_vram <= (13 << 30) {
+        48
+    } else {
+        128
+    }
+}
+
 fn bound() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {
         std::env::var("LARP_RT_STRUCT_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(192)
+            .unwrap_or_else(|| {
+                let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+                default_cache_mb(vram)
+            })
     }) << 20
 }
 
@@ -268,13 +280,18 @@ unsafe impl Send for Kept {}
 struct Cache {
     by_key: HashMap<Key, Entry>,
     bytes: u64,
+    last_sweep: std::time::Instant,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    f(c.get_or_insert_with(|| Cache { by_key: HashMap::new(), bytes: 0 }))
+    f(c.get_or_insert_with(|| Cache {
+        by_key: HashMap::new(),
+        bytes: 0,
+        last_sweep: std::time::Instant::now(),
+    }))
 }
 
 pub(super) struct Hit {
@@ -287,7 +304,14 @@ pub(super) struct Hit {
 pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
     let now = std::time::Instant::now();
     let (hit, gone) = with(|c| {
-        let gone = age_out(c, now);
+        // Periodic O(1) amortized age sweep (every 5 s) instead of scanning all
+        // cache entries on every single `look()` call.
+        let gone = if now.saturating_duration_since(c.last_sweep) >= std::time::Duration::from_secs(5) {
+            c.last_sweep = now;
+            age_out(c, now)
+        } else {
+            Vec::new()
+        };
         let Some(e) = c.by_key.get_mut(&keyed.key) else {
             add(K_MISSES, 1);
             return (None, gone);
@@ -460,4 +484,19 @@ pub(crate) fn log(frames: f64) {
         bound() >> 20,
         k[K_MISMATCH],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_cache_mb;
+
+    #[test]
+    fn rt_struct_cache_default_is_48mb_on_12gb_and_128mb_on_16gb() {
+        assert_eq!(default_cache_mb(8 << 30), 48);
+        assert_eq!(default_cache_mb(12 << 30), 48);
+        assert_eq!(default_cache_mb(13 << 30), 48);
+        assert_eq!(default_cache_mb(16 << 30), 128);
+        assert_eq!(default_cache_mb(24 << 30), 128);
+        assert_eq!(default_cache_mb(0), 128);
+    }
 }

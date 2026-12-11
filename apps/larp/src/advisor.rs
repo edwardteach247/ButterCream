@@ -8,14 +8,15 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check() {
+pub fn check(own_exe: Option<&std::path::Path>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
+    // 1. NVIDIA shader heap check (use pre-masking own_exe so LARP_HOST_NAME does not hide larp.exe)
+    let fallback = std::env::current_exe().ok();
+    let exe = own_exe.or(fallback.as_deref());
+    let own = exe
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "larp.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
@@ -32,7 +33,7 @@ pub fn check() {
 }
 
 #[cfg(not(windows))]
-pub fn check() {}
+pub fn check(_own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running

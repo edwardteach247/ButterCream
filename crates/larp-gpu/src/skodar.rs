@@ -537,11 +537,54 @@ pub(crate) fn reflex_marker(kind: u32, frame: u64) -> i32 {
     unsafe { (f.pcl_set_marker)(kind, token) }
 }
 
+/// The title's real camera matrices and axes for a frame (row vectors,
+/// matching Streamline's layout).
+#[derive(Clone, Copy)]
+pub(crate) struct Camera {
+    pub view_to_clip: abi::Float4x4,
+    pub clip_to_view: abi::Float4x4,
+    pub clip_to_prev_clip: abi::Float4x4,
+    pub prev_clip_to_clip: abi::Float4x4,
+    pub position: [f32; 3],
+    pub up: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    pub fov: f32,
+    pub aspect: f32,
+}
+
+impl Camera {
+    pub(crate) fn finite(&self) -> bool {
+        let m_ok = |m: &abi::Float4x4| m.iter().flatten().all(|v| v.is_finite());
+        let v_ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite());
+        m_ok(&self.view_to_clip)
+            && m_ok(&self.clip_to_view)
+            && m_ok(&self.clip_to_prev_clip)
+            && m_ok(&self.prev_clip_to_clip)
+            && v_ok(&self.position)
+            && v_ok(&self.up)
+            && v_ok(&self.right)
+            && v_ok(&self.forward)
+            && self.near.is_finite()
+            && self.far.is_finite()
+            && self.fov.is_finite()
+            && self.aspect.is_finite()
+            && self.near > 0.0
+            && self.aspect > 0.0
+    }
+}
+
 /// What a frame gives frame generation: our copies of its depth and motion
-/// vectors (in [`INPUT_STATE`]) and what its upscaler dispatch said.
+/// vectors (in [`INPUT_STATE`]), optional real camera and pre-HUD colour,
+/// and what its upscaler dispatch said.
 pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
+    pub camera: Option<Camera>,
+    /// Pre-HUD colour texture and its D3D12 resource state at present.
+    pub hudless: Option<(&'a ID3D12Resource, u32)>,
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     /// FidelityFX's: multiplies the motion vectors into render pixels.
@@ -560,7 +603,7 @@ const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.
 
 /// A left-handed perspective projection in Streamline's layout (row
 /// vectors): depth 0 at `near` and 1 at `far`, or reversed (Darner's).
-fn projection(near: f32, far: f32, fov_y: f32, aspect: f32, inverted: bool) -> abi::Float4x4 {
+pub(crate) fn projection(near: f32, far: f32, fov_y: f32, aspect: f32, inverted: bool) -> abi::Float4x4 {
     if !(near > 0.0 && fov_y > 0.0 && fov_y < std::f32::consts::PI && aspect > 0.0) {
         return IDENTITY;
     }
@@ -577,7 +620,7 @@ fn projection(near: f32, far: f32, fov_y: f32, aspect: f32, inverted: bool) -> a
 }
 
 /// The inverse of [`projection`]'s form.
-fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
+pub(crate) fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
     let (x, y, a, b) = (m[0][0], m[1][1], m[2][2], m[3][2]);
     if x == 0.0 || y == 0.0 || b == 0.0 {
         return IDENTITY;
@@ -585,12 +628,7 @@ fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
     [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]
 }
 
-/// A frame's constants, as Darner makes them: no camera matrices of the
-/// title's are needed, its projection is made of the field of view, the
-/// aspect and the depth range; camera motion is in the motion vectors, so
-/// the camera stands at the origin and clip-to-previous-clip is the
-/// identity.
-fn constants(f: &Frame) -> abi::Constants {
+fn still_constants(f: &Frame) -> abi::Constants {
     let (near, far) = (f.planes[0].min(f.planes[1]), f.planes[0].max(f.planes[1]));
     let aspect = f.render[0].max(1) as f32 / f.render[1].max(1) as f32;
     let to_clip = projection(near, far, f.fov, aspect, f.depth_inverted);
@@ -629,6 +667,27 @@ fn constants(f: &Frame) -> abi::Constants {
     }
 }
 
+/// A frame's constants: uses the title's real camera when finite, otherwise
+/// falls back cleanly to [`still_constants`].
+fn constants(f: &Frame) -> abi::Constants {
+    let mut c = still_constants(f);
+    if let Some(cam) = f.camera.as_ref().filter(|cam| cam.finite()) {
+        c.camera_view_to_clip = cam.view_to_clip;
+        c.clip_to_camera_view = cam.clip_to_view;
+        c.clip_to_prev_clip = cam.clip_to_prev_clip;
+        c.prev_clip_to_clip = cam.prev_clip_to_clip;
+        c.camera_pos = cam.position;
+        c.camera_up = cam.up;
+        c.camera_right = cam.right;
+        c.camera_fwd = cam.forward;
+        c.camera_near = cam.near;
+        c.camera_far = cam.far;
+        c.camera_fov = cam.fov;
+        c.camera_aspect_ratio = cam.aspect;
+    }
+    c
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
@@ -656,9 +715,12 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+            let mut hudless_res = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
+            let hudless_ptr = hudless_res.as_mut().map_or(std::ptr::null_mut(), |r| r as *mut _);
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+                abi::ResourceTag::new(hudless_ptr, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
             ];
             // SAFETY: tags of live textures in the state they are in at the
             // present, which follows the lists that wrote them on the queue.
@@ -671,20 +733,22 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 render = ?f.render,
                 motion_vectors = ?f.vectors_size,
                 picture = ?size,
+                real_camera = f.camera.as_ref().is_some_and(Camera::finite),
+                hudless = f.hudless.is_some(),
                 near = constants.camera_near,
                 far = constants.camera_far,
                 fov = constants.camera_fov,
                 depth_inverted = f.depth_inverted,
                 jitter = ?constants.jitter_offset,
                 mvec_scale = ?constants.mvec_scale,
-                "Streamline frame generation: the first frame with depth and motion vectors tagged"
+                "Streamline frame generation: the first frame with depth, motion vectors and pre-HUD colour tagged"
             );
             code == abi::RESULT_OK && tagged == abi::RESULT_OK
         }
         _ => {
             if given.on {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -709,7 +773,12 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
             let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
             MOST.store(most, Relaxed);
-            options.num_frames_to_generate = count.min(most);
+            let max_gen = if crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded() {
+                most.max(5)
+            } else {
+                most
+            };
+            options.num_frames_to_generate = crate::mfg_unlock::allowed(count.min(max_gen)).max(1);
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };

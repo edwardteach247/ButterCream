@@ -2082,21 +2082,21 @@ impl Store {
     }
 }
 
-/// An explicit launch limit (`LARP_KEPT_MIPS_MB`) takes precedence. When unset:
+/// An explicit launch limit (`LARP_KEPT_MIPS_MB` / `LARP_KEPT_MAX_MB` / F10 Texture Cache Cap)
+/// takes precedence. When unset:
 /// - Low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
 ///   (`128..512 MiB`).
 /// - Mid-VRAM cards (`9 GiB <= target < 13 GiB`, e.g. 10-12 GB GPUs) cap kept mips to
 ///   `target / 32` (`192..320 MiB`), leaving headroom for the 128 MiB shape-keyed mip
-///   recycler (`texheap::make`) while reducing total kept+parked VRAM below 448 MiB so
-///   1440p Series X stays comfortably below the 12 GB WDDM paging cliff.
-/// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) keep mips up to the natural
-///   VRAM budget target.
+///   recycler (`texheap::make`) while staying comfortably below the 12 GB WDDM paging cliff.
+/// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) cap kept mips to `target / 24`
+///   (`128..1024 MiB`) instead of growing unbounded over long sessions (B3).
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     const MID_VRAM_TARGET: u64 = 9 << 30;
     const HIGH_VRAM_TARGET: u64 = 13 << 30;
     cap.unwrap_or_else(|| {
         if target >= HIGH_VRAM_TARGET {
-            u64::MAX
+            (target / 24).clamp(128 << 20, 1 << 30)
         } else if target >= MID_VRAM_TARGET {
             (target / 32).clamp(192 << 20, 320 << 20)
         } else {
@@ -2105,20 +2105,54 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     })
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+const CAP_AUTO: u64 = u64::MAX - 1;
+const CAP_UNLIMITED: u64 = u64::MAX;
+static ASKED_KEPT_CAP: AtomicU64 = AtomicU64::new(CAP_AUTO);
+
+/// Live F10 Texture Cache Cap override: `None` = auto, `Some(u64::MAX)` = no cap,
+/// `Some(mb)` = explicit MiB limit. Explicit env var still takes precedence.
+pub fn set_kept_mips_cap(mb: Option<u64>) {
+    let encoded = match mb {
+        None => CAP_AUTO,
+        Some(u64::MAX) => CAP_UNLIMITED,
+        Some(v) => v.min(1 << 20) << 20,
+    };
+    ASKED_KEPT_CAP.store(encoded, Relaxed);
+}
+
+/// `LARP_KEPT_MIPS_MB=<n>` (or alias `LARP_KEPT_MAX_MB`), or live F10 override.
 fn kept_cap() -> Option<u64> {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+    static ENV_CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let env_cap = *ENV_CAP.get_or_init(|| {
+        let raw = std::env::var("LARP_KEPT_MIPS_MB")
+            .ok()
+            .or_else(|| std::env::var("LARP_KEPT_MAX_MB").ok());
+        let cap = parse_kept_cap(raw.as_deref());
         if let Some(bytes) = cap {
-            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+            if bytes == u64::MAX {
+                tracing::info!("kept mip levels: no cap (LARP_KEPT_MIPS_MB)");
+            } else {
+                tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+            }
         }
         cap
-    })
+    });
+    if env_cap.is_some() {
+        return env_cap;
+    }
+    match ASKED_KEPT_CAP.load(Relaxed) {
+        CAP_AUTO => None,
+        CAP_UNLIMITED => Some(u64::MAX),
+        bytes => Some(bytes),
+    }
 }
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
+    let s = value?.trim();
+    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("no cap") || s.eq_ignore_ascii_case("unlimited") {
+        return Some(u64::MAX);
+    }
+    let mb: u64 = s.parse().ok()?;
     Some(mb.min(1 << 20) << 20)
 }
 
@@ -2131,7 +2165,10 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(0, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
         assert_eq!(kept_limit(10 << 30, None), 320 << 20);
-        assert_eq!(kept_limit(13 << 30, None), u64::MAX);
+        assert_eq!(kept_limit(13 << 30, None), (13u64 << 30) / 24);
+        assert_eq!(kept_limit(24 << 30, None), 1 << 30);
+        assert_eq!(kept_limit(32 << 30, None), 1 << 30);
+        assert_eq!(kept_limit(13 << 30, Some(u64::MAX)), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }
@@ -2144,6 +2181,7 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("-1")), None);
         assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        assert_eq!(parse_kept_cap(Some("unlimited")), Some(u64::MAX));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }

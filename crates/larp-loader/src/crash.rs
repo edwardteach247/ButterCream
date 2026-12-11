@@ -432,6 +432,106 @@ unsafe fn instruction_bytes(at: usize) -> String {
     hex.join(" ")
 }
 
+/// Reads a `u32` only when `[at, at + 4)` is committed readable memory.
+fn read_u32_if_readable(at: usize) -> Option<u32> {
+    if at == 0 || !readable(at, size_of::<u32>()) {
+        return None;
+    }
+    // SAFETY: `[at, at + 4)` is committed readable memory per `readable`.
+    Some(unsafe { (at as *const u32).read_unaligned() })
+}
+
+/// Reads a `usize` only when `[at, at + size_of::<usize>())` is committed
+/// readable memory.
+fn read_usize_if_readable(at: usize) -> Option<usize> {
+    if at == 0 || !readable(at, size_of::<usize>()) {
+        return None;
+    }
+    // SAFETY: `[at, at + size_of::<usize>())` is committed readable memory per `readable`.
+    Some(unsafe { (at as *const usize).read_unaligned() })
+}
+
+/// Reads a NUL-terminated byte string up to `max_len` bytes, checking
+/// page-by-page with [`readable`] so dangling pointers never fault in the crash handler.
+fn read_cstr_if_readable(at: usize, max_len: usize) -> Option<String> {
+    if at == 0 || max_len == 0 {
+        return None;
+    }
+    let mut cur = at;
+    let mut buf = Vec::new();
+    while buf.len() < max_len {
+        let remain = max_len - buf.len();
+        let room_in_page = 0x1000 - (cur & 0xfff);
+        let take = remain.min(room_in_page);
+        if !readable(cur, take) {
+            return None;
+        }
+        // SAFETY: `[cur, cur + take)` is committed readable memory per `readable`.
+        let slice = unsafe { std::slice::from_raw_parts(cur as *const u8, take) };
+        if let Some(nul) = slice.iter().position(|&b| b == 0) {
+            buf.extend_from_slice(&slice[..nul]);
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+        buf.extend_from_slice(slice);
+        cur = cur.checked_add(take)?;
+    }
+    Some(format!("{}...", String::from_utf8_lossy(&buf)))
+}
+
+/// Reads the title TLS slot for `index` and its `+0x180..+0x1d0` diagnostic
+/// words only when both the TLS pointer slot and the block are readable.
+fn read_tls_block_words(array: usize, index: u32) -> Option<(usize, [u64; 10])> {
+    let slot = (array != 0)
+        .then(|| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_mul(size_of::<usize>()))
+                .and_then(|off| array.checked_add(off))
+        })
+        .flatten()?;
+    let block = read_usize_if_readable(slot)?;
+    if block == 0 || block.checked_add(0x1D0).is_none() || !readable(block, 0x1D0) {
+        return None;
+    }
+    let mut words = [0u64; 10];
+    for (i, word) in words.iter_mut().enumerate() {
+        // SAFETY: `[block, block + 0x1D0)` is committed readable memory per `readable`.
+        *word = unsafe { ((block + 0x180 + i * 8) as *const u64).read_unaligned() };
+    }
+    Some((block, words))
+}
+
+/// Whether `len` bytes at `address` are committed memory that reads do not
+/// fault on (no guard page, some access), queried via `VirtualQuery`.
+fn readable(address: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the address space's bookkeeping, not `at` itself.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+            || info.Protect & 0xff == 0
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -442,37 +542,49 @@ const CPP_MAGIC: usize = 0x1993_0520;
 ///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
     }
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        let value = read_u32_if_readable(at)? as usize;
+        (value != 0).then_some(value)
+    };
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = read_u32_if_readable(types)? as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        read_cstr_if_readable(at, 256)
+    };
+    let first = name(0)?;
+    let value = match first.as_str() {
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            if let Some(value) = read_u32_if_readable(p[1]) {
+                format!(" = {value:#010x}")
+            } else {
+                String::new()
+            }
+        }
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if let Some(at) = (p[1] != 0).then(|| p[1].checked_add(size_of::<usize>())).flatten()
+                && let Some(message) = read_usize_if_readable(at)
+                && let Some(text) = read_cstr_if_readable(message, 512)
+            {
+                format!(": {text}")
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
 }
 
 /// # Safety
@@ -491,10 +603,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         };
         format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
+        // SAFETY: a live MSVC throw, guarded by `readable`.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
+    } else if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) && readable(at, 1) {
+        // SAFETY: `at`'s page is readable, checked above.
         format!(" (code {})", unsafe { instruction_bytes(at) })
     } else {
         String::new()
@@ -541,22 +656,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003 {
-        if let Some(index) = crate::tls::title_tls_index() {
-            let array: usize;
-            // SAFETY: the thread's TLS array pointer, a plain load.
-            unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-            // SAFETY: the array has the title's slot; its block, if the
-            // thread has one, is larger than the words read.
-            let block = if array == 0 { 0 } else { unsafe { ((array + index as usize * 8) as *const usize).read() } };
-            if block != 0 {
-                // SAFETY: as above.
-                let words: Vec<String> =
-                    (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
-                line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
-            }
+    if code as u32 == 0x8000_0003
+        && let Some(index) = crate::tls::title_tls_index()
+    {
+        let array: usize;
+        // SAFETY: the thread's TLS array pointer, a plain load.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        if let Some((block, words)) = read_tls_block_words(array, index) {
+            let formatted: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
+            line(format!(
+                "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
+                formatted.join(" ")
+            ));
+            #[cfg(feature = "diagnostics")]
+            line(crate::tls_watch::at_assertion(block));
         }
     }
     if to_file {

@@ -61,10 +61,26 @@ const S_NOP: u32 = 0xBF80_0000;
 /// `LARP_NO_VIGNETTE=1`: opt-in entries leaving out the title's vignette.
 const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 
-/// Whether `LARP_NO_VIGNETTE=1` (opt-in; default OFF).
+/// `LARP_NO_VIGNETTE` mode (V9): `0` = off, `1` = full vignette strip,
+/// `2` (`"tint"`) = edge darkening only (preserves focus-mode radial color).
+pub fn no_vignette_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_NO_VIGNETTE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some(v) if v.eq_ignore_ascii_case("tint") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether `LARP_NO_VIGNETTE=1` or `LARP_NO_VIGNETTE=tint` (opt-in; default OFF).
 pub fn no_vignette() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
+    no_vignette_mode() != 0
+}
+
+/// Whether `LARP_NO_VIGNETTE=tint` (edge-darkening tint strip only; focus-mode
+/// radial colour behind `vignette_branch` stays intact).
+pub fn no_vignette_tint_only() -> bool {
+    no_vignette_mode() == 2
 }
 
 /// The rules of [`CODE`] (and, when enabled, [`NO_VIGNETTE`]) for a program's GFX10 code as

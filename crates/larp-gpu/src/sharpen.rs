@@ -511,6 +511,7 @@ impl Pass {
                 return None;
             }
         };
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
@@ -571,6 +572,7 @@ impl Pass {
                 return None;
             }
         };
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(

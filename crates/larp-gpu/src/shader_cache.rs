@@ -87,6 +87,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash.update(&[u8::from(larp_shader::emit::host_amd())]);
         hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
         hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
         // So are the switches a translation reads: without them here a

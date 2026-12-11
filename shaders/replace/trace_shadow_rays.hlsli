@@ -49,6 +49,8 @@ float4 table_cbv(uint e, uint row)
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted_by(uint s, uint off) { uint b = off + s; return b < s ? off : b; }
 uint shifted(uint slot, uint off) { return shifted_by(view_shifts.Load<uint>(min(slot, 2097151u) * 4), off); }
+static const uint SHIFT_STRUCTURE = 0x80u;
+bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }

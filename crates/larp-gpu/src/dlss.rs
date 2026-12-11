@@ -141,8 +141,44 @@ fn asked_upscaler() -> u32 {
     }
 }
 
+const NATIVE: f32 = 0.98;
+
+fn asked_scale() -> f32 {
+    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "upscaler: Native / DLAA is not supported on Series S (triggers title+0x2219650 assert); Quality (0.667) is used instead"
+            );
+        }
+        return 2.0 / 3.0;
+    }
+    scale
+}
+
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+}
+
+/// Effective upscaler render scale in `(0.0, 1.0]` for indirect-dispatch budget
+/// estimation (`crate::indirect::big_render`). Returns `1.0` when using native /
+/// title-own resolution so 4K native renders are conservatively treated as `>4M px`.
+pub(crate) fn effective_scale() -> f32 {
+    if !wanted() {
+        return 1.0;
+    }
+    let taken = TAKEN.load(Relaxed);
+    let (upscaler, scale) = if taken != NOT_TAKEN {
+        (upscaler_of(taken), f32::from_bits(taken as u32))
+    } else {
+        (asked_upscaler(), asked_scale())
+    };
+    if upscaler == OWN || !scale.is_finite() || scale <= 0.0 {
+        1.0
+    } else {
+        scale.clamp(0.25, 2.0)
+    }
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
@@ -322,6 +358,34 @@ pub fn resetting() {
 /// detour of its pick): the layer answers the title's FidelityFX path.
 pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+}
+
+/// `LARP_DLSS_CROP_PADDING=1` (opt-in, off by default; larpcity/larp #2111):
+/// tells DLSS the active render subrect without up to 16 grid-rounded padding
+/// lines past the output's exact aspect ratio (e.g. 1920x1088 -> 1920x1080 for 4K).
+fn crop_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DLSS_CROP_PADDING").is_some_and(|v| v == "1"))
+}
+
+fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    let [rw, rh] = render.map(u64::from);
+    let [ow, oh] = output.map(u64::from);
+    if rw == 0 || rh == 0 || ow == 0 || oh == 0 {
+        return render;
+    }
+    let padding = |side: u64, exact: u64, of: u64| {
+        let fits =
+            exact.is_multiple_of(of) && exact / of > 0 && side > exact / of && side - exact / of <= GRID as u64;
+        fits.then(|| (exact / of) as u32)
+    };
+    if let Some(height) = padding(rh, rw * oh, ow) {
+        return [render[0], height];
+    }
+    if let Some(width) = padding(rw, rh * ow, oh) {
+        return [width, render[1]];
+    }
+    render
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
@@ -959,22 +1023,91 @@ struct Feature {
     rr: bool,
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
     history: History,
+    /// Context creation flags so stashed features (`SPARE`) only serve matching contexts.
+    ctx_flags: u32,
+}
+
+/// `LARP_DLSS_REUSE` (on by default; `=0` disables): stashes destroyed context
+/// features (up to 2: SR + RR) so scene/cutscene/settings frame resets skip the
+/// 1.5-2 s NGX feature recreation hitch (larp-frontier e3236731d).
+fn reuse_features() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DLSS_REUSE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+static SPARE: Mutex<Vec<Arc<Feature>>> = Mutex::new(Vec::new());
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if !reuse_features() {
+            return;
+        }
+        let Some(feature) = self.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let gone = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            spare.push(feature);
+            let over = spare.len().saturating_sub(2);
+            spare.drain(..over).collect::<Vec<_>>()
+        };
+        drop(gone);
+    }
+}
+
+fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rr: bool) -> bool {
+    f.output == output
+        && render[0] <= f.render[0]
+        && render[1] <= f.render[1]
+        && (f.auto_exposure || !auto_exposure)
+        && f.rr == rr
+        && f.ctx_flags == ctx_flags
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
 /// the feature's history: the title's motion vectors span one frame. One
 /// that never reached NGX (no host list or inputs) leaves the next to
 /// start the history again.
+/// History older than this (e.g. after pause menu or loading screen) is reset even
+/// when the dispatch counter stayed contiguous.
+const HISTORY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn history_is_old(since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|gap| gap > HISTORY_KEPT)
+}
+
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 };
+    (pre, delta)
+}
+
 #[derive(Default)]
 struct History {
     /// The dispatch that follows the last good evaluation; 0, no history.
     next_dispatch: AtomicU64,
+    /// Wall-clock time of the last successful evaluation (reset if >1s old).
+    last_good: Mutex<Option<std::time::Instant>>,
 }
 
 impl History {
     /// Under the NGX lock, with the evaluation.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    fn needs_reset(&self, dispatch: u64, title_reset: bool, now: std::time::Instant) -> bool {
+        let gap = self.last_good.lock().unwrap_or_else(|e| e.into_inner()).map(|at| now.saturating_duration_since(at));
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch || history_is_old(gap)
     }
 
     /// A history that `dispatch` does not follow: one or more dispatches
@@ -984,14 +1117,18 @@ impl History {
         next != 0 && next != dispatch
     }
 
-    fn evaluated(&self, dispatch: u64, result: u32) {
-        self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+    fn evaluated(&self, dispatch: u64, result: u32, now: std::time::Instant) {
+        let ok = succeeded(result);
+        self.next_dispatch.store(if ok { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        *self.last_good.lock().unwrap_or_else(|e| e.into_inner()) = ok.then_some(now);
     }
 }
 
 #[cfg(test)]
 mod history_tests {
-    use super::{History, LAYOUTS};
+    use std::time::{Duration, Instant};
+
+    use super::{History, LAYOUTS, sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1006,25 +1143,40 @@ mod history_tests {
     #[test]
     fn a_missed_dispatch_resets_history_once() {
         let h = History::default();
-        assert!(h.needs_reset(1, false));
-        h.evaluated(1, NGX_SUCCESS);
-        assert!(!h.needs_reset(2, false));
-        assert!(h.needs_reset(3, false));
-        h.evaluated(3, NGX_SUCCESS);
-        assert!(!h.needs_reset(4, false));
+        let t0 = Instant::now();
+        assert!(h.needs_reset(1, false, t0));
+        h.evaluated(1, NGX_SUCCESS, t0);
+        assert!(!h.needs_reset(2, false, t0 + Duration::from_millis(16)));
+        assert!(h.needs_reset(3, false, t0 + Duration::from_millis(32)));
+        h.evaluated(3, NGX_SUCCESS, t0 + Duration::from_millis(32));
+        assert!(!h.needs_reset(4, false, t0 + Duration::from_millis(48)));
+        // Pause > 1 s resets history even on contiguous dispatch counter.
+        assert!(h.needs_reset(4, false, t0 + Duration::from_secs(2)));
     }
 
     #[test]
     fn a_failed_evaluation_resets_the_next() {
         let h = History::default();
-        h.evaluated(1, NGX_SUCCESS);
-        assert!(h.needs_reset(2, true));
-        h.evaluated(2, NGX_FAIL);
-        assert!(h.needs_reset(3, false));
-        h.evaluated(3, NGX_SUCCESS);
-        assert!(!h.needs_reset(4, false));
+        let t0 = Instant::now();
+        h.evaluated(1, NGX_SUCCESS, t0);
+        assert!(h.needs_reset(2, true, t0));
+        h.evaluated(2, NGX_FAIL, t0);
+        assert!(h.needs_reset(3, false, t0));
+        h.evaluated(3, NGX_SUCCESS, t0);
+        assert!(!h.needs_reset(4, false, t0));
         assert!(!h.skipped(4));
         assert!(h.skipped(5));
+    }
+
+    #[test]
+    fn non_finite_dlss_inputs_are_sanitized() {
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, f32::NEG_INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([1920.0, -1080.0]), [1920.0, -1080.0]);
+        assert_eq!(sanitize_scalars(f32::NAN, f32::NAN), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(-1.0, -5.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(2.5, 11.1), (2.5, 11.1));
     }
 }
 
@@ -1345,7 +1497,7 @@ fn once_failed(what: &str, result: u32) {
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
+        r if r >= NATIVE => 5, // DLAA
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
@@ -1465,6 +1617,7 @@ fn make_feature(
         rr,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
         history: History::default(),
+        ctx_flags: ctx.flags,
     })
 }
 
@@ -1600,6 +1753,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let title_render = render;
+    let render = if crop_padding() { crop_grid_padding(render, upscale) } else { render };
+    if render != title_render {
+        static SAID_CROP: AtomicBool = AtomicBool::new(false);
+        if !SAID_CROP.swap(true, Relaxed) {
+            tracing::info!(
+                from = format_args!("{}x{}", title_render[0], title_render[1]),
+                to = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "DLSS: cropping grid padding past output aspect (LARP_DLSS_CROP_PADDING=1)"
+            );
+        }
+    }
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1642,6 +1808,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
+        let mut reused = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
@@ -1655,12 +1822,32 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             });
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            let spare = if fits || !reuse_features() {
+                None
+            } else {
+                let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                let at = spares.iter().position(|f| spare_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                at.map(|i| spares.remove(i))
+            };
             if fits {
                 (slot.clone(), None)
+            } else if let Some(feature) = spare {
+                reused = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    ray_reconstruction = rr,
+                    reused = REUSED.fetch_add(1, Relaxed) + 1,
+                    "DLSS: reused feature from previous context (LARP_DLSS_REUSE)"
+                );
+                let old = slot.replace(feature.clone());
+                (Some(feature), old)
             } else if *refused == Some(asked) {
                 (None, slot.take())
             } else {
                 made_here = true;
+                let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(spares);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
@@ -1731,7 +1918,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let (result, reset) = {
+        let (result, reset, safe_scale, safe_jitter) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1742,7 +1929,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let now = std::time::Instant::now();
+            let reset = feature.history.needs_reset(dispatch, reset || reused, now);
+            let safe_jitter = sanitize_jitter(jitter);
+            let safe_scale = sanitize_mv_scale(scale);
+            let (safe_pre, safe_delta) = sanitize_scalars(pre_exposure, frame_ms);
             if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
@@ -1766,21 +1957,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+            map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+            map.set_f32(c"MV.Scale.X", safe_scale[0]);
+            map.set_f32(c"MV.Scale.Y", safe_scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", safe_pre);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            map.set_f32(c"FrameTimeDeltaInMsec", safe_delta);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
-            (result, reset)
+            feature.history.evaluated(dispatch, result, now);
+            (result, reset, safe_scale, safe_jitter)
         };
         if let Some((_, Some(before))) = &reactive_bound {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, *before);
@@ -1807,8 +1998,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors: title_vectors,
                     render,
                     upscale,
-                    vectors_scale: scale,
-                    jitter,
+                    vectors_scale: safe_scale,
+                    jitter: safe_jitter,
                     reset,
                     planes,
                     fov,
@@ -1929,4 +2120,46 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::crop_grid_padding;
+
+    #[test]
+    fn grid_padding_past_the_output_aspect_is_cropped() {
+        assert_eq!(crop_grid_padding([1920, 1088], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1536, 656], [2560, 1080]), [1536, 648]);
+        assert_eq!(crop_grid_padding([1936, 1080], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1920, 1080], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1712, 960], [2560, 1440]), [1712, 960]);
+        assert_eq!(crop_grid_padding([1000, 576], [2560, 1440]), [1000, 576]);
+        assert_eq!(crop_grid_padding([1920, 1200], [3840, 2160]), [1920, 1200]);
+        assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
+        assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
+        assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+    }
+
+    #[test]
+    fn spare_dlss_feature_serves_only_matching_ask() {
+        use super::{Feature, History, Mutex, spare_fits};
+        let f = Feature {
+            handle: 0,
+            params: 0,
+            render: [1712, 960],
+            output: [2560, 1440],
+            auto_exposure: false,
+            rr: true,
+            camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+            history: History::default(),
+            ctx_flags: 0x10,
+        };
+        assert!(spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, true));
+        assert!(spare_fits(&f, 0x10, [1280, 720], [2560, 1440], false, true));
+        assert!(!spare_fits(&f, 0x10, [1920, 1080], [2560, 1440], false, true));
+        assert!(!spare_fits(&f, 0x10, [1712, 960], [3840, 2160], false, true));
+        assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], true, true));
+        assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, false));
+        assert!(!spare_fits(&f, 0x11, [1712, 960], [2560, 1440], false, true));
+    }
 }

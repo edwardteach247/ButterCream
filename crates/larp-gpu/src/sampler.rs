@@ -71,6 +71,23 @@ impl Fields {
     }
 }
 
+/// Console secondary LOD bias (`words[12]`, e.g. -1.58 at 2/3 scale, -2.0 at
+/// half scale): restores sharp texture sampling under upscalers (as GIMZZY /
+/// larp-frontier 6d88d32). Enabled by default; `LARP_SAMPLER_SECONDARY_BIAS=0`
+/// restores the primary-bias-only path for A/B comparison.
+fn secondary_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SAMPLER_SECONDARY_BIAS").is_some_and(|v| v == "0"))
+}
+
+fn level_bias(first: f32, second: f32) -> f32 {
+    let second = if second.is_nan() { 0.0 } else { second.clamp(-2.0, 1.9375) };
+    if second == 0.0 {
+        return first;
+    }
+    (first + second).clamp(-16.0, 15.99)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,10 +102,25 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: if secondary_bias_enabled() { level_bias(f(11), f(12)) } else { f(11) },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod bias_tests {
+    use super::level_bias;
+
+    #[test]
+    fn the_second_bias_is_added_within_its_range() {
+        assert_eq!(level_bias(0.0, 0.0), 0.0);
+        assert_eq!(level_bias(-0.5, -1.58), -0.5 - 1.58);
+        assert_eq!(level_bias(0.0, -9.0), -2.0);
+        assert_eq!(level_bias(0.0, 9.0), 1.9375);
+        assert_eq!(level_bias(1.0, f32::NAN), 1.0);
+        assert_eq!(level_bias(-15.5, -2.0), -16.0);
+    }
 }

@@ -81,11 +81,12 @@ fn warmer_count() -> usize {
 
 /// Pure adaptive spare-target curve combining `LARP_TEXHEAP_SPARES`, live VRAM
 /// `%` of `cardmem::Figures::target()`, and severe physical RAM pressure taper:
-/// - `< 55%` (boot & initial world streaming): `12` spares (`10 non-RTDS + 2 RTDS`)
+/// - `< 65%` (boot & initial world streaming): `12` spares (`10 non-RTDS + 2 RTDS`)
 ///   so 10-heap world-entry texture bursts hit zero synchronous 50 ms `CreateHeap` convoys.
-/// - `55–69%`: `6` spares (`4 non-RTDS + 2 RTDS`).
-/// - `70–79%`: `4` spares (`3 non-RTDS + 1 RTDS`).
-/// - `>= 80%`: `2` spares (`1 non-RTDS + 1 RTDS` — minimal steady peak VRAM).
+/// - `65–82%`: `6` spares (`4 non-RTDS + 2 RTDS`).
+/// - `83–91%`: `4` spares (`3 non-RTDS + 1 RTDS`) — absorbs 1440p cutscene/streaming bursts
+///   with zero `texheap_spare_miss` while saving ~256 MiB vs flat 12 spares.
+/// - `>= 92%`: `2` spares (`1 non-RTDS + 1 RTDS` — near-cap VRAM protection).
 #[inline]
 fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
     const MIB: u64 = 1024 * 1024;
@@ -93,9 +94,9 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
         Some(0) => return 0,
         Some(v) => v.min(16),
         None => match used_pct {
-            Some(pct) if pct >= 80 => 2,
-            Some(pct) if pct >= 70 => 4,
-            Some(pct) if pct >= 55 => 6,
+            Some(pct) if pct >= 92 => 2,
+            Some(pct) if pct >= 83 => 4,
+            Some(pct) if pct >= 65 => 6,
             _ => 12,
         },
     };
@@ -390,7 +391,13 @@ fn spare_pool() -> &'static Arc<SparePool> {
                             // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
                             // foreground `Extra::CreateHeap` hitch attribution.
                             let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                            made.ok().and(heap)
+                            let made_ok = made.ok().and(heap);
+                            if let Some(h) = &made_ok
+                                && is_rtds(spec)
+                            {
+                                crate::residency::set_heap(&host.device, h, crate::residency::Priority::Critical);
+                            }
+                            made_ok
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));
                             None
@@ -559,7 +566,13 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
 }
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        rtds_high_priority: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -666,7 +679,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
                     let block = block_size();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block,
+                        i32::from(crate::residency::enabled()),
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -951,15 +971,15 @@ mod tests {
         assert_eq!(super::bucket_target(rtds, 2, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 2, true), 1);
 
-        // Adaptive VRAM-aware spare target curve: 12 (<55%), 6 (55-69%), 4 (70-79%), 2 (>=80%), with RAM taper.
+        // Adaptive VRAM-aware spare target curve: 12 (<65%), 6 (65-82%), 4 (83-91%), 2 (>=92%), with RAM taper.
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(super::adaptive_spare_target(None, None, Some(8 * GIB)), 12);
         assert_eq!(super::adaptive_spare_target(None, Some(40), Some(8 * GIB)), 12);
-        assert_eq!(super::adaptive_spare_target(None, Some(55), Some(8 * GIB)), 6);
-        assert_eq!(super::adaptive_spare_target(None, Some(69), Some(8 * GIB)), 6);
-        assert_eq!(super::adaptive_spare_target(None, Some(70), Some(8 * GIB)), 4);
-        assert_eq!(super::adaptive_spare_target(None, Some(79), Some(8 * GIB)), 4);
-        assert_eq!(super::adaptive_spare_target(None, Some(80), Some(8 * GIB)), 2);
+        assert_eq!(super::adaptive_spare_target(None, Some(65), Some(8 * GIB)), 6);
+        assert_eq!(super::adaptive_spare_target(None, Some(82), Some(8 * GIB)), 6);
+        assert_eq!(super::adaptive_spare_target(None, Some(83), Some(8 * GIB)), 4);
+        assert_eq!(super::adaptive_spare_target(None, Some(91), Some(8 * GIB)), 4);
+        assert_eq!(super::adaptive_spare_target(None, Some(92), Some(8 * GIB)), 2);
         assert_eq!(super::adaptive_spare_target(None, Some(95), Some(8 * GIB)), 2);
         assert_eq!(super::adaptive_spare_target(Some(0), Some(20), Some(8 * GIB)), 0);
         assert_eq!(super::adaptive_spare_target(Some(6), Some(90), Some(8 * GIB)), 6);

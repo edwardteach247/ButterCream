@@ -399,27 +399,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 continue;
             }
             if c.is_ascii() {
-                let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
                 let k = look.scale * big as f32;
                 let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+                let shape = glyph_cover(c, k);
+                let x1 = px(left + shape.src_w as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
                 for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                     for x in x0..x1 {
-                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
-                            }
-                        }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        let cover = shape.at((x - x0) as usize, (y - y0) as usize);
                         if cover > 0.0 {
                             let at = (y * width + x) as usize;
                             let under = pixels[at];
@@ -464,6 +453,53 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         pixels,
         rgba: None,
     }
+}
+
+/// Cached smoothed ASCII glyph pixel coverage at one scale (`k`).
+struct Cover {
+    src_w: usize,
+    width: usize,
+    cells: Vec<f32>,
+}
+
+impl Cover {
+    fn at(&self, x: usize, y: usize) -> f32 {
+        if x >= self.width { 0.0 } else { self.cells.get(y * self.width + x).copied().unwrap_or(0.0) }
+    }
+}
+
+fn glyph_cover(c: char, k: f32) -> std::sync::Arc<Cover> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+    static SHAPES: OnceLock<Mutex<HashMap<(char, u32), Arc<Cover>>>> = OnceLock::new();
+    let shapes = SHAPES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = shapes.lock().unwrap_or_else(|e| e.into_inner()).get(&(c, k.to_bits())) {
+        return hit.clone();
+    }
+    let glyph = font::glyph(c);
+    let src_w = glyph[0].len();
+    let width = (src_w as f32 * k).ceil() as usize + 1;
+    let height = (glyph.len() as f32 * k).ceil() as usize + 1;
+    let mut cells = vec![0.0f32; width * height];
+    for y in 0..height {
+        let (v0, v1) = (y as f32 / k, (y + 1) as f32 / k);
+        for x in 0..width {
+            let (u0, u1) = (x as f32 / k, (x + 1) as f32 / k);
+            let mut cover = 0.0f32;
+            for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                    if glyph[gy][gx] {
+                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                    }
+                }
+            }
+            cells[y * width + x] = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+        }
+    }
+    let shape = Arc::new(Cover { src_w, width, cells });
+    shapes.lock().unwrap_or_else(|e| e.into_inner()).insert((c, k.to_bits()), shape.clone());
+    shape
 }
 
 /// How a back buffer's texel is laid out.
@@ -697,6 +733,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
         c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
+        if (pq == 0) {
+            c.rgb *= paper_white / 80.0;
+        }
     }
     if (pq != 0) {
         c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
@@ -813,7 +852,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_pq_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let pw = if crate::hdr::hdr_active() { crate::hdr::paper_white() } else { 80.0 };
+        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, pw.to_bits()];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,

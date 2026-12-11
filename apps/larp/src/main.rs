@@ -5,8 +5,11 @@
 
 mod advisor;
 mod agility;
+#[cfg(not(feature = "diagnostics"))]
+mod bigalloc;
 mod census;
 mod copyback;
+mod effects;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -20,6 +23,8 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod subrender_order;
+mod tintfix;
 mod translate;
 mod weather;
 mod ziplogs;
@@ -30,9 +35,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: bigalloc::Direct = bigalloc::Direct;
 
 #[derive(Parser)]
 #[command(
@@ -240,9 +245,11 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
+                // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
+                let own_exe = std::env::current_exe().ok();
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
-                advisor::check();
+                advisor::check(own_exe.as_deref());
                 mods::load_all(host);
             }
             run::run(

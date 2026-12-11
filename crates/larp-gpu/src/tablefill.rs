@@ -27,7 +27,10 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{self, Relaxed},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -344,6 +347,15 @@ struct Persistent {
 }
 
 impl Persistent {
+    /// Index the given persistent descriptor `tables` alongside per-index pre-parsed layouts.
+    fn from_tables(mut tables: Vec<Table>, parsed: Box<[Option<ParsedLayout>]>) -> Self {
+        tables.sort_by_key(|t| t.start);
+        let (low, high) =
+            (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
+        let writes = (0..parsed.len()).map(|_| AtomicU64::new(0)).collect();
+        Self { tables, parsed, writes, low, high }
+    }
+
     /// The index of the table that begins at `table`.
     #[inline]
     fn at(&self, table: u64) -> Option<u32> {
@@ -352,6 +364,33 @@ impl Persistent {
         }
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+    }
+
+    /// The count of writes into persistent table `i` so far.
+    #[inline]
+    fn writes(&self, i: u32) -> u64 {
+        self.writes.get(i as usize).map_or(0, |w| w.load(Ordering::Acquire))
+    }
+
+    /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
+    /// persistent table it meets has its count of writes moved.
+    fn written(&self, dst: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = dst.saturating_add(len);
+        if end <= self.low || dst >= self.high {
+            return;
+        }
+        // Tables are disjoint: from the last that begins at or before `dst`.
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        for t in self.tables[from..].iter().take_while(|t| t.start < end) {
+            if t.end > dst {
+                // Release pairs with `Acquire` in `writes` so table readers
+                // observe descriptor writes committed before the bump.
+                self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -394,12 +433,13 @@ fn persistent_init() -> Option<&'static Persistent> {
         let mut entries = Vec::new();
         let slots = read_layout(layout, true, &mut entries);
         parsed[i] = Some(ParsedLayout { count: slots, entries: entries.into_boxed_slice() });
-        tables.push(Table { start, end: start + 32 * u64::from(slots), index: i as u32 });
+        tables.push(Table {
+            start,
+            end: start.saturating_add(32u64.saturating_mul(u64::from(slots))),
+            index: i as u32,
+        });
     }
-    tables.sort_by_key(|t| t.start);
-    let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
-    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, parsed: parsed.into_boxed_slice(), writes, low, high });
+    let p = PERSISTENT.get_or_init(|| Persistent::from_tables(tables, parsed.into_boxed_slice()));
     tracing::debug!(
         tables = p.tables.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
@@ -412,25 +452,14 @@ fn persistent_init() -> Option<&'static Persistent> {
 /// The count of writes into persistent table `i` so far.
 #[inline]
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().map_or(0, |p| p.writes(i))
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {
-    let Some(p) = PERSISTENT.get() else {
-        return;
-    };
-    let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
-        }
+    if let Some(p) = PERSISTENT.get() {
+        p.written(dst, len);
     }
 }
 

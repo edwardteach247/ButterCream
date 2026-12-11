@@ -42,6 +42,14 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _79[1155];
+groupshared uint _gs_tile_ballot[2];
+groupshared uint _gs_min_14790[2];
+groupshared uint _gs_max_14790[2];
+groupshared uint _gs_min_14767[2];
+groupshared uint _gs_max_14767[2];
+groupshared float _gs_sum_14769[2];
+groupshared float _gs_sum_sq[2];
+groupshared float _gs_min_14836[2];
 
 #include "trace_shadow_rays.hlsli"
 
@@ -2931,7 +2939,7 @@ void comp_main()
                         // translation clamps view slots) is not traced: the ray misses.
                         uint _rsH = asuint(asfloat(heap_srv_raw(_1936).Load<uint>(shifted(_1936, (min((_219 + 96u), 2147483584u) >> 2u) * 4 + 0)))) & 16777215u;
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2934));
-                        if (_rsH < TITLE_LIMIT)
+                        if (shows_structure(_rsH))
                         {
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2878), asfloat(_2879), asfloat(_2880)), _2912, float3(asfloat(_2768), asfloat(_2770), asfloat(_2772)), asfloat(_2934), _rpH, _74);
@@ -3481,15 +3489,27 @@ void comp_main()
             _13667 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
         uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
-        uint _13675 = _13674.x;
+        uint _13675 = _13674.x | _13674.y;
         bool _13676 = _150 >= 32u;
-        bool _13684 = uint((countbits(_13676 ? 0u : _13675) + countbits(_13676 ? _13675 : 0u)) != 0u) != 0u;
+        bool _single_wave = WaveGetLaneCount() >= 64u;
+        if (WaveIsFirstLane())
+        {
+            _gs_tile_ballot[(_single_wave || !_13676) ? 0u : 1u] = _13675;
+            if (_single_wave)
+            {
+                _gs_tile_ballot[1u] = 0u;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        bool _13684 = (_gs_tile_ballot[0u] | _gs_tile_ballot[1u]) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13703 = (_13636 >> 21u) & 1u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(_13684 ? 2u : 0u).x;
         uint _13721 = (asuint(asfloat(heap_srv_raw(_13690).Load<uint>(shifted(_13690, (min((_219 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_13697)[uint2(_274, _275)].xxxx.x)) | (_315 & 16u)).x;
+        if (0u == _150)
+        {
+            heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat((_13684 ? 2u : 0u) | (_315 & 16u)).x;
+        }
         uint _13733 = _13684 ? 0u : 1065353216u;
         uint _13737 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _13741 = WaveGetLaneIndex() & 4294967292u;
@@ -3907,53 +3927,68 @@ void comp_main()
             _14768 = (6.103515625e-05f <= asfloat(_14608)) ? _14608 : 0u;
         }
         float _14769 = asfloat(_14768);
-        float _14770 = 255.0f * _14769;
-        uint4 _14775 = WaveActiveBallot(true);
-        uint _14776 = _14775.x;
-        uint _14777 = _13676 ? 0u : _14776;
-        uint _14778 = _13676 ? _14776 : 0u;
-        uint _14780 = firstbitlow(_14778);
-        float _14786 = _14769 * _14769;
-        float _14789 = 0.5f + _14770;
+        precise float _14770 = 255.0f * _14769;
+        precise float _14786 = _14769 * _14769;
+        precise float _14789 = 0.5f + _14770;
         uint _14790 = uint(_14789);
-        uint _14791 = ((_14777 != 0u) ? firstbitlow(_14777) : ((_14778 == 0u) ? _14780 : (_14780 + 32u))) & 31u;
-        uint _14792 = WaveReadLaneAt(_14790, _14791);
-        uint4 _14795 = WaveActiveBallot(!(_14792 == _14790));
-        uint _14796 = _14795.x;
-        uint _14803 = ((countbits(_13676 ? 0u : _14796) + countbits(_13676 ? _14796 : 0u)) != 0u) ? 0u : 1u;
-        bool _14804 = _14803 != 0u;
-        uint _14805 = WaveReadLaneAt(_14767, _14791);
-        bool _14806 = _14805 == _14767;
-        uint4 _14808 = WaveActiveBallot(!_14806);
-        uint _14809 = _14808.x;
-        bool _14818 = (((countbits(_13676 ? 0u : _14809) + countbits(_13676 ? _14809 : 0u)) != 0u) ? 0u : 1u) != 0u;
-        uint _14819 = WaveActiveMin(_14767);
-        float _14820 = WaveActiveSum(_14769);
-        float _14821 = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
-        float _14822 = 1.0f / _13642;
-        float _14827 = _13625 * _14822;
-        float _14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        precise float _14822 = 1.0f / _13642;
+        precise float _14827 = _13625 * _14822;
+        uint _w_min_14790 = WaveActiveMin(_14790);
+        uint _w_max_14790 = WaveActiveMax(_14790);
+        uint _w_min_14767 = WaveActiveMin(_14767);
+        uint _w_max_14767 = WaveActiveMax(_14767);
+        float _w_sum_14769 = WaveActiveSum(_14769);
+        float _w_sum_sq = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
+        float _w_min_14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        if (WaveIsFirstLane())
+        {
+            bool _single_wave_r = WaveGetLaneCount() >= 64u;
+            uint _wave_idx = (_single_wave_r || !_13676) ? 0u : 1u;
+            _gs_min_14790[_wave_idx] = _w_min_14790;
+            _gs_max_14790[_wave_idx] = _w_max_14790;
+            _gs_min_14767[_wave_idx] = _w_min_14767;
+            _gs_max_14767[_wave_idx] = _w_max_14767;
+            _gs_sum_14769[_wave_idx] = _w_sum_14769;
+            _gs_sum_sq[_wave_idx] = _w_sum_sq;
+            _gs_min_14836[_wave_idx] = _w_min_14836;
+            if (_single_wave_r)
+            {
+                _gs_min_14790[1u] = _w_min_14790;
+                _gs_max_14790[1u] = _w_max_14790;
+                _gs_min_14767[1u] = _w_min_14767;
+                _gs_max_14767[1u] = _w_max_14767;
+                _gs_sum_14769[1u] = 0.0f;
+                _gs_sum_sq[1u] = 0.0f;
+                _gs_min_14836[1u] = _w_min_14836;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        bool _14804 = min(_gs_min_14790[0u], _gs_min_14790[1u]) == max(_gs_max_14790[0u], _gs_max_14790[1u]);
+        uint _14803 = _14804 ? 1u : 0u;
+        bool _14818 = min(_gs_min_14767[0u], _gs_min_14767[1u]) == max(_gs_max_14767[0u], _gs_max_14767[1u]);
+        uint _14819 = min(_gs_min_14767[0u], _gs_min_14767[1u]);
+        float _14820 = _gs_sum_14769[0u] + _gs_sum_14769[1u];
+        float _14821 = _gs_sum_sq[0u] + _gs_sum_sq[1u];
+        float _14836 = min(_gs_min_14836[0u], _gs_min_14836[1u]);
         uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
         float _14843 = asfloat(_14842);
-        uint4 _14849 = WaveActiveBallot((_14803 == 0u) && (4.0f < float(uint(_14843))));
-        uint _14850 = _14849.x;
-        bool _14858 = uint((countbits(_13676 ? 0u : _14850) + countbits(_13676 ? _14850 : 0u)) != 0u) != 0u;
-        float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
+        bool _14858 = (_14803 == 0u) && (4.0f < float(uint(_14843)));
+        precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
         float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
-        float _14875 = _14873 * _14874;
+        precise float _14875 = _14873 * _14874;
         uint _14881 = _14804 ? 0u : asuint(((_14873 == 0.0f) || (_14874 == 0.0f)) ? 0.0f : _14875);
         float _14882 = asfloat(_14881);
         float _14883 = min(_14882, 0.0f);
         uint _14893 = WaveReadLaneFirst(uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f))));
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);
-            float _14911 = 0.015625f * _14820;
+            precise float _14911 = 0.015625f * _14820;
             float _14914 = (_14820 == 0.0f) ? 0.0f : _14911;
-            float _14915 = _14914 * _14914;
-            float _14918 = (-0.0f) - ((_14914 == 0.0f) ? 0.0f : _14915);
+            precise float _14915 = _14914 * _14914;
+            precise float _14918 = (-0.0f) - ((_14914 == 0.0f) ? 0.0f : _14915);
             uint _14933;
             if (_14818)
             {

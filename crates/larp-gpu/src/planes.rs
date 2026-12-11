@@ -75,9 +75,8 @@ float3 bt709_to_bt2020(float3 lin709) {
 //   bit 2 (4):  ui_is_hdr
 //   bit 3 (8):  ui_linear_premul (source UI texture was _SRGB, stripped to _UNORM)
 //   bit 4 (16): ten_bit_rt (SDR R10G10B10A2 quantization match)
-//   bit 5 (32): overlay_pass (Paint::Overlay in texel())
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+//   bit 5 (32): overlay_pass (Paint::Overlay / OverlayArea)
+float4 encode_output(float4 col) {
     bool output_pq = (flags & 1u) != 0u;
     bool output_scrgb = (flags & 2u) != 0u;
     bool ui_is_hdr = (flags & 4u) != 0u;
@@ -128,6 +127,34 @@ float4 texel(Corner c) : SV_Target {
         }
     }
     return col;
+}
+float4 texel(Corner c) : SV_Target {
+    return encode_output(plane.Sample(stretch, c.uv));
+}
+// Area box-filter downscaler for planes larger than the output target (e.g. 4K
+// UI plane downscaled onto 1080p/720p), routed through the shared HDR/SDR encoder.
+float4 area(Corner c) : SV_Target {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 step = float2(abs(ddx(c.uv.x)), abs(ddy(c.uv.y))) * size;
+    float2 lo = c.uv * size - 0.5 * step;
+    float2 hi = lo + step;
+    int2 first = int2(floor(lo));
+    int2 last = min(int2(ceil(hi)) - 1, first + 7);
+    int2 most = int2(w, h) - 1;
+    float4 sum = 0.0;
+    float total = 0.0;
+    [loop] for (int y = first.y; y <= last.y; ++y) {
+        float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+        [loop] for (int x = first.x; x <= last.x; ++x) {
+            float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+            float k = wx * wy;
+            sum += k * plane.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
+            total += k;
+        }
+    }
+    return encode_output(sum / max(total, 1e-6));
 }
 float4 composite(Corner c) : SV_Target {
     float4 vid = plane.Sample(stretch, c.uv);
@@ -222,8 +249,16 @@ const VIEWS: u32 = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Paint {
     Video,
+    VideoArea,
     Overlay,
+    OverlayArea,
     Composite,
+}
+
+impl Paint {
+    fn is_overlay(self) -> bool {
+        matches!(self, Paint::Overlay | Paint::OverlayArea)
+    }
 }
 
 /// What the planes are drawn with: the heap of their views, the root
@@ -374,12 +409,16 @@ impl Pass {
     fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let entry = if paint == Paint::Composite { s!("composite") } else { s!("texel") };
+        let entry = match paint {
+            Paint::Composite => s!("composite"),
+            Paint::VideoArea | Paint::OverlayArea => s!("area"),
+            Paint::Video | Paint::Overlay => s!("texel"),
+        };
         let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: (paint == Paint::Overlay).into(),
+            BlendEnable: paint.is_overlay().into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -484,7 +523,15 @@ pub(crate) fn record(
     blend: bool,
     ui_flags: UiFlags,
 ) -> bool {
-    let paint = if blend { Paint::Overlay } else { Paint::Video };
+    // SAFETY: `plane` is a live D3D12 resource.
+    let src = unsafe { plane.GetDesc() };
+    let downscale = src.Width > u64::from(size[0]) || src.Height > size[1];
+    let paint = match (blend, downscale) {
+        (true, true) => Paint::OverlayArea,
+        (true, false) => Paint::Overlay,
+        (false, true) => Paint::VideoArea,
+        (false, false) => Paint::Video,
+    };
     record_draw(host, list, back, size, format, (plane, viewed), None, paint, ui_flags)
 }
 
@@ -552,7 +599,7 @@ fn record_draw(
     };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    let blend = paint == Paint::Overlay;
+    let blend = paint.is_overlay();
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -611,7 +658,7 @@ mod tests {
     #[test]
     fn both_plane_pixel_shaders_compile() {
         use windows::core::s;
-        for entry in [s!("texel"), s!("composite")] {
+        for entry in [s!("texel"), s!("area"), s!("composite")] {
             let code = crate::host::compile(SOURCE, entry, s!("ps_5_1")).unwrap();
             assert!(!code.is_empty());
         }

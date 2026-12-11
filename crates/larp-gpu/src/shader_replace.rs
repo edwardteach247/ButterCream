@@ -173,7 +173,22 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Same program compiled at shader model 6.10 (`6_10/` subdir), used where
+    /// the host device runs that model with `CommittedTriangleObjectPositions()`.
+    at_6_10: Option<Box<File>>,
 }
+
+/// The folder of containers compiled at shader model 6.10.
+const AT_6_10: &str = "6_10";
+
+/// Whether the host device runs shader model 6.10 triangle position fetch.
+static TRIANGLE_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+/// Whether any active replacement still reads the layer's position copies pool.
+static POSITIONS_READ: OnceLock<bool> = OnceLock::new();
+
+/// The programs whose replacement in use binds the layer's HDR tone-mapping constants (`b13 space50`).
+static LAYER_CONSTANTS: RwLock<Option<crate::host::FastSet<ReplacementHash>>> = RwLock::new(None);
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
@@ -206,14 +221,55 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Selects the active variant of `file`: wide-heap (`heap-2097152/`) on 2M-slot
+/// heaps, then SM 6.10 (`6_10/`) when the host device supports triangle position fetch.
+fn select_variant(file: &File) -> Option<&File> {
+    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        file.wide.as_deref()?
+    } else {
+        file
+    };
+    match &base.at_6_10 {
+        Some(at) if TRIANGLE_POSITIONS.get().copied().unwrap_or(false) => Some(&**at),
+        _ => Some(base),
+    }
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash, stage))?;
-    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        return file.wide.as_deref();
-    }
-    Some(file)
+    select_variant(file)
+}
+
+/// Said once by the host when its device is made (`crate::posfetch::after_device`).
+pub(crate) fn set_triangle_positions(supported: bool) {
+    let set = *TRIANGLE_POSITIONS.get_or_init(|| supported);
+    let at_6_10 = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map_or(0, |f| f.values().filter(|f| f.at_6_10.is_some()).count());
+    let read = positions_read();
+    crate::posfetch::set_covered(set && !read);
+    tracing::info!(
+        supported = set,
+        replacements_at_6_10 = at_6_10,
+        positions_pool_read = read,
+        "host device: shader model 6.10 (triangle corners from the structure)"
+    );
+}
+
+/// Whether any active replacement reads the layer's triangle-positions pool
+/// (`u<SLOT_POOL> space1`). While none does, `crate::rt` skips writing copies.
+pub(crate) fn positions_read() -> bool {
+    *POSITIONS_READ.get_or_init(|| {
+        let read = FOLDER
+            .get()
+            .and_then(|f| f.as_ref().ok())
+            .is_none_or(|files| files.values().any(|f| select_variant(f).is_some_and(reads_positions)));
+        tracing::info!(read, "shader replacements: the triangles' positions read from the layer's copies");
+        read
+    })
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -288,9 +344,20 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // `<hash>.<stage>.hdr.dxil`: native HDR tone-mapping replacement (`crate::tonemap`),
+    // superseding the plain `.dxil` only when HDR tone mapping is asked for at startup.
+    let tonemap = crate::tonemap::wanted();
     for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let hdr = name.ends_with(".hdr.dxil");
+        if hdr && !tonemap {
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
+                if hdr {
+                    tracing::info!(file = %path.display(), "shader replacement: HDR tone mapping (crate::tonemap)");
+                }
                 files.insert(key, file);
             }
             Err(why) => {
@@ -352,14 +419,40 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
+    let attach_6_10 = |parent: &mut File, sub: &Path, refused: &mut u64| {
+        let Some(fname) = parent.path.file_name() else { return };
+        let path = sub.join(fname);
+        if path.is_file() {
+            match load(&path) {
+                Ok((_, mut at)) => {
+                    at.views.clone_from(&parent.views);
+                    at.interface.clone_from(&parent.interface);
+                    at.heap = parent.heap;
+                    parent.at_6_10 = Some(Box::new(at));
+                }
+                Err(why) => {
+                    *refused += 1;
+                    tracing::warn!(
+                        file = %path.display(),
+                        "shader replacement at shader model 6.10 refused: {why}; the 6.6 file is used"
+                    );
+                }
+            }
+        }
+    };
+    let dir_6_10 = dir.join(AT_6_10);
+    let wide_dir = dir.join("heap-2097152");
+    let wide_6_10 = wide_dir.join(AT_6_10);
     for file in files.values_mut() {
-        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        attach_6_10(file, &dir_6_10, &mut refused);
+        let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
             match load(&path) {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
                     wide.heap = file.heap;
+                    attach_6_10(&mut wide, &wide_6_10, &mut refused);
                     file.wide = Some(Box::new(wide));
                 }
                 Err(why) => {
@@ -492,7 +585,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".dxil")) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -525,6 +618,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         heap: false,
         interface: None,
         wide: None,
+        at_6_10: None,
     };
     Ok(((hash, stage), file))
 }
@@ -570,8 +664,20 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// are raw views or, the layer's own, root descriptors), immediate samplers
 /// at `s<n> space0`. A structure binds only at a host structure's slot
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
+fn layer_constants_binding(b: &Binding) -> bool {
+    b.kind == 2
+        && b.space == crate::tonemap::LAYER_CONSTANTS_SPACE
+        && b.lower == crate::tonemap::LAYER_CONSTANTS_REGISTER
+        && b.upper == crate::tonemap::LAYER_CONSTANTS_REGISTER
+}
+
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    // Layer HDR tone-mapping constants (`b13 space50`, `crate::tonemap`): a root parameter
+    // `pipeline::host` adds for replacements that bind them.
+    if layer_constants_binding(b) {
+        return register == crate::tonemap::LAYER_CONSTANTS_REGISTER;
+    }
     match b.kind {
         2 => {
             (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
@@ -701,11 +807,70 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
     false
 }
 
+/// Per-hash or named-group bisect filter (`LARP_SHADER_REPLACE_SKIP=g1,g2,...`).
+fn skipped_by_filter(hash: &str) -> bool {
+    static TOKENS: OnceLock<Vec<String>> = OnceLock::new();
+    let list = TOKENS.get_or_init(|| {
+        std::env::var("LARP_SHADER_REPLACE_SKIP")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    const GROUPS: &[(&str, &[&str])] = &[
+        ("g1", &["27eda70a9b51b1b7", "fd46520032208bed", "488b12f581b37bfc", "2809db6c31de483d", "8dd8d739047fe557"]),
+        ("g2", &["96ccb14ef981fd85"]),
+        ("dof", &["456f02b52910aabc", "e732a8b4bea4c0dd"]),
+        ("g3_ped", &["5bd95fdec765c0d6", "f841ad74ec6e7367"]),
+        ("g3_pbr", &["b7a81f5b96f4ca93"]),
+        ("g3_foliage", &["89a622617919c92a", "adc5c689b0552cc2"]),
+        ("g3_grass", &["a6a6702e5c2a8ba9"]),
+    ];
+    for tok in list {
+        if hash == tok || (tok.len() >= 8 && hash.starts_with(tok.as_str())) {
+            return true;
+        }
+        if let Some((_, members)) = GROUPS.iter().find(|(g, _)| *g == tok.as_str())
+            && members.contains(&hash)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tier-2 foliage & grass mesh shader gate (default ON after visual & perf verification;
+/// `LARP_MESH_FOLIAGE_REPLACE=0` opts out).
+fn mesh_foliage_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_MESH_FOLIAGE_REPLACE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
+    stage == "mesh"
+        && matches!(hash, "89a622617919c92a" | "adc5c689b0552cc2" | "a6a6702e5c2a8ba9")
+        && !mesh_foliage_enabled()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skip_nvidia_shadow_oom(hash, stage) {
+    if skip_nvidia_shadow_oom(hash, stage) || skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
+        return None;
+    }
+    if stage == "compute"
+        && hash == "fd46520032208bed"
+        && std::env::var_os("LARP_DARK_EDGES").is_some_and(|v| v == "0")
+    {
         return None;
     }
     if stage == "pixel" && hash == "7c649c422f6208e4" && larp_shader::emit::no_vignette() {
@@ -714,7 +879,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             tracing::info!(
                 hash,
                 stage,
-                "LARP_NO_VIGNETTE=1: skipping replacement PS_Composite so the vignette-free translated shader runs"
+                mode = larp_shader::emit::no_vignette_mode(),
+                "LARP_NO_VIGNETTE: skipping replacement PS_Composite so the vignette-free translated shader runs"
             );
         }
         return None;
@@ -757,21 +923,36 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.half_views.clear();
     host.half_accesses = 0;
     // And it takes every entry of its tables as a view's slot alone: none
-    // is named by its bytes' place for it
-    // (`larp_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // is named by its bytes' place for it (`larp_shader::emit::BYTES_IN_HEAP`),
+    // EXCEPT replacements verified to unpack bit-31 `BYTES_IN_HEAP`
+    // (`(w >> 31) != 0 ? (HEAP_VIEW_SLOT, w << 4) : (w, shifts[w])`) on every
+    // raw `ByteAddressBuffer` SRV read from `t252`.
+    let bytes_in_heap_safe = bytes_in_heap_replace_enabled()
+        && is_bytes_in_heap_safe_replacement(replacement_hash);
+    if bytes_in_heap_safe {
+        host.slot_views.clear();
+    } else {
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         HEAP.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(replacement_hash);
+    }
+    if file.bindings.iter().any(layer_constants_binding) {
+        LAYER_CONSTANTS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(replacement_hash);
     }
     tracing::info!(
         hash,
@@ -920,12 +1101,66 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     Some(host)
 }
 
+/// Runtime opt-out (`LARP_REPLACE_BYTES_IN_HEAP=0`) for allowing verified
+/// bit-31-aware HLSL replacement shaders to consume `BYTES_IN_HEAP` directly
+/// from `t252` without forcing `EVERY_ENTRY` single-slot raw SRV creation.
+fn bytes_in_heap_replace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_REPLACE_BYTES_IN_HEAP")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Verified HLSL replacement shaders that unpack bit-31 `BYTES_IN_HEAP`
+/// (`(w >> 31) != 0 ? (HEAP_VIEW_SLOT, w << 4) : (w, shifts[w])`) on every raw
+/// `ByteAddressBuffer` SRV loaded from `t252`.
+fn is_bytes_in_heap_safe_replacement(hash: ReplacementHash) -> bool {
+    matches!(
+        hash.0,
+        // Hand-written high-draw-count pixel / mesh / vertex replacements:
+        0x2d0c_ace6_5bc0_5bb2 // hair pixel
+        | 0x43e2_4028_d4a1_faef // prop/foliage g-buffer pixel
+        | 0x43fc_2af1_f709_20f1 // prop/foliage g-buffer pixel
+        | 0x456f_02b5_2910_aabc // DoF bokeh pixel
+        | 0x5bd9_5fde_c765_c0d6 // ped mesh (ped_mesh_common.hlsli)
+        | 0x6318_f669_e4f1_7d65 // pixel
+        | 0x64ea_0f34_28db_6a24 // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
+        | 0x6539_386a_badf_88c7 // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
+        | 0x89a6_2261_7919_c92a // foliage mesh (foliage_mesh_common.hlsli)
+        | 0xa6a6_702e_5c2a_8ba9 // grass mesh
+        | 0xadc5_c689_b055_2cc2 // foliage mesh (foliage_mesh_common.hlsli)
+        | 0xb0e2_93b1_b8fa_5a77 // pixel
+        | 0xb7a8_1f5b_96f4_ca93 // PBR meshlet
+        | 0xc3f6_5a5e_b6b8_cbb3 // pixel
+        | 0xd9fc_b8a4_425f_c59b // pixel
+        | 0xe732_a8b4_bea4_c0dd // DoF vertex
+        | 0xf841_ad74_ec6e_7367 // ped mesh (ped_mesh_common.hlsli)
+        // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
+        | 0x27ed_a70a_9b51_b1b7 // DDGI probe octahedral filter
+        | 0x2809_db6c_31de_483d // wave-coalesced atomic compute
+        | 0x488b_12f5_81b3_7bfc // disocclusion depth dilation
+        | 0x8dd8_d739_047f_e557 // wave-coalesced atomic compute
+        | 0xa25e_d0e3_d4d5_21ba // compute
+        | 0xeae3_498e_6553_afa8 // compute
+        | 0xfd46_5200_3220_8bed // auto-exposure histogram
+    )
+}
+
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
     let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     let Some(heap) = heap.as_ref() else { return false };
     ReplacementHash::parse(hash).is_some_and(|hash| heap.contains(&hash))
+}
+
+/// Whether the replacement in use for program `hash` binds the layer's HDR
+/// tone-mapping constants (`b13 space50`, `crate::tonemap`).
+pub fn layer_constants(hash: &str) -> bool {
+    let set = LAYER_CONSTANTS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = set.as_ref() else { return false };
+    ReplacementHash::parse(hash).is_some_and(|hash| set.contains(&hash))
 }
 
 /// Programs replaced, files refused and files for programs that do not

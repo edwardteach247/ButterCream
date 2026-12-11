@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fold;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -64,7 +65,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
+        include_str!("emit/levers.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
@@ -79,6 +82,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fold.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -101,15 +105,22 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_CAP_HANDLE_HOIST",
     "LARP_CLASSIFIER_UINT",
     "LARP_DXC_OPT",
     "LARP_F16_NATIVE",
+    "LARP_HDR_CLAMP",
     "LARP_INTERP_HIGH_HALF",
+    "LARP_ISA_EXACT",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
+    "LARP_NAN_GUARD",
     "LARP_NATIVE_HALF",
+    "LARP_RQ_PROCEED_CAP",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TILE_ALLOC_PATCH",
+    "LARP_W32_DST_READS",
+    "LARP_WAVE_FOLDED",
 ];

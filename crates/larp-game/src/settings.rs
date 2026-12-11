@@ -43,10 +43,17 @@ pub enum Target {
     Exposure,
     /// HDR10 PQ / scRGB output enable (`larp_gpu::hdr`): 0 off, 1 on.
     Hdr,
-    /// Live SDR UI paper-white luminance in nits under HDR (`larp_gpu::hdr`): 80 to 500.
+    /// Live SDR UI paper-white luminance in nits under HDR (`larp_gpu::hdr`): 80 to 2000 (auto = Windows SDR white).
     HdrPaperWhite,
-    /// Peak HDR luminance override in nits (`larp_gpu::hdr`): 0 auto (EDID), else 400..=4000.
+    /// Minimum black-floor HDR luminance override in nits (`larp_gpu::hdr`): auto (EDID), else 0.0..=0.1.
+    HdrMinNits,
+    /// Peak HDR luminance override in nits (`larp_gpu::hdr`): 0 auto (EDID), else 200..=10000.
     HdrMaxNits,
+    /// Max full-frame HDR luminance override in nits (`larp_gpu::hdr`): 0 auto (EDID), else 100..=10000.
+    HdrFullFrameNits,
+    /// Native RenoDX pre-HUD HDR tone mapping setting (`larp_gpu::tonemap::Field`),
+    /// field 0 tone mapper (-1 off, 0 game, 1 renodrt, 2 aces, 3 dice, 4 reinhard).
+    HdrTonemap { field: u8 },
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -57,8 +64,17 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Cap on kept mip-stream textures (`larp_gpu::mips::set_kept_mips_cap`):
+    /// `None` = auto (`target/24` clamped 128..1024 MiB), `-1.0` = no cap, else MiB.
+    TextureCache,
     /// Ray tracing preset (`LARP_RAY_TRACING`): 0 off, 1 reduced (RT shadows off), 2 full.
     RayTracing,
+    /// Independent distant RT shadows toggle (`LARP_DISTANT_RT_SHADOWS`): 0 off, 1 on (default on).
+    DistantRtShadows,
+    /// Full-resolution ray-traced reflections (`LARP_REFLECTION_RESOLUTION`): 0 half (stock), 1 full.
+    ReflectionResolution,
+    /// Opt-in player-supplied FSR 4 INT8 upscaler staging (`LARP_FSR4_INT8`): 0 off, 1 on.
+    Fsr4Int8,
     /// Graphics preset (`LARP_GRAPHICS`): 0 default, 1 ultra.
     Graphics,
     /// Keyboard button prompt icons (`LARP_KEY_ICONS`): 0 off, 1 on.
@@ -94,15 +110,24 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Hdr => Some("off"),
-            Target::HdrPaperWhite => Some("150"),
+            Target::HdrPaperWhite => Some("Windows SDR white"),
+            Target::HdrMinNits => Some("auto"),
             Target::HdrMaxNits => Some("auto"),
+            Target::HdrFullFrameNits => Some("auto"),
+            Target::HdrTonemap { field: 0 } => Some("off"),
+            Target::HdrTonemap { field: 1 } => Some("the display's peak"),
+            Target::HdrTonemap { .. } => Some("neutral (RenoDRT Reference preset)"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::TextureCache => Some("auto"),
             Target::RayTracing => Some("full"),
+            Target::DistantRtShadows => Some("on"),
+            Target::ReflectionResolution => Some("half"),
+            Target::Fsr4Int8 => Some("off"),
             Target::Graphics => Some("default"),
             Target::KeyIcons => Some("on"),
             Target::NvapiCvv => Some("off"),
@@ -127,11 +152,18 @@ impl Target {
             | Target::Exposure
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrMinNits
             | Target::HdrMaxNits
+            | Target::HdrFullFrameNits
+            | Target::HdrTonemap { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureCache
             | Target::RayTracing
+            | Target::DistantRtShadows
+            | Target::ReflectionResolution
+            | Target::Fsr4Int8
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv
@@ -329,7 +361,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone, Series X only), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -422,18 +454,27 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_paper_white",
         page: Page::Picture,
         label: "HDR UI paper white",
-        about: "Brightness of SDR HUD, menus and overlay text in nits on an HDR display (80 to 500 nits). Works immediately.",
+        about: "Brightness of SDR HUD, menus and overlay text in nits on an HDR display (80 to 2000 nits; default follows Windows SDR Content Brightness). Works immediately.",
         target: Target::HdrPaperWhite,
         choices: &[
             c("80", 80.0),
             c("100", 100.0),
             c("120", 120.0),
             c("150", 150.0),
+            c("180", 180.0),
             c("200", 200.0),
-            c("250", 250.0),
+            c("220", 220.0),
+            c("240", 240.0),
+            c("260", 260.0),
             c("300", 300.0),
+            c("350", 350.0),
             c("400", 400.0),
             c("500", 500.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
         ],
         when: When::Now,
         env: Some("LARP_HDR_PAPER_WHITE"),
@@ -446,6 +487,138 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::HdrMaxNits,
         choices: &[
             c("auto", 0.0),
+            c("200", 200.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+            c("10000", 10000.0),
+        ],
+        when: When::Start("HDR display luminance is reported to the title once, at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
+        key: "hdr_tonemap",
+        page: Page::Picture,
+        label: "HDR tone mapper",
+        about: "Native pre-HUD HDR tone mapping and grading (RenoDX). Off leaves the game's picture untouched. Requires HDR on and a tone mapper chosen at startup; grading sliders update live.",
+        target: Target::HdrTonemap { field: 0 },
+        choices: &[
+            c("off", -1.0),
+            c("game", 0.0),
+            c("renodrt", 1.0),
+            c("aces", 2.0),
+            c("dice", 3.0),
+            c("reinhard", 4.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_TONEMAP"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR tone mapper peak",
+        about: "Peak highlight luminance for the HDR tone mapper in nits (display uses Windows EDID or LARP_HDR_MAX_NITS).",
+        target: Target::HdrTonemap { field: 1 },
+        choices: &[
+            c("display", 0.0),
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PEAK_NITS"),
+    },
+    Setting {
+        key: "hdr_game_nits",
+        page: Page::Picture,
+        label: "HDR scene paper white",
+        about: "Scene paper white brightness in nits (203 reference; HUD uses LARP_HDR_PAPER_WHITE).",
+        target: Target::HdrTonemap { field: 2 },
+        choices: &[c("150", 150.0), c("175", 175.0), c("203", 203.0), c("250", 250.0), c("300", 300.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_GAME_NITS"),
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Picture,
+        label: "HDR black floor",
+        about: "Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).",
+        target: Target::HdrTonemap { field: 11 },
+        choices: &[c("0", 0.0), c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.3", 0.3)],
+        when: When::Now,
+        env: Some("LARP_HDR_FLARE"),
+    },
+    Setting {
+        key: "hdr_highlights",
+        page: Page::Picture,
+        label: "HDR highlights",
+        about: "Highlight gain (1 neutral).",
+        target: Target::HdrTonemap { field: 5 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_HIGHLIGHTS"),
+    },
+    Setting {
+        key: "hdr_shadows",
+        page: Page::Picture,
+        label: "HDR shadows",
+        about: "Shadow lift or depth (1 neutral).",
+        target: Target::HdrTonemap { field: 6 },
+        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
+        when: When::Now,
+        env: Some("LARP_HDR_SHADOWS"),
+    },
+    Setting {
+        key: "hdr_contrast",
+        page: Page::Picture,
+        label: "HDR contrast",
+        about: "Contrast around mid grey (1 neutral).",
+        target: Target::HdrTonemap { field: 7 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_CONTRAST"),
+    },
+    Setting {
+        key: "hdr_saturation",
+        page: Page::Picture,
+        label: "HDR saturation",
+        about: "Global saturation (1 neutral).",
+        target: Target::HdrTonemap { field: 8 },
+        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
+        when: When::Now,
+        env: Some("LARP_HDR_SATURATION"),
+    },
+    Setting {
+        key: "hdr_vignette",
+        page: Page::Picture,
+        label: "HDR vignette",
+        about: "Game vignette strength in the tone-mapped picture (0 removed, 1 game default).",
+        target: Target::HdrTonemap { field: 14 },
+        choices: &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_VIGNETTE"),
+    },
+    Setting {
+        key: "hdr_full_frame_nits",
+        page: Page::Picture,
+        label: "HDR full-frame brightness",
+        about: "Maximum full-screen sustained HDR luminance in nits (auto uses Windows display EDID). Takes effect at the next start.",
+        target: Target::HdrFullFrameNits,
+        choices: &[
+            c("auto", 0.0),
+            c("150", 150.0),
+            c("200", 200.0),
+            c("250", 250.0),
+            c("300", 300.0),
             c("400", 400.0),
             c("600", 600.0),
             c("800", 800.0),
@@ -455,7 +628,28 @@ pub const SETTINGS: &[Setting] = &[
             c("4000", 4000.0),
         ],
         when: When::Start("HDR display luminance is reported to the title once, at start"),
-        env: Some("LARP_HDR_MAX_NITS"),
+        env: Some("LARP_HDR_FULL_FRAME_NITS"),
+    },
+    Setting {
+        key: "hdr_min_nits",
+        page: Page::Picture,
+        label: "HDR minimum black level",
+        about: "Minimum HDR black-floor luminance in nits (set 0.0000 for OLEDs; auto uses Windows display EDID). Takes effect at the next start.",
+        target: Target::HdrMinNits,
+        choices: &[
+            c("auto", -1.0),
+            c("0.0000", 0.0),
+            c("0.0001", 0.0001),
+            c("0.0005", 0.0005),
+            c("0.001", 0.001),
+            c("0.005", 0.005),
+            c("0.01", 0.01),
+            c("0.02", 0.02),
+            c("0.05", 0.05),
+            c("0.1", 0.1),
+        ],
+        when: When::Start("HDR display luminance is reported to the title once, at start"),
+        env: Some("LARP_HDR_MIN_NITS"),
     },
     Setting {
         key: "frame_generation",
@@ -518,6 +712,23 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "texture_cache",
+        page: Page::Picture,
+        label: "Texture cache cap",
+        about: "Maximum VRAM kept for cached mip-stream textures (default auto scales with VRAM target up to 1024 MiB to prevent long-session leaks; choose no cap only if you have ample VRAM headroom).",
+        target: Target::TextureCache,
+        choices: &[
+            c("256mb", 256.0),
+            c("512mb", 512.0),
+            c("1gb", 1024.0),
+            c("2gb", 2048.0),
+            c("4gb", 4096.0),
+            c("no cap", -1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_KEPT_MIPS_MB"),
+    },
+    Setting {
         key: "ray_tracing",
         page: Page::Picture,
         label: "Ray tracing",
@@ -526,6 +737,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("reduced", 1.0), c("full", 2.0)],
         when: When::Now,
         env: Some("LARP_RAY_TRACING"),
+    },
+    Setting {
+        key: "distant_rt_shadows",
+        page: Page::Picture,
+        label: "Distant RT shadows",
+        about: "Independent toggle for the four distant ray-traced shadow compute passes (default on; off skips them without disabling close RT shadows). Takes effect at the next start.",
+        target: Target::DistantRtShadows,
+        choices: SWITCH,
+        when: When::Start("pipeline leave-out filtering runs when pipelines load"),
+        env: Some("LARP_DISTANT_RT_SHADOWS"),
+    },
+    Setting {
+        key: "reflection_resolution",
+        page: Page::Picture,
+        label: "Reflection resolution",
+        about: "Ray-traced reflection resolution: half matches the console preset; full traces reflections at the full render size and disables the half-size spatial filter. Costs GPU time; takes effect at the next start.",
+        target: Target::ReflectionResolution,
+        choices: &[c("half", 0.0), c("full", 1.0)],
+        when: When::Start("the title reads its reflection profiles before the game starts"),
+        env: Some("LARP_REFLECTION_RESOLUTION"),
+    },
+    Setting {
+        key: "fsr4_int8",
+        page: Page::Picture,
+        label: "FSR 4 INT8 model",
+        about: "Opt-in loader for a player-supplied amd_fidelityfx_upscaler_dx12.dll placed in fsr4-int8\\ next to larp.exe (or LARP_FSR4_INT8_PATH). Never downloaded or shipped; falls back to stock FSR if missing. Takes effect at the next start.",
+        target: Target::Fsr4Int8,
+        choices: SWITCH,
+        when: When::Start("FidelityFX DLLs are loaded once at startup"),
+        env: Some("LARP_FSR4_INT8"),
     },
     Setting {
         key: "graphics",

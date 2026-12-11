@@ -464,6 +464,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
             return Err(Why::NoHeap);
         };
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
@@ -537,6 +538,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, tdesc.SizeInBytes);
         }
         if let Some(h) = tmade.as_ref().ok().and(theap) {
+            crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
             crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
             crate::host::name(&h, || format!("the alias pool {:#x}+{:#x}, depth twins", range.0, range.1 - range.0));
             twin_own = twin_ones.iter().map(|t| t.size).sum();
@@ -865,6 +867,7 @@ pub(crate) mod shared_depth {
             STATS[8].fetch_add(1, Relaxed);
             return false;
         };
+        crate::residency::set_heap(&host.device, &depth_heap, crate::residency::Priority::Critical);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &depth_heap);
         crate::host::name(&depth_heap, || {
             format!("shared-address depth alias ({} slots, {} MiB)", depth_placed.len(), depth_total >> 20)
@@ -886,6 +889,7 @@ pub(crate) mod shared_depth {
         }
         let twin_heap = match made_t.as_ref().ok().and(twin_heap_opt) {
             Some(h) => {
+                crate::residency::set_heap(&host.device, &h, crate::residency::Priority::Critical);
                 crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &h);
                 crate::host::name(&h, || {
                     format!("shared-address depth-twin alias ({} slots, {} MiB)", twin_placed.len(), twin_total >> 20)

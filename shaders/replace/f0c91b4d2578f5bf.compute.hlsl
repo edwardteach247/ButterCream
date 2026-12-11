@@ -36,8 +36,8 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 
 SamplerState s0 : register(s0, space0);
 
-static const uint VIEW_TITLE_LIMIT = 606782u;
 #include "view_heap_layout.hlsli"
+static const uint VIEW_TITLE_LIMIT = TITLE_LIMIT;
 static const uint NULL_VIEW_SLOT = NULL_SLOT;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;

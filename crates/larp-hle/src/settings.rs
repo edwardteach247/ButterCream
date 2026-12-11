@@ -111,6 +111,9 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    Target::HdrPaperWhite if larp_gpu::hdr::hdr_active() => {
+                        format!("{} nits", larp_gpu::hdr::paper_white().round() as u32)
+                    }
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -158,6 +161,13 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Full-resolution ray-traced reflections (`LARP_REFLECTION_RESOLUTION=full` or F10).
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether ray-traced reflections should be patched to full render resolution at start.
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -254,11 +264,28 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
-        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=2000.0).contains(v)),
+        Target::HdrMinNits => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=0.1).contains(v)),
+        },
         Target::HdrMaxNits => match text.trim() {
             t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (200.0..=10_000.0).contains(v)),
         },
+        Target::HdrFullFrameNits => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (100.0..=10_000.0).contains(v)),
+        },
+        Target::HdrTonemap { field: 0 } => match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" => Some(-1.0),
+            t => larp_gpu::tonemap::tone_mapper_of(t).map(f64::from),
+        },
+        Target::HdrTonemap { field: 1 } => match text.trim() {
+            t if t.eq_ignore_ascii_case("display") || t.eq_ignore_ascii_case("auto") || t == "0" => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (200.0..=4000.0).contains(v)),
+        },
+        Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::RayTracing | Target::Graphics => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
@@ -283,6 +310,31 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::TextureCache => match text.trim() {
+            t if t.eq_ignore_ascii_case("auto") => None,
+            t if t.eq_ignore_ascii_case("no cap")
+                || t.eq_ignore_ascii_case("none")
+                || t.eq_ignore_ascii_case("unlimited") =>
+            {
+                Some(-1.0)
+            }
+            t => s
+                .choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<u64>().ok().map(|mb| mb as f64)),
+        },
+        Target::ReflectionResolution => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::DistantRtShadows | Target::Fsr4Int8 => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
         },
         Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
@@ -317,7 +369,7 @@ fn max_settings_enabled() -> bool {
 
 fn max_setting_choice(key: &str) -> Option<&'static str> {
     Some(match key {
-        "ray_tracing" | "texture_detail" => "full",
+        "ray_tracing" | "texture_detail" | "reflection_resolution" => "full",
         "upscaler_mode" => "native",
         "frame_rate" | "desired_fps" => "144",
         "scaling_mode" => "1/1",
@@ -430,12 +482,23 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
-        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.unwrap_or(150.0) as f32),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrMinNits => larp_gpu::hdr::ask_min_nits(value.filter(|&v| v >= 0.0).map(|v| v as f32)),
         Target::HdrMaxNits => larp_gpu::hdr::ask_max_nits(value.unwrap_or(0.0) as f32),
+        Target::HdrFullFrameNits => larp_gpu::hdr::ask_full_frame_nits(value.filter(|&v| v > 0.0).map(|v| v as f32)),
+        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureCache => {
+            let cap = match value {
+                None => None,
+                Some(v) if v < 0.0 => Some(u64::MAX),
+                Some(v) => Some(v as u64),
+            };
+            larp_gpu::mips::set_kept_mips_cap(cap);
+        }
         Target::RayTracing => {
             let next = value.map_or(2, |v| v as u8);
             if RT_MODE.swap(next, Ordering::Relaxed) != next {
@@ -443,6 +506,9 @@ fn ours(target: Target, value: Option<f64>) {
                 QUEUED.store(true, Ordering::Release);
             }
         }
+        Target::DistantRtShadows => larp_gpu::pipeline::set_distant_rt_shadows(value != Some(0.0)),
+        Target::ReflectionResolution => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::Fsr4Int8 => larp_gpu::ffx::set_fsr4_int8(value == Some(1.0)),
         Target::Graphics => {
             let next = value == Some(1.0);
             if GFX_ULTRA.swap(next, Ordering::Relaxed) != next {
@@ -504,16 +570,23 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
-        Target::Hdr | Target::HdrPaperWhite | Target::HdrMaxNits => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite | Target::HdrMinNits | Target::HdrMaxNits | Target::HdrFullFrameNits => {
+            larp_gpu::hdr::status()
+        }
+        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::TextureCache => String::new(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
         Target::Language
         | Target::FirstPerson
         | Target::RayTracing
+        | Target::DistantRtShadows
+        | Target::ReflectionResolution
+        | Target::Fsr4Int8
         | Target::Graphics
         | Target::KeyIcons
         | Target::Field { .. }
@@ -877,11 +950,18 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrMinNits
             | Target::HdrMaxNits
+            | Target::HdrFullFrameNits
+            | Target::HdrTonemap { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureCache
             | Target::RayTracing
+            | Target::DistantRtShadows
+            | Target::ReflectionResolution
+            | Target::Fsr4Int8
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv
@@ -939,11 +1019,18 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrMinNits
             | Target::HdrMaxNits
+            | Target::HdrFullFrameNits
+            | Target::HdrTonemap { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureCache
             | Target::RayTracing
+            | Target::DistantRtShadows
+            | Target::ReflectionResolution
+            | Target::Fsr4Int8
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv
