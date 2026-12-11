@@ -323,6 +323,8 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
+    /// Bitmask of canonical global static samplers (`0..27`) bound in `GLOBAL_SAMPLER_SPACE`.
+    pub global_samplers_mask: u32,
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
@@ -3002,6 +3004,39 @@ thread_local! {
     pub(super) static TEST_WAVE32_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static FORCE_SPACE0_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily forces immediate samplers to bind in `space0` (`s0..sN`) instead of
+/// `GLOBAL_SAMPLER_SPACE` (`space2`) for shaders whose pre-compiled `shader-replace`
+/// DXIL binds `space0` samplers.
+pub fn with_space0_samplers<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_SPACE0_SAMPLERS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_SPACE0_SAMPLERS.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Phase 12A: unified global root signatures (`LARP_GLOBAL_ROOT_SIG`, default ON;
+/// `0`/`off`/`false` disables). Routes translated canonical static samplers to
+/// `s0..s26, space2` (`GLOBAL_SAMPLER_SPACE`) so graphics & compute pipelines share
+/// fixed global root signatures.
+pub fn global_root_sig_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_GLOBAL_ROOT_SIG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    });
+    on && !FORCE_SPACE0_SAMPLERS.with(|c| c.get())
+}
+
 /// Phase 11A: native Wave32 compute retargeting (`LARP_WAVE32_NATIVE`, default ON;
 /// `0`/`off`/`false` disables). Eliminates `wave_base()` LDS barriers on 1D/flattened groups,
 /// auto-promotes proven-exact `wave_local` shaders before `without_early_outs`, fuses
@@ -4795,6 +4830,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        let global_samplers_mask = self.s.global_samplers;
         let wave_size = self.s.wave_size;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
@@ -4803,6 +4839,7 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             wave_size,
             cmp_samplers,
+            global_samplers_mask,
             root_cbvs,
             root_srvs,
             root_uavs,
@@ -5411,18 +5448,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Fault slot hash lives strictly inside the cold `missing` branch so hot
+        // `SLOT_MEMORY` accesses pay 0 instructions for `URem(page, 4095)`.
+        let mc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(mc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(mc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(mc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            mc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -9730,6 +9770,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let c = self.cur;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -10092,10 +10133,12 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -10273,15 +10316,15 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                    let max = self.s.m.f32((((1u64 << w) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let inv = self.s.m.f32((1.0f32 / (((1u64 << w) - 1) as f32)).to_bits());
+                    let q = self.s.m.bin(c, Bin::Mul, f, inv);
                     float(self, q)
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                    let max = self.s.m.f32((((1u64 << (w - 1)) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let inv = self.s.m.f32((1.0f32 / (((1u64 << (w - 1)) - 1) as f32)).to_bits());
+                    let q = self.s.m.bin(c, Bin::Mul, f, inv);
                     let lo = self.s.m.f32((-1.0f32).to_bits());
                     let q = self.binary(35, q, lo);
                     float(self, q)
@@ -10466,6 +10509,15 @@ impl<'a> Lower<'a> {
                 // and without comparison is two static samplers, each of the
                 // kind its operations need (#250).
                 let cmp = props.0 & 0x8000 != 0;
+                if global_root_sig_enabled() {
+                    let mut ss = super::StaticSampler::from_words(words);
+                    if cmp {
+                        ss.filter |= 0x80;
+                    }
+                    if let Some(idx) = ss.canonical_index() {
+                        return Ok(self.s.global_sampler_handle(self.cur, idx, cmp));
+                    }
+                }
                 let cmps = self.s.cmp_samplers;
                 let found = (0..self.samplers.len())
                     .position(|n| self.samplers[n] == words && (cmps >> n & 1 != 0) == cmp);
@@ -11115,7 +11167,8 @@ impl<'a> Lower<'a> {
         }
         let (in_heap, _, offset) = self.in_heap(index);
         // Clamp `in_heap` lanes to cache line 0 of `t_shifts` so constant-in-heap
-        // handles never pull divergent `t_shifts` cache lines (`G4`, OceanDrive).
+        // handles never pull divergent `t_shifts` cache lines (`G4`, OceanDrive)
+        // without splitting the basic block (which would invalidate block-local CSE).
         let zero = self.s.m.i32(0);
         let clamped_idx = self.s.m.select(self.cur, in_heap, zero, index);
         let shift = self.shift_at(clamped_idx);
@@ -15689,6 +15742,7 @@ impl<'a> Lower<'a> {
         {
             off = self.shifted(off, shift);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -17978,6 +18032,41 @@ mod user_zero_tests {
         assert!(!left.reads.contains(&(0, 5)), "write after read must keep barrier (WAR)");
         assert!(left.reads.contains(&(0, 7)), "first write after s_barrier should omit barrier");
         assert!(!left.reads.contains(&(0, 8)), "second plain write must keep barrier (WAW)");
+    }
+
+    #[test]
+    fn unorm_snorm_reciprocal_mul_hits_exact_endpoints() {
+        for w in 1..=32u32 {
+            let max = ((1u64 << w) - 1) as f32;
+            let inv = 1.0f32 / max;
+            assert_eq!(0.0f32 * inv, 0.0f32);
+            assert_eq!(max * inv, 1.0f32, "Unorm w={w} max*inv != 1.0");
+        }
+        for w in 2..=32u32 {
+            let max = ((1u64 << (w - 1)) - 1) as f32;
+            let inv = 1.0f32 / max;
+            assert_eq!(0.0f32 * inv, 0.0f32);
+            assert_eq!(max * inv, 1.0f32, "Snorm w={w} max*inv != 1.0");
+            assert_eq!((-max) * inv, -1.0f32, "Snorm w={w} -max*inv != -1.0");
+        }
+    }
+
+    #[test]
+    fn canonical_samplers_round_trip_and_validate_in_dxil() {
+        for (idx, &w) in crate::emit::CANONICAL_SAMPLERS.iter().enumerate() {
+            let s = crate::emit::StaticSampler::from_canonical_words(w);
+            assert_eq!(s.to_words(), w);
+            assert_eq!(s.canonical_index(), Some(idx as u32));
+        }
+        let mut sh = crate::emit::shader::Shader::new(true);
+        let b = sh.entry;
+        let _ = sh.global_sampler_handle(b, 0, false);
+        let _ = sh.global_sampler_handle(b, 4, true);
+        sh.m.terminate(b, crate::emit::bitcode::Term::Ret);
+        let mut dxil = sh.finish();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).expect("global_sampler_handle DXIL validation failed");
+        }
     }
 
     #[test]

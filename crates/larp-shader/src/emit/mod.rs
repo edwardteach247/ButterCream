@@ -130,15 +130,15 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
-pub use sampler::StaticSampler;
+pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
-    hdr_clamp_on, host_amd, host_float_bits, host_max_wave, host_native_16bit, host_nvidia,
+    global_root_sig_enabled, hdr_clamp_on, host_amd, host_float_bits, host_max_wave, host_native_16bit, host_nvidia,
     host_uses_wave32, nan_guard_on, set_host_amd, set_host_max_wave, set_host_native_16bit,
-    set_host_nvidia,
+    set_host_nvidia, with_space0_samplers,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLOBAL_SAMPLER_SPACE, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -361,6 +361,9 @@ pub struct HostShader {
     /// The same samplers decoded, `s<n>` at position n: the static sampler
     /// descriptions the host's root signature declares.
     pub static_samplers: Vec<StaticSampler>,
+    /// Bitmask of canonical static samplers (`0..27`, [`CANONICAL_SAMPLERS`])
+    /// bound in [`GLOBAL_SAMPLER_SPACE`] (`s<idx>, space2`).
+    pub global_samplers_mask: u32,
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
@@ -504,6 +507,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
+        global_samplers_mask: 0,
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
@@ -1451,6 +1455,7 @@ fn emit_program(
                 s
             })
             .collect(),
+        global_samplers_mask: l.global_samplers_mask,
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,

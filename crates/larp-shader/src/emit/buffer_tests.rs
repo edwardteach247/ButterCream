@@ -271,6 +271,7 @@ mod gpu {
             dxil: l.dxil,
             user_data: l.user_data,
             static_samplers: Vec::new(),
+            global_samplers_mask: l.global_samplers_mask,
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,

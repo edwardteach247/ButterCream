@@ -1997,8 +1997,9 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(&view);
+    let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_)))
+        .then(|| stage::carry_kept_view(i, generation));
     write_words(handle, i, generation, carried);
     if let Some((heap, index)) = shader_slot(handle) {
         if view.is_buffer()

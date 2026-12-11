@@ -305,7 +305,8 @@ impl Shader {
                 let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut dxil_cache_path = None;
-                let mut done = translate(&container, false).map(|(t, path)| {
+                let force_space0 = crate::shader_replace::binds_space0_sampler(&self.hash, self.stage);
+                let mut done = translate(&container, false, force_space0).map(|(t, path)| {
                     dxil_cache_path = path;
                     t
                 });
@@ -460,7 +461,7 @@ impl Shader {
                 }
                 let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&container, true);
+                let done = translate(&container, true, false);
                 drop(zone);
                 match done {
                     Ok((mut t, path)) => {
@@ -607,7 +608,11 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<(Translated, Option<std::path::PathBuf>), String> {
+fn translate(
+    container: &[u8],
+    quad_masked: bool,
+    force_space0: bool,
+) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -619,7 +624,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<(Translated, Option<
     let (host, path) = if quad_masked {
         crate::shader_cache::host_shader_quad_masked_cached(container)?
     } else {
-        crate::shader_cache::host_shader_cached(container)?
+        crate::shader_cache::host_shader_cached_opts(container, force_space0)?
     };
     Ok((native_half(host, programs), path))
 }

@@ -153,7 +153,13 @@ impl<'a> Lower<'a> {
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         // Cap Proceed iterations via LARP_RQ_PROCEED_CAP (S4, default 512) to prevent GPU TDRs.
         let cap = rq_proceed_cap();
-        if cap > 0 {
+        if site.flags & 1 != 0 {
+            // Static `RAY_FLAG_FORCE_OPAQUE` + `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`:
+            // DXR 1.1 guarantees `Proceed()` finishes traversal on the very first call
+            // with zero non-opaque candidates, eliminating the 512-iter PHI loop & abort block.
+            let _ = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(walk, Term::Br(done));
+        } else if cap > 0 {
             let (cont, abort_blk) = (self.s.m.new_block(), self.s.m.new_block());
             let zero_i = self.s.m.i32(0);
             let one_i = self.s.m.i32(1);
@@ -382,8 +388,10 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
-        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
+        let needs_front = body.candidates.iter().any(|o| o.1 == Meaning::HitKind);
+        let t = needs_t.then(|| self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
+        let front = needs_front.then(|| self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
         let bary = body
             .candidates
             .iter()
@@ -393,8 +401,8 @@ impl<'a> Lower<'a> {
         let mut values = Vec::new();
         for &(reg, meaning) in body.candidates {
             let v = match meaning {
-                Meaning::T => self.as_int(t),
-                Meaning::HitKind => self.hit_kind(c, front),
+                Meaning::T => self.as_int(t.ok_or("candidate t not read")?),
+                Meaning::HitKind => self.hit_kind(c, front.ok_or("candidate front not read")?),
                 Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
                 Meaning::BaryI | Meaning::BaryJ => {
                     let [bi, bj] = bary.ok_or("barycentrics not read")?;
@@ -406,9 +414,12 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
-            regs.push(reg);
-            values.push((v, zero));
+        let cand_fields: Vec<Reg> = s.candidate_fields().into_iter().collect();
+        if !cand_fields.is_empty() {
+            for (reg, v) in cand_fields.into_iter().zip(self.query_fields(c, rq, false)) {
+                regs.push(reg);
+                values.push((v, zero));
+            }
         }
         let out = self.end_guarded(gate, &values);
         for (reg, v) in regs.into_iter().zip(out) {
@@ -466,23 +477,51 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let counted = sites::counted();
+        let needs_t = counted || site.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry);
+        let needs_front = counted || site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let commit_fields: Vec<Reg> = s.committed_fields().into_iter().collect();
+        let t = needs_t.then(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        let front = needs_front.then(|| self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
-        // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let fields = if !counted && commit_fields.is_empty() {
+            Vec::new()
+        } else {
+            self.query_fields(d, rq, true)
+        };
+        // (for the diagnostics samples only: the geometry index itself)
+        let geometry = counted.then(|| self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]));
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
+        let mut values = vec![(hit, fls)];
+        let t_idx = t.map(|v| {
+            let idx = values.len();
+            values.push((v, no_t));
+            idx
+        });
+        let front_idx = front.map(|v| {
+            let idx = values.len();
+            values.push((v, fls));
+            idx
+        });
+        let geom_idx = geometry.map(|v| {
+            let idx = values.len();
+            values.push((v, zero));
+            idx
+        });
+        let bary_start = values.len();
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
+        let fields_start = values.len();
         values.extend(fields.iter().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
-        let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
-        let kind = self.hit_kind(j, front);
+        let hit = out[0];
+        let t = t_idx.map(|idx| self.as_int(out[idx]));
+        let front = front_idx.map(|idx| out[idx]);
+        let geometry = geom_idx.map(|idx| out[idx]).unwrap_or(zero);
+        let bary: Vec<V> = out[bary_start..fields_start].iter().map(|&v| self.as_int(v)).collect();
+        let fields: Vec<V> = out[fields_start..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let kind = front.map(|f| self.hit_kind(j, f));
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
             let at_e = |l: &mut Self| -> Result<V, Why> {
@@ -494,11 +533,11 @@ impl<'a> Lower<'a> {
                 Meaning::Zero => zero,
                 Meaning::CommittedTOrEntry => {
                     let e = at_e(self)?;
-                    self.s.m.select(j, hit, t, e)
+                    self.s.m.select(j, hit, t.ok_or("committed t not read")?, e)
                 }
                 Meaning::HitKind => {
                     let e = at_e(self)?;
-                    self.s.m.select(j, hit, kind, e)
+                    self.s.m.select(j, hit, kind.ok_or("committed hit kind not read")?, e)
                 }
                 Meaning::BaryI | Meaning::BaryJ => {
                     let e = at_e(self)?;
@@ -510,21 +549,21 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             vals.push(v);
         }
-        regs.extend(s.committed_fields());
+        regs.extend(commit_fields);
         vals.extend(fields.iter().copied());
-        if sites::counted() {
+        if counted {
             let (count, after) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(j, Term::CondBr(hit, count, after));
             self.body_count(count, s, 3);
             self.s.m.terminate(count, Term::Br(after));
             self.cur = after;
             if s.site < SAMPLE_SITES {
-                let front = self.s.m.cast(after, Cast::ZExt, front, i32t);
+                let front_i = self.s.m.cast(after, Cast::ZExt, front.unwrap_or(fls), i32t);
                 let [index, id, primitive] = [fields[2], fields[0], fields[4]];
                 let geometry = self.s.m.select(after, hit, geometry, zero);
                 let none = self.s.m.i32(0);
                 let record: Vec<V> =
-                    ray.iter().copied().chain([t, index, id, geometry, primitive, front, none, none]).collect();
+                    ray.iter().copied().chain([t.unwrap_or(zero), index, id, geometry, primitive, front_i, none, none]).collect();
                 self.body_sample(s, hit, &record);
             }
         }

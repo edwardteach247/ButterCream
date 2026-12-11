@@ -26,7 +26,7 @@ use larp_shader::{HwStage, RootType};
 /// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
 const CACHE_VERSION: u32 = 2;
 
@@ -121,8 +121,24 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// Like [`host_shader`], also returning the immutable on-disk cache path when
 /// the translation is backed by `shader_cache` (for zero-I/O post-warmup RAM eviction).
 pub(crate) fn host_shader_cached(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    host_shader_cached_opts(container, false)
+}
+
+/// Like [`host_shader_cached`], optionally forcing `space0` immediate samplers
+/// so pre-compiled `shader-replace` DXIL files binding `s<n> space0` validate.
+pub(crate) fn host_shader_cached_opts(
+    container: &[u8],
+    force_space0: bool,
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    if force_space0 {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate(c)).map_err(|e| e.to_string())
+        };
+        translation(container, "shader-s0.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+        translation(container, "shader.dxil", translate)
+    }
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -322,6 +338,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.global_samplers_mask);
     out
 }
 
@@ -407,12 +424,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let global_samplers_mask = r.word()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
         user_data,
         samplers,
         static_samplers,
+        global_samplers_mask,
         root_cbvs,
         root_srvs,
         root_uavs,
@@ -435,6 +454,7 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
+        global_samplers_mask: 0,
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),

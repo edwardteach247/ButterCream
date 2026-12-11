@@ -4334,20 +4334,45 @@ impl Sent {
             self.extra[c].get(p - SENT_INLINE).is_some_and(|e| e.0 == k)
         };
         let had_words = self.words_mut(compute, param);
-        let (start, end) = if was_const && had_words.len() == values.len() {
-            if root_arg_range_enabled() {
-                let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
-                    add(N::RootConstantsSame, 1);
-                    return;
-                };
-                had_words[s..e].copy_from_slice(&values[s..e]);
-                (s, e)
-            } else {
-                if had_words.as_slice() == values {
-                    add(N::RootConstantsSame, 1);
-                    return;
+        let (start, end) = if was_const && !had_words.is_empty() {
+            if had_words.len() == values.len() {
+                if root_arg_range_enabled() {
+                    let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
+                        add(N::RootConstantsSame, 1);
+                        return;
+                    };
+                    had_words[s..e].copy_from_slice(&values[s..e]);
+                    (s, e)
+                } else {
+                    if had_words.as_slice() == values {
+                        add(N::RootConstantsSame, 1);
+                        return;
+                    }
+                    had_words.copy_from_slice(values);
+                    (0, values.len())
                 }
-                had_words.copy_from_slice(values);
+            } else if root_arg_range_enabled() {
+                // Global Root Signature (`LARP_GLOBAL_ROOT_SIG=1`): consecutive PSOs sharing
+                // the same root signature may use different `user_data_dwords()` lengths on
+                // the same constant param; D3D12 preserves untouched words outside [start, end).
+                let common = had_words.len().min(values.len());
+                if values.len() <= had_words.len() {
+                    let Some((s, e)) = constant_diff_span(&had_words[..common], values) else {
+                        add(N::RootConstantsSame, 1);
+                        return;
+                    };
+                    had_words[s..e].copy_from_slice(&values[s..e]);
+                    (s, e)
+                } else {
+                    let s = constant_diff_span(&had_words[..common], &values[..common])
+                        .map_or(common, |(s, _)| s);
+                    had_words.resize(values.len(), 0);
+                    had_words[s..values.len()].copy_from_slice(&values[s..]);
+                    (s, values.len())
+                }
+            } else {
+                had_words.clear();
+                had_words.extend_from_slice(values);
                 (0, values.len())
             }
         } else {

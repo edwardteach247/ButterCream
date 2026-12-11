@@ -1555,6 +1555,60 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
 /// slot: the words before it are their length and their address.
 const BYTES: u32 = 0xFFFF_FD00;
 
+/// Phase 12B: embedded staged slot in the unused 20-byte `carried` area of a
+/// 32-byte title CPU descriptor (`kind == 0`, e.g. texture SRV/UAV) when the
+/// view is already staged in `TABLE` at `record()` time. Bit 0 = `is_texture`.
+/// Validated against `stage::moved()` so stale entries fall back to `TABLE`.
+const KEPT_SLOT: u32 = 0xFFFF_FC00;
+
+/// Embeds the already-staged host slot for `TABLE[i]` (`generation`) into the
+/// 32-byte title CPU descriptor's `carried` words if it currently answers, else `[0; 5]`.
+#[inline]
+pub(crate) fn carry_kept_view(i: u32, generation: u32) -> [u32; 5] {
+    if generation >> KIND_SHIFT != 0 || super::bound::placed_active() {
+        return [0; 5];
+    }
+    let Some(e) = entry_made(i) else {
+        return [0; 5];
+    };
+    let key = e.key.load(Acquire);
+    if !answers(key, generation) {
+        return [0; 5];
+    }
+    let m = moved();
+    // Re-check `key` after reading `moved()` so a concurrent eviction that
+    // bumped `moved()` cannot pair an old `m` with a new `key` or vice versa.
+    if e.key.load(Acquire) != key {
+        return [0; 5];
+    }
+    let index = key as u32;
+    let tex = u32::from(((key >> 32) as u32) & TEXTURE != 0);
+    let m_lo = m as u32;
+    let m_hi = (m >> 32) as u32;
+    let pos = KEPT_SLOT | tex;
+    [index, m_lo, m_hi, pos, carried_check(i, generation, index, m_lo, m_hi, pos)]
+}
+
+#[inline]
+fn carried_kept(r: &Record) -> Option<Quick> {
+    let [index, m_lo, m_hi, pos, check] = r.carried;
+    if check == 0 || (pos & !1) != KEPT_SLOT {
+        return None;
+    }
+    let m = u64::from(m_lo) | (u64::from(m_hi) << 32);
+    if m != moved() {
+        return None;
+    }
+    if carried_check(r.i, r.generation, index, m_lo, m_hi, pos) != check {
+        return None;
+    }
+    Some(Quick {
+        index,
+        texture: (pos & 1) != 0,
+        carried: true,
+    })
+}
+
 /// Whether `carried` carries a fed-heap byte range (`BYTES`).
 #[inline]
 pub(crate) fn is_carried_bytes(carried: &[u32; 5]) -> bool {
@@ -1593,7 +1647,7 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 #[inline]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
+    if check == 0 || position == ENTRY || position == BYTES || (position & !1) == KEPT_SLOT {
         return None;
     }
     let serial = u64::from(lo) | u64::from(hi) << 32;
@@ -1949,16 +2003,24 @@ pub(crate) fn quick_or_take<R>(
                 }
                 return QuickOrTake::Taken(take(r, live));
             }
+            let mut on_quick = Some(on_quick);
+            if let Some(q) = carried_kept(r)
+                && let Some(res) = on_quick.take().and_then(|f| f(q))
+            {
+                return QuickOrTake::Quick(q, res);
+            }
             if let Some(e) = entry_made(r.i) {
                 let key = e.key.load(Acquire);
                 if answers(key, r.generation) {
-                    let q = Quick {
-                        index: key as u32,
-                        texture: ((key >> 32) as u32) & TEXTURE != 0,
-                        carried: false,
-                    };
-                    if let Some(res) = on_quick(q) {
-                        return QuickOrTake::Quick(q, res);
+                    if let Some(f) = on_quick.take() {
+                        let q = Quick {
+                            index: key as u32,
+                            texture: ((key >> 32) as u32) & TEXTURE != 0,
+                            carried: false,
+                        };
+                        if let Some(res) = f(q) {
+                            return QuickOrTake::Quick(q, res);
+                        }
                     }
                     if let Some(kept) = kept_answering(e, key, r.generation, None) {
                         touch(&e.used, now());
