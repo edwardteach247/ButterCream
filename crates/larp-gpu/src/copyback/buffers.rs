@@ -321,6 +321,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
         return Err("no host copy of the texture");
     };
+    copy.mark_copyback_tracked();
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };

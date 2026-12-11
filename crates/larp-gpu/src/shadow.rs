@@ -5384,7 +5384,95 @@ pub(crate) enum ExistingCopies {
     Fallback,
 }
 
-const MAX_SCOPED_BARRIER_COPIES: usize = 8;
+const MAX_SCOPED_BARRIER_COPIES: usize = 32;
+
+/// V2 Loop 1 (`LARP_BARRIER_COPY_CACHE`, default ON; `0`/`off`/`false` disables):
+/// lock-free 16-entry MRU TLS cache for `shadow::existing_copies`, validated by
+/// `OPENED` + `LOOSE_COUNT == 0`, eliminating repeat `BUFFERS.read()` locks and
+/// reverse-64 B-tree scans on hot buffer barriers (e.g. 174 MB pool `0x26d0ea802a0`).
+#[inline]
+fn barrier_copy_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_BARRIER_COPY_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            max_copies = MAX_SCOPED_BARRIER_COPIES,
+            "shadow: TLS multi-copy barrier cache & 32-copy scoped cap (LARP_BARRIER_COPY_CACHE)"
+        );
+        on
+    })
+}
+
+const BARRIER_CACHE_CAP: usize = 16;
+
+struct BarrierCacheEntry {
+    address: u64,
+    len: u64,
+    none_backed: bool,
+    copies: Vec<Arc<Shadow>>,
+}
+
+struct BarrierCopyCache {
+    opened: u64,
+    entries: Vec<BarrierCacheEntry>,
+}
+
+impl BarrierCopyCache {
+    const fn new() -> Self {
+        Self {
+            opened: u64::MAX,
+            entries: Vec::new(),
+        }
+    }
+
+    fn sync(&mut self, opened: u64) {
+        if self.opened != opened {
+            self.opened = opened;
+            self.entries.clear();
+        }
+    }
+
+    fn lookup(&mut self, opened: u64, address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> Option<ExistingCopies> {
+        self.sync(opened);
+        let pos = self.entries.iter().position(|e| e.address == address && e.len == len)?;
+        if pos > 0 {
+            self.entries[..=pos].rotate_right(1);
+        }
+        let e = &self.entries[0];
+        if e.none_backed {
+            Some(ExistingCopies::NoneBacked)
+        } else {
+            out.extend(e.copies.iter().cloned());
+            Some(ExistingCopies::Scoped(e.copies.len()))
+        }
+    }
+
+    fn insert(&mut self, opened: u64, address: u64, len: u64, none_backed: bool, copies: &[Arc<Shadow>]) {
+        self.sync(opened);
+        if let Some(pos) = self.entries.iter().position(|e| e.address == address && e.len == len) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= BARRIER_CACHE_CAP {
+            self.entries.pop();
+        }
+        self.entries.insert(
+            0,
+            BarrierCacheEntry {
+                address,
+                len,
+                none_backed,
+                copies: copies.to_vec(),
+            },
+        );
+    }
+}
+
+thread_local! {
+    static BARRIER_COPY_CACHE: std::cell::RefCell<BarrierCopyCache> =
+        const { std::cell::RefCell::new(BarrierCopyCache::new()) };
+}
 
 /// Pure B-tree overlap scan used by [`existing_copies`] (and unit-tested directly).
 /// Returns `Some(enclosed)` when all overlapping entries are in-class and unique
@@ -5473,6 +5561,17 @@ pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>
         out.push(copy);
         return ExistingCopies::Scoped(1);
     }
+    let use_cache = barrier_copy_cache_enabled();
+    let loose_zero = LOOSE_COUNT.load(Ordering::Acquire) == 0;
+    let opened = if use_cache && loose_zero {
+        let o = OPENED.load(Ordering::Acquire);
+        if let Some(hit) = BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup(o, address, len, out)) {
+            return hit;
+        }
+        Some(o)
+    } else {
+        None
+    };
     let same_raw = |a: &Arc<Shadow>, b: &Arc<Shadow>| -> bool {
         use windows::core::Interface;
         a.buffer.as_raw() == b.buffer.as_raw()
@@ -5501,8 +5600,20 @@ pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>
         }
     }
     if !out.is_empty() {
+        if let Some(o) = opened
+            && OPENED.load(Ordering::Acquire) == o
+            && LOOSE_COUNT.load(Ordering::Acquire) == 0
+        {
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, false, out));
+        }
         ExistingCopies::Scoped(out.len())
     } else if found_enclosing && !crate::pager::in_arena(address as usize, len as usize) {
+        if let Some(o) = opened
+            && OPENED.load(Ordering::Acquire) == o
+            && LOOSE_COUNT.load(Ordering::Acquire) == 0
+        {
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, true, &[]));
+        }
         ExistingCopies::NoneBacked
     } else {
         ExistingCopies::Fallback

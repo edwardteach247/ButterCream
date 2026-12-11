@@ -2739,6 +2739,36 @@ fn lately_evict<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slo
     }
 }
 
+/// Evicts both `key` (read-only) and `key | 1` (UAV write) from both ways of `uses_read_lately`.
+#[inline(always)]
+fn lately_evict_both<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+    let p = slot & !1;
+    let uav = key | 1;
+    let a = cache[p].load(Ordering::Relaxed);
+    if a == key || a == uav {
+        cache[p].store(0, Ordering::Relaxed);
+    }
+    let b = cache[p + 1].load(Ordering::Relaxed);
+    if b == key || b == uav {
+        cache[p + 1].store(0, Ordering::Relaxed);
+    }
+}
+
+/// V2 Loop 1 (`LARP_UAV_USES_FAST`, default ON; `0`/`off`/`false` disables):
+/// lock-free `uses_read_lately` UAV fast path (`key | 1`) + `copyback_tracked` gating
+/// of `deferred.wrote` inserts on `HostList::uses`.
+#[inline]
+fn uav_uses_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_UAV_USES_FAST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "host: lock-free UAV texture uses fast path & copyback-gated wrote tracking (LARP_UAV_USES_FAST)");
+        on
+    })
+}
+
 /// Global interner of pipeline shader-name strings (1-based `u32` IDs; `0` = none).
 /// Populated once per unique pipeline at creation time so `HostList::used_pipeline`
 /// records a plain `u32` lock-free with zero `Mutex`, zero `Arc::clone`/`Arc::drop`,
@@ -13925,6 +13955,7 @@ impl HostList {
     #[inline]
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        const UNORDERED_ACCESS: u32 = 0x8;
         let write = wanted & WRITE_STATES != 0;
         self.note_gpu_commands(|| !write);
         let key = std::sync::Arc::as_ptr(copy) as usize;
@@ -13932,8 +13963,17 @@ impl HostList {
         let no_rest = copy.rest().is_none();
         // `legal_for` only clears state bits, so `!write` implies `!copyback::writes(legal)`.
         #[cfg(not(feature = "diagnostics"))]
-        if !write && no_rest && lately_has(&self.uses_read_lately, slot, key) {
-            return false;
+        if no_rest {
+            if !write && lately_has(&self.uses_read_lately, slot, key) {
+                return false;
+            }
+            if wanted == UNORDERED_ACCESS
+                && uav_uses_fast()
+                && !copy.copyback_tracked()
+                && lately_has(&self.uses_read_lately, slot, key | 1)
+            {
+                return false;
+            }
         }
         self.uses_slow(resource, copy, wanted, write, key, slot, no_rest)
     }
@@ -13949,6 +13989,7 @@ impl HostList {
         slot: usize,
         no_rest: bool,
     ) -> bool {
+        const UNORDERED_ACCESS: u32 = 0x8;
         #[cfg(not(feature = "diagnostics"))]
         if !write && no_rest {
             // `!write` implies `!copyback::writes(legal_for(flags, wanted))` and `use_class(wanted) == TEXTURE_READ`.
@@ -13965,6 +14006,7 @@ impl HostList {
                     }
                 }
             };
+            lately_evict(&self.uses_read_lately, slot, key | 1);
             lately_put(&self.uses_read_lately, slot, key);
             if before == TEXTURE_READ {
                 return false;
@@ -13974,11 +14016,14 @@ impl HostList {
         }
         let legal = legal_for(copy.flags(), wanted);
         let read_only = no_rest && !write && !crate::copyback::writes(legal);
+        let uav_fast = uav_uses_fast();
         if !no_rest {
             self.own_use(copy, wanted);
         }
         if crate::copyback::writes(legal) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            if !uav_fast || copy.copyback_tracked() {
+                self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            }
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
@@ -14001,9 +14046,13 @@ impl HostList {
         };
         self.has_named.store(true, Ordering::Relaxed);
         if read_only {
+            lately_evict(&self.uses_read_lately, slot, key | 1);
             lately_put(&self.uses_read_lately, slot, key);
-        } else {
+        } else if wanted == UNORDERED_ACCESS && no_rest && uav_fast && !copy.copyback_tracked() {
             lately_evict(&self.uses_read_lately, slot, key);
+            lately_put(&self.uses_read_lately, slot, key | 1);
+        } else {
+            lately_evict_both(&self.uses_read_lately, slot, key);
         }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
@@ -14068,7 +14117,10 @@ impl HostList {
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
+            let slot = lately_slot_for::<USES_LATELY>(key);
+            if (!written && lately_has(&self.uses_read_lately, slot, key))
+                || (written && lately_has(&self.uses_read_lately, slot, key | 1))
+            {
                 continue;
             }
             let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
@@ -14105,7 +14157,10 @@ impl HostList {
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
+            let slot = lately_slot_for::<USES_LATELY>(key);
+            if (!written && lately_has(&self.uses_read_lately, slot, key))
+                || (written && lately_has(&self.uses_read_lately, slot, key | 1))
+            {
                 continue;
             }
             let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
@@ -14288,7 +14343,7 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
-            lately_evict(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key);
+            lately_evict_both(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key);
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
@@ -20010,6 +20065,25 @@ mod lately_slot_tests {
         assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn uses_read_lately_separates_read_and_uav_bit0() {
+        use super::{USES_LATELY, lately_evict, lately_evict_both, lately_has, lately_put, lately_slot_for};
+        let cache: [std::sync::atomic::AtomicUsize; USES_LATELY] =
+            [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY];
+        let key = 0x0000_7FF0_1234_5680usize;
+        let slot = lately_slot_for::<USES_LATELY>(key);
+        lately_put(&cache, slot, key);
+        assert!(lately_has(&cache, slot, key));
+        assert!(!lately_has(&cache, slot, key | 1));
+        lately_evict(&cache, slot, key);
+        lately_put(&cache, slot, key | 1);
+        assert!(!lately_has(&cache, slot, key));
+        assert!(lately_has(&cache, slot, key | 1));
+        lately_evict_both(&cache, slot, key);
+        assert!(!lately_has(&cache, slot, key));
+        assert!(!lately_has(&cache, slot, key | 1));
     }
 
     #[test]
