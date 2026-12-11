@@ -34,23 +34,35 @@ fn parse_mode(text: &str) -> Option<u8> {
     }
 }
 
+/// Auto-enable `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB, e.g.
+/// RTX 4080/4090/5080/5090) where 256 MiB texture recycling prevents D3D12MA
+/// `CreatePlacedResource` contention without VRAM budget pressure; stay OFF (`0`)
+/// by default on <= 12 GiB GPUs so parked textures never pin 32 MiB blocks.
+fn default_mode_for_target(target: Option<u64>) -> u8 {
+    const HIGH_VRAM_AUTO_RECYCLE: u64 = (13 << 30) + (512 << 20);
+    if target.is_some_and(|t| t >= HIGH_VRAM_AUTO_RECYCLE) { 1 } else { 0 }
+}
+
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let text = std::env::var("LARP_TEX_MAKE").unwrap_or_default();
-        let m = match parse_mode(&text) {
-            Some(m) => m,
-            None => {
-                tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
-                0
-            }
+        let env = std::env::var("LARP_TEX_MAKE").ok();
+        let m = match env.as_deref().map(str::trim) {
+            None | Some("") => default_mode_for_target(crate::cardmem::cached_figures().map(|f| f.target())),
+            Some(text) => match parse_mode(text) {
+                Some(m) => m,
+                None => {
+                    tracing::warn!(value = %text, "LARP_TEX_MAKE: off, recycle, or ahead; anything else is off");
+                    0
+                }
+            },
         };
         if m == 1 {
-            tracing::info!(cap_mb = recycle_cap() >> 20, "LARP_TEX_MAKE=recycle: shape-keyed mip texture park enabled");
+            tracing::info!(cap_mb = recycle_cap() >> 20, "LARP_TEX_MAKE=recycle: shape-keyed texture park enabled");
         } else if m == 2 {
             tracing::info!(
                 cap_mb = recycle_cap() >> 20,
-                "LARP_TEX_MAKE=ahead: shape-keyed mip texture park + off-thread pre-creation enabled"
+                "LARP_TEX_MAKE=ahead: shape-keyed texture park + off-thread pre-creation enabled"
             );
         }
         m
@@ -214,7 +226,7 @@ pub(crate) fn park(
     state: D3D12_RESOURCE_STATES,
     queued: u32,
 ) -> Option<ID3D12Resource> {
-    if !recycle_on() || kind != KIND_MIP || queued > 0 {
+    if !recycle_on() || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) || queued > 0 {
         return Some(texture);
     }
     let cap = recycle_cap();
@@ -251,7 +263,7 @@ pub(crate) fn take(
     kind: u8,
     desc: &D3D12_RESOURCE_DESC,
 ) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)> {
-    if !recycle_on() || kind != KIND_MIP {
+    if !recycle_on() || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) {
         return None;
     }
     if PARKED_BYTES.load(Relaxed) == 0 {

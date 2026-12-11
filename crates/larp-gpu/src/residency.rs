@@ -12,11 +12,14 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+    D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
+    D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12Fence,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 /// Halfway between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
@@ -44,6 +47,135 @@ impl Priority {
 
 /// Cleared once the runtime says it lacks `ID3D12Device1` or `SetResidencyPriority`.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
+/// Cleared once the runtime says it lacks `ID3D12Device3` or `EnqueueMakeResident`.
+static ENQUEUE_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+/// Default ON (`LARP_ENQUEUE_RESIDENT=0` disables): background heap warmers
+/// (`larp-texheap-warm`, `larp-heap-warm`) create heaps with
+/// `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and page them into VRAM off-thread via
+/// `ID3D12Device3::EnqueueMakeResident`, keeping residency refcount == 1 while
+/// preventing 50–90 ms WDDM lazy-paging stalls in `ExecuteCommandLists`.
+pub(crate) fn enqueue_resident_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_on(std::env::var("LARP_ENQUEUE_RESIDENT").ok().as_deref());
+        tracing::info!(on, "residency: off-thread EnqueueMakeResident heap pre-warming (LARP_ENQUEUE_RESIDENT)");
+        on
+    })
+}
+
+struct ResidencyFence {
+    fence: ID3D12Fence,
+    next: std::sync::atomic::AtomicU64,
+}
+// SAFETY: `ID3D12Fence` is free-threaded.
+unsafe impl Send for ResidencyFence {}
+unsafe impl Sync for ResidencyFence {}
+
+fn residency_fence(device: &ID3D12Device) -> Option<&'static ResidencyFence> {
+    static FENCE: OnceLock<Option<ResidencyFence>> = OnceLock::new();
+    FENCE
+        .get_or_init(|| {
+            // SAFETY: plain fence creation on live device.
+            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(ResidencyFence {
+                fence,
+                next: std::sync::atomic::AtomicU64::new(0),
+            })
+        })
+        .as_ref()
+}
+
+struct ThreadEvent(HANDLE);
+impl Drop for ThreadEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owned Win32 event handle.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static RESIDENT_EVENT: Option<ThreadEvent> = unsafe { CreateEventW(None, false, false, None) }.ok().map(ThreadEvent);
+}
+
+/// Creates a heap off the critical path and pages it into VRAM via
+/// `ID3D12Device3::EnqueueMakeResident` before returning (so foreground
+/// `ExecuteCommandLists` never hits a 50–90 ms WDDM residency stall and the
+/// heap's residency refcount stays at exactly 1). Falls back transparently to
+/// synchronous `CreateHeap` if `LARP_ENQUEUE_RESIDENT=0` or `ID3D12Device3` is
+/// unavailable.
+pub(crate) fn create_resident_heap(
+    device: &ID3D12Device,
+    desc: &D3D12_HEAP_DESC,
+    priority: Option<Priority>,
+) -> windows::core::Result<ID3D12Heap> {
+    if enqueue_resident_enabled()
+        && ENQUEUE_SUPPORTED.load(Ordering::Relaxed)
+        && let Ok(device3) = device.cast::<ID3D12Device3>()
+        && let Some(rf) = residency_fence(device)
+    {
+        let mut nr_desc = *desc;
+        nr_desc.Flags |= D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT;
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: valid heap desc on live device.
+        let made = unsafe { device.CreateHeap(&nr_desc, &mut heap) };
+        if let Ok(()) = made
+            && let Some(h) = heap
+        {
+            if let Some(p) = priority {
+                set_heap(device, &h, p);
+            }
+            if let Ok(pageable) = h.cast::<ID3D12Pageable>() {
+                let target = rf.next.fetch_add(1, Ordering::AcqRel) + 1;
+                let objs = [Some(pageable)];
+                // SAFETY: live device3, pageable, and fence.
+                match unsafe {
+                    device3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objs, &rf.fence, target)
+                } {
+                    Ok(()) => {
+                        // Wait on this background warmer thread so the heap is
+                        // 100% resident in VRAM before any foreground list uses it.
+                        // SAFETY: plain fence query / event wait on our fence.
+                        if unsafe { rf.fence.GetCompletedValue() } < target {
+                            RESIDENT_EVENT.with(|ev| {
+                                if let Some(ev) = ev
+                                    && unsafe { rf.fence.SetEventOnCompletion(target, ev.0) }.is_ok()
+                                {
+                                    unsafe { WaitForSingleObject(ev.0, 10_000) };
+                                } else {
+                                    let t0 = std::time::Instant::now();
+                                    while unsafe { rf.fence.GetCompletedValue() } < target
+                                        && t0.elapsed().as_secs() < 10
+                                    {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                            });
+                        }
+                        return Ok(h);
+                    }
+                    Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+                        if ENQUEUE_SUPPORTED.swap(false, Ordering::Relaxed) {
+                            tracing::info!(error = %e, "residency: EnqueueMakeResident unsupported; falling back to CreateHeap");
+                        }
+                        // Drop the non-resident heap and fall through to standard CreateHeap.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain D3D12 CreateHeap on live device.
+    unsafe { device.CreateHeap(desc, &mut heap)? };
+    let h = heap.ok_or_else(windows::core::Error::empty)?;
+    if let Some(p) = priority {
+        set_heap(device, &h, p);
+    }
+    Ok(h)
+}
 
 fn flag_on(value: Option<&str>) -> bool {
     value.map(str::trim).is_none_or(|v| {

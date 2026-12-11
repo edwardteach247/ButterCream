@@ -2199,9 +2199,12 @@ pub(crate) fn records_line(frames: f64) {
 static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 16;
+/// Entries [`ENDED`] keeps before trimming already-consumed entries; grows
+/// dynamically up to [`ENDED_LOG_CAP`] while unread by `heap_pass` so
+/// streaming bursts never trigger an 85k-slot `all=true` rescan.
+const ENDED_LOG: usize = 1 << 18;
+const ENDED_LOG_CAP: usize = 1 << 20;
+static ENDED_CONSUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -2213,9 +2216,11 @@ pub(crate) fn ended_count() -> u64 {
 /// `(after, upto]`; `None` if the log no longer has them all.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
+        ENDED_CONSUMED.fetch_max(upto, std::sync::atomic::Ordering::Relaxed);
         return Some(Vec::new());
     }
     let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    ENDED_CONSUMED.fetch_max(upto, std::sync::atomic::Ordering::Relaxed);
     if log.front().is_none_or(|e| e.0 > after + 1) {
         return None;
     }
@@ -2269,7 +2274,10 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
+        let consumed = ENDED_CONSUMED.load(std::sync::atomic::Ordering::Relaxed);
+        while ended.len() >= ENDED_LOG_CAP
+            || (ended.len() >= ENDED_LOG && ended.front().is_some_and(|e| e.0 <= consumed))
+        {
             ended.pop_front();
         }
         // (The count is given under the log's lock: the log's are in order.)

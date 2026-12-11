@@ -226,9 +226,42 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+/// Whether to call synchronous `DiscardVirtualMemory` on placed texture chunks
+/// (`LARP_DISCARD_TEX_PAGES=1|0|auto`). Auto-disabled when available physical
+/// RAM exceeds 8 GiB, eliminating up to 23.8 ms cross-core kernel PFN/VAD +
+/// TLB shootdown IPI stalls on 32–64 GB PCs while preserving memory reclamation
+/// on RAM-constrained machines.
+fn discard_tex_pages_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let m = match std::env::var("LARP_DISCARD_TEX_PAGES")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => 1,
+            Some("0" | "off" | "false" | "no") => 0,
+            _ => 2, // auto: skip when available physical RAM > 8 GiB
+        };
+        tracing::info!(
+            mode = match m { 0 => "off", 1 => "on", _ => "auto(>8GiB skip)" },
+            "streamed: DiscardVirtualMemory policy (LARP_DISCARD_TEX_PAGES)"
+        );
+        m
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+            crate::host::available_physical_ram().is_none_or(|avail| avail <= EIGHT_GIB)
+        }
+    }
+}
+
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    if pages.is_empty() || !discard_tex_pages_now() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
