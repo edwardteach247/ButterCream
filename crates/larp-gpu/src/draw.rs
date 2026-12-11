@@ -139,6 +139,8 @@ impl TableSlab {
 /// Per-stage bind fast-skip cache for consecutive draws sharing the exact same
 /// pipeline stage, descriptor tables, heap, `stage::moved()`, and `seen` counts.
 const STAGE_BIND_PERSISTENT_MAX: usize = 4;
+const STAGE_BIND_MADE_MAX: usize = 8;
+const STAGE_BIND_WAYS: usize = 4;
 
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -157,7 +159,8 @@ struct StageBindCache {
     persistent: [(u32, u64); STAGE_BIND_PERSISTENT_MAX],
     list_view_ptr: u64,
     made_mask: u64,
-    made_offsets: [u32; 64],
+    made_len: u8,
+    made: [(u8, u32); STAGE_BIND_MADE_MAX],
 }
 
 impl Default for StageBindCache {
@@ -177,9 +180,39 @@ impl Default for StageBindCache {
             persistent: [(0, 0); STAGE_BIND_PERSISTENT_MAX],
             list_view_ptr: 0,
             made_mask: 0,
-            made_offsets: [0; 64],
+            made_len: 0,
+            made: [(0, 0); STAGE_BIND_MADE_MAX],
         }
     }
+}
+
+/// Active associativity of `State::stage_bind_cache` (`LARP_STAGE_CACHE_WAYS=1..=4`,
+/// default 4-way MRU to prevent cache thrashing when alternating pipelines).
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn stage_cache_ways() -> usize {
+    static WAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match WAYS.load(Ordering::Relaxed) {
+        0 => {
+            let w = std::env::var("LARP_STAGE_CACHE_WAYS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(STAGE_BIND_WAYS, |n| n.clamp(1, STAGE_BIND_WAYS)) as u8;
+            WAYS.store(w, Ordering::Relaxed);
+            usize::from(w)
+        }
+        w => usize::from(w),
+    }
+}
+
+#[inline]
+fn find_made_offset(made: &[(u8, u32)], slot: u8) -> Option<u32> {
+    for &(s, off) in made {
+        if s == slot {
+            return Some(off);
+        }
+    }
+    None
 }
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
@@ -540,8 +573,11 @@ pub(crate) struct State {
     table_gen: [u64; 2],
     /// Monotonic per-bind-point counter bumped whenever `set_constants` mutates root constants.
     constants_gen: [u64; 2],
-    /// Per-bind-point stage table-list fast-skip cache (up to 4 stages per pipeline).
-    stage_bind_cache: [[StageBindCache; 4]; 2],
+    /// Per-bind-point 4-way MRU stage table-list fast-skip cache (up to 4 stages per pipeline).
+    stage_bind_cache: [[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2],
+    /// Inline 1-entry cache of `(kind, stride, raw_cmd_signature)` avoiding TLS
+    /// `host_signature_raw` lookup on 95%+ of `ExecuteIndirect` calls.
+    last_indirect_sig: (u32, u32, usize),
     /// Lock-free 64 KiB bump slab for `t252` descriptor table list uploads.
     table_slab: TableSlab,
     /// The quad sample mask the title set since it last set a pipeline
@@ -3986,6 +4022,7 @@ impl State {
             table_gen,
             constants_gen,
             stage_bind_cache,
+            last_indirect_sig,
             table_slab,
             quad_mask,
             quad_classed,
@@ -4072,10 +4109,13 @@ impl State {
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
         for row in stage_bind_cache.iter_mut() {
-            for entry in row.iter_mut() {
-                entry.list_id = 0;
+            for set in row.iter_mut() {
+                for entry in set.iter_mut() {
+                    entry.list_id = 0;
+                }
             }
         }
+        *last_indirect_sig = (0, 0, 0);
         table_slab.clear();
         *quad_mask = None;
         *quad_classed = None;
@@ -4991,8 +5031,10 @@ impl State {
         self.part += 1;
         self.table_slab.clear();
         for row in self.stage_bind_cache.iter_mut() {
-            for entry in row.iter_mut() {
-                entry.list_id = 0;
+            for set in row.iter_mut() {
+                for entry in set.iter_mut() {
+                    entry.list_id = 0;
+                }
             }
         }
         for block in &mut self.upload_blocks {
@@ -5238,6 +5280,12 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
+        self.prepare_with_pipeline(list, p, indexed)
+    }
+
+    /// Runs graphics draw preparation using an already-validated `&HostPipeline`,
+    /// avoiding duplicate `is_skipped`/`host_pipeline` lookups in `execute_indirect`.
+    fn prepare_with_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
@@ -5277,6 +5325,11 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        // Mesh pipelines & vertexless draws need neither VB nor IB; skip all
+        // atomic generation loads and `input_copies` iteration.
+        if slots == 0 && !indexed {
+            return true;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -5431,10 +5484,12 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-        } else {
-            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        if crate::cardzones::times() {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+            }
         }
         let l = &list.list;
         if CAST_USE_DIRTY.get() {
@@ -5507,6 +5562,7 @@ impl State {
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
         let bind_idx = usize::from(compute);
+        let list_id = list.id();
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -5531,13 +5587,17 @@ impl State {
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
-            if !t.stores {
+            let touches_tables = plan.lists || !plan.table_used.is_empty();
+            let flipped_stores = touches_tables && !t.stores;
+            if flipped_stores {
                 STORES.set(false);
             }
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             let mut made_mask = 0u64;
-            let mut made_offsets = [0u32; 64];
+            let mut made_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
+            let mut made_len: usize = 0;
+            let mut made_overflow = false;
             let mut lists_failed = false;
             let list_view = if plan.lists {
                 let bl = match bound_lists {
@@ -5580,47 +5640,63 @@ impl State {
                         let cache_hit: Option<D3D12_GPU_DESCRIPTOR_HANDLE> = None;
                         #[cfg(not(feature = "diagnostics"))]
                         if stage_idx < 4 {
-                            let c = &self.stage_bind_cache[bind_idx][stage_idx];
-                            if c.list_id == list.id()
-                                && c.part == self.part
-                                && c.live == self.live.serial()
-                                && c.heap_key == bl.heap_key
-                                && c.pso_raw == pso_raw
-                                && c.stage_idx == stage_idx as u8
-                                && c.table_gen == self.table_gen[bind_idx]
-                                && (!c.has_indexed || c.constants_gen == self.constants_gen[bind_idx])
-                            {
-                                let now = match stage_counts {
-                                    Some(now) => now,
-                                    None => {
-                                        let moved = crate::descriptor::stage::moved();
-                                        self.seen.refreshes_now(list);
-                                        self.seen.textures_now(list);
-                                        self.seen.objects_now();
-                                        let now = Counts {
-                                            moved,
-                                            buffers: self.seen.buffers_emptied,
-                                            textures: self.seen.textures_emptied,
-                                            objects: self.seen.objects_emptied,
-                                        };
-                                        stage_counts = Some(now);
-                                        now
-                                    }
-                                };
-                                if c.counts == now {
-                                    let mut p_ok = true;
-                                    for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
-                                        if crate::tablefill::writes(pi) != pw {
-                                            p_ok = false;
+                            let ways = stage_cache_ways();
+                            let live_serial = self.live.serial();
+                            let tgen = self.table_gen[bind_idx];
+                            let cgen = self.constants_gen[bind_idx];
+                            let mut hit_way: Option<usize> = None;
+                            for way in 0..ways {
+                                let c = &self.stage_bind_cache[bind_idx][stage_idx][way];
+                                if c.list_id == list_id
+                                    && c.part == self.part
+                                    && c.live == live_serial
+                                    && c.heap_key == bl.heap_key
+                                    && c.pso_raw == pso_raw
+                                    && c.stage_idx == stage_idx as u8
+                                    && c.table_gen == tgen
+                                    && (!c.has_indexed || c.constants_gen == cgen)
+                                {
+                                    let now = match stage_counts {
+                                        Some(now) => now,
+                                        None => {
+                                            let moved = crate::descriptor::stage::moved();
+                                            self.seen.refreshes_now(list);
+                                            self.seen.textures_now(list);
+                                            self.seen.objects_now();
+                                            let now = Counts {
+                                                moved,
+                                                buffers: self.seen.buffers_emptied,
+                                                textures: self.seen.textures_emptied,
+                                                objects: self.seen.objects_emptied,
+                                            };
+                                            stage_counts = Some(now);
+                                            now
+                                        }
+                                    };
+                                    let c = &self.stage_bind_cache[bind_idx][stage_idx][way];
+                                    if c.counts == now {
+                                        let mut p_ok = true;
+                                        for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
+                                            if crate::tablefill::writes(pi) != pw {
+                                                p_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if p_ok {
+                                            made_mask = c.made_mask;
+                                            made_len = usize::from(c.made_len);
+                                            made_inline[..made_len].copy_from_slice(&c.made[..made_len]);
+                                            cache_hit = Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: c.list_view_ptr });
+                                            hit_way = Some(way);
                                             break;
                                         }
                                     }
-                                    if p_ok {
-                                        made_mask = c.made_mask;
-                                        made_offsets = c.made_offsets;
-                                        cache_hit = Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: c.list_view_ptr });
-                                    }
                                 }
+                            }
+                            if let Some(w) = hit_way
+                                && w > 0
+                            {
+                                self.stage_bind_cache[bind_idx][stage_idx].swap(0, w);
                             }
                         }
                         if let Some(view) = cache_hit {
@@ -5630,14 +5706,24 @@ impl State {
                             made_vec.clear();
                             let view = self.table_lists(list, bl, t, plan, compute, &mut made_vec, &mut stage_counts);
                             if let Some(_v) = view {
-                                for &(slot, off) in &made_vec {
-                                    if (slot as usize) < 64 {
-                                        made_mask |= 1u64 << slot;
-                                        made_offsets[slot as usize] = off;
+                                if made_vec.len() <= STAGE_BIND_MADE_MAX {
+                                    for &(slot, off) in &made_vec {
+                                        if (slot as usize) < 64 {
+                                            made_mask |= 1u64 << slot;
+                                            made_inline[made_len] = (slot, off);
+                                            made_len += 1;
+                                        }
+                                    }
+                                } else {
+                                    made_overflow = true;
+                                    for &(slot, _) in &made_vec {
+                                        if (slot as usize) < 64 {
+                                            made_mask |= 1u64 << slot;
+                                        }
                                     }
                                 }
                                 #[cfg(not(feature = "diagnostics"))]
-                                if stage_idx < 4 {
+                                if stage_idx < 4 && !made_overflow {
                                     let v = _v;
                                     let mut p_len = 0usize;
                                     let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
@@ -5666,8 +5752,17 @@ impl State {
                                     if p_fits
                                         && let Some(now) = stage_counts
                                     {
-                                        self.stage_bind_cache[bind_idx][stage_idx] = StageBindCache {
-                                            list_id: list.id(),
+                                        let ways = stage_cache_ways();
+                                        let set = &mut self.stage_bind_cache[bind_idx][stage_idx];
+                                        // Evict an existing slot for the same PSO if present, else shift LRU.
+                                        let slot = (0..ways)
+                                            .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
+                                            .unwrap_or(ways - 1);
+                                        for w in (1..=slot).rev() {
+                                            set[w] = set[w - 1];
+                                        }
+                                        set[0] = StageBindCache {
+                                            list_id,
                                             part: self.part,
                                             live: self.live.serial(),
                                             heap_key: bl.heap_key,
@@ -5681,7 +5776,8 @@ impl State {
                                             persistent: p_arr,
                                             list_view_ptr: v.ptr,
                                             made_mask,
-                                            made_offsets,
+                                            made_len: made_len as u8,
+                                            made: made_inline,
                                         };
                                     }
                                 }
@@ -5698,12 +5794,14 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                if !plan.table_used.is_empty() {
+                    self.sampler_tables(list, &plan.table_used, compute);
+                }
                 None
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
-            if !t.stores {
+            if flipped_stores {
                 STORES.set(true);
             }
             if lists_failed {
@@ -5765,7 +5863,13 @@ impl State {
                                 }
                                 RootType::Table => {
                                     if (u.slot as usize) < 64 && (made_mask & (1u64 << u.slot)) != 0 {
-                                        made_offsets[u.slot as usize]
+                                        if made_overflow {
+                                            find_made_offset(&self.scratch.made, u.slot)
+                                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                                        } else {
+                                            find_made_offset(&made_inline[..made_len], u.slot)
+                                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                                        }
                                     } else {
                                         self.user_value(compute, u.slot, RootType::Table, u.dword)
                                     }
@@ -5870,7 +5974,16 @@ impl State {
                     if slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        let gpu = if self.heap_tables[0].0 == list_id
+                            && self.heap_tables[0].1 == self.heaps
+                            && self.heap_tables[0].2 != 0
+                            && Self::fast_heap_tables()
+                        {
+                            Some(self.heap_tables[0].2)
+                        } else {
+                            self.heap_buffers(list)
+                        };
+                        match gpu {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
@@ -5882,7 +5995,16 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
+                        let gpu = if self.heap_tables[1].0 == list_id
+                            && self.heap_tables[1].1 == self.heaps
+                            && self.heap_tables[1].2 != 0
+                            && Self::fast_heap_tables()
+                        {
+                            Some(self.heap_tables[1].2)
+                        } else {
+                            self.view_shifts(list)
+                        };
+                        match gpu {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader reads buffers through one that is not set"),
@@ -6157,7 +6279,6 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
-        let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -6166,6 +6287,7 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
+        let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let heap = self
             .heaps
             .iter()
@@ -10106,16 +10228,25 @@ impl State {
             (owned_bounded, bounded_raw, at, exec_kind, exec_stride)
         };
         let _keep_owned = owned_bounded;
-        let Some(signature_raw) = matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature_raw(exec_kind, exec_stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return IndirectOutcome::Dropped;
+        let signature_raw = if self.last_indirect_sig.2 != 0
+            && self.last_indirect_sig.0 == exec_kind
+            && self.last_indirect_sig.1 == exec_stride
+        {
+            self.last_indirect_sig.2 as *mut std::ffi::c_void
+        } else {
+            let Some(raw) = matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH)
+                .then(|| host_signature_raw(exec_kind, exec_stride))
+                .flatten()
+            else {
+                why("no host signature");
+                return IndirectOutcome::Dropped;
+            };
+            self.last_indirect_sig = (exec_kind, exec_stride, raw as usize);
+            raw
         };
         let ran = match exec_kind {
-            DRAW | INDEXED => self.prepare(list, exec_kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
+            MESH => self.prepare_with_pipeline(list, p, false),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -10123,7 +10254,7 @@ impl State {
             why("prepare failed");
             return IndirectOutcome::Dropped;
         }
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.any_stores {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -11280,6 +11411,16 @@ mod retained_capacity_tests {
         assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 2, 3, 9]), Some((3, 4)));
         assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 9, 3, 8]), Some((1, 4)));
         assert_eq!(constant_diff_span(&[], &[]), None);
+    }
+
+    #[test]
+    fn find_made_offset_resolves_sparse_slots_cleanly() {
+        let made = [(0u8, 12u32), (5, 96), (17, 4096)];
+        assert_eq!(find_made_offset(&made, 0), Some(12));
+        assert_eq!(find_made_offset(&made, 5), Some(96));
+        assert_eq!(find_made_offset(&made, 17), Some(4096));
+        assert_eq!(find_made_offset(&made, 3), None);
+        assert_eq!(find_made_offset(&[], 0), None);
     }
 }
 

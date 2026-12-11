@@ -2514,22 +2514,22 @@ pub(crate) extern "system" fn create_placed_srv(
             let [i, generation] = words_for_placed_buffer_srv_lazy(&resource, &desc, &shape, address);
             let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&resource, &desc, i, generation);
             write_words(handle, i, generation, Some(carried));
-            if let Some((heap, index)) = shader_slot(handle)
-                && let Some(Some(host)) = heap.host.get()
-            {
-                host.mirror_written_buffer_srv_fast(
-                    index,
-                    handle,
-                    i,
-                    generation,
-                    &resource,
-                    &desc,
-                    precomputed_stride,
-                    stage::is_carried_bytes(&carried),
-                );
-                return;
+            if let Some((heap, index)) = shader_slot(handle) {
+                if let Some(Some(host)) = heap.host.get() {
+                    host.mirror_written_buffer_srv_fast(
+                        index,
+                        handle,
+                        i,
+                        generation,
+                        &resource,
+                        &desc,
+                        precomputed_stride,
+                        stage::is_carried_bytes(&carried),
+                    );
+                } else {
+                    mirror(handle, host::By::Write);
+                }
             }
-            mirror(handle, host::By::Write);
             return;
         }
         let resource = crate::resource::placed_desc_key(&resource);

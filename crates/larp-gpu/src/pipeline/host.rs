@@ -952,6 +952,8 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// Precomputed: whether any stage traces or reads host ray-tracing acceleration structures.
     pub(crate) traces_structures: bool,
+    /// Precomputed: whether any stage can store to buffers/UAVs (`Translated::stores`).
+    pub(crate) any_stores: bool,
     /// Precomputed: for compute pipelines whose shader consumes `USER_GROUP_BASE`,
     /// `(root_param, dword_index)` of the user-data word holding the base group.
     pub(crate) group_base: Option<(u32, u32)>,
@@ -1423,6 +1425,7 @@ impl HostPipeline {
             let name_id = crate::host::intern_pipe_name(&name);
             let stages = build_stages(stage_bindings);
             let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+            let any_stores = stages.iter().any(|s| s.translated().stores);
             let group_base = stages.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -1438,6 +1441,7 @@ impl HostPipeline {
                 root,
                 stages,
                 traces_structures,
+                any_stores,
                 group_base,
                 name,
                 name_id,
@@ -1526,6 +1530,7 @@ impl HostPipeline {
             let name_id = crate::host::intern_pipe_name(&name);
             let stages = build_stages(stage_bindings);
             let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+            let any_stores = stages.iter().any(|s| s.translated().stores);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -1535,6 +1540,7 @@ impl HostPipeline {
                 root,
                 stages,
                 traces_structures,
+                any_stores,
                 group_base: None,
                 name,
                 name_id,
@@ -1696,6 +1702,7 @@ impl HostPipeline {
         let name_id = crate::host::intern_pipe_name(&name);
         let stages = build_stages(stage_bindings);
         let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+        let any_stores = stages.iter().any(|s| s.translated().stores);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -1705,6 +1712,7 @@ impl HostPipeline {
             root,
             stages,
             traces_structures,
+            any_stores,
             group_base: None,
             name,
             name_id,
