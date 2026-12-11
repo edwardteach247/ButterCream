@@ -142,7 +142,7 @@ const STAGE_BIND_PERSISTENT_MAX: usize = 4;
 const STAGE_BIND_MADE_MAX: usize = 8;
 const STAGE_BIND_WAYS: usize = 4;
 #[cfg(not(feature = "diagnostics"))]
-const STAGE_BIND_DEFAULT_WAYS: usize = 1;
+const STAGE_BIND_DEFAULT_WAYS: usize = 0;
 
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -188,18 +188,20 @@ impl Default for StageBindCache {
     }
 }
 
-/// Active associativity of `State::stage_bind_cache` (`LARP_STAGE_CACHE_WAYS=1..=4`,
-/// default 1-way direct overwrite since 99.4% of stage binds update transient tables).
+/// Active associativity of `State::stage_bind_cache` (`LARP_STAGE_CACHE_WAYS=0..=4`,
+/// default `0` / disabled since Tracy profiling showed a 99.42% miss rate on
+/// transient tables while inline storage bloated `State` by ~10 KiB and hurt
+/// `land: lists reset`). Opt-in via `LARP_STAGE_CACHE_WAYS=1..=4`.
 #[cfg(not(feature = "diagnostics"))]
 #[inline]
 fn stage_cache_ways() -> usize {
-    static WAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static WAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
     match WAYS.load(Ordering::Relaxed) {
-        0 => {
+        u8::MAX => {
             let w = std::env::var("LARP_STAGE_CACHE_WAYS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.clamp(1, STAGE_BIND_WAYS)) as u8;
+                .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.min(STAGE_BIND_WAYS)) as u8;
             WAYS.store(w, Ordering::Relaxed);
             usize::from(w)
         }
@@ -575,8 +577,10 @@ pub(crate) struct State {
     table_gen: [u64; 2],
     /// Monotonic per-bind-point counter bumped whenever `set_constants` mutates root constants.
     constants_gen: [u64; 2],
-    /// Per-bind-point 4-way MRU stage table-list fast-skip cache (up to 4 stages per pipeline).
-    stage_bind_cache: [[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2],
+    /// Opt-in per-bind-point stage table-list fast-skip cache (allocated lazily
+    /// only when `LARP_STAGE_CACHE_WAYS >= 1`, keeping `State` ~10 KiB leaner by default).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    stage_bind_cache: Option<Box<[[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2]>>,
     /// Inline 1-entry cache of `(kind, stride, raw_cmd_signature)` avoiding TLS
     /// `host_signature_raw` lookup on 95%+ of `ExecuteIndirect` calls.
     last_indirect_sig: (u32, u32, usize),
@@ -4520,10 +4524,12 @@ impl State {
         *host_topology = 0;
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
-        for row in stage_bind_cache.iter_mut() {
-            for set in row.iter_mut() {
-                for entry in set.iter_mut() {
-                    entry.list_id = 0;
+        if let Some(cache) = stage_bind_cache.as_deref_mut() {
+            for row in cache.iter_mut() {
+                for set in row.iter_mut() {
+                    for entry in set.iter_mut() {
+                        entry.list_id = 0;
+                    }
                 }
             }
         }
@@ -4646,6 +4652,9 @@ impl State {
             };
         }
         bytes += self.built_pool_bytes;
+        if self.stage_bind_cache.is_some() {
+            bytes += std::mem::size_of::<[[[StageBindCache; STAGE_BIND_WAYS]; 4]; 2]>();
+        }
         if let Some(built) = &self.lent {
             bytes += std::mem::size_of::<Built>() + built.retained_bytes();
         }
@@ -5442,10 +5451,12 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.table_slab.clear();
-        for row in self.stage_bind_cache.iter_mut() {
-            for set in row.iter_mut() {
-                for entry in set.iter_mut() {
-                    entry.list_id = 0;
+        if let Some(cache) = self.stage_bind_cache.as_deref_mut() {
+            for row in cache.iter_mut() {
+                for set in row.iter_mut() {
+                    for entry in set.iter_mut() {
+                        entry.list_id = 0;
+                    }
                 }
             }
         }
@@ -6010,9 +6021,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             let mut made_mask = 0u64;
+            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
             let mut made_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
+            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
             let mut made_len: usize = 0;
-            let mut made_overflow = false;
+            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
+            let mut use_made_inline = false;
             let mut lists_failed = false;
             let list_view = if plan.lists {
                 let bl = match bound_lists {
@@ -6050,18 +6064,21 @@ impl State {
                         #[cfg(not(feature = "diagnostics"))]
                         let stage_idx = _stage_idx;
                         #[cfg(not(feature = "diagnostics"))]
+                        let cache_ways = if stage_idx < 4 { stage_cache_ways() } else { 0 };
+                        #[cfg(not(feature = "diagnostics"))]
                         let mut cache_hit = None;
                         #[cfg(feature = "diagnostics")]
                         let cache_hit: Option<D3D12_GPU_DESCRIPTOR_HANDLE> = None;
                         #[cfg(not(feature = "diagnostics"))]
-                        if stage_idx < 4 {
-                            let ways = stage_cache_ways();
+                        if cache_ways > 0
+                            && let Some(cache) = self.stage_bind_cache.as_deref_mut()
+                        {
                             let live_serial = self.live.serial();
                             let tgen = self.table_gen[bind_idx];
                             let cgen = self.constants_gen[bind_idx];
                             let mut hit_way: Option<usize> = None;
-                            for way in 0..ways {
-                                let c = &self.stage_bind_cache[bind_idx][stage_idx][way];
+                            for way in 0..cache_ways {
+                                let c = &cache[bind_idx][stage_idx][way];
                                 if c.list_id == list_id
                                     && c.part == self.part
                                     && c.live == live_serial
@@ -6088,7 +6105,7 @@ impl State {
                                             now
                                         }
                                     };
-                                    let c = &self.stage_bind_cache[bind_idx][stage_idx][way];
+                                    let c = &cache[bind_idx][stage_idx][way];
                                     if c.counts == now {
                                         let mut p_ok = true;
                                         for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
@@ -6101,6 +6118,7 @@ impl State {
                                             made_mask = c.made_mask;
                                             made_len = usize::from(c.made_len);
                                             made_inline[..made_len].copy_from_slice(&c.made[..made_len]);
+                                            use_made_inline = true;
                                             cache_hit = Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: c.list_view_ptr });
                                             hit_way = Some(way);
                                             break;
@@ -6111,7 +6129,7 @@ impl State {
                             if let Some(w) = hit_way
                                 && w > 0
                             {
-                                self.stage_bind_cache[bind_idx][stage_idx].swap(0, w);
+                                cache[bind_idx][stage_idx].swap(0, w);
                             }
                         }
                         if let Some(view) = cache_hit {
@@ -6123,27 +6141,22 @@ impl State {
                             made_vec.clear();
                             let view = self.table_lists(list, bl, t, plan, compute, &mut made_vec, &mut stage_counts);
                             if let Some(_v) = view {
-                                if made_vec.len() <= STAGE_BIND_MADE_MAX {
+                                for &(slot, _) in &made_vec {
+                                    if (slot as usize) < 64 {
+                                        made_mask |= 1u64 << slot;
+                                    }
+                                }
+                                #[cfg(not(feature = "diagnostics"))]
+                                if cache_ways > 0
+                                    && made_vec.len() <= STAGE_BIND_MADE_MAX
+                                    && let Some(now) = stage_counts
+                                {
                                     for &(slot, off) in &made_vec {
                                         if (slot as usize) < 64 {
-                                            made_mask |= 1u64 << slot;
                                             made_inline[made_len] = (slot, off);
                                             made_len += 1;
                                         }
                                     }
-                                } else {
-                                    made_overflow = true;
-                                    for &(slot, _) in &made_vec {
-                                        if (slot as usize) < 64 {
-                                            made_mask |= 1u64 << slot;
-                                        }
-                                    }
-                                }
-                                #[cfg(not(feature = "diagnostics"))]
-                                if stage_idx < 4
-                                    && !made_overflow
-                                    && let Some(now) = stage_counts
-                                {
                                     let v = _v;
                                     let mut p_len = 0usize;
                                     let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
@@ -6170,13 +6183,15 @@ impl State {
                                         }
                                     }
                                     if p_fits {
-                                        let ways = stage_cache_ways();
-                                        let set = &mut self.stage_bind_cache[bind_idx][stage_idx];
-                                        if ways > 1 {
+                                        let cache = self
+                                            .stage_bind_cache
+                                            .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
+                                        let set = &mut cache[bind_idx][stage_idx];
+                                        if cache_ways > 1 {
                                             // Evict an existing slot for the same PSO if present, else shift LRU.
-                                            let slot = (0..ways)
+                                            let slot = (0..cache_ways)
                                                 .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
-                                                .unwrap_or(ways - 1);
+                                                .unwrap_or(cache_ways - 1);
                                             for w in (1..=slot).rev() {
                                                 set[w] = set[w - 1];
                                             }
@@ -6285,13 +6300,13 @@ impl State {
                                 }
                                 RootType::Table => {
                                     if (u.slot as usize) < 64 && (made_mask & (1u64 << u.slot)) != 0 {
-                                        if made_overflow {
-                                            find_made_offset(&self.scratch.made, u.slot)
-                                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                                        let made_slice = if use_made_inline {
+                                            &made_inline[..made_len]
                                         } else {
-                                            find_made_offset(&made_inline[..made_len], u.slot)
-                                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
-                                        }
+                                            &self.scratch.made
+                                        };
+                                        find_made_offset(made_slice, u.slot)
+                                            .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
                                     } else {
                                         self.user_value(compute, u.slot, RootType::Table, u.dword)
                                     }

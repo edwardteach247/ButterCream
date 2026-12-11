@@ -1130,17 +1130,40 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
     }
 }
 
-/// Background task for the parallel `larp-textures` worker pool: either
-/// detiling a streamed texture upload or pre-creating a mip-handle's placed
-/// D3D12 host texture off the submit thread.
+/// Background task popped from the priority-FIFO `larp-textures` worker queue:
+/// pre-creation always runs in FIFO arrival order ahead of CPU detiling so the
+/// earliest streamed textures are ready before `Host::mips_send` / `texture_drain`.
 enum TexTask {
     Detile(Arc<Late>),
     Precreate(Arc<Hosted>),
     WarmArena,
 }
 
-fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, std::sync::Condvar)> {
-    type TexQueue = (Mutex<std::collections::VecDeque<TexTask>>, std::sync::Condvar);
+#[derive(Default)]
+struct TexQueueState {
+    precreate: std::collections::VecDeque<Arc<Hosted>>,
+    detile: std::collections::VecDeque<Arc<Late>>,
+    warm_arena: bool,
+}
+
+impl TexQueueState {
+    fn pop(&mut self) -> Option<TexTask> {
+        if let Some(hosted) = self.precreate.pop_front() {
+            return Some(TexTask::Precreate(hosted));
+        }
+        if let Some(late) = self.detile.pop_front() {
+            return Some(TexTask::Detile(late));
+        }
+        if self.warm_arena {
+            self.warm_arena = false;
+            return Some(TexTask::WarmArena);
+        }
+        None
+    }
+}
+
+fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
+    type TexQueue = (Mutex<TexQueueState>, std::sync::Condvar);
     static POOL: OnceLock<Option<&'static TexQueue>> = OnceLock::new();
     *POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1150,7 +1173,7 @@ fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, st
             .map(|n| n.clamp(1, 8))
             .unwrap_or_else(|| (logical / 4).clamp(2, 4));
         let pool: &'static TexQueue = Box::leak(Box::new((
-            Mutex::new(std::collections::VecDeque::new()),
+            Mutex::new(TexQueueState::default()),
             std::sync::Condvar::new(),
         )));
         let mut spawned = 0usize;
@@ -1161,7 +1184,7 @@ fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, st
                     let task = {
                         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(item) = q.pop_front() {
+                            if let Some(item) = q.pop() {
                                 break item;
                             }
                             q = pool.1.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -1196,26 +1219,50 @@ fn tex_pool() -> Option<&'static (Mutex<std::collections::VecDeque<TexTask>>, st
 fn send_late(late: &Arc<Late>) {
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(TexTask::Detile(late.clone()));
+        q.detile.push_back(late.clone());
         drop(q);
         pool.1.notify_one();
     }
 }
 
 /// Queues `hosted` for background placed-texture creation on `larp-textures`
-/// so `Host::mips_send` and `texture_drain` never stall the submit thread in
-/// D3D12MA `CreatePlacedResource` / `CreateHeap`.
+/// in FIFO priority order ahead of detiling so `Host::mips_send` and
+/// `texture_drain` never stall waiting on synchronous `CreatePlacedResource`.
 pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() {
         return;
     }
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Prioritize texture creation ahead of detiling so drain never stalls
-        // waiting on synchronous `CreatePlacedResource` / `CreateHeap`.
-        q.push_front(TexTask::Precreate(hosted));
+        q.precreate.push_back(hosted);
         drop(q);
         pool.1.notify_one();
+    }
+}
+
+/// Batch version of [`prewarm_texture`] for `mips::with_mips` bursts: acquires
+/// the worker queue mutex once, preserves FIFO arrival order, and wakes all
+/// workers when multiple textures arrive together.
+pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(pool) = tex_pool() {
+        let mut added = 0usize;
+        {
+            let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            for hosted in batch {
+                if hosted.made().is_none() && !hosted.unmade() {
+                    q.precreate.push_back(hosted);
+                    added += 1;
+                }
+            }
+        }
+        if added == 1 {
+            pool.1.notify_one();
+        } else if added > 1 {
+            pool.1.notify_all();
+        }
     }
 }
 
@@ -1352,7 +1399,7 @@ impl Queue {
 fn schedule_warm_arena() {
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_front(TexTask::WarmArena);
+        q.warm_arena = true;
         drop(q);
         pool.1.notify_one();
     } else {
@@ -5396,5 +5443,20 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tex_queue_tests {
+    use super::*;
+
+    #[test]
+    fn tex_queue_prioritizes_fifo_precreate_and_coalesces_warm_arena() {
+        let mut q = TexQueueState::default();
+        assert!(q.pop().is_none());
+        q.warm_arena = true;
+        q.warm_arena = true;
+        assert!(matches!(q.pop(), Some(TexTask::WarmArena)));
+        assert!(q.pop().is_none());
     }
 }

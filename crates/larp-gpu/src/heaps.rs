@@ -324,11 +324,21 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
         // taken rings): keep 1 spare when VRAM headroom is ample (<85%), 0 when tight.
         7 => if card_pressure || tight_vram { 0 } else { 1 },
         6 => 0,
-        // Upload (64 MiB PC RAM) keeps 1 empty spare (enough for two full 32 MiB
-        // upload rings without hoarding 128 MiB of idle shared GPU/PC memory).
-        1 => 1,
+        // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
+        // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
+        // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
+        // Idle `trim_idle` tapers Upload back to 1 spare after `IDLE_MS`.
+        1 => 2,
         // Other PC pools keep 1 empty spare.
         _ => 1,
+    }
+}
+
+#[inline]
+const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> usize {
+    match kind {
+        1 => 1,
+        _ => spare_cap_for(kind, card_pressure, tight_vram),
     }
 }
 
@@ -466,6 +476,19 @@ fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
         let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         WARM_WAKE.notify_one();
     }
+}
+
+/// Asynchronously prewarms burst-critical buffer heaps (`Kind::Upload` PC RAM
+/// and `Kind::CardGeometry` VRAM) during startup/menu so world-entry never
+/// stalls on a synchronous 50 ms `CreateHeap` on the render or streaming thread.
+/// Must be called *outside* `host::HOST.get_or_init` so `larp-heap-warm` never
+/// blocks waiting on `crate::host::host()`.
+pub(crate) fn prewarm_boot() {
+    if !prewarm_enabled() {
+        return;
+    }
+    request_warm(Kind::Upload);
+    request_warm(Kind::CardGeometry);
 }
 
 fn request_warm(kind: Kind) {
@@ -709,7 +732,7 @@ pub(crate) fn trim_idle(now: u64) {
                 || crate::cardmem::over_target()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
-        let spare_cap = spare_cap_for(kind, card_pressure, tight);
+        let spare_cap = trim_idle_cap_for(kind, card_pressure, tight);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
         let p = &mut *guard;
         if p.empty_count <= spare_cap {
@@ -1099,7 +1122,8 @@ mod tests {
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, false), 2);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, true), 1);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
-        assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 1);
+        assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 2);
+        assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, true), 0);
