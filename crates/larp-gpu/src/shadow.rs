@@ -5090,18 +5090,20 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
         return None;
     }
     let end = address.checked_add(len)?;
+    // Lock-free fast paths first (fed graphics heap and streamed pieces) so
+    // hot BarrierX buffer lookups avoid taking `KEPT` or `BUFFERS` locks.
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(Arc::clone(fed));
+    }
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address);
+    }
     if let Some(b) = kept_bounded(address, end)
         && b.from <= address
         && end <= b.until
         && end <= b.end
     {
         return Some(b.copy);
-    }
-    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        return Some(Arc::clone(fed));
-    }
-    if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address);
     }
     let map = buffers();
     let (key, from, until) = holding_span(&map, address, end)?;

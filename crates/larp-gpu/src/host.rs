@@ -2760,6 +2760,11 @@ pub(crate) struct HostList {
     /// Per-list active shader stage mask (`crate::barriers::STAGE_*`), initialized
     /// to `STAGE_ALL` on creation & reset so barriers never under-sync prior lists.
     stage_state: std::sync::atomic::AtomicU8,
+    /// Immediately preceding pure global barrier with zero intervening GPU
+    /// commands (`last_global_valid == true`), used to elide back-to-back
+    /// redundant global pipeline stalls.
+    last_global_valid: std::sync::atomic::AtomicBool,
+    last_global: [std::sync::atomic::AtomicU32; 4],
     /// What the last depth copy made equal when `gpu_work` is `GPU_TWIN_SYNCED`.
     synced_twin: Mutex<Option<TwinSync>>,
     has_synced_twin: std::sync::atomic::AtomicBool,
@@ -7786,6 +7791,8 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 stage_state: std::sync::atomic::AtomicU8::new(crate::barriers::STAGE_ALL),
+            last_global_valid: std::sync::atomic::AtomicBool::new(false),
+            last_global: [const { std::sync::atomic::AtomicU32::new(0) }; 4],
                 synced_twin: Mutex::new(None),
                 has_synced_twin: std::sync::atomic::AtomicBool::new(false),
                 barrier_batches: Mutex::default(),
@@ -13171,6 +13178,7 @@ impl HostList {
         *self.dirty.get_mut() = false;
         *self.gpu_work.get_mut() = GPU_EMPTY;
         *self.stage_state.get_mut() = crate::barriers::STAGE_ALL;
+        *self.last_global_valid.get_mut() = false;
         *self.indirect_epoch.get_mut() = 0;
         if std::mem::replace(self.has_synced_twin.get_mut(), false) {
             *self.synced_twin.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
@@ -13348,6 +13356,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        self.last_global_valid.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         if self.has_synced_twin.swap(false, Ordering::Relaxed) {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -14051,7 +14060,41 @@ impl HostList {
     }
 
     #[inline(always)]
+    pub(crate) fn last_global_barrier(&self) -> Option<crate::barriers::Global> {
+        if !self.last_global_valid.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(crate::barriers::Global {
+            sync: [
+                self.last_global[0].load(Ordering::Relaxed),
+                self.last_global[1].load(Ordering::Relaxed),
+            ],
+            access: [
+                self.last_global[2].load(Ordering::Relaxed),
+                self.last_global[3].load(Ordering::Relaxed),
+            ],
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_last_global_barrier(&self, g: crate::barriers::Global) {
+        self.last_global[0].store(g.sync[0], Ordering::Relaxed);
+        self.last_global[1].store(g.sync[1], Ordering::Relaxed);
+        self.last_global[2].store(g.access[0], Ordering::Relaxed);
+        self.last_global[3].store(g.access[1], Ordering::Relaxed);
+        self.last_global_valid.store(true, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_last_global_barrier(&self) {
+        if self.last_global_valid.load(Ordering::Relaxed) {
+            self.last_global_valid.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn mark_gpu_work(&self) {
+        self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
     }
 
@@ -14067,6 +14110,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn note_compute_stage(&self) {
+        self.clear_last_global_barrier();
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_compute(cur);
         if next != cur {
@@ -14076,6 +14120,7 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn note_gfx_stage(&self, writes_uav: bool) {
+        self.clear_last_global_barrier();
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_gfx(cur, writes_uav);
         if next != cur {
@@ -14085,12 +14130,14 @@ impl HostList {
 
     #[inline(always)]
     pub(crate) fn note_all_stages(&self) {
+        self.clear_last_global_barrier();
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
     }
 
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.clear_last_global_barrier();
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {

@@ -3716,6 +3716,40 @@ impl Default for Sent {
     }
 }
 
+/// Default ON (`LARP_ROOT_ARG_RANGE=0` disables): writes only the changed
+/// `[first..last]` dword span in `Set*Root32BitConstants` instead of
+/// re-emitting the entire root-constant block on every draw.
+fn root_arg_range_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_ROOT_ARG_RANGE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "draw: root-constant delta-range emission (LARP_ROOT_ARG_RANGE)");
+        on
+    })
+}
+
+/// Returns `Some((start, end))` for the minimal differing slice `old[start..end]`
+/// vs `new[start..end]` when lengths match, or `None` when identical.
+#[inline]
+fn constant_diff_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
+    debug_assert_eq!(old.len(), new.len());
+    let len = new.len();
+    let mut start = 0usize;
+    while start < len && old[start] == new[start] {
+        start += 1;
+    }
+    if start == len {
+        return None;
+    }
+    let mut end = len;
+    while end > start + 1 && old[end - 1] == new[end - 1] {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -3829,16 +3863,27 @@ impl Sent {
             self.extra[c].get(p - SENT_INLINE).is_some_and(|e| e.0 == k)
         };
         let had_words = self.words_mut(compute, param);
-        if was_const && had_words.as_slice() == values {
-            add(N::RootConstantsSame, 1);
-            return;
-        }
-        if had_words.len() == values.len() {
-            had_words.copy_from_slice(values);
+        let (start, end) = if was_const && had_words.len() == values.len() {
+            if root_arg_range_enabled() {
+                let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
+                    add(N::RootConstantsSame, 1);
+                    return;
+                };
+                had_words[s..e].copy_from_slice(&values[s..e]);
+                (s, e)
+            } else {
+                if had_words.as_slice() == values {
+                    add(N::RootConstantsSame, 1);
+                    return;
+                }
+                had_words.copy_from_slice(values);
+                (0, values.len())
+            }
         } else {
             had_words.clear();
             had_words.extend_from_slice(values);
-        }
+            (0, values.len())
+        };
         if p < SENT_INLINE {
             self.kinds[c][p] = k;
         } else {
@@ -3850,13 +3895,13 @@ impl Sent {
             extra[idx].0 = k;
         }
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let (l, count) = (&list.list, (end - start) as u32);
+        // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, values[start..].as_ptr().cast(), start as u32);
             }
         }
     }
@@ -11224,6 +11269,16 @@ mod retained_capacity_tests {
         assert!(vertices_fit(10, 30, 16, 640));
         assert!(!vertices_fit(u32::MAX, 3, 16, u64::from(u32::MAX)));
         assert!(!vertices_fit(1, 1, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn constant_diff_span_finds_minimal_changed_range() {
+        assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 2, 3, 4]), None);
+        assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 9, 3, 4]), Some((1, 2)));
+        assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[9, 2, 3, 4]), Some((0, 1)));
+        assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 2, 3, 9]), Some((3, 4)));
+        assert_eq!(constant_diff_span(&[1, 2, 3, 4], &[1, 9, 3, 8]), Some((1, 4)));
+        assert_eq!(constant_diff_span(&[], &[]), None);
     }
 }
 

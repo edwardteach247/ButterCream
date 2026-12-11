@@ -113,6 +113,37 @@ const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
 const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
 const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
 
+/// Default ON (`LARP_DEDUP_GLOBAL_BARRIERS=0` disables): elides consecutive
+/// identical or subsumed pure global barriers when no GPU command was recorded
+/// on this command list between them.
+fn dedup_global_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DEDUP_GLOBAL_BARRIERS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "barriers: consecutive global barrier deduplication (LARP_DEDUP_GLOBAL_BARRIERS)");
+        on
+    })
+}
+
+/// True when global barrier `g` adds no new sync/access ordering over an
+/// immediately preceding global barrier `prev` with zero intervening GPU work.
+#[inline]
+pub(crate) fn global_subsumed_by(g: Global, prev: Global) -> bool {
+    if g == prev || prev == FULL {
+        return true;
+    }
+    let sync_ok = |need: u32, have: u32| have == SYNC_ALL || (need & !have) == 0;
+    let access_ok = |need: u32, have: u32| {
+        have == ACCESS_COMMON || (need != ACCESS_COMMON && need != ACCESS_NO_ACCESS && (need & !have) == 0)
+    };
+    sync_ok(g.sync[0], prev.sync[0])
+        && sync_ok(g.sync[1], prev.sync[1])
+        && access_ok(g.access[0], prev.access[0])
+        && access_ok(g.access[1], prev.access[1])
+}
+
 fn narrow_barriers_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -880,6 +911,9 @@ pub(crate) struct Read {
     /// are entering `UNORDERED_ACCESS` in this barrier call: emit a D3D12
     /// `ALIASING` barrier before `twin_in` / subsequent compute shaders.
     twin_aliases: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Scratch texture barriers emitted after aliased RT clears, reused across
+    /// `title_groups` calls on this thread (avoids a heap allocation per call).
+    post_clear_barriers: Vec<Texture>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1736,7 +1770,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
-        let mut post_clear_barriers: Vec<Texture> = Vec::new();
+        read.post_clear_barriers.clear();
         if do_clears {
             for &(tex_idx, _, _) in &read.aliased_clears {
                 let t = &mut read.textures[tex_idx];
@@ -1748,7 +1782,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         t.access[1] = ACCESS_RENDER_TARGET;
                     }
                 } else {
-                    post_clear_barriers.push(Texture {
+                    read.post_clear_barriers.push(Texture {
                         sync: [SYNC_RENDER_TARGET, t.sync[1]],
                         access: [ACCESS_RENDER_TARGET, t.access[1]],
                         layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
@@ -1765,6 +1799,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        let pure_global = read.buffers.is_empty()
+            && read.textures.is_empty()
+            && read.twins.is_empty()
+            && !do_clears
+            && read.twin_aliases.is_empty();
+        if pure_global && dedup_global_barriers_enabled() && !read.kept.is_empty() {
+            if let Some(prev) = list.last_global_barrier() {
+                read.kept.retain(|&g| !global_subsumed_by(g, prev));
+            }
+        }
         if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
@@ -1774,6 +1818,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.mark_gpu_barrier_work();
             }
             record(&list.list7, &read.kept, &read.buffers, &read.textures);
+            if pure_global && read.kept.len() == 1 {
+                list.set_last_global_barrier(read.kept[0]);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1784,8 +1831,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             for &(_, at, sub) in &read.aliased_clears {
                 clear_aliased_rt(list, &read.copies[at].texture, sub);
             }
-            if !post_clear_barriers.is_empty() {
-                record(&list.list7, &[], &[], &post_clear_barriers);
+            if !read.post_clear_barriers.is_empty() {
+                record(&list.list7, &[], &[], &read.post_clear_barriers);
             }
         }
         if !read.twin_aliases.is_empty() {
@@ -2745,5 +2792,26 @@ mod scoped_copy_tests {
         assert_eq!(transition_runs(&[t(1), t(2), t(3)]), vec![0..3]);
         assert_eq!(transition_runs(&[t(1), t(2), t(1), t(3)]), vec![0..2, 2..4]);
         assert_eq!(transition_runs(&[t(5), t(5)]), vec![0..1, 1..2]);
+    }
+
+    #[test]
+    fn global_subsumed_by_handles_exact_and_stronger_barriers() {
+        let cs_uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let all_uav = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let cs_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(global_subsumed_by(cs_uav, cs_uav));
+        assert!(global_subsumed_by(cs_uav, all_uav));
+        assert!(global_subsumed_by(cs_uav, FULL));
+        assert!(!global_subsumed_by(all_uav, cs_uav));
+        assert!(!global_subsumed_by(cs_srv, cs_uav));
     }
 }
