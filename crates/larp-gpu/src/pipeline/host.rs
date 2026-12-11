@@ -792,7 +792,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -954,6 +954,8 @@ pub(crate) struct HostPipeline {
     pub(crate) traces_structures: bool,
     /// Precomputed: whether any stage can store to buffers/UAVs (`Translated::stores`).
     pub(crate) any_stores: bool,
+    /// Precomputed: whether any stage can store to buffer OR image UAVs (`stores || stores_images`).
+    pub(crate) any_uav_writes: bool,
     /// Precomputed: for compute pipelines whose shader consumes `USER_GROUP_BASE`,
     /// `(root_param, dword_index)` of the user-data word holding the base group.
     pub(crate) group_base: Option<(u32, u32)>,
@@ -1426,6 +1428,7 @@ impl HostPipeline {
             let stages = build_stages(stage_bindings);
             let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
             let any_stores = stages.iter().any(|s| s.translated().stores);
+            let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
             let group_base = stages.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -1442,6 +1445,7 @@ impl HostPipeline {
                 stages,
                 traces_structures,
                 any_stores,
+                any_uav_writes,
                 group_base,
                 name,
                 name_id,
@@ -1531,6 +1535,7 @@ impl HostPipeline {
             let stages = build_stages(stage_bindings);
             let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
             let any_stores = stages.iter().any(|s| s.translated().stores);
+            let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -1541,6 +1546,7 @@ impl HostPipeline {
                 stages,
                 traces_structures,
                 any_stores,
+                any_uav_writes,
                 group_base: None,
                 name,
                 name_id,
@@ -1703,6 +1709,7 @@ impl HostPipeline {
         let stages = build_stages(stage_bindings);
         let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
         let any_stores = stages.iter().any(|s| s.translated().stores);
+        let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -1713,6 +1720,7 @@ impl HostPipeline {
             stages,
             traces_structures,
             any_stores,
+            any_uav_writes,
             group_base: None,
             name,
             name_id,

@@ -220,6 +220,45 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// Direct Rust function-pointer table for `larp-recomp` to bypass D3D12.X
+/// inline ring checks (`put == 0`) and COM vtable double-dereferences on hot
+/// render-thread calls (`LARP_RECOMP_DIRECT_LIST=1`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DirectListHooks {
+    pub vtable_std: usize,
+    pub vtable_newer: usize,
+    pub set_pipeline: usize,
+    pub set_cmp_table: usize,
+    pub set_gfx_table: usize,
+    pub set_cmp_constants: usize,
+    pub set_gfx_constants: usize,
+    pub set_cmp_srv: usize,
+    pub set_gfx_srv: usize,
+    pub set_cmp_uav: usize,
+    pub set_gfx_uav: usize,
+    pub execute_indirect: usize,
+}
+
+/// Returns the verified vtable pointers and direct `extern "system"` entry
+/// points of `larp-gpu::list` for `larp-recomp::render`.
+pub fn direct_list_hooks() -> DirectListHooks {
+    DirectListHooks {
+        vtable_std: LIST_FUNCTIONS.0.as_ptr() as usize,
+        vtable_newer: NEWER_LIST_FUNCTIONS.0.as_ptr() as usize,
+        set_pipeline: set_pipeline as *const () as usize,
+        set_cmp_table: state::compute_table as *const () as usize,
+        set_gfx_table: state::graphics_table as *const () as usize,
+        set_cmp_constants: state::compute_constants as *const () as usize,
+        set_gfx_constants: state::graphics_constants as *const () as usize,
+        set_cmp_srv: state::compute_srv as *const () as usize,
+        set_gfx_srv: state::graphics_srv as *const () as usize,
+        set_cmp_uav: state::compute_uav as *const () as usize,
+        set_gfx_uav: state::graphics_uav as *const () as usize,
+        execute_indirect: execute_indirect as *const () as usize,
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, cutting the list first if an RT compute build is pending
 /// and the bound pipeline traces acceleration structures.

@@ -1745,6 +1745,95 @@ impl HostHeap {
         self.note_buffer_known(index, stride_and_kind, mark_changed);
     }
 
+    /// Default ON (`LARP_FAST_BUF_MIRROR=0` disables): lock-free fast path for
+    /// overwriting an already-buffer-typed shader-visible slot with a fed-heap
+    /// buffer view. Updates `strides` lock-free and marks `self.changed` so
+    /// `heap_pass` remakes the SRV while `keep_shown` reuses the permanent
+    /// fed-heap `ID3D12Resource`, eliminating `made_locks` acquisition,
+    /// `CreateShaderResourceView(NULL)` (`null_for`), and fed-heap COM
+    /// `AddRef`/`Release` churn on the ~26k/frame placed-SRV write path.
+    #[inline]
+    fn fast_buf_mirror_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_FAST_BUF_MIRROR").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "views: lock-free fed-heap buffer mirror fast path (LARP_FAST_BUF_MIRROR)");
+            on
+        })
+    }
+
+    #[inline]
+    fn write_stride_lockfree(&self, index: u32, stride_val: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < larp_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let write_wc = if crate::perf_flags::opt_view_mirror()
+                && let Some(held) = self.strides_held.get(index as usize)
+            {
+                if held.load(std::sync::atomic::Ordering::Relaxed) != stride_val {
+                    held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if write_wc {
+                // SAFETY: inside the mapping; shaders read it while we write (a
+                // dword, either value is one the slot had).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+            }
+        }
+    }
+
+    #[inline]
+    fn try_fast_fed_buf_mirror(
+        &self,
+        index: u32,
+        i: u32,
+        generation: u32,
+        stride_and_kind: Option<u32>,
+        in_fed_heap: bool,
+        again: bool,
+    ) -> bool {
+        if !Self::fast_buf_mirror_enabled() || !in_fed_heap || again {
+            return false;
+        }
+        let Some(stride_val) = stride_and_kind else {
+            return false;
+        };
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        let already_buf = self
+            .is_buffer
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
+        if !already_buf {
+            return false;
+        }
+        let was_reg_tex = self
+            .is_registry_tex
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
+        if was_reg_tex {
+            return false;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        if prev_made == key && super::key_never_expires(i, generation) {
+            return true;
+        }
+        if prev_made != key {
+            self.write_stride_lockfree(index, stride_val);
+            self.changed.mark(index);
+            return true;
+        }
+        false
+    }
+
     #[inline]
     fn note_buffer_known(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
         let opt = crate::perf_flags::opt_view_mirror();
@@ -2200,6 +2289,9 @@ impl HostHeap {
         // 460k/sec `create_placed_srv` path holds the stripe lock for the
         // minimum possible critical section.
         let stride_and_kind = view_stride_and_kind(view);
+        if self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, again) {
+            return;
+        }
         let wanted = null_kind_for(view);
         let ahead = if !in_fed_heap && crate::bufahead::on() {
             ahead_range(view).filter(|&(address, len)| !self.in_heap_view(address, len))
@@ -2301,6 +2393,9 @@ impl HostHeap {
             };
             (view_stride_and_kind(&view), ahead)
         };
+        if self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, false) {
+            return;
+        }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);

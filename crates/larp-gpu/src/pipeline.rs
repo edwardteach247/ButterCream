@@ -809,6 +809,31 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Combined single-dereference fast path for draws/dispatches/indirects:
+/// checks non-null, `!builder`, `!is_skipped`, and `make::ready(&p.host)` in
+/// one pointer load instead of three separate lookups.
+#[inline]
+pub(crate) fn resolve_ready<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder {
+        return None;
+    }
+    if has_skip_pipelines() && skipped_shader(p.host.shaders()).is_some() {
+        #[cfg(feature = "diagnostics")]
+        note_drop(this);
+        return None;
+    }
+    let ready = make::ready(&p.host);
+    #[cfg(feature = "diagnostics")]
+    if ready.is_none() {
+        note_drop(this);
+    }
+    ready
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
