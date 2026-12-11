@@ -133,13 +133,27 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// Photo Mode screenshot (`XAppCaptureTakeScreenshot`): queues a full-res non-blocking
+/// PNG readback to `Pictures\ButterCreme Photos` and answers `S_OK` so the title saves cleanly.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    const LOCAL_ID_MAX: usize = 250;
+    const FORMATS: usize = 252;
+    const SDR: u32 = 1;
+    let folder = larp_gpu::screenshot::ask_photo();
+    let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if !result.is_null() {
+        let id = format!("larp-photo-{n}\0");
+        // SAFETY: title's `XAppCaptureTakeScreenshotResult` buffer.
+        unsafe {
+            let out = result.cast::<u8>();
+            out.copy_from_nonoverlapping(id.as_ptr(), id.len().min(LOCAL_ID_MAX));
+            out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
+        }
+    }
+    tracing::info!(n, folder = %folder.display(), "screenshot: Photo Mode shot queued");
+    super::xgameruntime::S_OK
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

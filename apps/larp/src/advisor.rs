@@ -30,6 +30,31 @@ pub fn check(own_exe: Option<&std::path::Path>) {
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
+
+    // 3. Windows commit limit / 32 GB pagefile health check (prevents 0x8007000E OOM crashes)
+    if let Some((total_commit_gb, avail_commit_gb)) = check_low_commit_limit() {
+        eprintln!(
+            "advisor        WARNING: Windows commit limit is {total_commit_gb:.1} GB ({avail_commit_gb:.1} GB free). \
+             Set a system-managed or >=32 GB pagefile to prevent 0x8007000E out-of-memory crashes."
+        );
+    }
+}
+
+#[cfg(windows)]
+fn check_low_commit_limit() -> Option<(f64, f64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: properly sized `MEMORYSTATUSEX`.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    let gb = 1024.0 * 1024.0 * 1024.0;
+    let total_commit = status.ullTotalPageFile as f64 / gb;
+    let avail_commit = status.ullAvailPageFile as f64 / gb;
+    (total_commit < 30.0 || avail_commit < 8.0).then_some((total_commit, avail_commit))
 }
 
 #[cfg(not(windows))]

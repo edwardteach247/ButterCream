@@ -754,10 +754,41 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Returns true on Intel Core Ultra processors (Arrow Lake / Lunar Lake / Meteor Lake),
+/// where 8-worker subrender expansion can starve P-core scheduling unless the user overrides
+/// `LARP_SUBRENDER_WORKERS` explicitly.
+fn is_intel_core_ultra() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0004 {
+            return false;
+        }
+        let mut bytes = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+            let r = std::arch::x86_64::__cpuid(leaf);
+            bytes[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+            bytes[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+            bytes[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+            bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+        }
+        let brand = String::from_utf8_lossy(&bytes);
+        brand.contains("Core(TM) Ultra")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (5 on Intel Core Ultra unless overridden).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        if is_intel_core_ultra() {
+            tracing::info!("recording threads: Intel Core Ultra detected; defaulting to {BUILT} workers (override with LARP_SUBRENDER_WORKERS)");
+            return None;
+        }
         let auto = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
         return (auto > BUILT).then_some(auto);
     };

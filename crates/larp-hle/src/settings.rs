@@ -339,6 +339,26 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
         }
         Target::FirstPersonFov => text.trim().parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
+        Target::DsTriggerStrength => text
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (25.0..=100.0).contains(v)),
+        Target::FrameCap => match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" => Some(0.0),
+            "auto" => Some(-1.0),
+            t => t.parse::<f64>().ok().filter(|v| (30.0..=360.0).contains(v)),
+        },
+        Target::FramePacing => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "cap" | "off" => Some(0.0),
+            "1" | "smooth" | "on" => Some(1.0),
+            _ => None,
+        },
+        Target::Monitor => match text.trim().to_ascii_lowercase().as_str() {
+            "primary" | "0" => Some(0.0),
+            t => t.parse::<u32>().ok().filter(|n| (1..=8).contains(n)).map(f64::from),
+        },
         Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -527,6 +547,20 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value.map(|v| v as f32)),
         Target::ExitGame => crate::exitgame::set(value == Some(1.0)),
+        Target::DsTriggerStrength => {
+            crate::modules::gameinput::set_ds_trigger_strength(value.unwrap_or(100.0).round() as u8);
+        }
+        Target::FrameCap => {
+            let text = match value {
+                None => None,
+                Some(v) if v < 0.0 => Some("auto".to_owned()),
+                Some(v) if v == 0.0 => Some("off".to_owned()),
+                Some(v) => Some(format!("{v:.0}")),
+            };
+            larp_gpu::framecap::ask_cap(text);
+        }
+        Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
+        Target::Monitor => larp_gpu::monitor::ask(value.unwrap_or(0.0) as u32),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
@@ -592,6 +626,10 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ExitGame
+        | Target::DsTriggerStrength
+        | Target::FrameCap
+        | Target::FramePacing
+        | Target::Monitor
         | Target::RayTracing
         | Target::DistantRtShadows
         | Target::ReflectionResolution
@@ -980,6 +1018,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ExitGame
+            | Target::DsTriggerStrength
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::Monitor
             | Target::Language => None,
         }
     }
@@ -1052,6 +1094,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ExitGame
+            | Target::DsTriggerStrength
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::Monitor
             | Target::Language => {}
         }
     }

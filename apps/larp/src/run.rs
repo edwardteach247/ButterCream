@@ -22,9 +22,15 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     // Hold virtual-address room under 4 GiB before driver DLLs/caches map there (LARP_LOW_ROOM_MB).
     larp_hle::modules::xmem::low_room::hold();
-    println!("ButterCreme    a performance fork of larp (by EdwardTeach)");
-    tracing::info!("ButterCreme: a performance fork of larp");
+    println!("ButterCreme    a performance fork of larp (by EdwardTeach, build {})", env!("BC_BUILD_ID"));
+    tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme: a performance fork of larp");
     let cfg = larp_core::Config::load()?;
+    if let Ok(shots) = cfg.data_subdir("screenshots") {
+        larp_hle::screenshot::save_in(shots);
+    }
+    if let Ok(pt_dir) = cfg.data_subdir("playtime") {
+        larp_hle::overlay::playtime::start_in(pt_dir.join("playtime.txt"));
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -330,6 +336,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::overlay::playtime::checkpoint();
     larp_hle::bench_ipc::flush_on_exit();
     larp_hle::joinwake::at_exit();
     println!("title exited with {code}");

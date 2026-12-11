@@ -141,6 +141,61 @@ pub(super) fn encode(effect: Trigger) -> [u8; 11] {
     out
 }
 
+/// Scales `effect` by `percent` (25..=100) for `ds_trigger_strength`, keeping
+/// non-zero resistance/amplitude at least 1.
+pub(super) fn scaled(effect: Trigger, percent: u8) -> Trigger {
+    if percent >= 100 {
+        return effect;
+    }
+    let s = |v: u8| {
+        if v == 0 {
+            0
+        } else {
+            ((u16::from(v) * u16::from(percent) + 50) / 100).max(1) as u8
+        }
+    };
+    match effect {
+        Trigger::Off => Trigger::Off,
+        Trigger::Feedback { position, strength } => Trigger::Feedback {
+            position,
+            strength: s(strength),
+        },
+        Trigger::Weapon { start, end, strength } => Trigger::Weapon {
+            start,
+            end,
+            strength: s(strength),
+        },
+        Trigger::Vibration {
+            position,
+            amplitude,
+            frequency,
+        } => Trigger::Vibration {
+            position,
+            amplitude: s(amplitude),
+            frequency,
+        },
+        Trigger::MultiFeedback(zones) => Trigger::MultiFeedback(zones.map(s)),
+        Trigger::MultiVibration {
+            frequency,
+            amplitudes,
+        } => Trigger::MultiVibration {
+            frequency,
+            amplitudes: amplitudes.map(s),
+        },
+        Trigger::Slope {
+            start,
+            end,
+            start_strength,
+            end_strength,
+        } => Trigger::Slope {
+            start,
+            end,
+            start_strength: s(start_strength),
+            end_strength: s(end_strength),
+        },
+    }
+}
+
 /// The trigger effect of `kind` with the values `v` (the object from +0x10),
 /// `None` for a kind that is not a trigger's.
 pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
@@ -243,6 +298,18 @@ mod tests {
         });
         assert_eq!(u16::from_le_bytes([s[1], s[2]]), 0x3ff);
         assert_eq!(s[3] & 7, 0);
+    }
+
+    #[test]
+    fn strength_scales_and_keeps_an_effect_on() {
+        let w = Trigger::Weapon { start: 2, end: 6, strength: 8 };
+        assert_eq!(scaled(w, 100), w);
+        assert_eq!(scaled(w, 50), Trigger::Weapon { start: 2, end: 6, strength: 4 });
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 1, 8, 0, 0, 0, 0, 0, 0, 2]), 25),
+            Trigger::MultiFeedback([0, 1, 2, 0, 0, 0, 0, 0, 0, 1])
+        );
+        assert_eq!(scaled(Trigger::Off, 25), Trigger::Off);
     }
 
     #[test]

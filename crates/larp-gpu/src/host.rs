@@ -11282,6 +11282,8 @@ impl Host {
         use crate::queues::{COMPUTE, GRAPHICS};
         crate::heapfeed::flush_wc();
         crate::shadow::flush_direct_bufobj_wc();
+        // SAFETY: plain query of the current thread ID for the F9 overlay thread tracker.
+        crate::overlay::threads::submitter_is(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
         if queue != COMPUTE || !crate::queues::compute_queue() {
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -16283,6 +16285,11 @@ impl Host {
     /// in the state copies into it need, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
+    pub(crate) fn signal_graphics(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: live host graphics queue and caller's fence.
+        unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+    }
+
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
@@ -17423,6 +17430,10 @@ impl Host {
                     }
                 })
                 .flatten();
+            let shot = crate::screenshot::take().and_then(|mode| {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::screenshot::record(self, list, &back, format, mode)
+            });
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
@@ -17492,6 +17503,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            if let Some(shot) = shot {
+                crate::screenshot::sent(self, shot);
+            }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
@@ -17515,6 +17529,7 @@ impl Host {
                     false
                 };
                 presentq::before_present(self);
+                crate::framecap::pace(streamline || xefg_live, true);
                 if xefg_live {
                     crate::xefg::before_present();
                 }
@@ -17576,7 +17591,10 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let no_tearing = std::env::var("LARP_NO_TEARING")
+                .or_else(|_| std::env::var("JAXE_NO_TEARING"))
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            TEARING.store(!no_tearing && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -18909,9 +18927,40 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
+/// Temporarily switches the calling thread to Per-Monitor DPI v2 while querying
+/// monitor bounds and sizing borderless windows so Windows DPI scaling (125–200%)
+/// places exact physical monitor pixels (ported from `01-vodka`).
+struct PerMonitorDpiAwareness(isize);
+
+impl PerMonitorDpiAwareness {
+    fn enter() -> Self {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        }
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: updates only the current thread's DPI context; Drop restores it.
+        Self(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PerMonitorDpiAwareness {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+            }
+            // SAFETY: restores the context saved by `enter()`.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
+    let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -18949,13 +18998,21 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
+        // Opt-in 1px-short Composed Flip borderless (`LARP_BORDERLESS_SHORT=1`) for 240 Hz+ DSC displays.
+        let short_px = if !on_wine()
+            && std::env::var("LARP_BORDERLESS_SHORT").is_ok_and(|v| v.trim() == "1")
+        {
+            1
+        } else {
+            0
+        };
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             m.left,
             m.top,
             m.right - m.left,
-            m.bottom - m.top,
+            (m.bottom - m.top).saturating_sub(short_px),
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -18991,15 +19048,19 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let (win_x, win_y) = crate::monitor::window_origin(win_w, win_h)
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(instance.into()),

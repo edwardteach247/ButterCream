@@ -73,15 +73,67 @@ impl ConnectedPad {
     }
 }
 
-/// Updates the live prompt hook whenever the connected physical controller class changes.
+/// The kind of input device the player used most recently, for live prompt switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LastInput {
+    None = 0,
+    KeyboardMouse = 1,
+    Pad = 2,
+    PlayStationPad = 3,
+}
+
+static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+
+pub(super) fn note_kb_mouse() {
+    LAST_INPUT.store(LastInput::KeyboardMouse as u8, Ordering::Relaxed);
+}
+
+fn note_pad_input(pad_kind: ConnectedPad) {
+    let kind = match pad_kind {
+        ConnectedPad::PlayStation => LastInput::PlayStationPad,
+        _ => LastInput::Pad,
+    };
+    LAST_INPUT.store(kind as u8, Ordering::Relaxed);
+}
+
+pub fn last_input() -> LastInput {
+    match LAST_INPUT.load(Ordering::Relaxed) {
+        1 => LastInput::KeyboardMouse,
+        2 => LastInput::Pad,
+        3 => LastInput::PlayStationPad,
+        _ => LastInput::None,
+    }
+}
+
+/// Sets DualSense adaptive trigger strength percentage (`25..=100`, default `100`).
+pub fn set_ds_trigger_strength(percent: u8) {
+    playstation::set_trigger_strength(percent);
+}
+
+/// Updates the live prompt hook whenever the connected pad OR active input device changes.
 fn sync_live_prompts(pad_kind: ConnectedPad) {
-    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    static LAST_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
     let effective = padfile::pad_kind_override().unwrap_or(pad_kind);
-    let raw = effective as u8;
-    if LAST.swap(raw, Ordering::Relaxed) == raw {
+    let mode = mouse::controls_mode();
+    let style = if mode == mouse::ControlsMode::Auto && padfile::pad_kind_override().is_none() {
+        match last_input() {
+            LastInput::KeyboardMouse => larp_game::prompts::Style::KeyCaps,
+            LastInput::PlayStationPad => larp_game::prompts::Style::PlayStation,
+            LastInput::Pad => effective.prompt_style(mouse::ControlsMode::Pad),
+            LastInput::None => effective.prompt_style(mode),
+        }
+    } else {
+        effective.prompt_style(mode)
+    };
+    let raw = match style {
+        larp_game::prompts::Style::Xbox => 0,
+        larp_game::prompts::Style::KeyCaps => 1,
+        larp_game::prompts::Style::PlayStation => 2,
+    };
+    if LAST_STYLE.swap(raw, Ordering::Relaxed) == raw {
         return;
     }
-    let style = effective.prompt_style(mouse::controls_mode());
     #[cfg(windows)]
     larp_game::prompts::hook::set_auto_style(style);
     #[cfg(not(windows))]
@@ -881,16 +933,113 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// Layer hotkeys:
+/// - **F9** (on release if no chord used): cycles Off -> Simple -> Full overlay.
+/// - **F9 + Arrows**: snaps F9 overlay corner (tl/tr/bl/br).
+/// - **F9 + Plus / Minus**: scales F9 overlay up / down.
+/// - **F9 + R**: resets 1% / 0.1% low history.
+/// - **F2**: toggles Live Bottleneck Advisor.
+/// - **F12**: saves non-blocking SDR `.png` / HDR `.jxr` screenshot.
+/// - **Shift + 2**: copies non-blocking screenshot (`CF_DIB`) to clipboard.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    use std::sync::atomic::AtomicBool;
+    const F2: u8 = 0x71;
     const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+    const F12: u8 = 0x7B;
+    const SHIFT: u8 = 0x10;
+    const LSHIFT: u8 = 0xA0;
+    const RSHIFT: u8 = 0xA1;
+    const KEY_2: u8 = b'2';
+    const KEY_R: u8 = b'R';
+    const LEFT_VK: u8 = 0x25;
+    const UP_VK: u8 = 0x26;
+    const RIGHT_VK: u8 = 0x27;
+    const DOWN_VK: u8 = 0x28;
+    const PLUS_VK: u8 = 0xBB;
+    const ADD_VK: u8 = 0x6B;
+    const MINUS_VK: u8 = 0xBD;
+    const SUB_VK: u8 = 0x6D;
+
+    static F9_HELD: AtomicBool = AtomicBool::new(false);
+    static F9_CHORD: AtomicBool = AtomicBool::new(false);
+    static CORNER_R: AtomicBool = AtomicBool::new(false);
+    static CORNER_B: AtomicBool = AtomicBool::new(false);
+    static F2_HELD: AtomicBool = AtomicBool::new(false);
+    static F12_HELD: AtomicBool = AtomicBool::new(false);
+    static CLIP_HELD: AtomicBool = AtomicBool::new(false);
+    static CHORD_EDGE: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
+
+    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+
+    // F2 Live Bottleneck Advisor
+    let f2 = has(F2);
+    if F2_HELD.swap(f2, Ordering::Relaxed) != f2 && f2 {
+        larp_gpu::overlay::perf::toggle_advisor();
     }
-    keys.retain(|k| k.virtual_key != F9);
+
+    // F12 file screenshot (.png + HDR .jxr)
+    let f12 = has(F12);
+    if F12_HELD.swap(f12, Ordering::Relaxed) != f12 && f12 {
+        larp_gpu::screenshot::ask();
+    }
+
+    // Shift+2 clipboard screenshot (CF_DIB)
+    let shift = has(SHIFT) || has(LSHIFT) || has(RSHIFT);
+    let clip = shift && has(KEY_2);
+    if CLIP_HELD.swap(clip, Ordering::Relaxed) != clip && clip {
+        larp_gpu::screenshot::ask_clipboard();
+    }
+
+    // F9 overlay cycle + F9 chords
+    let f9 = has(F9);
+    let was_f9 = F9_HELD.swap(f9, Ordering::Relaxed);
+    if f9 {
+        let edges = [
+            has(LEFT_VK),
+            has(RIGHT_VK),
+            has(UP_VK),
+            has(DOWN_VK),
+            has(PLUS_VK) || has(ADD_VK),
+            has(MINUS_VK) || has(SUB_VK),
+            has(KEY_R),
+        ];
+        for (i, down) in edges.into_iter().enumerate() {
+            if CHORD_EDGE[i].swap(down, Ordering::Relaxed) != down && down {
+                F9_CHORD.store(true, Ordering::Relaxed);
+                match i {
+                    0 => {
+                        CORNER_R.store(false, Ordering::Relaxed);
+                        larp_gpu::overlay::perf::set_corner(false, CORNER_B.load(Ordering::Relaxed));
+                    }
+                    1 => {
+                        CORNER_R.store(true, Ordering::Relaxed);
+                        larp_gpu::overlay::perf::set_corner(true, CORNER_B.load(Ordering::Relaxed));
+                    }
+                    2 => {
+                        CORNER_B.store(false, Ordering::Relaxed);
+                        larp_gpu::overlay::perf::set_corner(CORNER_R.load(Ordering::Relaxed), false);
+                    }
+                    3 => {
+                        CORNER_B.store(true, Ordering::Relaxed);
+                        larp_gpu::overlay::perf::set_corner(CORNER_R.load(Ordering::Relaxed), true);
+                    }
+                    4 => larp_gpu::overlay::perf::step_scale(2),
+                    5 => larp_gpu::overlay::perf::step_scale(-2),
+                    6 => larp_gpu::overlay::perf::reset_lows(),
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        for e in &CHORD_EDGE {
+            e.store(false, Ordering::Relaxed);
+        }
+        if was_f9 && !F9_CHORD.swap(false, Ordering::Relaxed) {
+            larp_gpu::overlay::perf::toggle();
+        }
+    }
+
+    keys.retain(|k| !matches!(k.virtual_key, F2 | F9 | F12) && !(clip && k.virtual_key == KEY_2));
     keys
 }
 
@@ -1351,6 +1500,21 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, keys, pad_kind)
         };
+        // Track live input device transitions for `LARP_PROMPTS=auto`.
+        let pad_active = pads.iter().flatten().any(|p| {
+            p.buttons != 0
+                || p.left_trigger > 0.25
+                || p.right_trigger > 0.25
+                || p.left_x.abs() > 0.25
+                || p.left_y.abs() > 0.25
+                || p.right_x.abs() > 0.25
+                || p.right_y.abs() > 0.25
+        });
+        if pad_active {
+            note_pad_input(pad_kind);
+        } else if !keys.is_empty() {
+            note_kb_mouse();
+        }
         sync_live_prompts(pad_kind);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);

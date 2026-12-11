@@ -20,10 +20,14 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// Mode of the F9 panel: 0 = Off, 1 = Simple, 2 = Full.
+/// Stored as `toggles`, where `toggles % 3` is the current mode.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
+/// Live Bottleneck Advisor (F2) toggle: appends plain-English diagnostics (or shows alone when F9 is off).
+static ADVISOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Epoch incremented by `reset_lows()` (`F9+R`) so the 1%/0.1%/worst minute window clears immediately.
+static RESET_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
@@ -31,26 +35,66 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let init = match std::env::var("LARP_PERF_OVERLAY") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" => 0,
+            "simple" | "compact" => 1,
+            _ => 2,
+        },
+        Err(_) => 0,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, init, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Whether the performance overlay is currently visible (one Acquire load).
-#[inline]
-pub(crate) fn visible() -> bool {
-    toggles() % 2 == 1
+fn mode() -> u32 {
+    toggles() % 3
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Whether the corner overlay (F9 Simple/Full or F2 Advisor) is visible.
+#[inline]
+pub(crate) fn visible() -> bool {
+    mode() != 0 || ADVISOR.load(Ordering::Acquire)
+}
+
+/// Whether the F9 Full panel is active (gates 1 Hz thread/NVML samplers).
+fn full_visible() -> bool {
+    mode() == 2
+}
+
+/// Cycles F9 performance panel: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 3;
+    if next == 0 && !ADVISOR.load(Ordering::Acquire) {
         super::hide_corner();
     }
+}
+
+/// Toggles the F2 Live Bottleneck Advisor overlay.
+pub fn toggle_advisor() {
+    toggles();
+    let _sampler = sampler::lock();
+    let now = !ADVISOR.fetch_xor(true, Ordering::AcqRel);
+    if !now && mode() == 0 {
+        super::hide_corner();
+    }
+}
+
+/// Resets the 1% / 0.1% low and worst frame-time history (`F9+R`).
+pub fn reset_lows() {
+    RESET_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Sets the F9 overlay corner (`F9+Arrows`: tl/tr/bl/br).
+pub fn set_corner(right: bool, bottom: bool) {
+    super::copy::set_corner(right, bottom);
+}
+
+/// Steps the F9 overlay scale up or down (`F9+Plus` / `F9+Minus`).
+pub fn step_scale(delta: i32) {
+    super::copy::step_scale(delta);
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -108,7 +152,10 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, GAME_H, GAME_W, OUTPUT_H, OUTPUT_W, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{
+        ADVISOR, BUSY, COPIED, GAME_H, GAME_W, OUTPUT_H, OUTPUT_W, Ordering, PREP_MS, PRESENTS,
+        RESET_EPOCH, TOGGLES, full_visible, mode, visible,
+    };
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -130,6 +177,7 @@ mod sampler {
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
+        reset_epoch: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -151,18 +199,20 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if !visible() {
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if !visible() {
             return;
         }
+        let t = TOGGLES.load(Ordering::Acquire);
+        let reset = RESET_EPOCH.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| (s.toggles == 0 && t != 0) || s.reset_epoch != reset) {
             *held = Some(Sampler {
                 toggles: t,
+                reset_epoch: reset,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
@@ -172,6 +222,7 @@ mod sampler {
             });
         }
         let s = held.as_mut().expect("made above");
+        s.toggles = t;
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
@@ -313,11 +364,70 @@ mod sampler {
         }
     }
 
+    fn commit_left_gb() -> Option<f64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: properly sized `MEMORYSTATUSEX`.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return None;
+        }
+        Some(status.ullAvailPageFile as f64 / f64::from(1u32 << 30))
+    }
+
+    fn advisor_rows(
+        rows: &mut Vec<Row>,
+        fps: f32,
+        ms: f32,
+        busy: f32,
+        making: u64,
+        vram: Option<[[u64; 4]; 2]>,
+    ) {
+        rows.push(Row { band: Band::Rule, spans: Vec::new() });
+        rows.push(line("Advisor (F2)", format!("{fps:.0} fps  {ms:.1} ms"), Tone::Heading));
+        let mut notes = 0usize;
+        if let Some(left) = commit_left_gb()
+            && left < 2.0
+        {
+            rows.push(line("LOW COMMIT", format!("{left:.1} GB free"), Tone::Fixed));
+            notes += 1;
+        }
+        if let Some(g) = vram {
+            if g[1][0] > 0 && (g[1][1] as f64) >= (g[1][0] as f64) * 0.90 {
+                rows.push(line("SHARED VRAM", format!("{:.1}/{:.1} GB", gb(g[1][1]), gb(g[1][0])), Tone::Fixed));
+                notes += 1;
+            }
+            if g[0][1] > g[0][0] {
+                rows.push(line("OVER VRAM", "Lower tex detail", Tone::Fixed));
+                notes += 1;
+            }
+        }
+        if making > 0 {
+            rows.push(line("SHADERS", format!("{making} compiling"), Tone::Fixed));
+            notes += 1;
+        }
+        let cap = crate::framecap::cap_fps() as f32;
+        if cap > 0.0 && fps >= cap * 0.95 {
+            rows.push(line("LIMIT", format!("Frame cap ({cap:.0})"), Tone::Now));
+            notes += 1;
+        } else if !busy.is_nan() && busy >= 90.0 {
+            rows.push(line("LIMIT", format!("GPU bound ({busy:.0}%)"), Tone::Value));
+            notes += 1;
+        } else if !busy.is_nan() && busy > 0.0 {
+            rows.push(line("LIMIT", format!("CPU bound (GPU {busy:.0}%)"), Tone::Value));
+            notes += 1;
+        }
+        if notes == 0 {
+            rows.push(line("STATUS", "Healthy / balanced", Tone::Now));
+        }
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
-            // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
+            let panel_mode = mode();
+            let advisor_on = ADVISOR.load(Ordering::Acquire);
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
@@ -332,10 +442,23 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            let avg_ms = if n > 0 { sum / n as f32 } else { 0.0 };
+            let avg_fps = if n > 0 { n as f32 * 1000.0 / sum } else { 0.0 };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let [busy, copied, prep] = [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+
+            // F2 Advisor-only mode when F9 overlay is Off.
+            if panel_mode == 0 && advisor_on {
+                let mut rows = Vec::new();
+                advisor_rows(&mut rows, avg_fps, avg_ms, busy, making, vram);
+                return Panel { columns: COLUMNS, rows };
+            }
+
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let rate = format!("{avg_fps:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -345,15 +468,41 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(format!("{avg_ms:.1} ms"), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
+
+            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
+            slowest.sort_by(|a, b| b.total_cmp(a));
+            let low = |share: f32| {
+                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+                slowest[..k].iter().sum::<f32>() / k as f32
+            };
+
+            // Simple mode (F9 press 1): compact FPS + lows + GPU + VRAM + RAM.
+            if panel_mode == 1 {
+                if slowest.len() >= LOWS_LEAST {
+                    rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
+                    rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
+                }
+                if !busy.is_nan() {
+                    rows.push(line("GPU", format!("{busy:.0}%"), Tone::Value));
+                }
+                if let Some(g) = vram {
+                    let over = if g[0][1] > g[0][0] { Tone::Fixed } else { Tone::Value };
+                    rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), over));
+                }
+                rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+                if advisor_on {
+                    advisor_rows(&mut rows, avg_fps, avg_ms, busy, making, vram);
+                }
+                return Panel { columns: COLUMNS, rows };
+            }
+
+            // Full mode (F9 press 2): full graph + memory pools + CPU threads + NVML + playtime.
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
@@ -370,15 +519,6 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
             if slowest.len() >= LOWS_LEAST {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
@@ -388,13 +528,26 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied, prep] = [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/f"), Tone::Value));
             }
+            for (lbl, val) in crate::gpustats::lines() {
+                rows.push(line(lbl, val, Tone::Value));
+            }
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));
+            }
+            if let Some(cpu) = super::super::threads::figures(full_visible) {
+                rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Value));
+                for t in cpu.top.iter().take(2) {
+                    let short: String = t.name.chars().take(18).collect();
+                    rows.push(line(&short, format!("{:.0}%", t.percent), Tone::Dim));
+                }
+                if let Some(sub) = &cpu.submitter
+                    && !cpu.top.iter().take(2).any(|t| t.id == sub.id)
+                {
+                    rows.push(line("larp submit", format!("{:.0}%", sub.percent), Tone::Dim));
+                }
             }
             let (gw, gh) = (GAME_W.load(Ordering::Relaxed), GAME_H.load(Ordering::Relaxed));
             let (ow, oh) = if gw > 0 && gh > 0 {
@@ -419,14 +572,8 @@ mod sampler {
                 format!("{kind} ({:.0}%)", scale * 100.0)
             };
             rows.push(line("Scale", scaling, if kind == "Native" { Tone::Dim } else { Tone::Value }));
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            if let Some(g) = vram {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
@@ -439,10 +586,6 @@ mod sampler {
                     ));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
@@ -451,6 +594,12 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));
+            }
+            if let Some(pt) = super::super::playtime::line() {
+                rows.push(line("Playtime", pt, Tone::Dim));
+            }
+            if advisor_on {
+                advisor_rows(&mut rows, avg_fps, avg_ms, busy, making, vram);
             }
             Panel { columns: COLUMNS, rows }
         }

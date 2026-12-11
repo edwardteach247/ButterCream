@@ -270,6 +270,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 fn load(path: &Path) -> Result<Sl, String> {
+    crate::slfg::verify_signature(path)?;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
