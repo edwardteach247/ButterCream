@@ -172,7 +172,21 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether any shader-visible descriptor heap overlaps `[start, start + len)`.
+#[inline]
+fn shader_range_overlaps(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return true;
+    };
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return false;
+    };
+    heaps.iter().any(|&(hs, he, _)| start < he && hs < end)
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
+#[inline]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
@@ -185,12 +199,9 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap.
-fn mirror(handle: u64, by: host::By) {
-    let Some((heap, index)) = shader_slot(handle) else {
-        return;
-    };
+/// Mirrors already-resolved `(heap, index)` at `handle`.
+#[inline]
+fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
@@ -206,10 +217,19 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                host.mirror_by_discard(index, handle, by);
             }
         }
     }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap.
+fn mirror(handle: u64, by: host::By) {
+    let Some((heap, index)) = shader_slot(handle) else {
+        return;
+    };
+    mirror_slot(heap, index, handle, by);
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -1980,14 +2000,15 @@ fn record(handle: u64, view: View) {
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
-    if view.is_buffer()
-        && let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.mirror_written_buffer(index, handle, i, generation, &view, false, false);
-        return;
+    if let Some((heap, index)) = shader_slot(handle) {
+        if view.is_buffer()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            host.mirror_written_buffer(index, handle, i, generation, &view, false, false);
+            return;
+        }
+        mirror_slot(heap, index, handle, host::By::Write);
     }
-    mirror(handle, host::By::Write);
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle`
@@ -2527,7 +2548,7 @@ pub(crate) extern "system" fn create_placed_srv(
                         stage::is_carried_bytes(&carried),
                     );
                 } else {
-                    mirror(handle, host::By::Write);
+                    mirror_slot(heap, index, handle, host::By::Write);
                 }
             }
             return;
@@ -2652,25 +2673,25 @@ fn placed_record(handle: u64, view: &View) {
     // texture's descriptor (which the old texture's release nulls out, causing
     // black squares at load-in). For placed buffers, use the fast written-buffer
     // mirror path (no redundant `read_record` / `view_at` / `placed_of`).
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        if view.is_buffer() {
-            host.mirror_written_buffer(
-                index,
-                handle,
-                i,
-                generation,
-                view,
-                false,
-                stage::is_carried_bytes(&carried),
-            );
+    if let Some((heap, index)) = shader_slot(handle) {
+        if let Some(Some(host)) = heap.host.get() {
+            if view.is_buffer() {
+                host.mirror_written_buffer(
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    view,
+                    false,
+                    stage::is_carried_bytes(&carried),
+                );
+            } else {
+                host.remake(index, handle, host::By::Write);
+            }
         } else {
-            host.remake(index, handle, host::By::Write);
+            mirror_slot(heap, index, handle, host::By::Write);
         }
-        return;
     }
-    mirror(handle, host::By::Write);
 }
 
 /// Device method.
@@ -2687,41 +2708,120 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// Copies one contiguous descriptor run `[src, src + count*step) -> [dst, dst + count*step)`,
+/// reusing a cached shader-visible heap `(start, end, heap)` across ranges of `CopyDescriptors`.
+#[inline]
+fn copy_run<'a>(
+    count: u32,
+    dst: u64,
+    src: u64,
+    kind: u32,
+    step: u64,
+    cached_heap: &mut Option<(u64, u64, &'a Heap)>,
+) {
+    let len = u64::from(count) * step;
+    if dst == 0 || src == 0 || count == 0 {
+        return;
+    }
+    // Slot by slot, each write counted in its stripe ([`writing`]); from
+    // the last slot back where the destination overlaps the source past
+    // its start, as a copy of the whole range would.
+    let back = dst > src && dst < src + len;
+    for k in 0..u64::from(count) {
+        let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+        let _writing = writing(dst + at);
+        // SAFETY: both ranges are descriptor slots the title owns.
+        unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    }
+    let resolved = if let Some((hs, he, heap)) = *cached_heap
+        && dst >= hs
+        && dst < he
+    {
+        heap.index(dst).map(|base| (heap, base))
+    } else {
+        let found = shader_slot(dst);
+        if let Some((heap, _)) = found {
+            let hs = heap.start;
+            let he = hs + u64::from(heap.desc.count) * step;
+            *cached_heap = Some((hs, he, heap));
+        }
+        found
+    };
+    if let Some((heap, base)) = resolved {
+        if u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
+            && let Some(host_opt) = heap.host.get()
+        {
+            if let Some(host) = host_opt {
+                for i in 0..count {
+                    host.mirror_by_discard(base + i, dst + u64::from(i) * step, host::By::Write);
+                }
+            }
+        } else {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
+        }
+    } else if shader_range_overlaps(dst, len) {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, host::By::Write);
+        }
+    }
+    // The only writes into the title's persistent tables.
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
-    let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
-        // the last slot back where the destination overlaps the source past
-        // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
-        if count > 0 {
-            if let Some((heap, base)) = shader_slot(dst)
-                && u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
-                && let Some(host_opt) = heap.host.get()
-            {
-                if let Some(host) = host_opt {
-                    for i in 0..count {
-                        host.mirror_by_discard(base + i, dst + u64::from(i) * step, host::By::Write);
-                    }
+    let mut cached_heap = None;
+    copy_run(count, dst, src, kind, step, &mut cached_heap);
+}
+
+/// Walks paired gather/scatter descriptor ranges without heap allocation,
+/// invoking `emit(count, dst, src)` for each contiguous sub-run.
+#[inline]
+unsafe fn walk_copy_ranges(
+    dst_ranges: u32,
+    dst_starts: *const u64,
+    dst_sizes: *const u32,
+    src_ranges: u32,
+    src_starts: *const u64,
+    src_sizes: *const u32,
+    step: u64,
+    mut emit: impl FnMut(u32, u64, u64),
+) {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
+        return;
+    }
+    let mut di = 0usize;
+    let mut to = 0u64;
+    let mut room = 0u32;
+    let dst_n = dst_ranges as usize;
+    let src_n = src_ranges as usize;
+    for si in 0..src_n {
+        // SAFETY: caller guarantees `src_starts` (and optional `src_sizes`) cover `src_n`.
+        let mut from = unsafe { *src_starts.add(si) };
+        let mut left = if src_sizes.is_null() { 1 } else { unsafe { *src_sizes.add(si) } };
+        while left > 0 {
+            while room == 0 {
+                if di >= dst_n {
+                    return;
                 }
-            } else {
-                for i in 0..u64::from(count) {
-                    mirror(dst + i * step, host::By::Write);
-                }
+                // SAFETY: caller guarantees `dst_starts` (and optional `dst_sizes`) cover `dst_n`.
+                to = unsafe { *dst_starts.add(di) };
+                room = if dst_sizes.is_null() { 1 } else { unsafe { *dst_sizes.add(di) } };
+                di += 1;
             }
-        }
-        // The only writes into the title's persistent tables.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
+            let n = left.min(room);
+            emit(n, to, from);
+            let bytes = u64::from(n) * step;
+            to += bytes;
+            from += bytes;
+            room -= n;
+            left -= n;
         }
     }
 }
@@ -2743,38 +2843,20 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
-        return;
-    }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
-        while left > 0 {
-            while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
-            }
-            let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
-            (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
-        }
+    let step = u64::from(step);
+    let mut cached_heap = None;
+    // SAFETY: the title passes `dst_ranges` / `src_ranges` valid starts and optional sizes.
+    unsafe {
+        walk_copy_ranges(
+            dst_ranges,
+            dst_starts,
+            dst_sizes,
+            src_ranges,
+            src_starts,
+            src_sizes,
+            step,
+            |n, to, from| copy_run(n, to, from, kind, step, &mut cached_heap),
+        );
     }
 }
 
@@ -2992,5 +3074,43 @@ mod null_view_tests {
             shape_of_normalized(false, &norm_res, &norm_desc),
             shape_of(false, &raw_res, &raw_desc)
         );
+    }
+
+    #[test]
+    fn walk_copy_ranges_splits_mismatched_and_zero_sized_runs() {
+        let src_starts = [1000u64, 2000, 3000];
+        let src_sizes = [3u32, 0, 2];
+        let dst_starts = [5000u64, 6000, 7000];
+        let dst_sizes = [2u32, 0, 4];
+        let mut out = Vec::new();
+        unsafe {
+            walk_copy_ranges(
+                dst_starts.len() as u32,
+                dst_starts.as_ptr(),
+                dst_sizes.as_ptr(),
+                src_starts.len() as u32,
+                src_starts.as_ptr(),
+                src_sizes.as_ptr(),
+                32,
+                |n, to, from| out.push((n, to, from)),
+            );
+        }
+        assert_eq!(out, vec![(2, 5000, 1000), (1, 7000, 1064), (2, 7032, 3000)]);
+
+        // Null size arrays default to 1 descriptor per range.
+        out.clear();
+        unsafe {
+            walk_copy_ranges(
+                2,
+                dst_starts.as_ptr(),
+                std::ptr::null(),
+                3,
+                src_starts.as_ptr(),
+                std::ptr::null(),
+                32,
+                |n, to, from| out.push((n, to, from)),
+            );
+        }
+        assert_eq!(out, vec![(1, 5000, 1000), (1, 6000, 2000)]);
     }
 }

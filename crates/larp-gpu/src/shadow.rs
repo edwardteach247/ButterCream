@@ -4415,6 +4415,42 @@ pub(crate) struct Bounded {
     pub(crate) copy: Arc<Shadow>,
 }
 
+/// Lightweight TLS lookup for [`existing_single_copy`] that checks the
+/// exact `[from, until)` non-overlapping span without cloning `k.object`.
+fn kept_single_copy(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|cache| {
+        if cache.opened != opened {
+            cache.reset(opened);
+            return None;
+        }
+        if let Some(k) = &cache.fed
+            && k.from <= address
+            && end <= k.until
+            && end <= k.end
+        {
+            return Some(Arc::clone(&k.copy));
+        }
+        for i in 0..cache.other.len() {
+            let k = &cache.other[i];
+            if k.from <= address && end <= k.until && end <= k.end {
+                if k.object.as_ref().is_none_or(|o| o.in_class()) {
+                    if k.object.is_none() {
+                        note_small(&k.copy);
+                    }
+                    if i > 0 {
+                        cache.other.swap(0, i);
+                    }
+                    return Some(Arc::clone(&cache.other[0].copy));
+                }
+                cache.other.swap_remove(i);
+                return None;
+            }
+        }
+        None
+    })
+}
+
 fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow_mut(|cache| {
@@ -5351,12 +5387,8 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     if crate::pieces::holds(address, len) {
         return crate::pieces::answer(address);
     }
-    if let Some(b) = kept_bounded(address, end)
-        && b.from <= address
-        && end <= b.until
-        && end <= b.end
-    {
-        return Some(b.copy);
+    if let Some(copy) = kept_single_copy(address, end) {
+        return Some(copy);
     }
     let map = buffers();
     let (key, from, until) = holding_span(&map, address, end)?;
