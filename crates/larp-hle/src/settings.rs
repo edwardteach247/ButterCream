@@ -222,11 +222,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => {
+            let min_scale = if ultra_high_fps_test_enabled() { 0.15 } else { 0.33 };
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (min_scale..=1.0).contains(v))
+        }
         Target::Field { .. } => {
             if s.env == Some("LARP_FRAME_RATE") {
                 parse_frame_rate_value(&text)
@@ -474,6 +476,79 @@ fn max_setting_choice(key: &str) -> Option<&'static str> {
         "water_reflection_res_y" => "1024",
         _ => return None,
     })
+}
+
+fn ultra_high_fps_test_enabled() -> bool {
+    std::env::var("LARP_ULTRA_HIGH_FPS_TEST").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Test-only CPU-ceiling / ultra-high-FPS override table (`LARP_ULTRA_HIGH_FPS_TEST=1`).
+/// Keeps ray tracing ACTIVE in `reduced` mode (RTGI + RT reflections + BVH/TLAS/BLAS ON,
+/// RT shadows off) while minimizing non-RT pixel/shading/shadow/water/volumetric GPU load
+/// so GPU-bound cards expose the true CPU frame-rate ceiling.
+fn ultra_high_fps_test_choice(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "ray_tracing" => "reduced",
+        "distant_rt_shadows" => "off",
+        "reflection_resolution" => "half",
+        "frame_rate" => "uncapped",
+        "desired_fps" => "144",
+        "bvh_quality"
+        | "global_illumination_quality"
+        | "reflection_quality"
+        | "lighting_quality"
+        | "directional_shadow_quality"
+        | "local_shadow_quality"
+        | "mirror_quality"
+        | "particle_quality"
+        | "subsurface_scatter_quality"
+        | "tessellation"
+        | "volumetrics_quality"
+        | "volumetrics_lighting_quality"
+        | "water_quality"
+        | "water_lighting_quality"
+        | "water_simulation_quality"
+        | "water_surface_wave_sim_quality"
+        | "water_tessellation_quality"
+        | "alpha_transmission"
+        | "decal_quality"
+        | "deepsurface_quality"
+        | "fur_display_quality"
+        | "hair_simulation_quality"
+        | "pom_quality"
+        | "shadow_alpha_shadow_quality"
+        | "shadow_grass_shadows"
+        | "shadow_soft_shadows"
+        | "timecycle_quality" => "low",
+        "shadow_alpha_tinted_shadows"
+        | "shadow_long_shadows"
+        | "shadow_particle_shadows"
+        | "tree_tessellation_enabled"
+        | "volumetrics_raymarch_resolution_unclamped"
+        | "water_reflection_ssr"
+        | "map_msaa" => "off",
+        "vrs_enabled" => "on",
+        "directional_screen_space_shadow_quality" | "world_height_shadow_quality" => "0",
+        "ssro_sample_count" => "1",
+        "decoration_resolution_shift" => "3",
+        "lens_flares_screen_res_div_exponent" => "4",
+        "water_reflection_res_x" => "256",
+        "water_reflection_res_y" => "128",
+        _ => return None,
+    })
+}
+
+fn ultra_high_fps_test_env(s: &Setting) -> Option<(String, f64)> {
+    if !ultra_high_fps_test_enabled() {
+        return None;
+    }
+    let choice_text = ultra_high_fps_test_choice(s.key)?;
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(choice_text))
+        .map(|c| (c.text.to_owned(), c.value))
 }
 
 fn max_setting_env(s: &Setting) -> Option<(String, f64)> {
@@ -750,7 +825,9 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def).or_else(|| max_setting_env(def)),
+            env: env(def)
+                .or_else(|| max_setting_env(def))
+                .or_else(|| ultra_high_fps_test_env(def)),
         })
         .collect();
     for line in file.strays() {
@@ -797,7 +874,16 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or("LARP_MAX_SETTINGS")))
+                .map(|(t, _)| {
+                    let src = o.def.env.unwrap_or_else(|| {
+                        if max_settings_enabled() {
+                            "LARP_MAX_SETTINGS"
+                        } else {
+                            "LARP_ULTRA_HIGH_FPS_TEST"
+                        }
+                    });
+                    format!("{}={t} ({src})", o.def.key)
+                })
         })
         .collect();
     println!(
@@ -1503,5 +1589,25 @@ mod floor_tests {
         assert_eq!(max_setting_choice("upscaler_scale"), None);
         // Verify default upscaler_mode remains performance (0.5) out of the box.
         assert_eq!(Target::UpscalerScale.layer_default(), Some("performance"));
+    }
+
+    #[test]
+    fn ultra_high_fps_test_keys_and_choices_exist_in_settings() {
+        let mut matched = 0usize;
+        for s in SETTINGS {
+            if let Some(want) = ultra_high_fps_test_choice(s.key) {
+                matched += 1;
+                assert!(
+                    s.choices.iter().any(|c| c.text.eq_ignore_ascii_case(want)),
+                    "ultra_high_fps_test_choice({:?}) = {:?} is not in SETTINGS choices",
+                    s.key,
+                    want
+                );
+            }
+        }
+        assert!(matched >= 35, "expected ultra_high_fps_test_choice to cover low-GPU overrides");
+        // Must reduce RT without disabling it.
+        assert_eq!(ultra_high_fps_test_choice("ray_tracing"), Some("reduced"));
+        assert_eq!(ultra_high_fps_test_choice("frame_rate"), Some("uncapped"));
     }
 }

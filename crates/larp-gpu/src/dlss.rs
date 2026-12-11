@@ -180,7 +180,7 @@ pub(crate) fn effective_scale() -> f32 {
     if upscaler == OWN || !scale.is_finite() || scale <= 0.0 {
         1.0
     } else {
-        scale.clamp(0.25, 2.0)
+        scale.clamp(0.15, 2.0)
     }
 }
 
@@ -403,7 +403,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        lines.min(output / GRID).max(8.min((output / GRID).max(1))) * GRID
     };
     (side(width), side(height))
 }

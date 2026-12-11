@@ -16,7 +16,7 @@ param(
     [string]$Tour = "",
     [ValidateSet("release", "diag")]
     [string]$Profile = "release",
-    [ValidateSet("maxfps", "1440p", "default")]
+    [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
     [int]$Cycle = 0,
     [string]$Label = "run",
@@ -223,6 +223,19 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER"] = "dlss"
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
     $envMap["LARP_REFLEX"] = "off"
+} elseif ($Mode -eq "ultrahighfps") {
+    # TEST-ONLY CPU-ceiling mode: keeps RT enabled in reduced mode (RTGI + RT reflections + BVH/TLAS/BLAS ON),
+    # drops DLSS internal render scale below 0.333, and trims non-RT GPU pixel cost to expose the CPU cap.
+    $envMap["LARP_ULTRA_HIGH_FPS_TEST"] = "1"
+    $envMap["LARP_RESOLUTION"] = "1280x720"
+    $envMap["LARP_FRAME_RATE"] = "1000"
+    $envMap["LARP_UPSCALER"] = "dlss"
+    $envMap["LARP_UPSCALER_SCALE"] = "0.25"
+    $envMap["LARP_RAY_TRACING"] = "reduced"
+    $envMap["LARP_DISTANT_RT_SHADOWS"] = "0"
+    $envMap["LARP_REFLECTION_RESOLUTION"] = "half"
+    $envMap["LARP_VRS_DOWNSAMPLE"] = "1"
+    $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "1440p") {
     $envMap["LARP_RESOLUTION"] = "2560x1440"
     $envMap["LARP_FRAME_RATE"] = "144"
@@ -261,7 +274,7 @@ foreach ($k in $envMap.Keys) {
 }
 
 $cliArgs = @("run", ('"{0}"' -f $gameExe), "--execute")
-if ($Mode -eq "maxfps") {
+if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps") {
     $cliArgs += @("--console", "series-s")
 } elseif ($Mode -eq "1440p") {
     $cliArgs += @("--console", "series-x")
