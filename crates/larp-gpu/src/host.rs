@@ -13897,6 +13897,43 @@ impl HostList {
         self.has_entries.store(true, Ordering::Relaxed);
     }
 
+    /// Move-only fast path of [`HostList::stated_batch`] when each texture in
+    /// the barrier call is distinct (`copies.len() == textures.len()`) and the
+    /// caller no longer needs `copies` afterwards: moves each `Arc<HostTexture>`
+    /// directly into `self.entries` with zero extra atomic refcount bump/drop.
+    pub(crate) fn stated_batch_owned(
+        &self,
+        copies: &mut Vec<std::sync::Arc<crate::resource::HostTexture>>,
+        textures: &[crate::barriers::Texture],
+        says: &[(usize, bool)],
+    ) {
+        if textures.is_empty() {
+            return;
+        }
+        let mut named_guard = None;
+        for &(at, written) in says {
+            let copy = &copies[at];
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if !written && lately_has(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key) {
+                continue;
+            }
+            let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
+            named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
+        }
+        if named_guard.is_some() {
+            drop(named_guard);
+            self.has_named.store(true, Ordering::Relaxed);
+        }
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.reserve(textures.len());
+            for (copy, texture) in copies.drain(..).zip(textures.iter()) {
+                entries.push((copy, texture.sub, texture.layout[1]));
+            }
+        }
+        self.has_entries.store(true, Ordering::Relaxed);
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
@@ -15385,6 +15422,43 @@ impl HostList {
             return false;
         }
         self.hold_copy_miss(shadow, copy, slot)
+    }
+
+    /// Batched variant of [`HostList::hold_copy`] for barrier groups: skips all
+    /// lock-free `held_lately` hits first and acquires `self.deferred` at most
+    /// once across all misses in the batch.
+    pub(crate) fn hold_copies(&self, shadows: &[std::sync::Arc<crate::shadow::Shadow>]) {
+        let mut deferred_guard = None;
+        for shadow in shadows {
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            let slot = lately_slot(copy);
+            if lately_has(&self.held_lately, slot, copy) {
+                #[cfg(feature = "diagnostics")]
+                crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+                continue;
+            }
+            let deferred = deferred_guard.get_or_insert_with(|| self.deferred());
+            let first = match deferred.copies_held.entry(copy) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    shadow.note_held();
+                    self.has_copies_held.store(true, Ordering::Relaxed);
+                    if shadow.has_direct() {
+                        self.has_direct_held.store(true, Ordering::Relaxed);
+                    }
+                    v.insert(shadow.clone());
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            };
+            lately_put(&self.held_lately, slot, copy);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::descriptor::host::drawstat;
+                drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = first;
+        }
     }
 
     fn hold_copy_miss(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, copy: usize, slot: usize) -> bool {

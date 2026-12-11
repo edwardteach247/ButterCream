@@ -312,6 +312,21 @@ pub fn run(
         // no title thread running yet; `cbv_min_align = 1` because `hooks::constant_uploads`
         // already patches CBV alignment at the 6 callers.
         unsafe {
+            let dl = larp_hle::direct_list_hooks();
+            larp_recomp::render::set_direct_list_hooks(larp_recomp::render::DirectListHooks {
+                vtable_std: dl.vtable_std,
+                vtable_newer: dl.vtable_newer,
+                set_pipeline: dl.set_pipeline,
+                set_cmp_table: dl.set_cmp_table,
+                set_gfx_table: dl.set_gfx_table,
+                set_cmp_constants: dl.set_cmp_constants,
+                set_gfx_constants: dl.set_gfx_constants,
+                set_cmp_srv: dl.set_cmp_srv,
+                set_gfx_srv: dl.set_gfx_srv,
+                set_cmp_uav: dl.set_cmp_uav,
+                set_gfx_uav: dl.set_gfx_uav,
+                execute_indirect: dl.execute_indirect,
+            });
             larp_recomp::apply_asked(
                 image.base(),
                 image.info().size_of_image as usize,

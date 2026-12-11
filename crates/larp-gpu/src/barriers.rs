@@ -155,6 +155,22 @@ fn narrow_barriers_enabled() -> bool {
     })
 }
 
+/// Default ON (`LARP_SCOPED_INDIRECT_WIDEN=0` disables): skip widening all
+/// ~130/frame title `EXECUTE_INDIRECT` barriers to `COMPUTE_SHADING |
+/// SHADER_RESOURCE`; instead emit a resource-scoped `D3D12_BUFFER_BARRIER`
+/// (`clamp_before`) right before the ~10/frame helper compute dispatches
+/// (`expand_rect_draw`, `bound_split`, or `diag` `record_check`).
+pub(crate) fn scoped_indirect_widen_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SCOPED_INDIRECT_WIDEN").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "barriers: scoped indirect compute-helper widening (LARP_SCOPED_INDIRECT_WIDEN)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn stage_state_after_compute(mut st: u8) -> u8 {
     // A compute dispatch scheduled after a GFX->CS barrier means a subsequent
@@ -1518,6 +1534,43 @@ impl Wait {
     }
 }
 
+/// Records a resource-scoped `D3D12_BUFFER_BARRIER` ordering `src` (and
+/// optional distinct `count`) into `COMPUTE_SHADING | SHADER_RESOURCE` right
+/// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
+/// reads indirect arguments. Replaces unconditional global `Read::widen()`.
+pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
+    if !scoped_indirect_widen_enabled() {
+        return;
+    }
+    list.mark_gpu_barrier_work();
+    let src_raw = src.as_raw();
+    let mut barriers = [
+        Buffer {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            resource: src_raw,
+            offset: 0,
+            size: u64::MAX,
+        },
+        Buffer {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            resource: std::ptr::null_mut(),
+            offset: 0,
+            size: u64::MAX,
+        },
+    ];
+    let mut n = 1usize;
+    if let Some(c) = count {
+        let c_raw = c.as_raw();
+        if c_raw != src_raw {
+            barriers[1].resource = c_raw;
+            n = 2;
+        }
+    }
+    record(&list.list7, &[], &barriers[..n], &[]);
+}
+
 /// Records the wait after an indirect-argument clamp on `list`'s scratch
 /// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
 /// so unrelated GPU work is not stalled.
@@ -1726,7 +1779,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        read.widen();
+        if !scoped_indirect_widen_enabled() {
+            read.widen();
+        }
         read.host_access();
         read.coalesce_globals();
         read.coalesce_buffers();
@@ -1745,8 +1800,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             list.set_stage_state(st);
         }
-        for shadow in &read.buffer_copies {
-            list.hold_copy(shadow);
+        if !read.buffer_copies.is_empty() {
+            list.hold_copies(&read.buffer_copies);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1766,15 +1821,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
         {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
-            list.stated_batch(&read.copies, &read.textures, &read.says);
+            if read.twins.is_empty() && !do_clears && read.textures.len() == read.copies.len() {
+                list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
+            } else {
+                list.stated_batch(&read.copies, &read.textures, &read.says);
+            }
         }
         let invalidates_twin = read.textures.iter().any(Texture::discards_contents);
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
-        let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
         read.post_clear_barriers.clear();
         if do_clears {
             for &(tex_idx, _, _) in &read.aliased_clears {

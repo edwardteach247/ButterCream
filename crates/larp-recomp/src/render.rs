@@ -480,6 +480,74 @@ pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
 // 3. `vic_BindGraphicsDescriptorTables` (`+0x248c2a0`) &
 //    `vic_BindComputeDescriptorTables` (`+0x248c6b0`).
 
+/// Direct `larp-gpu::list` function pointers registered at startup to bypass
+/// the always-false inline ring check (`put == 0`) and COM vtable double
+/// dereferences on hot render-thread calls (`LARP_RECOMP_DIRECT_LIST=0` disables).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DirectListHooks {
+    pub vtable_std: usize,
+    pub vtable_newer: usize,
+    pub set_pipeline: usize,
+    pub set_cmp_table: usize,
+    pub set_gfx_table: usize,
+    pub set_cmp_constants: usize,
+    pub set_gfx_constants: usize,
+    pub set_cmp_srv: usize,
+    pub set_gfx_srv: usize,
+    pub set_cmp_uav: usize,
+    pub set_gfx_uav: usize,
+    pub execute_indirect: usize,
+}
+
+static DIRECT_VT_STD: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_VT_NEWER: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_SET_PSO: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_CMP_TABLE: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_GFX_TABLE: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_CMP_CONSTS: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_GFX_CONSTS: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_CMP_SRV: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_GFX_SRV: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_CMP_UAV: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_GFX_UAV: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_EXEC_INDIRECT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers `larp-gpu::list` direct entry points (disabled if
+/// `LARP_RECOMP_DIRECT_LIST=0`). Must be called before title threads spawn.
+pub fn set_direct_list_hooks(hooks: DirectListHooks) {
+    let off = std::env::var("LARP_RECOMP_DIRECT_LIST").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    if off {
+        tracing::info!("surgical recomp [render]: direct list bypass disabled (LARP_RECOMP_DIRECT_LIST=0)");
+        return;
+    }
+    DIRECT_SET_PSO.store(hooks.set_pipeline, Relaxed);
+    DIRECT_CMP_TABLE.store(hooks.set_cmp_table, Relaxed);
+    DIRECT_GFX_TABLE.store(hooks.set_gfx_table, Relaxed);
+    DIRECT_CMP_CONSTS.store(hooks.set_cmp_constants, Relaxed);
+    DIRECT_GFX_CONSTS.store(hooks.set_gfx_constants, Relaxed);
+    DIRECT_CMP_SRV.store(hooks.set_cmp_srv, Relaxed);
+    DIRECT_GFX_SRV.store(hooks.set_gfx_srv, Relaxed);
+    DIRECT_CMP_UAV.store(hooks.set_cmp_uav, Relaxed);
+    DIRECT_GFX_UAV.store(hooks.set_gfx_uav, Relaxed);
+    DIRECT_EXEC_INDIRECT.store(hooks.execute_indirect, Relaxed);
+    DIRECT_VT_STD.store(hooks.vtable_std, Release);
+    DIRECT_VT_NEWER.store(hooks.vtable_newer, Release);
+    tracing::info!("surgical recomp [render]: direct larp-gpu::list bypass active (LARP_RECOMP_DIRECT_LIST)");
+}
+
+#[inline(always)]
+unsafe fn is_direct_larp_list(cmd_list: *mut u8) -> bool {
+    let vt_newer = DIRECT_VT_NEWER.load(Relaxed);
+    if vt_newer == 0 {
+        return false;
+    }
+    let vt = unsafe { *(cmd_list as *const usize) };
+    vt == vt_newer || vt == DIRECT_VT_STD.load(Relaxed)
+}
+
 type VoidCtxFn = unsafe extern "win64" fn(*mut u8);
 type SetPsoVtableFn = unsafe extern "win64" fn(*mut u8, *const u8);
 type SetRootSigVtableFn = unsafe extern "win64" fn(*mut u8, *const u8);
@@ -493,6 +561,11 @@ type FillTableFn = unsafe extern "win64" fn(*mut u8, *const u8, *mut u8);
 unsafe fn emit_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64) {
     // SAFETY: exact D3D12.X packet encoding verified against `+0x248c42c..+0x248c46b`.
     unsafe {
+        if is_direct_larp_list(cmd_list) {
+            let f: SetRootTableVtableFn = std::mem::transmute(DIRECT_CMP_TABLE.load(Relaxed));
+            f(cmd_list, root_idx, gpu_handle);
+            return;
+        }
         let cur = *(cmd_list.add(0x18) as *const *mut u8);
         let end = *(cmd_list.add(0x30) as *const *mut u8);
         if cur < end {
@@ -515,6 +588,16 @@ unsafe fn emit_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64) {
 unsafe fn emit_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_off: usize) {
     // SAFETY: exact D3D12.X packet encoding verified against `+0x248c4ed..+0x248c52d`.
     unsafe {
+        if is_direct_larp_list(cmd_list) {
+            let fn_addr = if vtable_off == 0x158 {
+                DIRECT_CMP_SRV.load(Relaxed)
+            } else {
+                DIRECT_CMP_UAV.load(Relaxed)
+            };
+            let f: SetRootViewVtableFn = std::mem::transmute(fn_addr);
+            f(cmd_list, root_idx, gpu_va);
+            return;
+        }
         let cur = *(cmd_list.add(0x18) as *const *mut u8);
         let end = *(cmd_list.add(0x30) as *const *mut u8);
         if cur < end {
@@ -574,18 +657,23 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                 (ctx.add(pso_cache_off) as *mut *const u8).write(pso);
                 std::ptr::copy_nonoverlapping(pso.add(0x10), cmd_list.add(0x544), 32);
 
-                let cur = *(cmd_list.add(0x18) as *const *mut u8);
-                let end = *(cmd_list.add(0x30) as *const *mut u8);
-                if cur < end {
-                    std::ptr::copy_nonoverlapping(pso.add(0x10), cur, 28);
-                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(0x1c));
-                    *cmd_list.add(0x140) = 1;
-                    let w20 = *(pso.add(0x20) as *const u32);
-                    *cmd_list.add(0x141) = ((w20 >> 20) & 1) as u8;
-                } else {
-                    let vt = *(cmd_list as *const *const usize);
-                    let set_pso: SetPsoVtableFn = std::mem::transmute(*vt.add(0xc8 / 8));
+                if is_direct_larp_list(cmd_list) {
+                    let set_pso: SetPsoVtableFn = std::mem::transmute(DIRECT_SET_PSO.load(Relaxed));
                     set_pso(cmd_list, pso);
+                } else {
+                    let cur = *(cmd_list.add(0x18) as *const *mut u8);
+                    let end = *(cmd_list.add(0x30) as *const *mut u8);
+                    if cur < end {
+                        std::ptr::copy_nonoverlapping(pso.add(0x10), cur, 28);
+                        (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(0x1c));
+                        *cmd_list.add(0x140) = 1;
+                        let w20 = *(pso.add(0x20) as *const u32);
+                        *cmd_list.add(0x141) = ((w20 >> 20) & 1) as u8;
+                    } else {
+                        let vt = *(cmd_list as *const *const usize);
+                        let set_pso: SetPsoVtableFn = std::mem::transmute(*vt.add(0xc8 / 8));
+                        set_pso(cmd_list, pso);
+                    }
                 }
 
                 if !IS_COMPUTE {
@@ -598,9 +686,11 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
         // 2. Root signature update (if changed).
         let root_sig = *(pipe.add(0x118) as *const *const u8);
         if *(ctx.add(root_sig_cache_off) as *const *const u8) != root_sig {
-            let vt = *(cmd_list as *const *const usize);
-            let set_rs: SetRootSigVtableFn = std::mem::transmute(*vt.add(0x108 / 8));
-            set_rs(cmd_list, root_sig);
+            if !is_direct_larp_list(cmd_list) {
+                let vt = *(cmd_list as *const *const usize);
+                let set_rs: SetRootSigVtableFn = std::mem::transmute(*vt.add(0x108 / 8));
+                set_rs(cmd_list, root_sig);
+            }
             let rs_after = *(pipe.add(0x118) as *const *const u8);
             (ctx.add(root_sig_cache_off) as *mut *const u8).write(rs_after);
             let dirty_b = ctx.add(root_sig_dirty_off);
@@ -697,21 +787,26 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
             if count != 0 {
                 let ridx = *pipe.add(0x10e) as u32;
                 let src = ctx.add(root_consts_off) as *const u32;
-                let cur = *(cmd_list.add(0x18) as *const *mut u8);
-                let end = *(cmd_list.add(0x30) as *const *mut u8);
-                if cur < end {
-                    let hdr = *(cmd_list.add(0x344 + (ridx as usize) * 4) as *const u32);
-                    if hdr <= 0x3fff_ffff {
-                        *cmd_list.add(0x140) = 1;
-                    }
-                    let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
-                    (cur as *mut u32).write(pkt);
-                    std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
-                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
-                } else {
-                    let vt = *(cmd_list as *const *const usize);
-                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x138 / 8));
+                if is_direct_larp_list(cmd_list) {
+                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(DIRECT_CMP_CONSTS.load(Relaxed));
                     set_consts(cmd_list, ridx, count, src, 0);
+                } else {
+                    let cur = *(cmd_list.add(0x18) as *const *mut u8);
+                    let end = *(cmd_list.add(0x30) as *const *mut u8);
+                    if cur < end {
+                        let hdr = *(cmd_list.add(0x344 + (ridx as usize) * 4) as *const u32);
+                        if hdr <= 0x3fff_ffff {
+                            *cmd_list.add(0x140) = 1;
+                        }
+                        let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
+                        (cur as *mut u32).write(pkt);
+                        std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
+                        (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
+                    } else {
+                        let vt = *(cmd_list as *const *const usize);
+                        let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x138 / 8));
+                        set_consts(cmd_list, ridx, count, src, 0);
+                    }
                 }
             }
         }
@@ -754,6 +849,11 @@ unsafe fn emit_gfx_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64)
     // SAFETY: exact D3D12.X graphics root-table packet encoding verified against
     // `+0x00321ec..+0x0032296` and `+0x003222a..+0x00322e8`.
     unsafe {
+        if is_direct_larp_list(cmd_list) {
+            let f: SetRootTableVtableFn = std::mem::transmute(DIRECT_GFX_TABLE.load(Relaxed));
+            f(cmd_list, root_idx, gpu_handle);
+            return;
+        }
         let cur = *(cmd_list.add(0x18) as *const *mut u8);
         let end = *(cmd_list.add(0x30) as *const *mut u8);
         if cur < end {
@@ -777,8 +877,18 @@ unsafe fn emit_gfx_root_table(cmd_list: *mut u8, root_idx: u32, gpu_handle: u64)
 #[inline(always)]
 unsafe fn emit_gfx_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_off: usize) -> bool {
     // SAFETY: exact D3D12.X graphics root-view packet encoding verified against
-    // `+0x003230e..+0x003238c` (CBV) and `+0x00323b3..+0x0032425` (SRV).
+    // `+0x003230e..+0x003238c` (SRV) and `+0x00323b3..+0x0032425` (UAV).
     unsafe {
+        if is_direct_larp_list(cmd_list) {
+            let fn_addr = if vtable_off == 0x160 {
+                DIRECT_GFX_SRV.load(Relaxed)
+            } else {
+                DIRECT_GFX_UAV.load(Relaxed)
+            };
+            let f: SetRootViewVtableFn = std::mem::transmute(fn_addr);
+            f(cmd_list, root_idx, gpu_va);
+            return true;
+        }
         let cur = *(cmd_list.add(0x18) as *const *mut u8);
         let end = *(cmd_list.add(0x30) as *const *mut u8);
         if cur < end {
@@ -894,29 +1004,34 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
             if count != 0 {
                 let ridx = *pipe.add(0x56) as u32;
                 let src = ctx.add(0x47a48) as *const u32;
-                let cur = *(cmd_list.add(0x18) as *const *mut u8);
-                let end = *(cmd_list.add(0x30) as *const *mut u8);
-                if cur < end {
-                    let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
-                    if hdr < 0x4000_0000 {
-                        *cmd_list.add(0x140) = 1;
-                    } else {
-                        let extra = match count {
-                            1 => 0,
-                            2 => 0x100,
-                            4 => 0x200,
-                            _ => 0x300,
-                        };
-                        hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
-                    }
-                    let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
-                    (cur as *mut u32).write(pkt);
-                    std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
-                    (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
-                } else {
-                    let vt = *(cmd_list as *const *const usize);
-                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
+                if is_direct_larp_list(cmd_list) {
+                    let set_consts: SetRootConstsVtableFn = std::mem::transmute(DIRECT_GFX_CONSTS.load(Relaxed));
                     set_consts(cmd_list, ridx, count, src, 0);
+                } else {
+                    let cur = *(cmd_list.add(0x18) as *const *mut u8);
+                    let end = *(cmd_list.add(0x30) as *const *mut u8);
+                    if cur < end {
+                        let mut hdr = *(cmd_list.add(0x144 + (ridx as usize) * 4) as *const u32);
+                        if hdr < 0x4000_0000 {
+                            *cmd_list.add(0x140) = 1;
+                        } else {
+                            let extra = match count {
+                                1 => 0,
+                                2 => 0x100,
+                                4 => 0x200,
+                                _ => 0x300,
+                            };
+                            hdr = adjust_gfx_packet_hdr(hdr, extra, *cmd_list.add(0x548));
+                        }
+                        let pkt = hdr.wrapping_add(count.wrapping_sub(1) << 16);
+                        (cur as *mut u32).write(pkt);
+                        std::ptr::copy_nonoverlapping(src, cur.add(4) as *mut u32, count as usize);
+                        (cmd_list.add(0x18) as *mut *mut u8).write(cur.add(4 + (count as usize) * 4));
+                    } else {
+                        let vt = *(cmd_list as *const *const usize);
+                        let set_consts: SetRootConstsVtableFn = std::mem::transmute(*vt.add(0x140 / 8));
+                        set_consts(cmd_list, ridx, count, src, 0);
+                    }
                 }
             }
         }
@@ -1331,8 +1446,12 @@ pub extern "win64" fn recomp_indirect_draw_dispatch(ctx: *mut u8, arg_obj: *cons
             };
             let arg_offset = base_off.wrapping_add(extra_off) as u64;
             let cmd_sig = *((base + INDIRECT_CMD_SIG_RVA) as *const *const u8);
-            let vt = *(cmd_list as *const *const usize);
-            let exec_ind: ExecuteIndirectVtableFn = std::mem::transmute(*vt.add(0x1e8 / 8));
+            let exec_ind: ExecuteIndirectVtableFn = if is_direct_larp_list(cmd_list) {
+                std::mem::transmute(DIRECT_EXEC_INDIRECT.load(Relaxed))
+            } else {
+                let vt = *(cmd_list as *const *const usize);
+                std::mem::transmute(*vt.add(0x1e8 / 8))
+            };
             exec_ind(cmd_list, cmd_sig, 1, arg_buf, arg_offset, 0, 0);
         }
     }
@@ -1349,8 +1468,12 @@ pub extern "win64" fn recomp_indirect_draw_offset(ctx: *mut u8, ptr: u64) {
             let arg_offset = ptr.wrapping_sub(heap_base);
             let arg_buf = *((base + INDIRECT_ARG_BUF_RVA) as *const usize);
             let cmd_sig = *((base + INDIRECT_CMD_SIG_RVA) as *const *const u8);
-            let vt = *(cmd_list as *const *const usize);
-            let exec_ind: ExecuteIndirectVtableFn = std::mem::transmute(*vt.add(0x1e8 / 8));
+            let exec_ind: ExecuteIndirectVtableFn = if is_direct_larp_list(cmd_list) {
+                std::mem::transmute(DIRECT_EXEC_INDIRECT.load(Relaxed))
+            } else {
+                let vt = *(cmd_list as *const *const usize);
+                std::mem::transmute(*vt.add(0x1e8 / 8))
+            };
             exec_ind(cmd_list, cmd_sig, 1, arg_buf, arg_offset, 0, 0);
         }
     }
