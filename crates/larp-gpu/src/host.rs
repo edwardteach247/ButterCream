@@ -2794,6 +2794,75 @@ fn resolve_pipe_names(ids: &[u32]) -> std::collections::BTreeSet<String> {
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
+/// `HostList::pass_state` codes returned by [`HostList::take_pass_state`].
+pub(crate) const PASS_STATE_NONE: u8 = 0;
+pub(crate) const PASS_STATE_FULL: u8 = 1;
+pub(crate) const PASS_STATE_KEEP_HEAPS: u8 = 2;
+
+/// Dynamic view-heap slots borrowed by `record_plane_pass` on a `HostList`;
+/// returned automatically when the list is cleared, released, or dropped.
+#[derive(Default)]
+struct PlaneSlots(Vec<(usize, u32, u32)>);
+
+impl PlaneSlots {
+    fn clear(&mut self) {
+        for (heap, first, n) in self.0.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+    }
+}
+
+impl Drop for PlaneSlots {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Default ON (`LARP_TWIN_SAME_HEAP=0` disables): allocate `record_plane_pass`
+/// SRVs in the list's already-bound title view heap so `twin_out` never calls
+/// `SetDescriptorHeaps` (eliminating two full GPU pipeline flushes per pass).
+#[inline]
+fn twin_same_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TWIN_SAME_HEAP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "depth twins: reuse bound view heap for plane pass (LARP_TWIN_SAME_HEAP)");
+        on
+    })
+}
+
+/// Default ON (`LARP_SKIP_IDLE_TOUCH=0` disables): skip building `Touch` maps
+/// for graphics submissions when the async compute queue has zero flights in
+/// flight and has been idle for >8 frames.
+#[inline]
+fn skip_idle_touch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SKIP_IDLE_TOUCH").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "submissions: skip Touch::of on graphics when compute queue is idle (LARP_SKIP_IDLE_TOUCH)");
+        on
+    })
+}
+
+/// Default ON (`LARP_COMPUTE_CARD_CHECK=0` disables): record `card.check`
+/// compare/fetch compute shaders onto a `COMPUTE` command list for compute
+/// submissions so `execute_split` never bounces `COMPUTE -> GRAPHICS -> COMPUTE`.
+#[inline]
+fn compute_card_check_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_COMPUTE_CARD_CHECK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "submissions: compute-typed card.check lists (LARP_COMPUTE_CARD_CHECK)");
+        on
+    })
+}
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -2909,10 +2978,14 @@ pub(crate) struct HostList {
     /// (`0` if this list did not bind heap buffer tables or sync mode ran inline).
     heap_pass_stamp: std::sync::atomic::AtomicU64,
     /// The pass that draws a depth plane's twin into the plane was
-    /// recorded and left the list with its own heap, graphics root
-    /// signature, pipeline, target, viewport, scissor and topology
-    /// ([`HostList::pass_state_left`]).
-    pass_state: std::sync::atomic::AtomicBool,
+    /// recorded and left the list with its own state
+    /// ([`HostList::take_pass_state`]: `PASS_STATE_FULL` or `PASS_STATE_KEEP_HEAPS`).
+    pass_state: std::sync::atomic::AtomicU8,
+    /// Title view heap (`This as usize`) currently bound via `SetDescriptorHeaps`
+    /// on this open host list (`0` if none bound yet or invalidated by foreign pass).
+    bound_view_heap: std::sync::atomic::AtomicUsize,
+    has_plane_slots: std::sync::atomic::AtomicBool,
+    plane_slots: Mutex<PlaneSlots>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3238,6 +3311,10 @@ struct PlanePass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    /// Lock-free fast cache for the 4 standard depth formats:
+    /// [0]=(false, D32_FLOAT=40), [1]=(true, D16_UNORM=55),
+    /// [2]=(false, D24_UNORM_S8_UINT=45), [3]=(false, D32_FLOAT_S8X24_UINT=20).
+    fast: [OnceLock<Option<PlanePipeline>>; 4],
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -3272,6 +3349,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
+                fast: [const { OnceLock::new() }; 4],
                 made: Mutex::default(),
             })
         }
@@ -3328,14 +3406,19 @@ pub(crate) fn compile(
 }
 
 impl PlanePass {
-    /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
-    /// or of floats and the depth format `format`.
-    fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
-            return pipeline.clone();
+    #[inline]
+    fn fast_slot(steps: bool, format: DXGI_FORMAT) -> Option<usize> {
+        match (steps, format.0) {
+            (false, 40) => Some(0),
+            (true, 55) => Some(1),
+            (false, 45) => Some(2),
+            (false, 20) => Some(3),
+            _ => None,
         }
-        let pipeline = match Self::make(steps, format) {
+    }
+
+    fn build_logged(steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -3346,7 +3429,25 @@ impl PlanePass {
                 );
                 None
             }
-        };
+        }
+    }
+
+    /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
+    /// or of floats and the depth format `format`.
+    fn pipeline_ref(&self, steps: bool, format: DXGI_FORMAT) -> Option<(&ID3D12RootSignature, &ID3D12PipelineState)> {
+        let slot = Self::fast_slot(steps, format)?;
+        self.fast[slot]
+            .get_or_init(|| Self::build_logged(steps, format))
+            .as_ref()
+            .map(|(r, p)| (r, p))
+    }
+
+    fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
+            return pipeline.clone();
+        }
+        let pipeline = Self::build_logged(steps, format);
         made.push((steps, format.0, pipeline.clone()));
         pipeline
     }
@@ -3421,14 +3522,18 @@ impl PlanePass {
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
+/// Returns `Some(kept_heaps)` if the pass recorded at least one draw (`kept_heaps == true`
+/// means it reused the list's already-bound title descriptor heap with ZERO `SetDescriptorHeaps`
+/// pipeline flush; `false` means it bound `pass.views`). Returns `None` if nothing was recorded.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
     sub: [u32; 6],
-) {
+) -> Option<bool> {
+    let list = &host_list.list;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return None;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -3441,13 +3546,17 @@ fn record_plane_pass(
         19 => 20,
         typed => typed,
     });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+    let owned_pipe;
+    let (root, pipeline) = if let Some(pair) = pass.pipeline_ref(steps, format) {
+        pair
+    } else {
+        owned_pipe = pass.pipeline(steps, format)?;
+        (&owned_pipe.0, &owned_pipe.1)
     };
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
     if slices == 0 || mips == 0 {
-        return;
+        return None;
     }
     let whole = sub == crate::barriers::WHOLE;
     let (slice_range, mip_range) = if whole {
@@ -3456,7 +3565,7 @@ fn record_plane_pass(
         // Single subresource index; skip if it targets only the stencil plane (>= mips * slices).
         let idx = sub[0];
         if idx >= mips * slices {
-            return;
+            return None;
         }
         let s = idx / mips;
         let m = idx % mips;
@@ -3464,7 +3573,7 @@ fn record_plane_pass(
     } else {
         // Range barrier: skip if its plane range excludes plane 0 (depth).
         if sub[5] > 0 && sub[4] > 0 {
-            return;
+            return None;
         }
         (
             sub[2]..sub[2].saturating_add(sub[3]).min(slices),
@@ -3472,23 +3581,43 @@ fn record_plane_pass(
         )
     };
     if slice_range.is_empty() || mip_range.is_empty() {
-        return;
+        return None;
     }
-    // Bind invariant descriptor heap, root signature, PSO and topology once
-    // before the (slice, mip) loop instead of re-binding on every subresource.
+    let needed = (slice_range.len() * mip_range.len()) as u32;
+    let bound_heap = if twin_same_heap_enabled() {
+        let h = host_list.bound_view_heap.load(Ordering::Relaxed);
+        if h != 0
+            && let Some(hh) = crate::descriptor::heap(h as crate::object::This).host()
+            && let Some(first) = hh.dynamic(needed)
+        {
+            host_list.plane_slots.lock().unwrap_or_else(|e| e.into_inner()).0.push((h, first, needed));
+            host_list.has_plane_slots.store(true, Ordering::Relaxed);
+            Some((hh, first))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let kept_heaps = bound_heap.is_some();
+    // Bind invariant root signature, PSO and topology once before the (slice, mip)
+    // loop; skip `SetDescriptorHeaps` completely when reusing the bound title heap!
     // SAFETY: an open list; the pass's heap, root signature and pipeline live
     // for the process.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&root);
-        list.SetPipelineState(&pipeline);
+        if !kept_heaps {
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            host_list.bound_view_heap.store(0, Ordering::Relaxed);
+        }
+        list.SetGraphicsRootSignature(root);
+        list.SetPipelineState(pipeline);
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
+    let mut slot_offset = 0u32;
     for slice in slice_range {
         for mip in mip_range.clone() {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -3517,11 +3646,20 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+            let (cpu, gpu) = if let Some((hh, first)) = bound_heap {
+                let idx = first + slot_offset;
+                slot_offset += 1;
+                (hh.cpu(idx), hh.gpu_handle(idx))
+            } else {
+                let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                (
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: pass.cpu + (slot * pass.step) as usize,
+                    },
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: pass.gpu + u64::from(slot * pass.step),
+                    },
+                )
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
@@ -3550,6 +3688,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    Some(kept_heaps)
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -4040,6 +4179,9 @@ struct CardWork {
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
     check: Vec<Prelude>,
+    /// Compute-typed compare lists for `COMPUTE` queue submissions
+    /// (`LARP_COMPUTE_CARD_CHECK=1`), avoiding `execute_split` bounces.
+    check_compute: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -4444,9 +4586,9 @@ struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// The lists of ours the plan recorded (whether the compare, the
-    /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    /// The lists of ours the plan recorded (`0`=sync, `1`=check direct,
+    /// `2`=check compute), given back by `Host::card_done`.
+    lists: Vec<(u8, Prelude)>,
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
@@ -7860,15 +8002,20 @@ impl Host {
     /// of their own, they keep their allocators.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
+        self.own_pair_of(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    #[track_caller]
+    fn own_pair_of(&self, list_type: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    self.device.CreateCommandAllocator(list_type)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        .CreateCommandList(0, list_type, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -7974,7 +8121,10 @@ impl Host {
                 has_direct_held: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
-                pass_state: std::sync::atomic::AtomicBool::new(false),
+                pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
+                bound_view_heap: std::sync::atomic::AtomicUsize::new(0),
+                has_plane_slots: std::sync::atomic::AtomicBool::new(false),
+                plane_slots: Mutex::default(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -10110,6 +10260,7 @@ impl Host {
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
+                check_compute: Vec::new(),
                 fetch: list()?,
                 root,
                 pso,
@@ -10209,6 +10360,7 @@ impl Host {
         &self,
         runs: &[&HostList],
         flown: bool,
+        queue: usize,
         mut tail: Option<&mut SubmissionTail<'_>>,
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
@@ -10328,7 +10480,7 @@ impl Host {
         if !copies.is_empty() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut used: Vec<(u8, Prelude)> = Vec::new();
         let mut to_exec: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
@@ -10410,7 +10562,7 @@ impl Host {
                 Ok(cmd) => to_exec.push(Some(cmd)),
                 Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
-            used.push((false, sync));
+            used.push((0, sync));
         }
         // Behind the send-up, in a list of their own (every buffer starts
         // it in the common state and is in one state there: a copy's
@@ -10444,7 +10596,7 @@ impl Host {
                 Ok(cmd) => to_exec.push(Some(cmd)),
                 Err(e) => fail(format_args!("copies between host copies on the card could not be sent ({e})")),
             }
-            used.push((false, sync));
+            used.push((0, sync));
         }
         if !to_exec.is_empty() {
             // SAFETY: closed command lists recorded above, executed in order in one WDDM batch.
@@ -10494,10 +10646,23 @@ impl Host {
                 tail.ensure_open();
             }
             let tail = tail.as_deref();
+            let use_compute_check = queue == crate::queues::COMPUTE
+                && crate::queues::compute_queue()
+                && compute_card_check_enabled()
+                && tail.is_none();
             let check = new_tail_list_if_needed(tail.is_some(), || {
-                work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
-                    fail(format_args!("no host list for the compare of host copies in the card's memory"))
-                })
+                if use_compute_check {
+                    work.check_compute
+                        .pop()
+                        .or_else(|| self.own_pair_of(D3D12_COMMAND_LIST_TYPE_COMPUTE))
+                        .unwrap_or_else(|| {
+                            fail(format_args!("no compute host list for the compare of host copies in the card's memory"))
+                        })
+                } else {
+                    work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
+                        fail(format_args!("no host list for the compare of host copies in the card's memory"))
+                    })
+                }
             });
             let list = tail
                 .map(SubmissionTail::list)
@@ -10609,7 +10774,7 @@ impl Host {
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             if let Some(check) = check {
-                plan.lists.push((true, check));
+                plan.lists.push((if use_compute_check { 2 } else { 1 }, check));
             }
         }
         work.out += 1;
@@ -10636,8 +10801,12 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        for (kind, list) in plan.lists {
+            match kind {
+                2 => work.check_compute.push(list),
+                1 => work.check.push(list),
+                _ => work.sync.push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -12625,7 +12794,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_PREP);
-        let card = self.card_before(runs, flown, tail.as_mut());
+        let card = self.card_before(runs, flown, queue, tail.as_mut());
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -12634,11 +12803,29 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
+        static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if late && queue == crate::queues::COMPUTE {
+            LAST_COMPUTE_FRAME.store(crate::frame::current().max(1), Ordering::Relaxed);
+        }
+        let last_c = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
+        let compute_active = last_c != 0 && crate::frame::current().saturating_sub(last_c) <= 8;
+        let compute_in_flight = late
+            && queue == crate::queues::GRAPHICS
+            && {
+                let sig = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+                // SAFETY: plain fence query.
+                sig > 0 && unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() } < sig
+            };
+        let need_touch = late
+            && (!skip_idle_touch_enabled()
+                || queue != crate::queues::GRAPHICS
+                || compute_active
+                || compute_in_flight);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch = need_touch.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -12648,10 +12835,6 @@ impl Host {
         }
         let staged_directories = self.stage_memory_directories(runs, this_submission);
         if late {
-            static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if queue == crate::queues::COMPUTE {
-                LAST_COMPUTE_FRAME.store(crate::frame::current().max(1), Ordering::Relaxed);
-            }
             let mut pre_count = 0usize;
             let mut pre_marked = false;
             if let Some(batch) = pre_lists {
@@ -12675,10 +12858,9 @@ impl Host {
                     // subsequent compute submissions wait only for ~0.1 ms texture uploads
                     // instead of the full graphics render pass. When compute is idle
                     // (e.g. `LARP_SUBRENDER_WORKERS=8`), skip the extra WDDM Execute/Signal split.
-                    let last_c = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
-                    let compute_active = last_c != 0
+                    let pre_compute_active = last_c != 0
                         && crate::frame::current().saturating_sub(last_c) <= 4;
-                    if pre_count < lists.len() && compute_active {
+                    if pre_count < lists.len() && pre_compute_active {
                         ends.insert(0, pre_count);
                         for g in &mut groups_of {
                             *g += 1;
@@ -13379,6 +13561,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.bound_view_heap.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -13462,7 +13645,11 @@ impl HostList {
         if std::mem::replace(self.has_twins.get_mut(), false) {
             self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        *self.pass_state.get_mut() = false;
+        *self.pass_state.get_mut() = PASS_STATE_NONE;
+        *self.bound_view_heap.get_mut() = 0;
+        if std::mem::replace(self.has_plane_slots.get_mut(), false) {
+            self.plane_slots.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         *self.pipe_count.get_mut() = 0;
         *self.last_pipe.get_mut() = 0;
         if std::mem::replace(self.has_card_reads.get_mut(), false) {
@@ -13646,7 +13833,11 @@ impl HostList {
         if self.has_twins.swap(false, Ordering::Relaxed) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        self.pass_state.store(false, Ordering::Relaxed);
+        self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
+        self.bound_view_heap.store(0, Ordering::Relaxed);
+        if self.has_plane_slots.swap(false, Ordering::Relaxed) {
+            self.plane_slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pipe_count.store(0, Ordering::Relaxed);
         self.last_pipe.store(0, Ordering::Relaxed);
         if self.has_card_reads.swap(false, Ordering::Relaxed) {
@@ -14183,13 +14374,13 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let elide = crate::perf_flags::opt_twin_elide();
-        self.note_all_stages();
         let (asked_colour, asked_plane) = twin.uav_asked();
         let need_colour = !elide || asked_colour || twin.plane.is_none();
         if need_colour {
             if !self.twin_copy(depth, twin, sub, false) {
                 return;
             }
+            self.clear_last_global_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
@@ -14199,23 +14390,52 @@ impl HostList {
         }
         self.holds_twin(twin);
         self.mark_gpu_work();
+        let mut recorded_pass: Option<bool> = None;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture, sub);
+            recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
-        self.pass_state.store(true, Ordering::Relaxed);
+        if let Some(kept_heaps) = recorded_pass {
+            // Plane pass is a pure pixel-shader + DSV write (zero UAV writes,
+            // zero compute); keep `narrow_barriers` stage tracking accurate!
+            self.note_gfx_stage(false);
+            let next_state = if kept_heaps { PASS_STATE_KEEP_HEAPS } else { PASS_STATE_FULL };
+            // Never downgrade a pending `PASS_STATE_FULL` to `PASS_STATE_KEEP_HEAPS`.
+            if next_state == PASS_STATE_FULL {
+                self.pass_state.store(PASS_STATE_FULL, Ordering::Relaxed);
+            } else {
+                let _ = self.pass_state.compare_exchange(
+                    PASS_STATE_NONE,
+                    PASS_STATE_KEEP_HEAPS,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
     }
 
-    /// Before a draw or dispatch sets anything on the list: whether the
-    /// list holds the state of the pass that draws a depth plane's twin
-    /// into the plane ([`HostList::twin_out`]), which the caller replaces
-    /// with the title's.
-    pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    /// Notes the title CBV/SRV/UAV view heap currently bound on this host list
+    /// via `SetDescriptorHeaps` so `record_plane_pass` can reuse it directly.
+    #[inline]
+    pub(crate) fn set_bound_view_heap(&self, heap: usize) {
+        self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    /// Before a draw or dispatch sets anything on the list: returns what state
+    /// a plane pass (`HostList::twin_out`) left on the list (`PASS_STATE_NONE`,
+    /// `PASS_STATE_FULL`, or `PASS_STATE_KEEP_HEAPS`) and clears the flag.
+    #[inline]
+    pub(crate) fn take_pass_state(&self) -> u8 {
+        let cur = self.pass_state.load(Ordering::Relaxed);
+        if cur == PASS_STATE_NONE {
+            PASS_STATE_NONE
+        } else {
+            self.pass_state.swap(PASS_STATE_NONE, Ordering::Relaxed)
+        }
     }
 
     /// At submission, take this list's card fills and note what they read.

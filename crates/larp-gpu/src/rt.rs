@@ -5012,7 +5012,31 @@ fn record_jobs(
             let (scratch_overlap, dest_overlap) =
                 batch_overlap_kind(&mut active_scratch, &mut active_dest, s_range, d_range);
             if dest_overlap {
-                l4.ResourceBarrier(&[uav_barrier()]);
+                static SCOPED_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let scoped = *SCOPED_UAV.get_or_init(|| {
+                    !std::env::var("LARP_RT_SCOPED_UAV").is_ok_and(|v| {
+                        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+                    })
+                });
+                if scoped && !built_resources.is_empty() {
+                    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                        Vec::with_capacity(built_resources.len() + 1);
+                    for res in &built_resources {
+                        barriers.push(uav_barrier_for(res));
+                    }
+                    if scratch_overlap {
+                        if let Some((scratch_res, _)) = &scratch
+                            && at.is_err()
+                        {
+                            barriers.push(uav_barrier_for(scratch_res));
+                        } else {
+                            barriers.push(uav_barrier());
+                        }
+                    }
+                    l4.ResourceBarrier(&barriers);
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
             } else if scratch_overlap {
                 if let Some((scratch_res, _)) = &scratch
                     && at.is_err()

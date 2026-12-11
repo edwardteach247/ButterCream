@@ -835,13 +835,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    waited_at(&wait);
     if this.is_null() {
+        waited_at(&wait, 0);
         return;
     }
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    waited_at(&wait, list.kind);
     let Some(current) = ensure_host_slot(&mut list.host, list.kind) else {
         return;
     };
@@ -882,29 +883,58 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+/// Default ON (`LARP_SCOPED_WRITE_CUT=0` disables): only split a command list
+/// at a bottom-of-pipe `WriteValue` when a *different* host queue class
+/// (graphics vs compute) has waited on that word. Same-queue waits are already
+/// ordered by FIFO execution on that queue, avoiding unnecessary list splits.
+#[inline]
+fn scoped_write_cut_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SCOPED_WRITE_CUT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "command lists: cross-queue scoped WriteValue cuts (LARP_SCOPED_WRITE_CUT)");
+        on
+    })
+}
 
-/// Notes the memory `wait` reads ([`WAITED`]).
-fn waited_at(wait: &ValueWait) {
+/// Queue-class bitmask for [`WAITED`]: bit 0 = graphics/direct, bit 1 = compute.
+#[inline]
+fn queue_kind_bit(kind: u32) -> u8 {
+    if crate::queues::for_kind(kind) == crate::queues::COMPUTE { 2 } else { 1 }
+}
+
+static WAITED: std::sync::Mutex<Option<crate::host::FastMap<u64, u8>>> = std::sync::Mutex::new(None);
+
+/// Notes the memory `wait` reads ([`WAITED`]) along with the waiting list's queue class.
+fn waited_at(wait: &ValueWait, waiter_kind: u32) {
     let (address, bytes) = wait.place();
     if address == 0 {
         return;
     }
+    let bit = queue_kind_bit(waiter_kind);
     let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+        *words.entry(word).or_insert(0) |= bit;
     }
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]).
-fn waited(address: u64, bytes: usize) -> bool {
+/// ([`WAITED`]), requiring a mid-list cut for a writer of `writer_kind`.
+fn waited(address: u64, bytes: usize, writer_kind: u32) -> bool {
     let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
     };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    let scoped = scoped_write_cut_enabled();
+    let other_mask = !queue_kind_bit(writer_kind);
+    (address & !7..address + bytes as u64).step_by(8).any(|word| {
+        words
+            .get(&word)
+            .is_some_and(|&mask| if scoped { (mask & other_mask) != 0 } else { mask != 0 })
+    })
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -3196,10 +3226,14 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && ensure_host(this).is_some() && waited(address, bytes) {
-        crate::queues::write(crate::queues::WRITE_WAITED);
-        end_at_write(this, address, what, bytes);
-        return;
+    if address != 0 && crate::host::late() && !this.is_null() && ensure_host(this).is_some() {
+        // SAFETY: the title passes one of our lists.
+        let kind = unsafe { (*this.cast::<List>()).kind };
+        if waited(address, bytes, kind) {
+            crate::queues::write(crate::queues::WRITE_WAITED);
+            end_at_write(this, address, what, bytes);
+            return;
+        }
     }
     defer_write(this, address, what, bytes);
 }
