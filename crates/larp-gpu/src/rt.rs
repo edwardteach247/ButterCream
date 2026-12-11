@@ -1157,6 +1157,9 @@ impl Structure {
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
     /// CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
+        if let Some(p) = &slot.0.pending {
+            buildq::wait_pending(p);
+        }
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is;
         // the card writes it whole.
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
@@ -1194,6 +1197,7 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    pending: Option<Arc<buildq::Pending>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -1228,7 +1232,11 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
-    l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
+    let what = match &post.pending {
+        Some(p) => crate::queue::Written::MappedAfterRt(at, Arc::as_ptr(p) as usize),
+        None => crate::queue::Written::Mapped(at),
+    };
+    l.defer_write(to as *mut u8, what, 8);
     l.hold(Box::new(post));
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
@@ -3151,9 +3159,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (compact, compact.unwrap_or(from.size), from.top)
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, is_top)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
@@ -3162,138 +3170,181 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
+    let mut block_span = Some((block, span));
+    if buildq::mode() == buildq::COMPUTE && buildq::copy_compute_enabled() && !is_top {
+        let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
+            let Some(p) = buildq::pending_at(next_host) else { return false };
+            buildq::with_list(&p, |c| {
+                let Some((block, span)) = block_span.take() else { return false };
+                record_copy(ready, c, t, dest, source, compact, size, block, span, true);
+                true
+            })
+            .unwrap_or(false)
+        });
+        if moved == Some(true) {
+            return;
+        }
+    }
+    let Some((block, span)) = block_span.take() else { return };
     buildq::reader(list);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
-        let Some(from) = m.get(&source) else {
-            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
-            return;
-        };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
-        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
-        // A compacted structure takes updates as its source did (D3D12 keeps in it what an
-        // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
-        // bytes: the title updates it in place, in the range of the compacted size) and is not
-        // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
-        };
-        if let Some(n) = compact {
-            C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
-            C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
-            C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
-        }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let decoded = from.decoded.clone();
-        let l4 = &l.list7;
-        l.mark_gpu_work();
-        let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
-        if top && from_range.is_some() && range.is_none() {
-            // No room for the instance array: no host structure.
-            gone(m, dest);
-            return;
-        }
-        let how = if compact.is_some() {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
-        } else {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
-        };
-        let copy_positions = from_range.is_some() && range.is_some();
-        let (pre_targets, pre_len) = pre_copy_uav_targets(
-            &from_resource,
-            &resource,
-            copy_positions.then_some(&ready.copies._pool),
-        );
-        let pre_barriers = pre_targets.map(uav_barrier_for);
-        l.note_rt_write();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
-        unsafe {
-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
-        }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
-            let copies = &ready.copies;
-            copies.copy.bind(l);
-            let quads = (f.len / 16) as u32;
-            let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
-            // SAFETY: an open list; the pool lives as long as the process, both ranges while
-            // the list holds them.
-            l.mark_gpu_work();
-            unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
-            }
-            l.hold(Box::new([f.clone(), r.clone()]));
+        if record_copy(ready, l, l, dest, source, compact, size, block, span, false) {
             state.host_compute_lost();
-            POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if copy_positions {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
-            }
-        }
-        l.keep(&from_resource);
-        l.keep(&resource);
-        keep_span(l, &from_span);
-        keep_span(l, &span);
-        let _old = put(
-            m,
-            dest,
-            Structure {
-                resource,
-                gpu,
-                size,
-                lease: None,
-                span,
-                top,
-                updatable,
-                build_flags,
-                geom_sig,
-                holds,
-                range,
-                ranges,
-                compactable,
-                compacted,
-                updated,
-                decoded,
-                rehydrate_fp: None,
-            },
-        );
-        C[C_COPIES].fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        if top {
-            with(&TOPS, |m| {
-                if let Some(d) = m.get(&source).cloned() {
-                    m.insert(dest, d);
-                }
-            });
-        } else {
-            with(&MADE, |m| {
-                let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
-                m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
-            });
         }
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Records `CopyRaytracingAccelerationStructure` (plus optional positions copy) on `l`
+/// (`compute`: true when recording onto `buildq`'s dedicated compute list). Returns
+/// whether the host compute positions copy shader was bound/dispatched.
+#[allow(clippy::too_many_arguments)]
+fn record_copy(
+    ready: &Ready,
+    l: &HostList,
+    defer_list: &HostList,
+    dest: u64,
+    source: u64,
+    compact: Option<u64>,
+    size: u64,
+    block: ID3D12Resource,
+    span: Option<Arc<Span>>,
+    compute: bool,
+) -> bool {
+    let mut m = map();
+    let m = m.get_or_insert_with(BTreeMap::new);
+    let Some(from) = m.get(&source) else {
+        C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+        gone(m, dest);
+        return false;
+    };
+    let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+    let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+    // A compacted structure takes updates as its source did (D3D12 keeps in it what an
+    // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
+    // bytes: the title updates it in place, in the range of the compacted size) and is not
+    // compacted again; a clone keeps the source's flags and compacted size.
+    let (updatable, compactable, compacted, updated) = match compact {
+        Some(_) => (from.updatable, false, None, None),
+        None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+    };
+    if let Some(n) = compact {
+        C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+        C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
+        C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
+    }
+    let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+    let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+    let decoded = from.decoded.clone();
+    let l4 = &l.list7;
+    l.mark_gpu_work();
+    let (resource, gpu) = (block, dest);
+    // The copy's positions: the destination's own range again where it holds them, else a
+    // new one.
+    let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+    let range = from_range.as_ref().and_then(|f| {
+        let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+        own.or_else(|| allocate(f.len, f.triangles, f.array))
+    });
+    if top && from_range.is_some() && range.is_none() {
+        // No room for the instance array: no host structure.
+        gone(m, dest);
+        return false;
+    }
+    let how = if compact.is_some() {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+    } else {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+    };
+    let copy_positions = from_range.is_some() && range.is_some();
+    let (pre_targets, pre_len) = pre_copy_uav_targets(
+        &from_resource,
+        &resource,
+        copy_positions.then_some(&ready.copies._pool),
+    );
+    let pre_barriers = pre_targets.map(uav_barrier_for);
+    l.note_rt_write();
+    if compute {
+        defer_list.note_rt_write();
+    }
+    crate::cardzones::own(l, "layer: ray-tracing structure copies");
+    // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+    // live while the list holds them.
+    unsafe {
+        l4.ResourceBarrier(&pre_barriers[..pre_len]);
+        l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+    }
+    let mut compute_bound = false;
+    if let (Some(f), Some(r)) = (&from_range, &range) {
+        let copies = &ready.copies;
+        copies.copy.bind(l);
+        let quads = (f.len / 16) as u32;
+        let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+        // SAFETY: an open list; the pool lives as long as the process, both ranges while
+        // the list holds them.
+        l.mark_gpu_work();
+        unsafe {
+            let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+            l.list.Dispatch(groups, 1, 1);
+        }
+        l.hold(Box::new([f.clone(), r.clone()]));
+        compute_bound = true;
+        POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
+    unsafe {
+        if copy_positions {
+            l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+        } else {
+            l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+        }
+    }
+    l.keep(&from_resource);
+    l.keep(&resource);
+    keep_span(l, &from_span);
+    keep_span(l, &span);
+    let _old = put(
+        m,
+        dest,
+        Structure {
+            resource,
+            gpu,
+            size,
+            lease: None,
+            span,
+            top,
+            updatable,
+            build_flags,
+            geom_sig,
+            holds,
+            range,
+            ranges,
+            compactable,
+            compacted,
+            updated,
+            decoded,
+            rehydrate_fp: None,
+        },
+    );
+    C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if top {
+        with(&TOPS, |m| {
+            if let Some(d) = m.get(&source).cloned() {
+                m.insert(dest, d);
+            }
+        });
+    } else {
+        with(&MADE, |m| {
+            let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
+            m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
+        });
+    }
+    compute_bound
 }
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
@@ -4171,7 +4222,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
                     copy.refresh(t, *at, *len, Ask::sized(Who::RtRange, *len));
                 }
                 c.hold(Box::new(copies.iter().map(|(copy, ..)| copy.clone()).collect::<Vec<_>>()));
-                record_jobs(ready, c, t, jobs, rehydrate, true);
+                record_jobs(ready, c, t, jobs, rehydrate, Some(&p));
                 if let Some(f) = after.take() {
                     f(t);
                 }
@@ -4189,7 +4240,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, l, jobs, rehydrate, false);
+        let passes = record_jobs(ready, l, l, jobs, rehydrate, None);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -4212,8 +4263,9 @@ fn record_jobs(
     defer_list: &HostList,
     mut jobs: Vec<Job>,
     rehydrate: bool,
-    compute: bool,
+    compute_pending: Option<&Arc<buildq::Pending>>,
 ) -> bool {
+    let compute = compute_pending.is_some();
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     // `ID3D12GraphicsCommandList7` inherits `BuildRaytracingAccelerationStructure`
     // from `ID3D12GraphicsCommandList4` — zero COM QueryInterface per batch.
@@ -4538,7 +4590,7 @@ fn record_jobs(
     // (one taken by a structure skipped below stays unused).
     let post = {
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+        (compactable > 0).then(|| post_build(compactable, compute_pending.cloned())).flatten()
     };
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
@@ -5008,7 +5060,7 @@ const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
-fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
+fn post_build(qwords: u64, pending: Option<Arc<buildq::Pending>>) -> Option<Arc<PostBuild>> {
     let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
         None
@@ -5016,7 +5068,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(Arc::new(PostBuild { resource, data, pending }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -5073,6 +5125,7 @@ fn give_sizes(
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * *slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
+                l.hold(Box::new(post.clone()));
                 SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
                 continue;
             }
