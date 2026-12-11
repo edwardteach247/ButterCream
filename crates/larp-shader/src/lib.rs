@@ -110,6 +110,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DXC_OPT",
     "LARP_F16_NATIVE",
     "LARP_HDR_CLAMP",
+    "LARP_HOST_FLOAT",
     "LARP_INTERP_HIGH_HALF",
     "LARP_ISA_EXACT",
     "LARP_LOOP_REPORT",
@@ -122,6 +123,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TILE_ALLOC_PATCH",
+    "LARP_USER_ZERO",
     "LARP_W32_DST_READS",
+    "LARP_WAVE32_NATIVE",
     "LARP_WAVE_FOLDED",
 ];

@@ -1158,6 +1158,12 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// True when each console wave owns 4 exchange dwords (allowing guarded
+    /// `v_readfirstlane_b32` to exchange `(has, mine)` in 2 barriers instead of 4).
+    exchange_wide: bool,
+    /// True whenever a console wave64 compute program is lowered onto host waves of 32
+    /// (whether or not `halves` allocates a `wave_base()` LDS counter).
+    wave_split: bool,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1278,6 +1284,8 @@ struct Lower<'a> {
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
     user_zero_loading: bool,
+    /// Cached `cbufferLoadLegacy` entry-block results per 16-byte user-data row.
+    user_rows: HashMap<u32, V>,
     /// `LARP_MESH_EXACT` for this lowering (off for every other stage).
     mesh_mode: MeshExact,
     /// Mesh: where the program's own counts are ([`super::meshexact::plan`]), while it holds.
@@ -2619,7 +2627,8 @@ struct Meetings {
 /// ([`lds_left_out`]).
 #[derive(Default)]
 struct LdsLeft {
-    /// LDS reads in blocks every lane runs, by (IR block, instruction).
+    /// LDS accesses (reads, first writes after entry/barrier, same-op commutative atomics)
+    /// in blocks every lane runs whose preceding barrier is omitted, by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
@@ -2627,10 +2636,12 @@ struct LdsLeft {
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsUse {
     Read,
     Write,
+    /// Non-returning associative/commutative 32-bit LDS atomic (0..8 by operation kind).
+    CommAtomic(u8),
     /// The program's own `s_barrier`.
     Barrier,
     None,
@@ -2642,7 +2653,17 @@ fn lds_use(inst: &Inst) -> LdsUse {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
-        Fields::Ds { .. } => LdsUse::Write,
+        Fields::Ds { .. } => match name {
+            "ds_add_u32" => LdsUse::CommAtomic(0),
+            "ds_or_b32" => LdsUse::CommAtomic(1),
+            "ds_and_b32" => LdsUse::CommAtomic(2),
+            "ds_xor_b32" => LdsUse::CommAtomic(3),
+            "ds_min_i32" => LdsUse::CommAtomic(4),
+            "ds_max_i32" => LdsUse::CommAtomic(5),
+            "ds_min_u32" => LdsUse::CommAtomic(6),
+            "ds_max_u32" => LdsUse::CommAtomic(7),
+            _ => LdsUse::Write,
+        },
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
         Fields::Sopp { .. } if name == "s_barrier" => LdsUse::Barrier,
@@ -2650,12 +2671,35 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct LdsState {
+    read: bool,
+    write: bool,
+    atomics: u8,
+}
+
+impl LdsState {
+    fn dirty_write(self) -> bool {
+        self.write || self.atomics != 0
+    }
+    fn any(self) -> bool {
+        self.read || self.write || self.atomics != 0
+    }
+    fn join(&mut self, other: Self) -> bool {
+        let before = *self;
+        self.read |= other.read;
+        self.write |= other.write;
+        self.atomics |= other.atomics;
+        *self != before
+    }
+}
+
 /// The LDS meetings of a split program left out:
-/// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
-/// from the program's entry. The two host waves met there, or since the entry neither wrote; no
-/// write lies between that meeting and the next one kept either (a write's own meeting, and the
-/// one before a region that writes, always stay), so leaving it out joins two stretches between
-/// meetings that hold only reads, which need no order between the halves.
+/// - before a read where no write/atomic lies since the last meeting (no RAW hazard);
+/// - with `LARP_WAVE32_NATIVE=1`: before the first write after entry/`s_barrier` where no
+///   read/write/atomic lies since the last meeting (no WAR/WAW hazard), and between consecutive
+///   same-op non-returning commutative LDS atomics (`ds_add_u32`, `ds_or_b32`, etc.) with no
+///   intervening reads or plain writes.
 ///
 /// `all`: the blocks every lane runs, where each LDS access gets its meeting (with `meet` `None`,
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
@@ -2667,6 +2711,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
     // each access in such a block gets its own meeting ([`Lower::inst`], `lds_barrier`)
     let own = |b: usize| meet.is_none() || all[b];
+    let smart_writes = wave32_native();
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -2681,49 +2726,96 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    let walk = |b: usize, mut s: LdsState, mut left: Option<&mut LdsLeft>| -> LdsState {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
-                l.start[b] = true;
+            if !s.dirty_write() {
+                if let Some(l) = left.as_deref_mut() {
+                    l.start[b] = true;
+                }
+            } else {
+                s = LdsState::default();
             }
-            dirty = false;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
-                LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
-                        l.reads.insert((b, i));
+                LdsUse::Write => {
+                    if lowered && own(b) && smart_writes && !s.any() {
+                        if let Some(l) = left.as_deref_mut() {
+                            l.reads.insert((b, i));
+                        }
+                        s = LdsState { read: false, write: true, atomics: 0 };
+                    } else if lowered && own(b) {
+                        // A barrier is emitted immediately before this write, so all prior
+                        // reads/writes are ordered before it and only this write is live after.
+                        s = LdsState { read: false, write: true, atomics: 0 };
+                    } else {
+                        s.write = true;
                     }
-                    dirty = false;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::CommAtomic(k) => {
+                    let bit = 1u8 << k;
+                    let can_omit = smart_writes && !s.read && !s.write && (s.atomics == 0 || s.atomics == bit);
+                    if lowered && own(b) {
+                        if can_omit {
+                            if let Some(l) = left.as_deref_mut() {
+                                l.reads.insert((b, i));
+                            }
+                        }
+                        s = LdsState { read: false, write: false, atomics: bit };
+                    } else {
+                        s.atomics |= bit;
+                    }
+                }
+                LdsUse::Read if lowered && own(b) => {
+                    if !s.dirty_write() {
+                        if let Some(l) = left.as_deref_mut() {
+                            l.reads.insert((b, i));
+                        }
+                        s.read = true;
+                    } else {
+                        // A barrier is emitted before this read, clearing prior writes.
+                        s = LdsState { read: true, write: false, atomics: 0 };
+                    }
+                }
+                LdsUse::Read => {
+                    s.read = true;
+                }
+                LdsUse::Barrier if lowered && all[b] => s = LdsState::default(),
                 _ => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
-                l.exit[b] = true;
+            let omit = if m.exit_writes {
+                smart_writes && !s.any()
+            } else {
+                !s.dirty_write()
+            };
+            if omit {
+                if let Some(l) = left.as_deref_mut() {
+                    l.exit[b] = true;
+                }
+                if !m.exit_writes {
+                    s.read = true;
+                }
+            } else {
+                s = LdsState::default();
             }
-            dirty = false;
         }
-        dirty
+        s
     };
-    // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    // to the fixpoint: a block's entry absorbs the exit state of every predecessor
+    let mut state_in = vec![LdsState::default(); n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let out = walk(b, state_in[b], None);
+            if !out.any() {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
+                if t < n && state_in[t].join(out) {
                     changed = true;
                 }
             }
@@ -2734,7 +2826,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     }
     let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
     for b in 0..n {
-        walk(b, dirty_in[b], Some(&mut left));
+        walk(b, state_in[b], Some(&mut left));
     }
     left
 }
@@ -2906,25 +2998,83 @@ pub(crate) fn native_half_enabled() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: override `LARP_WAVE32_NATIVE`.
+    pub(super) static TEST_WAVE32_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Phase 11A: native Wave32 compute retargeting (`LARP_WAVE32_NATIVE`, default ON;
+/// `0`/`off`/`false` disables). Eliminates `wave_base()` LDS barriers on 1D/flattened groups,
+/// auto-promotes proven-exact `wave_local` shaders before `without_early_outs`, fuses
+/// guarded `v_readfirstlane_b32` exchanges (4->2 barriers), and skips redundant `split_lds`
+/// barriers before first writes and consecutive same-op commutative atomics.
+pub(super) fn wave32_native() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WAVE32_NATIVE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_WAVE32_NATIVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UserZeroMode {
+    /// Only pixel shaders on NVIDIA (LarpCity #2811 affects mesh-pipeline PS only).
+    PsOnly,
+    /// All non-compute graphics stages on NVIDIA (legacy behavior).
+    AllGfx,
+    /// Disabled on all stages (for A/B bisect or distinct-register root signatures).
+    Off,
+}
+
+fn user_zero_mode() -> UserZeroMode {
+    static MODE: std::sync::OnceLock<UserZeroMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_USER_ZERO").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => UserZeroMode::AllGfx,
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => {
+            UserZeroMode::Off
+        }
+        _ => UserZeroMode::PsOnly,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
-/// and other GPUs read their rows as before.
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, by
+/// default only in pixel shaders (`LARP_USER_ZERO=ps`, since LarpCity #2811 affects mesh-pipeline
+/// pixel shaders only), restoring static constant-buffer addressing and uniform-register
+/// scalarization across 100% of VS/MS/AS/GS shaders.
 fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
     }
-    user_zero_for(host_nvidia(), stage)
+    user_zero_for_mode(host_nvidia(), stage, user_zero_mode())
 }
 
-/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not (default `PsOnly` policy).
+#[cfg(test)]
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
+    user_zero_for_mode(nvidia, stage, UserZeroMode::PsOnly)
+}
+
+fn user_zero_for_mode(nvidia: bool, stage: HwStage, mode: UserZeroMode) -> bool {
+    if !nvidia {
+        return false;
+    }
+    match mode {
+        UserZeroMode::PsOnly => stage == HwStage::Ps,
+        UserZeroMode::AllGfx => stage != HwStage::Cs,
+        UserZeroMode::Off => false,
+    }
 }
 
 #[cfg(test)]
@@ -3448,6 +3598,8 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_wide = false;
+        let mut wave_split = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3586,11 +3738,21 @@ impl<'a> Lower<'a> {
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through two (or four, with fused guarded
+                                // `v_readfirstlane_b32`) exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                if !own_barriers {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                if !own_barriers && !LOCAL_WAVES.get() && group > 32 {
+                                    let waves = group.div_ceil(64);
+                                    let wants_wide = wave32_native()
+                                        && insts().any(|i| i.name() == "v_readfirstlane_b32")
+                                        && s.lds_dwords.saturating_add(4 * waves) <= 8192;
+                                    if wants_wide {
+                                        exchange_wide = true;
+                                        s.lds_dwords += 4 * waves;
+                                    } else {
+                                        s.lds_dwords += 2 * waves;
+                                    }
                                 }
                                 // Generalized `v_readlane_b32` LDS batching (`G4`, OceanDrive):
                                 // give each lane read of the densest block its own dword per
@@ -3619,9 +3781,21 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                wave_split = true;
+                // Phase 11A: a single-wave group (`group <= 32`) has wave_base == 0, and any
+                // 1D or flattened (`[group, 1, 1]`) full-wave group (`group % 32 == 0`) gets
+                // consecutive warp-aligned `flattenedThreadIdInGroup` directly on D3D12 GPUs —
+                // eliminating the entry LDS counter, `GroupMemoryBarrierWithGroupSync`, and
+                // `atomicrmw add 32` prologue.
+                if wave32_native() && (group <= 32 || group % 32 == 0) {
+                    if group > 32 && (cs.threads[1] > 1 || cs.threads[2] > 1) {
+                        s.force_flat_group = true;
+                    }
+                } else {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -3811,6 +3985,8 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_wide,
+            wave_split,
             halves,
             wave_base: None,
             flat: None,
@@ -3868,6 +4044,7 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
+            user_rows: HashMap::new(),
             mesh_mode,
             mesh_plan,
             mesh_class,
@@ -5064,31 +5241,42 @@ impl<'a> Lower<'a> {
             }
         };
         let entry = self.s.entry;
-        let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
+        let row_idx = index / 4;
+        let r = if !self.user_zero_loading
+            && let Some(&cached) = self.user_rows.get(&row_idx)
+        {
+            cached
         } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
+            let row = self.s.m.i32(row_idx);
+            // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+            let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+                row
+            } else {
+                let zero = match self.user_zero {
+                    Some(z) => z,
+                    None => {
+                        self.user_zero_loading = true;
+                        let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                        self.user_zero_loading = false;
+                        self.user_zero = Some(z);
+                        z
+                    }
+                };
+                self.s.m.bin(entry, Bin::Add, row, zero)
             };
-            self.s.m.bin(entry, Bin::Add, row, zero)
+            let loaded = self.s.op(
+                entry,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                self.s.t.cbuf_ret,
+                59,
+                &[h, row],
+            );
+            if !self.user_zero_loading {
+                self.user_rows.insert(row_idx, loaded);
+            }
+            loaded
         };
-        let r = self.s.op(
-            entry,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, row],
-        );
         self.s.m.extract(entry, r, index % 4)
     }
 
@@ -6607,12 +6795,17 @@ impl<'a> Lower<'a> {
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
-    /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// (when an LDS counter is used), `lane` alone for single-wave groups (`<= 32` threads),
+    /// else the wave's first flat thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        self.s.flags |= flags::WAVE_OPS;
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
+        }
+        if self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32) {
+            return lane;
         }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
@@ -6701,8 +6894,55 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// Fused two-dword exchange (`exchange_wide`): exchanges `(a, b)` simultaneously in
+    /// one pair of `group_sync` barriers instead of two (halving barriers on guarded
+    /// `v_readfirstlane_b32`).
+    fn exchange_halves2(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        if !self.exchange_wide {
+            let ra = self.exchange_halves(at, a);
+            let rb = self.exchange_halves(at, b);
+            return (ra, rb);
+        }
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(s, sm, _)| (*s, *sm, ())) else {
+            let z = self.s.m.i32(0);
+            return ((a, z), (b, z));
+        };
+        if small || self.local {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        }
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair, half);
+        let two = self.s.m.i32(2);
+        let pair2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let idx_b = self.s.m.bin(at, Bin::Add, pair2, half);
+        let lds = self.s.lds();
+        let pa = self.s.m.element(at, lds, idx_a);
+        let pb = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let three = self.s.m.i32(3);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, pair2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let hi_a = self.s.m.load(at, p1);
+        let lo_b = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        self.group_sync(at);
+        ((lo_a, hi_a), (lo_b, hi_b))
+    }
+
+    /// The first of the two (or four, with `exchange_wide`) exchange dwords of this thread's
+    /// console wave (made in the entry block): a group of several console waves has one block
+    /// per wave.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -6711,10 +6951,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.exchange_wide { 2 } else { 1 });
+        let stride = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, stride);
         self.pair = Some(v);
         v
     }
@@ -6733,7 +6973,7 @@ impl<'a> Lower<'a> {
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
         // (not for a console wave cut into host waves that do not exchange)
-        if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
+        if !self.console_lanes || self.local || self.exchange.is_none() && self.wave_split {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
@@ -6763,7 +7003,7 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+        if self.exchange.is_none() && !self.wave_split && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
@@ -6815,7 +7055,7 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let lane = if self.exchange.is_some() {
             self.console_lane()
-        } else if self.halves.is_some() {
+        } else if self.wave_split {
             let f = self.console_thread();
             let k63 = self.s.m.i32(63);
             self.s.m.bin(self.s.entry, Bin::And, f, k63)
@@ -7456,7 +7696,7 @@ impl<'a> Lower<'a> {
                 _ => self.s.m.bin(e, Bin::UDiv, f, xy),
             });
         }
-        if self.halves.is_some() {
+        if self.wave_split {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
@@ -12332,8 +12572,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
@@ -17680,11 +17919,65 @@ mod user_zero_tests {
     }
 
     #[test]
-    fn only_nvidia_graphics_stages_add_the_host_zero() {
+    fn only_nvidia_pixel_stage_adds_the_host_zero_by_default() {
         assert!(user_zero_for(true, HwStage::Ps));
-        assert!(user_zero_for(true, HwStage::Vs));
+        assert!(!user_zero_for(true, HwStage::Vs));
+        assert!(!user_zero_for(true, HwStage::Ms));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+        assert!(super::user_zero_for_mode(true, HwStage::Vs, super::UserZeroMode::AllGfx));
+        assert!(super::user_zero_for_mode(true, HwStage::Ps, super::UserZeroMode::AllGfx));
+        assert!(!super::user_zero_for_mode(true, HwStage::Cs, super::UserZeroMode::AllGfx));
+        assert!(!super::user_zero_for_mode(true, HwStage::Ps, super::UserZeroMode::Off));
+    }
+
+    #[test]
+    fn lds_left_out_skips_first_write_and_same_op_commutative_atomics() {
+        use super::{lds_left_out, TEST_WAVE32_NATIVE};
+        // ds_add_u32 (0xD8000000 0x00000000), ds_or_b32, ds_write_b32, ds_read_b32
+        let ds_write = mk_inst(&[0xD834_0000, 0x0000_0000]);
+        let ds_add = mk_inst(&[0xD800_0000, 0x0000_0000]);
+        let ds_or = mk_inst(&[0xD828_0000, 0x0000_0000]);
+        let ds_read = mk_inst(&[0xD8D8_0000, 0x0000_0000]);
+        assert!(ds_write.name().starts_with("ds_write"), "got {}", ds_write.name());
+        assert_eq!(ds_add.name(), "ds_add_u32");
+        assert_eq!(ds_or.name(), "ds_or_b32");
+        assert!(ds_read.name().starts_with("ds_read"), "got {}", ds_read.name());
+
+        let p = Program {
+            wave64: true,
+            vgprs: 8,
+            inputs: Vec::new(),
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![
+                    ds_add.clone(),   // 0: first atomic after entry -> OMIT
+                    ds_add.clone(),   // 1: same-op commutative atomic -> OMIT
+                    ds_or.clone(),    // 2: different atomic op -> KEEP
+                    ds_read.clone(),  // 3: read after atomic -> KEEP (RAW)
+                    ds_read.clone(),  // 4: read after read -> OMIT
+                    ds_write.clone(), // 5: write after read -> KEEP (WAR)
+                    mk_barrier(),     // 6: explicit s_barrier clears state
+                    ds_write.clone(), // 7: first write after s_barrier -> OMIT
+                    ds_write.clone(), // 8: second plain write -> KEEP (WAW)
+                ],
+                exit: Exit::End,
+            }],
+        };
+        let st = crate::structure::structure(&p).expect("structure");
+        let prev = TEST_WAVE32_NATIVE.replace(Some(true));
+        let left = lds_left_out(&p, &st, &[true], None);
+        TEST_WAVE32_NATIVE.set(prev);
+        assert!(left.reads.contains(&(0, 0)), "first atomic should omit barrier");
+        assert!(left.reads.contains(&(0, 1)), "consecutive same-op atomic should omit barrier");
+        assert!(!left.reads.contains(&(0, 2)), "different atomic op must keep barrier");
+        assert!(!left.reads.contains(&(0, 3)), "read after atomic must keep barrier (RAW)");
+        assert!(left.reads.contains(&(0, 4)), "consecutive read should omit barrier");
+        assert!(!left.reads.contains(&(0, 5)), "write after read must keep barrier (WAR)");
+        assert!(left.reads.contains(&(0, 7)), "first write after s_barrier should omit barrier");
+        assert!(!left.reads.contains(&(0, 8)), "second plain write must keep barrier (WAW)");
     }
 
     #[test]
