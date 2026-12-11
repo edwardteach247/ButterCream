@@ -11174,6 +11174,7 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             presents_landed(last);
         }
+        crate::rt::buildq::retire_completed();
         self.log_messages();
         {
             let mut line = line();
@@ -14914,7 +14915,20 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
-        self.has_writes.store(true, Ordering::Relaxed);
+        self.has_writes.store(true, Ordering::Release);
+    }
+
+    /// Executes and clears any deferred CPU-side writes attached to this list
+    /// (used by `rt::buildq::retire` once the compute queue fence has passed).
+    pub(crate) fn run_writes(&self) {
+        if !self.has_writes.load(Ordering::Acquire) {
+            return;
+        }
+        let writes = std::mem::take(&mut self.deferred().writes);
+        self.has_writes.store(false, Ordering::Relaxed);
+        for (at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+        }
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for

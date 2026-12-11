@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::host::HostList;
 
@@ -85,12 +87,53 @@ fn tlas_compute_enabled() -> bool {
     })
 }
 
-/// Movable builds: BLAS builds with no post-build compacted-size query, plus
+/// `LARP_RT_BUILD_POSTBUILD_COMPUTE` (default ON, `=0` disables): routes
+/// compacted-size BLAS builds (`!j.posts.is_empty()` whose destinations are
+/// GPU-owned staging slots) onto the dedicated `COMPUTE` RT build queue.
+#[inline]
+fn postbuild_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_BUILD_POSTBUILD_COMPUTE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("LARP_RT_BUILD_POSTBUILD_COMPUTE=0: keeping postbuild BLAS builds inline on graphics queue");
+        }
+        on
+    })
+}
+
+/// `LARP_RT_COPY_COMPUTE` (default ON, `=0` disables): routes bottom-level
+/// compaction/clone copies (`CopyRaytracingAccelerationStructure`) onto the
+/// dedicated `COMPUTE` RT build queue instead of stalling graphics.
+#[inline]
+pub(super) fn copy_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_COPY_COMPUTE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("LARP_RT_COPY_COMPUTE=0: keeping RT compaction copies inline on graphics queue");
+        }
+        on
+    })
+}
+
+/// Movable builds: BLAS builds (with no post-build asks, or with GPU-owned
+/// staging post-build asks when `LARP_RT_BUILD_POSTBUILD_COMPUTE=1`), plus
 /// in-place TLAS rebuilds (`LARP_RT_BUILD_TLAS_COMPUTE=1`, default ON).
 pub(super) fn movable(jobs: &[super::Job]) -> bool {
     let allow_top = tlas_compute_enabled();
+    let allow_posts = postbuild_compute_enabled();
     jobs.iter().all(|j| {
-        j.posts.is_empty() && (!j.top || (allow_top && super::is_top_shown_built(j.dest)))
+        let posts_ok = j.posts.is_empty()
+            || (allow_posts
+                && j.posts.iter().all(|&dest| {
+                    crate::regions::owned(dest as usize, 8) || crate::pieces::holds(dest, 8)
+                }));
+        posts_ok && (!j.top || (allow_top && super::is_top_shown_built(j.dest)))
     })
 }
 
@@ -177,18 +220,66 @@ fn queue() -> Option<&'static Queue> {
         .as_ref()
 }
 
-/// Pending compute command list recorded for moved BLAS builds at a title-list boundary.
+/// Pending compute command list recorded for moved RT builds/copies at a title-list boundary.
 pub(crate) struct Pending {
     list: Mutex<Option<HostList>>,
     launched: AtomicBool,
+    /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
+    /// `u64::MAX` = dropped without launch).
+    fence: AtomicU64,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         if !*self.launched.get_mut() {
+            self.fence.store(u64::MAX, Ordering::Release);
             PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+struct ThreadEvent(HANDLE);
+
+impl Drop for ThreadEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owned Win32 event handle created by this thread.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_EVENT: Option<ThreadEvent> = unsafe { CreateEventW(None, false, false, None) }.ok().map(ThreadEvent);
+}
+
+/// Ensures the compute-queue work for `p` has completed on the GPU so CPU-mapped
+/// post-build readback slots written by `p` are visible.
+pub(crate) fn wait_pending(p: &Pending) {
+    let v = p.fence.load(Ordering::Acquire);
+    if v == 0 || v == u64::MAX {
+        return;
+    }
+    let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
+        return;
+    };
+    // SAFETY: plain fence query.
+    if unsafe { q.fence.GetCompletedValue() } >= v {
+        return;
+    }
+    WAIT_EVENT.with(|ev| {
+        if let Some(ev) = ev {
+            // SAFETY: live fence and valid auto-reset event handle; bounded 5s timeout.
+            if unsafe { q.fence.SetEventOnCompletion(v, ev.0) }.is_ok() {
+                unsafe { WaitForSingleObject(ev.0, 5_000) };
+            }
+        } else {
+            let start = std::time::Instant::now();
+            while unsafe { q.fence.GetCompletedValue() } < v && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+        }
+    });
 }
 
 // SAFETY: `HostList` is accessed exclusively under `list` mutex; D3D12 objects are free-threaded.
@@ -248,7 +339,11 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         return None;
     }
     PENDING_UNLAUNCHED.fetch_add(1, Ordering::AcqRel);
-    let p = Arc::new(Pending { list: Mutex::new(Some(list)), launched: AtomicBool::new(false) });
+    let p = Arc::new(Pending {
+        list: Mutex::new(Some(list)),
+        launched: AtomicBool::new(false),
+        fence: AtomicU64::new(0),
+    });
     after.rt_launch_before(p.clone());
     Some(p)
 }
@@ -316,11 +411,19 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
         crate::host::fail(format_args!("LARP_RT_BUILD_QUEUE=compute: launch failed ({e})"));
     }
     *value += 1;
-    // Publish `signaled` BEFORE decrementing `PENDING_UNLAUNCHED` so `has_any_work()`
-    // never observes a gap where both are zero/stale.
+    // Publish fence value BEFORE `signaled` and before decrementing `PENDING_UNLAUNCHED`.
+    p.fence.store(*value, Ordering::Release);
     q.signaled.store(*value, Ordering::Release);
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((*value, IdleList(list)));
+}
+
+/// Retires any completed async-compute RT lists (running their deferred post-build
+/// CPU writes and recycling their command lists). Safe to call from `larp-land`.
+pub(crate) fn retire_completed() {
+    if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
+        retire(q);
+    }
 }
 
 fn retire(q: &Queue) {
@@ -338,6 +441,7 @@ fn retire(q: &Queue) {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     for (_, IdleList(mut list)) in ran {
         crate::cardzones::landed(crate::queues::COMPUTE, &list, crate::cardzones::Sending::default());
+        list.run_writes();
         list.release_owned(&mut reap);
         if idle.len() < IDLE_MOST {
             idle.push(IdleList(list));

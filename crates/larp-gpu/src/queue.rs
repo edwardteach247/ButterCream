@@ -1245,6 +1245,10 @@ pub(crate) enum Written {
     /// The qword at this address of a mapped host buffer the list keeps,
     /// as the list's work left it (a host structure's compacted size).
     Mapped(usize),
+    /// Same as [`Written::Mapped`], but produced by `rt::buildq`'s async
+    /// compute queue: waits for the `buildq::Pending` (second word, kept
+    /// alive by the list holding `Arc<PostBuild>`) before reading the qword.
+    MappedAfterRt(usize, usize),
     /// The answer of a title query at this address (`crate::query`), as
     /// the lists that counted it left it.
     Answer(usize),
@@ -1289,6 +1293,12 @@ impl Written {
             Written::SystemTimestamp => system_timestamp(),
             // SAFETY: a mapped buffer the list keeps until its reset.
             Written::Mapped(from) => unsafe { std::ptr::read_volatile(from as *const u64) },
+            // SAFETY: `pending` is `Arc::as_ptr(&post.pending)` kept alive by the
+            // list holding `Arc<PostBuild>` until after `Late::Write` completes.
+            Written::MappedAfterRt(from, pending) => unsafe {
+                crate::rt::buildq::wait_pending(&*(pending as *const crate::rt::buildq::Pending));
+                std::ptr::read_volatile(from as *const u64)
+            },
             Written::Answer(from) => crate::query::landed(from),
             Written::Own(_) | Written::Add(_) => return,
         };
