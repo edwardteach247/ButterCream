@@ -5506,6 +5506,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        list.set_bound_view_heap(0);
         list.note_all_stages();
         self.set_again(list);
     }
@@ -5524,6 +5525,30 @@ impl State {
         if crate::postfx::record(list, target, record.desc()) {
             self.after_foreign(list);
         }
+    }
+
+    /// Lighter state restoration after `record_plane_pass` when it reused the
+    /// list's already-bound view heap (`PASS_STATE_KEEP_HEAPS`): preserves
+    /// `host_heaps` (avoiding BOTH `SetDescriptorHeaps` GPU pipeline flushes!),
+    /// compute root signature, vertex/index buffers, blend, stencil, depth
+    /// bounds, and shading-rate state.
+    fn set_again_after_plane_pass(&mut self) {
+        self.host_pipeline = 0;
+        self.host_depth_bias = None;
+        self.host_roots[0] = 0;
+        self.ff_host_set &= !(FF_TARGETS | FF_TOPOLOGY | FF_VIEWPORTS | FF_SCISSORS);
+        self.host_topology = 0;
+        let mut dirty = FF_TARGETS;
+        if self.topology_set {
+            dirty |= FF_TOPOLOGY;
+        }
+        if !self.viewports.is_empty() {
+            dirty |= FF_VIEWPORTS;
+        }
+        if !self.scissors.is_empty() {
+            dirty |= FF_SCISSORS;
+        }
+        self.ff_dirty |= dirty;
     }
 
     /// The host list has none of the state the title set: mark all populated
@@ -5744,8 +5769,10 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if list.pass_state_left() {
-            self.set_again(list);
+        match list.take_pass_state() {
+            crate::host::PASS_STATE_FULL => self.set_again(list),
+            crate::host::PASS_STATE_KEEP_HEAPS => self.set_again_after_plane_pass(),
+            _ => {}
         }
         if (self.ff_dirty & FF_SHADING_RATE_IMG) != 0 {
             self.flush_shading_rate_image(list);
@@ -5934,8 +5961,10 @@ impl State {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.set_again(list);
+        match list.take_pass_state() {
+            crate::host::PASS_STATE_FULL => self.set_again(list),
+            crate::host::PASS_STATE_KEEP_HEAPS => self.set_again_after_plane_pass(),
+            _ => {}
         }
         if crate::cardzones::times() {
             if compute || crate::cardzones::draws_by_pipeline() {
@@ -5976,6 +6005,7 @@ impl State {
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            list.set_bound_view_heap(self.heaps[0]);
             self.host_heaps = self.heaps;
             self.host_heaps_staged = staged0;
             self.host_roots = [0; 2];

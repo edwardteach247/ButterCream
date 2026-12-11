@@ -193,13 +193,66 @@ fn submit_worker(lane: &'static SubmitLane) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    /// Default ON (`LARP_SUBMIT_COALESCE=0` disables): coalesce consecutive
+    /// queued `SubmitJob::Run` jobs targeting the same host queue with no
+    /// intervening `SubmitJob::Signal`, reducing WDDM `ExecuteCommandLists` /
+    /// `Signal` crossings and per-submit preparation overhead.
+    fn submit_coalesce_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_SUBMIT_COALESCE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+            tracing::info!(on, "queues: adjacent same-queue submit coalescing (LARP_SUBMIT_COALESCE)");
+            on
+        })
+    }
+    const SUBMIT_COALESCE_MAX_LISTS: usize = 128;
+    let coalesce = submit_coalesce_enabled();
     loop {
-        let job = {
+        let (job, merged_runs) = {
             let mut s = lock(&lane.state);
             loop {
-                if let Some(job) = s.jobs.pop_front() {
+                if let Some(mut job) = s.jobs.pop_front() {
                     s.busy = true;
-                    break job;
+                    let mut merged = 0usize;
+                    if coalesce
+                        && let SubmitJob::Run {
+                            ref mut lists,
+                            ref mut order,
+                            queue,
+                            ref mut after,
+                        } = job
+                    {
+                        while let Some(SubmitJob::Run {
+                            lists: next_lists,
+                            queue: next_queue,
+                            ..
+                        }) = s.jobs.front()
+                        {
+                            if *next_queue != queue
+                                || lists.len().saturating_add(next_lists.len()) > SUBMIT_COALESCE_MAX_LISTS
+                            {
+                                break;
+                            }
+                            let Some(SubmitJob::Run {
+                                lists: nl,
+                                order: no,
+                                after: na,
+                                ..
+                            }) = s.jobs.pop_front()
+                            else {
+                                break;
+                            };
+                            let base = lists.len();
+                            lists.extend(nl);
+                            order.extend(no.into_iter().map(|idx| idx + base));
+                            after[0] = after[0].max(na[0]);
+                            after[1] = after[1].max(na[1]);
+                            merged += 1;
+                        }
+                    }
+                    break (job, merged);
                 }
                 s.busy = false;
                 lane.drained.notify_all();
@@ -210,14 +263,15 @@ fn submit_worker(lane: &'static SubmitLane) {
         match job {
             SubmitJob::Run { lists, order, queue, after } => {
                 host.execute_late(lists, order, queue, after);
-                PENDING_SUBMIT_RUNS.fetch_sub(1, Ordering::Release);
+                let total_runs = 1 + merged_runs;
+                PENDING_SUBMIT_RUNS.fetch_sub(total_runs as u64, Ordering::Release);
                 {
                     let mut s = lock(&lane.state);
-                    s.queued_runs = s.queued_runs.saturating_sub(1);
+                    s.queued_runs = s.queued_runs.saturating_sub(total_runs);
                     if s.jobs.is_empty() {
                         s.busy = false;
                     }
-                    SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    SUBMIT_LANE_INFLIGHT.fetch_sub(total_runs, Ordering::Release);
                     lane.drained.notify_all();
                 }
                 if WAITING_NONEMPTY.load(Ordering::Acquire) {
