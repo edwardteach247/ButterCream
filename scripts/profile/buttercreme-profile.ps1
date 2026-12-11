@@ -30,7 +30,7 @@
 param(
     [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "rgp")]
     [string]$Tool = "inventory",
-    [ValidateSet("maxfps", "1440p", "default")]
+    [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
     [ValidateSet("release", "diag", "tracy")]
     [string]$Profile = "release",
@@ -484,6 +484,18 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER"] = "dlss"
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
     $envMap["LARP_REFLEX"] = "off"
+} elseif ($Mode -eq "ultrahighfps") {
+    # TEST-ONLY CPU-ceiling mode: reduced RT (RTGI + RT reflections + BVH/TLAS/BLAS active) + ultra-low DLSS scale.
+    $envMap["LARP_ULTRA_HIGH_FPS_TEST"] = "1"
+    $envMap["LARP_RESOLUTION"] = "1280x720"
+    $envMap["LARP_FRAME_RATE"] = "1000"
+    $envMap["LARP_UPSCALER"] = "dlss"
+    $envMap["LARP_UPSCALER_SCALE"] = "0.25"
+    $envMap["LARP_RAY_TRACING"] = "reduced"
+    $envMap["LARP_DISTANT_RT_SHADOWS"] = "0"
+    $envMap["LARP_REFLECTION_RESOLUTION"] = "half"
+    $envMap["LARP_VRS_DOWNSAMPLE"] = "1"
+    $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "1440p") {
     $envMap["LARP_RESOLUTION"] = "2560x1440"
     $envMap["LARP_FRAME_RATE"] = "144"
@@ -530,7 +542,7 @@ foreach ($k in $envMap.Keys) {
 }
 
 $consoleArgs = @()
-if ($Mode -eq "maxfps") { $consoleArgs = @("--console", "series-s") }
+if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps") { $consoleArgs = @("--console", "series-s") }
 elseif ($Mode -eq "1440p") { $consoleArgs = @("--console", "series-x") }
 
 $larpArgList = @("run", ('"{0}"' -f $gameExe), "--execute") + $consoleArgs
