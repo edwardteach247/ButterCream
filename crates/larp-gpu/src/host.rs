@@ -8101,6 +8101,9 @@ impl Host {
                     self.copy_send_refs_on(number, &copies, false);
                     drop(copies);
                     let copy_fence_val = self.signal_copies();
+                    for send in &up {
+                        send.copy.note_copy_fence(copy_fence_val);
+                    }
                     if let Some((_, _, _, copy_gen)) = &heap {
                         crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                     }
@@ -8191,6 +8194,9 @@ impl Host {
                     drop(copies);
                 }
                 let copy_fence_val = self.signal_copies();
+                for send in &up {
+                    send.copy.note_copy_fence(copy_fence_val);
+                }
                 if let Some((_, _, _, copy_gen)) = &heap {
                     crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                 }
@@ -8275,9 +8281,14 @@ impl Host {
                     }
                     self.copy_send_refs_on(number, &copies, false);
                     drop(copies);
-                    if let Some((_, _, _, copy_gen)) = &heap {
+                    if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
                         let copy_fence_val = self.signal_copies();
-                        crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+                        for send in &up {
+                            send.copy.note_copy_fence(copy_fence_val);
+                        }
+                        if let Some((_, _, _, copy_gen)) = &heap {
+                            crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+                        }
                     }
                 }
                 if !pieces.is_empty() {
@@ -8366,9 +8377,14 @@ impl Host {
                     self.copy_send_refs(number, &copies);
                     drop(copies);
                 }
-                if let Some((_, _, _, copy_gen)) = &heap {
+                if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
                     let copy_fence_val = self.signal_copies();
-                    crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+                    for send in &up {
+                        send.copy.note_copy_fence(copy_fence_val);
+                    }
+                    if let Some((_, _, _, copy_gen)) = &heap {
+                        crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+                    }
                 }
             }
             if !pieces.is_empty() {
@@ -8507,6 +8523,12 @@ impl Host {
                 })
                 .collect();
             self.copy_send(number, &copies);
+            if up.iter().any(|s| s.copy.has_direct()) {
+                let copy_fence_val = self.signal_copies();
+                for send in &up {
+                    send.copy.note_copy_fence(copy_fence_val);
+                }
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -12311,7 +12333,10 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(
+                    crate::shadow::object_written_at_submit(object, this_submission),
+                    crate::bufobj::Closed::Sent
+                ) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
@@ -14483,7 +14508,10 @@ impl HostList {
             if !spans.all.is_empty()
                 && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
             {
-                if !spans.direct_bufobjs.is_empty() && !deferred.heap_pass_unsubmitted {
+                if !crate::shadow::direct_heap_trust()
+                    && !spans.direct_bufobjs.is_empty()
+                    && !deferred.heap_pass_unsubmitted
+                {
                     deferred.heap_pass_unsubmitted = true;
                     crate::shadow::note_heap_pass_recorded();
                 }
@@ -15204,9 +15232,11 @@ impl HostList {
                     shadow.note_submitted(this_submission);
                 }
             }
-            for spans in &deferred.held_spans {
-                for shadow in &spans.direct_bufobjs {
-                    shadow.note_submitted(this_submission);
+            if !crate::shadow::direct_heap_trust() {
+                for spans in &deferred.held_spans {
+                    for shadow in &spans.direct_bufobjs {
+                        shadow.note_submitted(this_submission);
+                    }
                 }
             }
             if deferred.heap_pass_unsubmitted {

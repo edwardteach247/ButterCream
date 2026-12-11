@@ -236,7 +236,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             c.decided = Some(Err(crate::bufobj::Out::ReadbackObject));
             CREATING.with(|cell| cell.set(Some(c)));
             crate::copyback::readbacks::created(start, len, coherent);
-            return Registered::Taken(true);
+            return Registered::Taken { initial_data: true, ring: false };
         }
     }
     let candidate = c.allocates
@@ -281,7 +281,11 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
         return Registered::Uploaded(object);
     }
-    if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
+    if taken {
+        Registered::Taken { initial_data: c.initial_data, ring: c.taken_ring }
+    } else {
+        Registered::Mirrored
+    }
 }
 
 /// At the return of a creation that allocated `resource`'s memory: the

@@ -3503,6 +3503,7 @@ impl Picks {
             if shadow.only_held() {
                 only_held_ptrs.insert(ptr);
                 if shadow.has_direct() {
+                    shadow.mark_in_heap_spans();
                     direct_bufobjs.push(shadow.clone());
                 }
                 if let Some(object) = shadow.uploaded_object() {
