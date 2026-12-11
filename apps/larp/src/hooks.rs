@@ -1313,6 +1313,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1361,6 +1362,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::antilag::tick_hooked();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -2642,6 +2646,17 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe {
+        larp_hle::firstperson::install_fov(
+            base,
+            p.finalize.rva,
+            p.finalize.entry,
+            p.vfov_at,
+            p.fov_mult_at,
+            p.zoom_x_at,
+        );
     }
 }
 

@@ -17117,10 +17117,12 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1, plane.4)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
+        // Streamline's or Intel XeFG's frame generation: the proxy swap chain
+        // generates at our present; larp's own frame pacer stays out.
         let streamline = crate::slfg::live();
+        let xefg_live = !streamline && crate::xefg::presents();
         if !streamline
+            && !xefg_live
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             if let Some(t0) = present_t0 {
@@ -17130,10 +17132,10 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        // When Streamline owns frame generation, `dlssfg::present` was skipped;
+        // When Streamline or XeFG owns frame generation, `dlssfg::present` was skipped;
         // still consume any HUD-less capture submitted for `shown` so it can be
         // tagged on `copy` (and never leaks to a later frame).
-        let sl_hudless = if streamline { crate::hudless::presented(&shown.texture) } else { None };
+        let sl_hudless = if streamline || xefg_live { crate::hudless::presented(&shown.texture) } else { None };
         // `LARP_PRESENT_QUEUE=1`: order graphics queue behind previous present before
         // touching the next swap-chain back buffer or FG inputs.
         presentq::behind(self);
@@ -17182,11 +17184,11 @@ impl Host {
                     .GetHwnd()
                     .ok()
                     .is_none_or(|hwnd| IsWindow(Some(hwnd)).as_bool());
-            // Under HDR with a single UI overlay (and Streamline not needing an
+            // Under HDR with a single UI overlay (and Streamline/XeFG not needing an
             // intermediate HUD-less back buffer), always use single-pass linear
             // compositing so SDR UI blends cleanly in linear light instead of
             // hardware PQ-space blending.
-            let hdr_composite = !sl_valid_hwnd && over.len() == 1 && crate::hdr::hdr_active();
+            let hdr_composite = !sl_valid_hwnd && !xefg_live && over.len() == 1 && crate::hdr::hdr_active();
             let sharpen_present = crate::dlss::upscaler() == crate::dlss::OWN && crate::sharpen::strength() > 0.0;
             let want_copy_first = whole && !hdr_composite;
             let reads = if want_copy_first && !sharpen_present {
@@ -17234,6 +17236,7 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 composed = !copy_first
                     && !sl_valid_hwnd
+                    && !xefg_live
                     && match &over[..] {
                         [(ui, viewed, _, _, ui_flags)] => crate::planes::record_composite(
                             self,
@@ -17351,6 +17354,57 @@ impl Host {
                     copy.hold(Box::new(h));
                 }
                 tagged
+            } else if xefg_live {
+                // Intel XeFG: tag depth, motion vectors, and HUD-less back buffer before UI planes.
+                let mut xefg_hudless_matched: Option<ID3D12Resource> = None;
+                let (h_tex, h_state) = if !over.is_empty() {
+                    (&back, state)
+                } else if let Some(h) = sl_hudless.as_ref() {
+                    let d = h.GetDesc();
+                    if (d.Width as u32 != width || d.Height != height)
+                        && let Some(matched) = crate::dlssfg::streamline_hudless_scratch([width, height], format)
+                    {
+                        list.ResourceBarrier(&[
+                            transition(h, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                            transition(&matched, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                        ]);
+                        let ok = crate::planes::record(
+                            self,
+                            list,
+                            &matched,
+                            [width, height],
+                            format,
+                            h,
+                            d.Format,
+                            false,
+                            crate::planes::UiFlags::default(),
+                        );
+                        list.ResourceBarrier(&[
+                            transition(h, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                            transition(&matched, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                        ]);
+                        if ok {
+                            xefg_hudless_matched = Some(matched);
+                        }
+                    }
+                    if let Some(m) = xefg_hudless_matched.as_ref() {
+                        (m, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                    } else {
+                        (h, D3D12_RESOURCE_STATE_COPY_DEST)
+                    }
+                } else {
+                    (&back, state)
+                };
+                if let Some(keep) = crate::xefg::tag(list, h_tex, h_state, [width, height]) {
+                    copy.hold(Box::new(keep));
+                }
+                if let Some(m) = xefg_hudless_matched {
+                    copy.hold(Box::new(m));
+                }
+                if let Some(h) = sl_hudless {
+                    copy.hold(Box::new(h));
+                }
+                false
             } else {
                 false
             };
@@ -17461,8 +17515,14 @@ impl Host {
                     false
                 };
                 presentq::before_present(self);
+                if xefg_live {
+                    crate::xefg::before_present();
+                }
                 let result = p.swap_chain.Present(0, present_flags());
                 presented(result);
+                if xefg_live {
+                    crate::xefg::after_present();
+                }
                 if sl_ok && result.is_ok() {
                     crate::slfg::after_present(&p.swap_chain);
                 }
@@ -17561,9 +17621,15 @@ impl Host {
                         .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => {
+                    if let Some(xefg_chain) = crate::xefg::swap_chain(&factory, &self.device, &fallback_q, hwnd, &desc) {
+                        xefg_chain
+                    } else {
+                        factory
+                            .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -17579,6 +17645,12 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                crate::display_awake::WM_APP_DISPLAY_AWAKE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -18788,6 +18860,9 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if crate::display_awake::on_window_message(hwnd, message, wparam, SHOWN_IN.load(Ordering::Acquire)) {
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));

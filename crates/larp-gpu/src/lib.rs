@@ -17,6 +17,10 @@
 
 mod submitzones;
 pub mod bench_ipc;
+pub mod antilag;
+mod display_awake;
+pub mod xess;
+mod xefg;
 pub mod hitch;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

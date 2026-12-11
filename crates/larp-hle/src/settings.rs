@@ -247,7 +247,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
-            "5" if s.target == Target::FrameGenerator => Some(5.0),
+            "5" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -331,11 +331,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DistantRtShadows | Target::Fsr4Int8 => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::DistantRtShadows | Target::Fsr4Int8 | Target::AntiLag2 | Target::ExitGame => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            }
+        }
+        Target::FirstPersonFov => text.trim().parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
         Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -474,6 +477,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::Off,
         }),
+        Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -521,6 +525,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => crate::firstperson::set_fov(value.map(|v| v as f32)),
+        Target::ExitGame => crate::exitgame::set(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
@@ -566,6 +572,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -583,6 +590,8 @@ fn ours_status(target: Target) -> String {
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
         Target::Language
         | Target::FirstPerson
+        | Target::FirstPersonFov
+        | Target::ExitGame
         | Target::RayTracing
         | Target::DistantRtShadows
         | Target::ReflectionResolution
@@ -943,6 +952,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -968,6 +978,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ExitGame
             | Target::Language => None,
         }
     }
@@ -1012,6 +1024,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -1037,6 +1050,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ExitGame
             | Target::Language => {}
         }
     }
