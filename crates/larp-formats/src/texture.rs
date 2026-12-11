@@ -756,77 +756,123 @@ impl Layout {
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         let mr = if linear { None } else { Some(&self.mip_runs[mip as usize]) };
-        for z in 0..depth {
+        let copy_one_row = |src: &[u8], dst: &mut [u8], dst_base: usize, z: u32, y: u32| {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+            let linear_row = z as usize * depth_pitch + y as usize * row_pitch - dst_base;
+            if linear {
+                let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+            } else {
+                let mr = mr.unwrap();
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
+                let (tiled_slice_len, linear_slice_len) = if DETILE {
+                    (src.len(), dst.len())
                 } else {
-                    let mr = mr.unwrap();
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    let (tiled_slice_len, linear_slice_len) = if DETILE {
-                        (src.len(), dst.len())
-                    } else {
-                        (dst.len(), src.len())
-                    };
-                    if tiled_row + mr.max_tiled_end <= tiled_slice_len
-                        && linear_row + bytes <= linear_slice_len
-                    {
-                        match mr.chunk_size {
-                            8 => copy_uniform_unchecked::<8, DETILE>(
-                                src,
-                                dst,
-                                &mr.uniform_offsets,
-                                tiled_row,
-                                linear_row,
-                            ),
-                            16 => copy_uniform_unchecked::<16, DETILE>(
-                                src,
-                                dst,
-                                &mr.uniform_offsets,
-                                tiled_row,
-                                linear_row,
-                            ),
-                            32 => copy_uniform_unchecked::<32, DETILE>(
-                                src,
-                                dst,
-                                &mr.uniform_offsets,
-                                tiled_row,
-                                linear_row,
-                            ),
-                            _ => {}
-                        }
-                        for &(t, l, len) in &mr.general {
-                            copy_run_unchecked::<DETILE>(
-                                src,
-                                dst,
-                                tiled_row + t as usize,
-                                linear_row + l as usize,
-                                len as usize,
-                            );
-                        }
-                    } else {
-                        let step = usize::from(mr.chunk_size);
-                        for (idx, &t) in mr.uniform_offsets.iter().enumerate() {
-                            copy_run::<DETILE>(src, dst, tiled_row + t as usize, linear_row + idx * step, step);
-                        }
-                        for &(t, l, len) in &mr.general {
-                            copy_run::<DETILE>(
-                                src,
-                                dst,
-                                tiled_row + t as usize,
-                                linear_row + l as usize,
-                                len as usize,
-                            );
-                        }
+                    (dst.len(), src.len())
+                };
+                if tiled_row + mr.max_tiled_end <= tiled_slice_len
+                    && linear_row + bytes <= linear_slice_len
+                {
+                    match mr.chunk_size {
+                        8 => copy_uniform_unchecked::<8, DETILE>(
+                            src,
+                            dst,
+                            &mr.uniform_offsets,
+                            tiled_row,
+                            linear_row,
+                        ),
+                        16 => copy_uniform_unchecked::<16, DETILE>(
+                            src,
+                            dst,
+                            &mr.uniform_offsets,
+                            tiled_row,
+                            linear_row,
+                        ),
+                        32 => copy_uniform_unchecked::<32, DETILE>(
+                            src,
+                            dst,
+                            &mr.uniform_offsets,
+                            tiled_row,
+                            linear_row,
+                        ),
+                        _ => {}
+                    }
+                    for &(t, l, len) in &mr.general {
+                        copy_run_unchecked::<DETILE>(
+                            src,
+                            dst,
+                            tiled_row + t as usize,
+                            linear_row + l as usize,
+                            len as usize,
+                        );
+                    }
+                } else {
+                    let step = usize::from(mr.chunk_size);
+                    for (idx, &t) in mr.uniform_offsets.iter().enumerate() {
+                        copy_run::<DETILE>(src, dst, tiled_row + t as usize, linear_row + idx * step, step);
+                    }
+                    for &(t, l, len) in &mr.general {
+                        copy_run::<DETILE>(
+                            src,
+                            dst,
+                            tiled_row + t as usize,
+                            linear_row + l as usize,
+                            len as usize,
+                        );
                     }
                 }
             }
+        };
+
+        // Run single-threaded within the calling detile worker: `dstorage` already
+        // parallelizes across textures on dedicated worker threads, so spawning
+        // brand-new OS threads via `std::thread::scope` per large texture caused
+        // kernel thread-creation stalls and CPU oversubscription.
+        let _ = (need, depth_pitch, row_pitch, bytes);
+        for z in 0..depth {
+            for y in 0..m.height {
+                copy_one_row(src, dst, 0, z, y);
+            }
         }
         Ok(())
+    }
+}
+
+#[allow(dead_code)]
+const DETILE_HELPERS: usize = 3;
+#[allow(dead_code)]
+static DETILE_HELPERS_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[allow(dead_code)]
+struct DetileHelpers(usize);
+
+#[allow(dead_code)]
+impl DetileHelpers {
+    fn take(want: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        if want == 0 {
+            return Self(0);
+        }
+        let mut now = DETILE_HELPERS_BUSY.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Self(0);
+            }
+            match DETILE_HELPERS_BUSY.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Self(n),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for DetileHelpers {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            DETILE_HELPERS_BUSY.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 

@@ -490,7 +490,7 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if !strips.any() || ruled(native) {
         return out;
     }
-    if strips.vignette {
+    if strips.vignette && !super::by_hash::no_vignette_tint_only() {
         out.extend(vignette_branch(native));
     }
     if strips.gradient {
@@ -556,7 +556,10 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     let has =
         |find: &dyn Fn(&NativeProgram) -> bool| programs.iter().filter(|p| !ruled(p)).any(find);
     Strips {
-        vignette: asked.vignette && composite && has(&|p| vignette_branch(p).is_some()),
+        vignette: asked.vignette
+            && !super::by_hash::no_vignette_tint_only()
+            && composite
+            && has(&|p| vignette_branch(p).is_some()),
         gradient: asked.gradient
             && has(&|p| {
                 composite && find_postfx_gradient_muls(p).is_some()

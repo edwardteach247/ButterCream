@@ -79,32 +79,38 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
     let pe = u32_at(0x3c)? as usize;
-    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
-    let sections = usize::from(u16_at(pe + 6)?);
-    let optional = pe + 24;
-    let table = optional + usize::from(u16_at(pe + 20)?);
+    (dll.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe.checked_add(6)?)?);
+    let optional = pe.checked_add(24)?;
+    let table = optional.checked_add(usize::from(u16_at(pe.checked_add(20)?)?))?;
     // PE32+ only: the export directory is the first data directory, at 112.
     (u16_at(optional)? == 0x20b).then_some(())?;
     let offset = |rva: u32| -> Option<usize> {
         (0..sections).find_map(|i| {
-            let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+            let s = table.checked_add(i.checked_mul(40)?)?;
+            let (size, va, raw_size, raw) = (
+                u32_at(s.checked_add(8)?)?,
+                u32_at(s.checked_add(12)?)?,
+                u32_at(s.checked_add(16)?)?,
+                u32_at(s.checked_add(20)?)?,
+            );
+            let span_end = va.checked_add(size.max(raw_size))?;
+            (va <= rva && rva < span_end).then(|| rva.checked_sub(va)?.checked_add(raw).map(|o| o as usize))?
         })
     };
-    let exports = offset(u32_at(optional + 112)?)?;
+    let exports = offset(u32_at(optional.checked_add(112)?)?)?;
     // NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals.
-    let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    let count = u32_at(exports.checked_add(24)?)? as usize;
+    let functions_at = offset(u32_at(exports.checked_add(28)?)?)?;
+    let names_at = offset(u32_at(exports.checked_add(32)?)?)?;
+    let ordinals_at = offset(u32_at(exports.checked_add(36)?)?)?;
     (0..count).find_map(|i| {
-        let name = offset(u32_at(names_at + 4 * i)?)?;
-        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+        let name = offset(u32_at(names_at.checked_add(4usize.checked_mul(i)?)?)?)?;
+        if dll.get(name..name.checked_add(16)?)? != b"D3D12SDKVersion\0" {
             return None;
         }
-        let ordinal = usize::from(u16_at(ordinals_at + 2 * i)?);
-        u32_at(offset(u32_at(functions_at + 4 * ordinal)?)?)
+        let ordinal = usize::from(u16_at(ordinals_at.checked_add(2usize.checked_mul(i)?)?)?);
+        u32_at(offset(u32_at(functions_at.checked_add(4usize.checked_mul(ordinal)?)?)?)?)
     })
 }
 

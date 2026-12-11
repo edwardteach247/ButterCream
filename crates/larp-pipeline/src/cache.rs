@@ -52,23 +52,19 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Atomically writes `output` to `path` (write-then-rename so readers never see partial output).
+    /// Atomically writes `output` to `path` (write + sync_data + rename so readers never see partial output).
     pub fn store_at(&self, path: &Path, output: &[u8]) -> Result<()> {
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let written = file.write_all(output);
+        let (tmp, mut file) = create_tempfile_in(dir)?;
+        let written = file.write_all(output).and_then(|()| file.sync_data());
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, path));
-        if published.is_err() {
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        published?;
+        publish_staging(&tmp, path)?;
         Ok(())
     }
 
@@ -77,7 +73,7 @@ impl Cache {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = path.is_file();
+        let found = has_cached_file(&path);
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
@@ -87,7 +83,7 @@ impl Cache {
         {
             let flight = Flight::new(&path);
             let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
-            if path.is_file() {
+            if has_cached_file(&path) {
                 return Ok(path.clone());
             }
             let output = converter
@@ -144,11 +140,44 @@ impl Drop for Flight<'_> {
     }
 }
 
+fn has_cached_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn publish_staging(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            if has_cached_file(path) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 fn tempfile_in(dir: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
+}
+
+fn create_tempfile_in(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..128 {
+        let tmp = tempfile_in(dir);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("exhausted temporary file names in {}", dir.display()),
+    ))
 }
 
 #[cfg(test)]

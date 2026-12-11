@@ -310,6 +310,10 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// Compute thread-group dimensions (`[x, y, z]`) for `u32_range` bounds (`G6`).
+    threads: Option<[u32; 3]>,
+    /// Cap pixel-shader heap-handle hoisting when >10 handles exist (`G5`, ReVIctory RDNA SGPR cap).
+    cap_heap_handle_hoist: bool,
 }
 
 impl Module {
@@ -501,6 +505,16 @@ impl Module {
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
         self.allow_fmad_contract = on;
+    }
+
+    /// Sets compute thread-group dimensions for sound `u32_range` bounds (`G6`).
+    pub fn set_threads(&mut self, threads: Option<[u32; 3]>) {
+        self.threads = threads;
+    }
+
+    /// Enables RDNA SGPR-budget cap on pixel-shader heap-handle hoisting (`G5`).
+    pub fn set_cap_heap_handle_hoist(&mut self, on: bool) {
+        self.cap_heap_handle_hoist = on;
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct

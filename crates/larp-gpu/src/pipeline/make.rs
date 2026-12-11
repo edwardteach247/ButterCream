@@ -77,14 +77,170 @@ pub(super) fn note_graphics_error(error: &windows::core::Error) {
 const LOW_COMMIT: u64 = 6 << 30;
 const RESUME_COMMIT: u64 = 10 << 30;
 
-/// The system's commit left (`ullAvailPageFile`: commit limit less charge).
+/// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
+/// capped by each drive's own free space).
 fn commit_left() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let grow = if commit_growth_on() {
+        page_file_growth(m.ullTotalPhys, m.ullTotalPageFile)
+    } else {
+        0
+    };
+    Some(m.ullAvailPageFile.saturating_add(grow))
+}
+
+const COMMIT_MIB: u64 = 1 << 20;
+
+/// Whether the page files' growth counts as commit left (`LARP_COMMIT_GROWTH`;
+/// `0`: not).
+fn commit_growth_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_COMMIT_GROWTH").is_none_or(|v| v != "0"))
+}
+
+/// One page file as the registry names it: its drive letter (`None`: `?:`,
+/// on whichever drive Windows picks) and its maximum in MiB (`None`:
+/// system-managed).
+#[derive(Debug, PartialEq, Eq)]
+struct PageFile {
+    drive: Option<char>,
+    max_mib: Option<u64>,
+}
+
+/// Parses `PagingFiles` entries (`c:\pagefile.sys 32768 49152`,
+/// `?:\pagefile.sys`, `c:\pagefile.sys 0 0`: the last two system-managed).
+fn parse_page_files<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<PageFile> {
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let mut parts = e.split_whitespace();
+            let path = parts.next()?;
+            let drive = path
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase());
+            let min = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let max = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let max_mib = match (min, max) {
+                (Some(0), Some(0)) | (None, _) => None,
+                (Some(min), None) => Some(min),
+                (_, Some(max)) => Some(max),
+            };
+            Some(PageFile { drive, max_mib })
+        })
+        .collect()
+}
+
+/// How far the page files can still grow, in bytes, given the PC's memory and
+/// today's commit limit (`total_commit`, memory plus page files). Looked at
+/// once every ten seconds.
+fn page_file_growth(phys: u64, total_commit: u64) -> u64 {
+    static CACHE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, grow)) = *cache
+        && at.elapsed().as_secs() < 10
+    {
+        return grow;
+    }
+    let files = parse_page_files(read_paging_files().iter().map(String::as_str));
+    let grow = page_file_growth_for(&files, phys, total_commit, |letter| {
+        drive_space(letter).unwrap_or((0, 0))
+    });
+    *cache = Some((Instant::now(), grow));
+    grow
+}
+
+/// [`page_file_growth`] for `files`, with `space` a drive's free bytes and size.
+fn page_file_growth_for(
+    files: &[PageFile],
+    phys: u64,
+    total_commit: u64,
+    space: impl Fn(char) -> (u64, u64),
+) -> u64 {
+    let current = total_commit.saturating_sub(phys);
+    let system = || {
+        std::env::var("SystemDrive")
+            .ok()
+            .and_then(|d| d.chars().next())
+            .unwrap_or('C')
+    };
+    let mut per_drive: Vec<(char, u64, u64)> = Vec::new();
+    for f in files {
+        let letter = f.drive.unwrap_or_else(system);
+        let (free, size) = space(letter);
+        let max_bytes = f
+            .max_mib
+            .map_or_else(|| phys.saturating_mul(3).min(size / 8), |mb| mb * COMMIT_MIB);
+        if let Some(entry) = per_drive.iter_mut().find(|(d, _, _)| *d == letter) {
+            entry.1 = entry.1.saturating_add(max_bytes);
+        } else {
+            per_drive.push((letter, max_bytes, free.saturating_sub(1 << 30)));
+        }
+    }
+    let most: u64 = per_drive.iter().map(|(_, m, _)| *m).sum();
+    let room: u64 = per_drive.iter().map(|(_, m, r)| (*m).min(*r)).sum();
+    most.saturating_sub(current).min(room)
+}
+
+/// The `PagingFiles` value of the memory manager's key.
+fn read_paging_files() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let name = wide("PagingFiles");
+    let mut buf = vec![0u16; 2048];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names and a buffer of `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    buf.truncate(bytes as usize / 2);
+    String::from_utf16_lossy(&buf)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Free bytes and size of drive `letter`.
+fn drive_space(letter: char) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root: Vec<u16> = format!("{letter}:\\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let (mut free, mut size) = (0u64, 0u64);
+    // SAFETY: a NUL-terminated root and a live output.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some((free, size))
 }
 
 /// Whether graphics pipelines nothing asked for are passed over for now
@@ -249,7 +405,11 @@ fn used_at_start() -> &'static HashSet<String> {
         let mut set = super::created::used();
         let raw_len = set.len();
         if raw_len > cap {
-            set = set.into_iter().take(cap).collect();
+            // Deterministic truncation instead of random HashSet iteration order.
+            let mut sorted: Vec<String> = set.into_iter().collect();
+            sorted.sort_unstable();
+            sorted.truncate(cap);
+            set = sorted.into_iter().collect();
         }
         if !set.is_empty() {
             tracing::info!(
@@ -468,6 +628,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(&*self.shaders, [only] if only.stage == "compute")
+    }
+
+    /// Identity keys of this pipeline's shader stages (for `#4434` cold-start compile dedup).
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.base
+            .as_deref()
+            .unwrap_or(self)
+            .shaders
+            .iter()
+            .map(|s| Arc::as_ptr(s) as usize)
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -699,14 +869,16 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && p.is_async_geometry()
             && !wait_all_graphics()
             && crate::hitch::world_frames_drawn() >= 180
-            && unseen_gfx_wait_budget().is_some()
+            && let Some(budget) = unseen_gfx_wait_budget()
             && p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(2_000)
         {
-            // Warm gameplay past world entry: compile brand-new unseen
-            // depth-tested world geometry and shadow PSOs asynchronously
-            // (0 ms wait) so recording threads never hitch on new meshes while
-            // keeping no-depth fullscreen lighting/post-process passes
-            // synchronous to avoid frame flashes.
+            // Warm gameplay past world entry: if a cached PSO blob already exists
+            // on disk, spend at most a brief micro-wait (<= 2 ms) so fast blob
+            // loads draw on the very first frame with zero pop-in; slow/uncached
+            // compiles return asynchronously without stalling the recording thread.
+            if has_blob(p) {
+                wait_budgeted(p, frame, budget.min(Duration::from_millis(2)));
+            }
         } else if waits_for_all() || cull {
             wait_for(p, frame);
         } else {
@@ -930,6 +1102,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         made_here_flag
     };
     let waited = started.elapsed();
+    if p.computes() && waited >= Duration::from_millis(5) && p.made.get().is_some_and(Option::is_some) {
+        super::opening::note_slow(p.key());
+    }
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
             "compute"
@@ -1373,6 +1548,13 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
     if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
+    if p.computes()
+        && !OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+        && let Some(opening) = super::opening::previous()
+        && !opening.contains(p.key())
+    {
+        return false;
+    }
     if warm::defers(p) {
         return false;
     }
@@ -1616,15 +1798,7 @@ fn compile_memory_wait() {
         && IN_WAIT.load(Ordering::Relaxed) == 0
         && waited_ms < 5_000
     {
-        let mut status: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX =
-            // SAFETY: plain POD struct with dwLength initialized.
-            unsafe { std::mem::zeroed() };
-        status.dwLength = size_of_val(&status) as u32;
-        // SAFETY: valid struct pointer.
-        let ok = unsafe {
-            windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status)
-        } != 0;
-        if !ok || status.ullAvailPageFile >= MIN_COMMIT_HEADROOM {
+        if commit_left().is_none_or(|left| left >= MIN_COMMIT_HEADROOM) {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -2157,6 +2331,7 @@ fn progress() {
                         HOLD.store(false, Ordering::Release);
                         wake_workers_after_hold();
                         warm::warm_over();
+                        warm::complete();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2173,6 +2348,25 @@ fn progress() {
                 }
             }
             let hold_now = HOLD.load(Ordering::Relaxed);
+            static OPENING_RECORDED: AtomicBool = AtomicBool::new(false);
+            if !hold_now
+                && !OPENING_RECORDED.load(Ordering::Relaxed)
+                && crate::hitch::world_frames_drawn() >= 600
+                && !OPENING_RECORDED.swap(true, Ordering::Relaxed)
+            {
+                let keys: Vec<String> = SHARED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|m| {
+                        m.values()
+                            .filter(|p| p.computes() && p.asked.load(Ordering::Relaxed) != u64::MAX)
+                            .map(|p| p.key().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                super::opening::record(keys);
+            }
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
             let now_us = crate::host::now_us();
             let stuttering = !hold_now
@@ -2379,7 +2573,13 @@ const BASE: u8 = 2;
 const REQUESTED: u8 = 3;
 const MAKING: u8 = 4;
 
+/// How far into `queued` [`Queue::pop_queued`] scans for a pipeline whose
+/// uncompiled shaders no other worker is compiling (`LarpCity #4434`).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
+    started: std::collections::BTreeSet<usize>,
+    compiling: Vec<(usize, usize)>,
     queued: VecDeque<Arc<Pending>>,
     base: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
@@ -2388,10 +2588,16 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            started: std::collections::BTreeSet::new(),
+            compiling: Vec::new(),
             queued: VecDeque::new(),
             base: VecDeque::new(),
             requested: VecDeque::new(),
         }
+    }
+
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or promotes a queued one to a higher priority lane.
@@ -2410,11 +2616,41 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, allow_background: bool) -> Option<(Arc<Pending>, bool)> {
+    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
+    }
+
+    fn note_started(&mut self, worker: usize, p: &Pending) {
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+    }
+
+    fn pop(&mut self, worker: usize, allow_background: bool) -> Option<(Arc<Pending>, bool)> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         {
+            self.note_started(worker, &p);
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, true));
         }
@@ -2424,12 +2660,12 @@ impl Queue {
         if let Some(p) = std::iter::from_fn(|| self.base.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == BASE)
         {
+            self.note_started(worker, &p);
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, false));
         }
-        // A queued entry can have been asked for since, and claimed.
-        let p = std::iter::from_fn(|| self.queued.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        let p = self.pop_queued()?;
+        self.note_started(worker, &p);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, false))
     }
@@ -2444,7 +2680,8 @@ static URGENT_BLOB: Condvar = Condvar::new();
 /// be loaded quickly on the dedicated `urgent-blob` lane without blocking behind
 /// slow uncached compiles.
 fn has_blob(p: &Pending) -> bool {
-    p.warmed.load(Ordering::Relaxed) && super::blobs::dir().is_some()
+    super::blobs::dir().is_some()
+        && (p.warmed.load(Ordering::Relaxed) || super::blobs::has_blob_on_disk(&p.key))
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -2483,12 +2720,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(priority_only: bool) -> (Arc<Pending>, bool) {
+fn next(worker: usize, priority_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let holding = holding_input() || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let allow_bg = !priority_only || holding;
-        if let Some(item) = queue.pop(allow_bg) {
+        if let Some(item) = queue.pop(worker, allow_bg) {
             return item;
         }
         if allow_bg {
@@ -2658,7 +2895,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                 compile_memory_wait();
             }
             let asked = Instant::now();
-            let (p, requested) = next(priority_only);
+            let (p, requested) = next(slot, priority_only);
             crate::host::bulk_thread("pipelines");
             if requested && !boot_prio {
                 // SAFETY: a plain call on our own thread.
@@ -2826,12 +3063,113 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006). Left out by default on AMD cards (`LARP_AMD_LEAVE_OUT=off` draws it).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// Mesh program tied to AMD RX 7000/9000 device removals (gun shop / hospital scene).
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// Draw program tied to AMD GPU hang in a story mission's dive.
+const AMD_DIVE: &str = "d36148c34da53e8c";
+
+/// Programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or `default`
+/// skips [`AMD_MESH_RX9000`], [`AMD_MESH_ASKED`] and [`AMD_DIVE`]; `off`/`0`/`none`
+/// draws all; otherwise a comma-separated list of `default` and 16-digit hex hashes.
+fn amd_leave_out_list(value: Option<&str>) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list: Vec<String> = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let adds: Vec<String> = match token.as_str() {
+            "default" => vec![
+                AMD_MESH_RX9000.to_owned(),
+                AMD_MESH_ASKED.to_owned(),
+                AMD_DIVE.to_owned(),
+            ],
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => vec![token.clone()],
+            _ => continue,
+        };
+        for add in adds {
+            if !list.contains(&add) {
+                list.push(add);
+            }
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: empty on non-AMD GPUs.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        if crate::host::host().is_some_and(|h| h.is_amd()) {
+            let list = amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref());
+            if !list.is_empty() {
+                tracing::info!(
+                    programs = ?list,
+                    "pipelines: AMD driver crash workarounds: these mesh programs are left out (LARP_AMD_LEAVE_OUT=off draws them)"
+                );
+            }
+            list
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+/// Distant RT shadow compute programs (Darner e5bd929): enabled by default;
+/// `LARP_DISTANT_RT_SHADOWS=0` (or F10 `distant_rt_shadows = off`) leaves them
+/// out independently of the main RT shadow setting.
+const DISTANT_RT_SHADOWS: [&str; 4] = [
+    "a1b20bc47e3c9597",
+    "e8c962358d862e3f",
+    "17829ac71aab4e8d",
+    "afeea48bbb9913ad",
+];
+
+static DISTANT_RT_SHADOWS_OFF: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_driver_version(umd: u64) {
+    warm::DRIVER.store(umd, Ordering::Relaxed);
+}
+
+pub fn set_distant_rt_shadows(on: bool) {
+    DISTANT_RT_SHADOWS_OFF.store(!on, Ordering::Relaxed);
+}
+
+fn distant_rt_shadows_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ENV_OFF: OnceLock<bool> = OnceLock::new();
+    let env_off = *ENV_OFF.get_or_init(|| {
+        std::env::var("LARP_DISTANT_RT_SHADOWS").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    });
+    if !(env_off || DISTANT_RT_SHADOWS_OFF.load(Ordering::Relaxed)) {
+        return false;
+    }
+    shaders
+        .iter()
+        .any(|s| DISTANT_RT_SHADOWS.iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
+    if shaders
+        .iter()
+        .any(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
+    {
+        return Some("AMD driver crash workaround (LARP_AMD_LEAVE_OUT=off draws it)");
+    }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if distant_rt_shadows_left_out(shaders) {
+        return Some("distant RT shadows turned off (LARP_DISTANT_RT_SHADOWS=0)");
     }
     None
 }
@@ -3366,6 +3704,51 @@ mod tests {
         assert_eq!(
             parse_bad_keys(&text, "0011223344556677"),
             HashSet::from([k_stale, k_legacy, k_bare, "manual-skip-key".to_owned(), k_bad_tag])
+        );
+    }
+
+    #[test]
+    fn page_file_entries_name_their_drive_and_maximum() {
+        let files = parse_page_files([
+            "c:\\pagefile.sys 32768 49152",
+            "?:\\pagefile.sys",
+            "d:\\pagefile.sys 0 0",
+            "e:\\pagefile.sys 4096",
+        ]);
+        assert_eq!(
+            files,
+            [
+                PageFile { drive: Some('C'), max_mib: Some(49152) },
+                PageFile { drive: None, max_mib: None },
+                PageFile { drive: Some('D'), max_mib: None },
+                PageFile { drive: Some('E'), max_mib: Some(4096) },
+            ]
+        );
+    }
+
+    #[test]
+    fn growth_is_up_to_the_maximum_within_the_free_space() {
+        const GIB: u64 = 1 << 30;
+        let files = [PageFile { drive: Some('C'), max_mib: Some(48 * 1024) }];
+        let total = 48 * GIB;
+        assert_eq!(page_file_growth_for(&files, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 32 * GIB);
+        assert_eq!(page_file_growth_for(&files, 32 * GIB, total, |_| (11 * GIB, 2000 * GIB)), 10 * GIB);
+        let managed = [PageFile { drive: Some('C'), max_mib: None }];
+        assert_eq!(page_file_growth_for(&managed, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 80 * GIB);
+        assert_eq!(page_file_growth_for(&managed, 32 * GIB, total, |_| (200 * GIB, 256 * GIB)), 16 * GIB);
+        let full = [PageFile { drive: Some('C'), max_mib: Some(16 * 1024) }];
+        assert_eq!(page_file_growth_for(&full, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
+        assert_eq!(page_file_growth_for(&[], 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
+        let multi = [
+            PageFile { drive: Some('C'), max_mib: Some(64 * 1024) },
+            PageFile { drive: Some('D'), max_mib: Some(4 * 1024) },
+        ];
+        assert_eq!(
+            page_file_growth_for(&multi, 32 * GIB, total, |d| match d {
+                'C' => (GIB, 500 * GIB),
+                _ => (500 * GIB, 2000 * GIB),
+            }),
+            4 * GIB
         );
     }
 }

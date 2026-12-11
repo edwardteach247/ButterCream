@@ -336,6 +336,14 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// The three reflection profiles' resolution shifts (each 12 bytes of
+    /// `[1u32; 3]`, halving each axis). Patched to `[0; 12]` when
+    /// `reflection_resolution = full` (`LARP_REFLECTION_RESOLUTION=full`).
+    pub reflection_shifts: [usize; 3],
+    /// Two instructions disabling the reflections' half-res spatial filter
+    /// when rendering RT reflections at full resolution (avoids half-size
+    /// block grid lines and purple sparkles on puddles/glass/cars).
+    pub reflection_filter_off: [(usize, &'static [u8], &'static [u8]); 2],
 }
 
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
@@ -1291,6 +1299,10 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// Fast-turn camera motion vector clamp (`ja rel32` -> 6× NOP).
+    /// Eliminates upscaler/FG double-vision ghosting during rapid mouse flicks
+    /// (`LARP_TURN_LIMIT=1` leaves the console clamp intact).
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1864,6 +1876,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        reflection_shifts: [0x6B4_D780, 0x6B4_D880, 0x6B4_D980],
+        reflection_filter_off: [
+            (0x15E_B674, &[0x0F, 0x97, 0x05, 0xDD, 0x28, 0x56, 0x05], &[0xC6, 0x05, 0xDD, 0x28, 0x56, 0x05, 0x00]),
+            (0x1EE_D726, &[0x8B, 0x8D, 0x38, 0x01, 0x00, 0x00], &[0x31, 0xC9, 0x0F, 0x1F, 0x40, 0x00]),
+        ],
     }),
     // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
     range_allocator: Some(RangeAllocator {
@@ -2206,6 +2223,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja rel32 (+0x326) -> 6x NOP: unclamps fast-turn motion vectors.
+    turn_limit: Some(Load {
+        rva: 0x87_52D4,
+        old: &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00],
+        new: &[0x90; 6],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2257,5 +2280,21 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn turn_limit_and_reflection_patches_are_well_formed() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .expect("retail build hooks");
+        let tl = h.turn_limit.expect("turn_limit");
+        assert_eq!(tl.rva, 0x87_52D4);
+        assert_eq!(tl.old, &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+        assert_eq!(tl.new, &[0x90; 6]);
+        let cap = h.capacities.expect("capacities");
+        assert_eq!(cap.reflection_shifts, [0x6B4_D780, 0x6B4_D880, 0x6B4_D980]);
+        for &(rva, old, new) in &cap.reflection_filter_off {
+            assert!(rva > 0);
+            assert_eq!(old.len(), new.len());
+        }
     }
 }

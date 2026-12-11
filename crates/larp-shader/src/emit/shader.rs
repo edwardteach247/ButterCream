@@ -527,6 +527,22 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        // An f16's bits widened to f32 (`legacyF16ToF32`) as a native `half`
+        // extended (`fpext`), where the host runs native 16-bit operations
+        // (`G5`, JAXE `OPT_F16_WIDEN`): bit-exact for every half, and lets the
+        // host driver fuse packed 16-bit arithmetic chains.
+        if opcode == 131
+            && args.len() == 1
+            && self.m.type_of(args[0]) == self.t.i32
+            && super::f16_widen_opt()
+            && super::f16_native_opt()
+        {
+            let (half, i16t) = (self.m.half(), self.m.int(16));
+            let bits = self.m.cast(block, super::bitcode::Cast::Trunc, args[0], i16t);
+            let h = self.m.cast(block, super::bitcode::Cast::Bitcast, bits, half);
+            self.flags |= flags::NATIVE_16BIT;
+            return self.m.cast(block, super::bitcode::Cast::FpExt, h, ret);
+        }
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
@@ -868,6 +884,9 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_threads(self.threads);
+        self.m
+            .set_cap_heap_handle_hoist(self.pixel && super::cap_handle_hoist_on());
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

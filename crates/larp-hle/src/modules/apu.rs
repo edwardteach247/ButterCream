@@ -154,10 +154,78 @@ struct StreamSlot {
     pending: VecDeque<ApuJob>,
 }
 
+enum Decoder {
+    Lib(larp_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+/// Whether `libopus 1.5.2` is used for Opus decoding (default ON;
+/// set `LARP_OPUS=pure` or `0` to fall back to `opus-pure`).
+fn use_libopus() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_OPUS")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("pure" | "opus-pure" | "0" | "off" | "false")
+        );
+        if on {
+            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (set LARP_OPUS=pure for opus-pure)");
+        }
+        on
+    })
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Self, String> {
+        if use_libopus() {
+            larp_opus::Decoder::new(rate, channels)
+                .map(Self::Lib)
+                .map_err(|e| format!("libopus {}", e.0))
+        } else {
+            OpusDecoder::new(rate as i32, channels)
+                .map(Self::Pure)
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Lib(d) => d.channels(),
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Self::Lib(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("libopus {}", e.0)),
+            Self::Pure(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("{e:?}")),
+        }
+    }
+}
+
 struct ConnQueue {
     /// Deactivated Opus decoders and scratch buffers pooled for reuse so
     /// stream activation/deactivation avoids heap traffic on the audio thread.
-    spare: Vec<OpusDecoder>,
+    spare: Vec<Decoder>,
     spare_pcm: Vec<Vec<f32>>,
     /// Commands queued (in-flight + ready-not-dequeued), per stream.
     queued: Vec<u32>,
@@ -593,7 +661,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
     /// Reusable PCM decode scratch buffer (avoids allocating and zero-filling
     /// 46 KiB on every single Opus packet).
@@ -605,7 +673,7 @@ impl Stream {
         process: u32,
         channels: u32,
         start_pitch: f32,
-        spare: &mut Vec<OpusDecoder>,
+        spare: &mut Vec<Decoder>,
         spare_pcm: &mut Vec<Vec<f32>>,
     ) -> Option<Stream> {
         if !(1..=2).contains(&channels) {
@@ -617,10 +685,10 @@ impl Stream {
             _ => {
                 if let Some(at) = spare.iter().rposition(|d| d.channels() == channels) {
                     let mut d = spare.swap_remove(at);
-                    let _ = d.reset_state();
+                    d.reset_state();
                     Some(d)
                 } else {
-                    Some(OpusDecoder::new(48_000, channels).ok()?)
+                    Some(Decoder::new(48_000, channels).ok()?)
                 }
             }
         };
@@ -644,7 +712,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -1302,7 +1370,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, pcm: &mut Vec<f32>, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut Decoder, pcm: &mut Vec<f32>, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);

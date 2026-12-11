@@ -26,14 +26,109 @@ pub(super) enum WarmMode {
     Off,
 }
 
+/// Host GPU driver package version (from `vendor::at_device`), included in `stamp()`.
+pub(crate) static DRIVER: AtomicU64 = AtomicU64::new(0);
+
+/// Content-hash stamp of everything that affects shader/PSO translation:
+/// translator sources, `by_hash` rules, env switches, `shader-replace/` files,
+/// and GPU driver version. Used by `LARP_WARM=auto` (`shaders-ready.txt`).
+fn stamp() -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    let rules = [
+        include_str!("../../shader_cache.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/alike.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/batched_lane_reads.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/chosen_samplers.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/code.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/counted_views.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/defrag_scan.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/exchanged_adds.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/half_wave_lds.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/idle_lds_reads.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/no_vignette.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/ordered_views.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/own_barriers.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/rules.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/stripped_gone.rs"),
+        include_str!("../../../../larp-shader/src/emit/by_hash/whole.rs"),
+    ];
+    for source in larp_shader::sources().iter().copied().chain(rules) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    for name in larp_shader::SWITCHES.iter().copied().chain([
+        "LARP_SAMPLER_ORDER",
+        "LARP_SHADER_REPLACE",
+        "LARP_SHADER_REPLACE_SKIP",
+        "LARP_MESH_FOLIAGE_REPLACE",
+        "LARP_NO_VIGNETTE",
+        "LARP_HDR_TONEMAP",
+        "LARP_RT_POSITION_FETCH",
+        "LARP_SM_6_10",
+    ]) {
+        hash.update(name.as_bytes());
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    let replacements = std::env::current_exe().ok()?.parent()?.join("shader-replace");
+    let mut files: Vec<(String, u64, std::time::SystemTime)> = Vec::new();
+    fn collect_dir(base: &std::path::Path, prefix: &str, out: &mut Vec<(String, u64, std::time::SystemTime)>) {
+        for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if path.is_dir() {
+                collect_dir(&path, &rel, out);
+            } else if let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+            {
+                out.push((rel, meta.len(), modified));
+            }
+        }
+    }
+    collect_dir(&replacements, "", &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, len, modified) in files {
+        hash.update(name.as_bytes());
+        hash.update(&len.to_le_bytes());
+        hash.update(&modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().to_le_bytes());
+    }
+    Some(format!("{} {}", hash.finalize().to_hex(), DRIVER.load(Relaxed)))
+}
+
+fn marker() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LARP_CACHE_DIR")?).join("shaders-ready.txt"))
+}
+
+fn ready() -> bool {
+    let made = marker().and_then(|path| std::fs::read_to_string(path).ok());
+    made.is_some() && made == stamp()
+}
+
+/// Records `shaders-ready.txt` after a full startup warm completes cleanly.
+pub(super) fn complete() {
+    if mode() != WarmMode::All {
+        return;
+    }
+    if let (Some(path), Some(stamp)) = (marker(), stamp())
+        && let Err(e) = std::fs::write(&path, stamp)
+    {
+        tracing::warn!(error = %e, "warm: shaders-ready.txt not written");
+    }
+}
+
 fn parse_mode(raw: Option<&str>) -> WarmMode {
     match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "all" => WarmMode::All,
         "0" | "off" => WarmMode::Off,
         "used" => WarmMode::Used,
         "used_only" | "used-only" => WarmMode::UsedOnly,
+        "auto" => if ready() { WarmMode::UsedOnly } else { WarmMode::All },
         other => {
-            tracing::warn!(value = other, "LARP_WARM: expected all, used, used_only, or 0/off; using all");
+            tracing::warn!(value = other, "LARP_WARM: expected all, auto, used, used_only, or 0/off; using all");
             WarmMode::All
         }
     }

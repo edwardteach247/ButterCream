@@ -117,14 +117,55 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return false;
+    }
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("#include") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some((inc, _)) = rest.split_once('"') else {
+            continue;
+        };
+        if inc == "view_heap_layout.hlsli" || inc.ends_with("/view_heap_layout.hlsli") || inc.ends_with("\\view_heap_layout.hlsli") {
+            return true;
+        }
+        let child = parent.join(inc);
+        if child.is_file() && uses_view_heap_layout(&child, visited) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dxc_6_10() -> Option<PathBuf> {
+    std::env::var_os("DXC_6_10")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
+    let sources_hdr = shaders.join("replace-hdr");
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=DXC_6_10");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -134,8 +175,14 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
+    let compiler_6_10 = dxc_6_10();
+    let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool)> = Vec::new();
+    let mut expected_root: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected_wide: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected_6_10: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut expected_wide_6_10: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -151,7 +198,9 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
-            let to = out.join(format!("{name}.{kind}"));
+            let file_name = format!("{name}.{kind}");
+            expected_root.insert(file_name.clone());
+            let to = out.join(&file_name);
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -160,17 +209,119 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
+        let file_name = format!("{name}.dxil");
         for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
             if wide && !uses_layout {
                 continue;
             }
+            if wide {
+                expected_wide.insert(file_name.clone());
+            } else {
+                expected_root.insert(file_name.clone());
+            }
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
+            let to = dir.join(&file_name);
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.clone(), to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })));
+            jobs.push((
+                path.clone(),
+                to,
+                profile,
+                uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                false,
+            ));
+        }
+        // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
+        if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {
+            if compiler_6_10.is_some() {
+                for (dir, wide) in [(out.join("6_10"), false), (out.join("heap-2097152").join("6_10"), true)] {
+                    if wide && !uses_layout {
+                        continue;
+                    }
+                    if wide {
+                        expected_wide_6_10.insert(file_name.clone());
+                    } else {
+                        expected_6_10.insert(file_name.clone());
+                    }
+                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    let to = dir.join(&file_name);
+                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                        continue;
+                    }
+                    jobs.push((
+                        path.clone(),
+                        to,
+                        "cs_6_10",
+                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                        true,
+                    ));
+                }
+            } else if !warned_no_6_10 {
+                warned_no_6_10 = true;
+                println!("cargo:warning=DXC_6_10 not set; skipping optional SM 6.10 RT position-fetch shader variants (SM 6.6 defaults built normally)");
+            }
+        }
+    }
+    // V2: optional RenoDX HDR tone-map replacements under shaders/replace-hdr/<16 hex>.<stage>.hdr.hlsl.
+    if let Ok(hdr_entries) = std::fs::read_dir(&sources_hdr) {
+        let mut hdr_files: Vec<PathBuf> = hdr_entries.flatten().map(|e| e.path()).collect();
+        hdr_files.sort();
+        for path in &hdr_files {
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(base) = fname.strip_suffix(".hdr.hlsl") else {
+                continue;
+            };
+            let Some(profile) = profile(base) else {
+                failed.push(format!("{}: not named <16 hex digits>.<stage>.hdr.hlsl", path.display()));
+                continue;
+            };
+            let from = modified(path);
+            let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
+            let out_name = format!("{base}.hdr.dxil");
+            for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
+                if wide && !uses_layout {
+                    continue;
+                }
+                if wide {
+                    expected_wide.insert(out_name.clone());
+                } else {
+                    expected_root.insert(out_name.clone());
+                }
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(&out_name);
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((
+                    path.clone(),
+                    to,
+                    profile,
+                    uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                    false,
+                ));
+            }
+        }
+    }
+    for (dir, expected) in [
+        (&out, &expected_root),
+        (&out.join("heap-2097152"), &expected_wide),
+        (&out.join("6_10"), &expected_6_10),
+        (&out.join("heap-2097152").join("6_10"), &expected_wide_6_10),
+    ] {
+        if let Ok(existing) = std::fs::read_dir(dir) {
+            for entry in existing.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+                    && !expected.contains(file_name)
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
     if !jobs.is_empty() {
@@ -181,13 +332,19 @@ fn replacements() {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let dxc_path = &dxc_path;
+                let compiler_6_10 = &compiler_6_10;
                 let jobs = &jobs;
                 let next = &next;
                 let errs = &errs;
                 s.spawn(move || loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((from, to, profile, heap_size)) = jobs.get(i) else { break };
-                    if let Err(e) = compile(dxc_path, from, to, profile, *heap_size) {
+                    let Some((from, to, profile, heap_size, use_6_10)) = jobs.get(i) else { break };
+                    let tool = if *use_6_10 {
+                        compiler_6_10.as_deref().unwrap_or(dxc_path.as_path())
+                    } else {
+                        dxc_path.as_path()
+                    };
+                    if let Err(e) = compile(tool, from, to, profile, *heap_size) {
                         errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
                     }
                 });

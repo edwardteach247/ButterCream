@@ -85,7 +85,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int rtds_high_priority, Heaps** heaps) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -107,6 +107,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         // (regular non-RT/DS, RT/DS targets, and 4 KiB small) so transitions
         // never stall on 0<->1 block churn.
         pool.MinBlockCount = 1;
+        if (rtds_high_priority && i == 1) {
+            pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        }
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {

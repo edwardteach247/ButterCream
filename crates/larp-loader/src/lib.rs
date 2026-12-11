@@ -27,6 +27,7 @@ mod detour;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
+pub mod rt_bvh_heap;
 pub mod vehicle_notch;
 mod after;
 pub mod callhook;

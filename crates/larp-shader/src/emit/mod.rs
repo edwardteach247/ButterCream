@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, no_vignette, rules_for};
+pub use by_hash::{code_key, no_vignette, no_vignette_mode, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -111,6 +111,7 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+mod levers;
 mod lower;
 mod made;
 mod meshexact;
@@ -131,8 +132,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_max_wave, host_native_16bit, host_nvidia, host_uses_wave32,
-    set_host_max_wave, set_host_native_16bit, set_host_nvidia,
+    hdr_clamp_on, host_amd, host_float_bits, host_max_wave, host_native_16bit, host_nvidia,
+    host_uses_wave32, nan_guard_on, set_host_amd, set_host_max_wave, set_host_native_16bit,
+    set_host_nvidia,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -202,6 +204,56 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
+/// Native `fptrunc` to `half` when `host_native_16bit()` is true (`G5`, JAXE).
+pub(crate) const OPT_NATIVE_F16: u32 = 0x4000;
+/// Bit-exact RNE tie-break correction on `fptrunc` (`G5`, JAXE — required on RDNA).
+pub(crate) const OPT_F16_RNE: u32 = 0x8000;
+/// Native `half` `v_add_f16`/`v_sub_f16`/`v_subrev_f16`/`v_mul_f16` (`G5`, JAXE).
+pub(crate) const OPT_F16_OPS: u32 = 0x1_0000;
+/// `fpext half` instead of `legacyF16ToF32` (`G5`, JAXE).
+pub(crate) const OPT_F16_WIDEN: u32 = 0x2_0000;
+/// Exact `a == b` two-zeros test in `max_min` (`G5`, JAXE).
+pub(crate) const OPT_MINMAX_EQUAL: u32 = 0x4_0000;
+
+const ALL_FP16_OPTS: u32 = OPT_NATIVE_F16 | OPT_F16_RNE | OPT_F16_OPS | OPT_F16_WIDEN;
+
+pub(crate) fn f16_native_opt() -> bool {
+    host_native_16bit() && (shader_opt() & OPT_NATIVE_F16 != 0)
+}
+
+pub(crate) fn f16_rne_opt() -> bool {
+    host_native_16bit() && (shader_opt() & OPT_F16_RNE != 0)
+}
+
+pub(crate) fn f16_ops() -> bool {
+    host_native_16bit() && (shader_opt() & OPT_F16_OPS != 0)
+}
+
+pub(crate) fn f16_widen_opt() -> bool {
+    host_native_16bit() && (shader_opt() & OPT_F16_WIDEN != 0)
+}
+
+pub(crate) fn minmax_equal_opt() -> bool {
+    shader_opt() & OPT_MINMAX_EQUAL != 0
+}
+
+/// Whether RDNA SGPR-budget capping on pixel-shader heap-handle hoisting is active
+/// (`G5`, ReVIctory): default ON on AMD (`host_amd()`), OFF on NVIDIA/Intel unless
+/// overridden via `LARP_CAP_HANDLE_HOIST=1|0`.
+pub(crate) fn cap_handle_hoist_on() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_CAP_HANDLE_HOIST").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" => Some(true),
+                "0" | "off" | "false" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    ov.unwrap_or_else(host_amd)
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass.
@@ -233,8 +285,8 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// `LARP_SHADER_OPT`'s value; safe default passes (excludes unsafe `FAST_FP`
+/// and `FAST_MUL_LEGACY` by default — S3; both remain selectable via bitmask).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -242,15 +294,16 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    let default_on = bitcode::opt::ALL | ALL_FP16_OPTS | OPT_MINMAX_EQUAL;
+    let allowed = default_on | FAST_MUL_LEGACY | FAST_FP;
+    parsed.map_or(default_on, |n| n & allowed)
 }
 
 #[cfg(test)]
 #[test]
-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+fn fast_legacy_mul_is_opt_in_and_selectable() {
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -259,9 +312,14 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+fn fast_fp_is_opt_in_and_exact_fp16_is_default_on() {
+    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+    assert_ne!(parse_shader_opt(None) & OPT_NATIVE_F16, 0);
+    assert_ne!(parse_shader_opt(None) & OPT_F16_RNE, 0);
+    assert_ne!(parse_shader_opt(None) & OPT_F16_OPS, 0);
+    assert_ne!(parse_shader_opt(None) & OPT_F16_WIDEN, 0);
+    assert_ne!(parse_shader_opt(None) & OPT_MINMAX_EQUAL, 0);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -663,6 +721,13 @@ fn emit_forms(
                 return paired.map(|(shader, _)| shader);
             }
         }
+        // Opt-in wave64->wave32 register-doubling fold (`LARP_WAVE_FOLDED=1`, G7 GIMZZY).
+        // Off by default because broad folding doubles register pressure and can drop FPS.
+        if crate::fold::enabled()
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
         // wave operations are the allocation idiom ([`lower::wave_local`])
@@ -805,6 +870,14 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // True last-resort fallback before leaving a wave64 compute program at 64 lanes
+        // (which fails `CreateComputePipelineState` with `E_INVALIDARG` on 32-lane hosts):
+        // try exact wave64->wave32 folding unless `LARP_WAVE_FOLDED=0`.
+        if crate::fold::last_resort()
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
+        }
         if matches!(&original, Ok((_, Some(64)))) {
             if ir::stall_guard_off() {
                 ir::note_still_wide();
@@ -938,6 +1011,95 @@ fn barrier_in_wide(
             .enumerate()
             .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
     })
+}
+
+/// A console wave64 compute program on a host of 32-lane waves, rewritten so that one host
+/// wave is one console wave: every host lane runs console lanes `t` and `t + 32`, masks stay
+/// 64-bit, and every branch is the console's scalar one (`crate::fold`, G7 GIMZZY).
+fn folded(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let (f, _info) = crate::fold::fold(native)
+        .map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    let p = crate::spill::build(&f)?;
+    let shares_lanes = |i: &ir::Inst| {
+        let n = i.name();
+        n == "s_barrier"
+            || matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+                && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+    };
+    let wave_wide_branches =
+        |p: &ir::Program, st: &structure::Structured| -> std::collections::HashSet<usize> {
+            if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
+                return std::collections::HashSet::new();
+            }
+            (0..p.blocks.len())
+                .filter(|&b| st.wave_any.get(b).copied().flatten().is_some())
+                .collect()
+        };
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts
+                    .last()
+                    .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = |exec_branches: &std::collections::HashSet<usize>| {
+        match structure::structure_wide(&p, exec_branches) {
+            Ok(st) => {
+                let more = wave_wide_branches(&p, &st);
+                if more.is_subset(exec_branches) {
+                    Ok(st)
+                } else {
+                    let all: std::collections::HashSet<usize> =
+                        exec_branches.union(&more).copied().collect();
+                    structure::structure_wide(&p, &all)
+                }
+            }
+            e => e,
+        }
+    };
+    let widens_exec = {
+        let code = native.patched_code();
+        crate::gfx10::decode(&code).is_ok_and(|list| {
+            list.iter().any(|i| {
+                let Some(name) = i.name() else { return false };
+                let crate::gfx10::Fields::Sop { dst, src, .. } = i.fields(true) else {
+                    return false;
+                };
+                src.iter()
+                    .any(|s| matches!(s, crate::gfx10::Operand::Const(193)))
+                    && (name.contains("saveexec")
+                        || matches!(dst, Some(crate::gfx10::Operand::Scalar { code: 126, .. })))
+            })
+        })
+    };
+    let st = if widens_exec {
+        wide_exec(&exec_branches)?
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa {
+                reason: "lane conditions too large",
+                ..
+            }) => wide_exec(&exec_branches)?,
+            Ok(st) => {
+                let wide = wave_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    st
+                } else {
+                    structure::structure_wide(&p, &wide)?
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let io = io::raise(&p, &f)?;
+    let res = resource::track(&p, &f.layout, f.stage, Some(&st))?;
+    let (shader, _) = emit_program(c, &f, &p, &st, &io, &res)?;
+    Ok(shader)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

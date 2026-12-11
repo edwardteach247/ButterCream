@@ -14,8 +14,12 @@
 
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 mod fast;
 pub mod old;
+#[cfg(target_arch = "x86_64")]
+mod simd_pack;
 #[cfg(test)]
 mod synth;
 #[cfg(target_arch = "x86_64")]
@@ -58,11 +62,13 @@ pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
 /// sources. It writes what [`decode`] writes, but a store filled by one is
 /// not taken as the other's, so that turning the fast path off also stops
 /// serving what it decoded.
-pub const FAST_IDENTITY: [&[u8]; 4] = [
+pub const FAST_IDENTITY: [&[u8]; 6] = [
     include_bytes!("bcpack.rs"),
     BUILTIN,
     include_bytes!("bcpack/fast.rs"),
     include_bytes!("bcpack/wide.rs"),
+    include_bytes!("bcpack/avx2.rs"),
+    include_bytes!("bcpack/simd_pack.rs"),
 ];
 
 /// Bytes of the table file (see [`Tables::parse`]).
@@ -119,6 +125,8 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    #[cfg(target_arch = "x86_64")]
+    models: Box<[avx2::ModelTable; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -265,11 +273,15 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        #[cfg(target_arch = "x86_64")]
+        let models = avx2::models(&freq, &start);
         Ok(Tables {
             freq,
             start,
             bucket,
             recip,
+            #[cfg(target_arch = "x86_64")]
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -2608,6 +2620,82 @@ mod tests {
                     assert!(got == want, "BC{bc}, {blocks} blocks, {what}: bytes");
                 }
             }
+        }
+    }
+
+    /// [`differential`] explicitly forcing the AVX2 rANS lanes + SSE4.1 block
+    /// packers (runs on any x86-64 host with AVX2, including AVX-512 hosts).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unpack_with_avx2_lanes_matches_decode_bit_for_bit() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let pool = Pool::new(4, "bcpack avx2 test", || {});
+        let mut rng = synth::Rng(0x2026_a7c2_5555_1234);
+        let alike_avx2 = |t: &Tables, bc: u8, src: &[u8], blocks: usize, what: &str, rng: &mut synth::Rng| {
+            let (_, _, block) = synth::layout(bc);
+            let mut a = vec![0u8; blocks * block];
+            for b in &mut a {
+                *b = rng.next() as u8;
+            }
+            let mut b = a.clone();
+            let got = fast::unpack_avx2(bc, src, &mut a, t, Some(&pool));
+            let want = decode(bc, src, &mut b, t);
+            assert_eq!(got, want, "AVX2 BC{bc} {blocks} blocks ({what}): result");
+            assert!(a == b, "AVX2 BC{bc} {blocks} blocks ({what}): bytes");
+            got
+        };
+        for t in [synth::uniform_tables(), Tables::builtin().unwrap()] {
+            for bc in [1, 3, 4, 5, 6, 7] {
+                for (k, blocks) in [1, 2, 300, 2049, 4096, 4097, 10000].into_iter().enumerate() {
+                    let seed = 7000 * u64::from(bc) + k as u64;
+                    let (src, _) = synth::stream(&t, bc, blocks, seed);
+                    let (_, _, block) = synth::layout(bc);
+                    assert_eq!(alike_avx2(&t, bc, &src, blocks, "whole", &mut rng), Ok(blocks * block));
+                    let _ = alike_avx2(&t, bc, &src[..src.len() * 3 / 4], blocks, "cut short", &mut rng);
+                    let mut bad = src.clone();
+                    let at = (seed as usize * 7919) % bad.len();
+                    bad[at] ^= 1 << (seed % 8);
+                    let _ = alike_avx2(&t, bc, &bad, blocks, "a bit changed", &mut rng);
+                    let _ = alike_avx2(&t, bc, &src, blocks.div_ceil(2), "fewer blocks", &mut rng);
+                    if matches!(bc, 6 | 7) && blocks > 1 {
+                        let (src, _) = synth::stream_with(&t, bc, blocks, seed, Some(blocks * 2 / 3));
+                        assert!(alike_avx2(&t, bc, &src, blocks, "a refused block", &mut rng).is_err());
+                    }
+                }
+                for round in 0..100 {
+                    let len = rng.below(2000) as usize;
+                    let noise: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                    let _ = alike_avx2(&t, bc, &noise, 1 + round % 50, "noise", &mut rng);
+                }
+            }
+        }
+        let shapes = bc7_shapes();
+        let t = bc7_tables(&shapes).unwrap();
+        let (src, _) = synth::stream(&t, 7, 10000, 0x5ba9e);
+        assert_eq!(alike_avx2(&t, 7, &src, 10000, "every block shape", &mut rng), Ok(10000 * 16));
+        for word in MODE_0_WORDS.into_iter().chain(NOT_BC7_SHAPES) {
+            let words: Vec<u16> = shapes.iter().copied().chain([word]).collect();
+            let t = bc7_tables(&words).unwrap();
+            let (src, _) = synth::stream(&t, 7, 10000, u64::from(word));
+            let what = format!("with {word:#06x}");
+            let got = alike_avx2(&t, 7, &src, 10000, &what, &mut rng);
+            if MODE_0_WORDS.contains(&word) {
+                assert_eq!(got, Ok(10000 * 16), "{what}");
+            }
+        }
+        // Written-down 12-lane and 16-lane test vectors: exact bytes taken and records.
+        let t = Tables::parse(&tables()).unwrap();
+        for q in [&AMONG_12, &AMONG_16] {
+            let bc = q.bc;
+            let (_, widths, per) = layout(bc).unwrap();
+            let blocks = q.records.len();
+            let mut records = vec![0u8; blocks * widths.len() * per];
+            let result = avx2::lanes_unchecked(&t, widths, per, blocks, q.src, &mut records)
+                .expect("AVX2 lanes must run");
+            assert_eq!(result, Ok(q.src.len()), "AVX2 BC{bc}: bytes taken");
+            assert!(records == q.records.concat(), "AVX2 BC{bc}: records");
         }
     }
 

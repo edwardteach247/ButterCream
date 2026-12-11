@@ -2190,6 +2190,9 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// Maximum hardware VGPR count per GFX10 wave (`crate::fold`).
+pub const MAX_VGPRS: u16 = 256;
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -2556,6 +2559,16 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+/// Registers a decoded instruction reads and writes for the given wave size:
+/// what a rewrite of a program's code (`crate::fold`) asks about instructions
+/// that are not in a [`Program`] yet.
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<Effects> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs)
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]

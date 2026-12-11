@@ -410,6 +410,65 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 #[cfg_attr(not(test), allow(dead_code))]
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
+
+type Waiting = (u64, QueuedRequest, Stamp, Option<Destination>);
+
+/// `LARP_DSTORAGE_ORDER` (default `oldest`; set `fair` for byte-fair round robin):
+/// within a priority class, serve the oldest submitted batch first and start its
+/// costliest reads first so the title's in-order batch ring retires sooner
+/// (ReVIctory `f49e421` / DILIH `d0150b1d7`).
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| {
+        let oldest = !matches!(
+            std::env::var("LARP_DSTORAGE_ORDER")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("fair" | "0" | "off" | "false")
+        );
+        if oldest {
+            tracing::info!("dstorage: oldest-batch-first + costliest-first ordering active (set LARP_DSTORAGE_ORDER=fair for legacy)");
+        }
+        oldest
+    })
+}
+
+/// Estimated worker cost in nanoseconds for intra-batch ordering (`order_oldest`).
+/// Starting multi-megabyte BC6/BC7 levels first lets smaller reads run beside them
+/// instead of straggling at the tail of the batch.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 {
+        0
+    } else {
+        2 * u64::from(request.source_size) + 50_000
+    };
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -422,12 +481,16 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Whether within-class scheduling serves the oldest batch first.
+    oldest: bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -441,7 +504,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<Waiting>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -459,7 +522,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -485,9 +548,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(128 << 20),
                     starved: false,
+                    blocked: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    oldest: order_oldest(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -576,7 +641,7 @@ fn depth_now() -> (usize, usize) {
 #[inline]
 fn is_bulk_request(r: &Request) -> bool {
     (r.options & BCPACK) != 0
-        || ((r.options & ZLIB) != 0 && r.destination_size >= (256 << 10))
+        || ((r.options & ZLIB) != 0 && r.destination_size >= (64 << 10))
         || r.source_size >= (512 << 10)
         || r.destination_size >= (512 << 10)
 }
@@ -637,6 +702,15 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         }
         stats::started(job.queued);
         let result = caught(&job.request, || execute(&job.request, job.into.as_ref()));
+        // Release source staging budget before synchronous mip landing so another
+        // queued read can enter staging without waiting on GPU upload scheduling.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -647,6 +721,9 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Release the file handle before taking the scheduler lock and before
+        // `Lanes::finish` publishes status completion.
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -674,28 +751,85 @@ fn caught(request: &Request, run: impl FnOnce() -> Result<Served, HRESULT>) -> R
 
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// its oldest batch (`oldest`) or least-bytes lane (`fair`), preserving
+    /// ButterCreme's split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS`
+    /// when the winning read temporarily exceeds remaining staging space.
     fn start(&mut self, fast_only: bool) -> Option<Job> {
-        let eligible = |l: &Lane| {
-            l.reads
-                .front()
-                .is_some_and(|(_, r, _, _)| !fast_only || !is_bulk_request(r))
-        };
-        let busy = || self.lanes.iter().filter(|(_, l)| eligible(l));
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
-            return None;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, ..)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let oldest = self.oldest;
+        let key = |l: &Lane, seq: u64| {
+            let within = if oldest { seq } else { l.clock };
+            (clock[l.class], l.class, within, seq)
+        };
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let eligible = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
+
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, req, _, _) = l.reads.front()?;
+                eligible(req).then_some((key(l, *seq), id, *seq, staging_bytes(req)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)?;
+
+        let id = if fits(winner_staging) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner_id
+        } else {
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if !fast_only && self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if !fast_only && bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                stats::refused();
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, req, _, _) = l.reads.front()?;
+                    (eligible(req) && fits(staging_bytes(req))).then_some((key(l, *seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                stats::refused();
+                return None;
+            };
+            if !fast_only
+                && let Some(blocked) = &mut self.blocked
+            {
+                blocked.bypasses += 1;
+            }
+            bypass_id
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -711,6 +845,10 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    fn release_staging(&mut self, job: &mut Job) {
+        self.staged -= std::mem::take(&mut job.staging);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -746,17 +884,28 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let oldest = self.oldest;
+        let mut batch = lane.reads.len();
+        let costliest_first = |reads: &mut VecDeque<Waiting>, from: usize| {
+            if oldest && reads.len() - from > 1 {
+                reads.make_contiguous()[from..]
+                    .sort_by_key(|(_, r, ..)| std::cmp::Reverse(cost(r)));
+            }
+        };
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
+        costliest_first(&mut lane.reads, batch);
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
@@ -820,6 +969,8 @@ fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let mut dropped = Vec::new();
+    let mut dropped_requests = Vec::new();
     let mut lanes = scheduler.lock();
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -827,9 +978,21 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            dropped_requests.push(r);
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        dropped_requests.push(r);
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -839,6 +1002,11 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    drop(dropped_requests);
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -869,6 +1037,52 @@ impl Request {
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// Our file object for a file-backed request (`None` for memory sources,
+    /// unsupported options that never dereference `source`, or null).
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read request, holding a reference on its file source (if any) so
+/// releasing an `IDStorageFile` after enqueueing cannot free it while the
+/// request is still queued or running.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    /// Releases the held file reference early (outside the scheduler lock and
+    /// before status completion is published).
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -904,7 +1118,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -938,7 +1152,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1180,21 +1394,42 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
-    let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out, records)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
-                cache_bytes = Some(Arc::from(&out[..n]));
-            }
-            Ok(n)
-        })
-    })?;
+    // For zlib-only writes into guarded `Destination::Title`, inflate into the
+    // reusable `bounce_slot` scratch buffer first so `kernel_write_begins..kernel_wrote`
+    // only brackets a single fast `memcpy` instead of a 1-45 ms inflate!
+    if bc == 0 && (options & ZLIB != 0) && matches!(into, Some(Destination::Title)) {
+        let source = read_source(request, &mut source_slot)
+            .map_err(|hr| fail(hr, "reading the source"))?;
+        let mut scratch = bounce_slot.get(size);
+        let n = unpack(request, bc, tables, &source, &mut scratch[..size], None)?;
+        if let Some(wanted) = &wanted {
+            kept = stats::timed(Phase::Store, || wanted.keep(&scratch[..n]));
+        } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
+            cache_bytes = Some(Arc::from(&scratch[..n]));
+        }
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&scratch[..n]);
+                Ok(n)
+            })
+        })?;
+    } else {
+        let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
+        let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, &source, out, records)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
+                    cache_bytes = Some(Arc::from(&out[..n]));
+                }
+                Ok(n)
+            })
+        })?;
+    }
     if let (Some(key), Some(bytes)) = (zlib_only_key, cache_bytes) {
         zlib_ram_cache().insert(key, bytes);
     }
@@ -1394,7 +1629,7 @@ fn zlib_ram_cache() -> &'static ZlibRamCache {
         let mb = std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(128)
+            .unwrap_or(64)
             .min(2048);
         tracing::info!(
             mb,
@@ -1450,26 +1685,62 @@ fn inflate_run(state: &mut zlib_rs::Inflate, zlib_header: bool, source: &[u8], o
     }
 }
 
+/// Whether `libdeflate 1.27` is used for DirectStorage zlib/deflate inflation
+/// (default ON; set `LARP_INFLATE=zlib` or `0` to fall back to `zlib-rs`).
+fn use_libdeflate() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_INFLATE")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("zlib" | "zlib-rs" | "pure" | "0" | "off" | "false")
+        );
+        if on {
+            tracing::info!("dstorage: zlib/deflate streams inflated with libdeflate 1.27 (set LARP_INFLATE=zlib for zlib-rs)");
+        }
+        on
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
+        static LIBDEFLATE: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+            std::cell::RefCell::new(larp_deflate::Decompressor::new());
         static RAW_INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(false, 15));
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    if source.len() >= 6 {
+    let valid_hdr = source.len() >= 6 && {
         let cmf = source[0];
         let flg = source[1];
-        let valid_hdr = (cmf & 0x0f) == 8
+        (cmf & 0x0f) == 8
             && (cmf >> 4) <= 7
             && (flg & 0x20) == 0
-            && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0;
-        if valid_hdr
-            && let Ok(written) = RAW_INFLATE
-                .with_borrow_mut(|state| inflate_run(state, false, &source[2..source.len() - 4], out))
-        {
+            && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0
+    };
+    if use_libdeflate() && !out.is_empty() {
+        let fast = LIBDEFLATE.with_borrow_mut(|slot| {
+            let d = slot.as_mut()?;
+            if valid_hdr
+                && let Ok(written) = d.deflate_raw(&source[2..source.len() - 4], out)
+            {
+                return Some(written);
+            }
+            d.zlib(source, out).ok()
+        });
+        if let Some(written) = fast {
             return Ok(written);
         }
+    }
+    if valid_hdr
+        && let Ok(written) = RAW_INFLATE
+            .with_borrow_mut(|state| inflate_run(state, false, &source[2..source.len() - 4], out))
+    {
+        return Ok(written);
     }
     INFLATE.with_borrow_mut(|state| match inflate_run(state, true, source, out) {
         Ok(written) => Ok(written),

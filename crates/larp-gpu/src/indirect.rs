@@ -66,12 +66,12 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
+static const uint BUDGET = 1u << 29;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -435,10 +435,48 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them (`SPLIT = 8` covers up to 524,280 groups at 4K+
+/// per JAXE `82b5623`).
+pub(crate) const SPLIT: u32 = 8;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+/// Effective render pixel threshold above which unread indirect dispatches are
+/// also split into [`SPLIT`] parts (above ~1440p / 4K Quality, e.g. 4K native
+/// or 4K Ultra Quality / DLAA).
+const BIG_RENDER: u64 = 4_000_000;
+
+#[inline]
+fn big_render_for(w: u32, h: u32, scale: f32) -> bool {
+    let s = f64::from(scale.max(0.0));
+    (f64::from(w) * s) * (f64::from(h) * s) > BIG_RENDER as f64
+}
+
+/// Whether the current render target exceeds [`BIG_RENDER`] effective pixels
+/// (override with `LARP_SPLIT_UNREAD=1|0`).
+pub(crate) fn big_render() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(v) = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_SPLIT_UNREAD")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+    }) {
+        return v;
+    }
+    let (w, h) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    big_render_for(w, h, crate::dlss::effective_scale())
+}
+
+/// Number of `ExecuteIndirect` parts to issue for a split dispatch: `2` at
+/// `<=4M` effective pixels (131,070 groups, zero extra CPU calls at 1440p) and
+/// `SPLIT` (`8`, 524,280 groups) at `>4M` pixels (4K+).
+pub(crate) fn split_parts() -> u32 {
+    if big_render() { SPLIT } else { 2 }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -635,12 +673,16 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`], plus unread programs
+/// when rendering above [`BIG_RENDER`] effective pixels (`big_render()`).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        Ok(i) => Some(BOUNDED[i].1),
+        Err(_) => (!big_render()).then_some(Bound::Unread),
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -711,6 +753,7 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
+        list.note_compute_stage();
         crate::barriers::clamp_after(list, dst);
     }
     recorded
@@ -870,5 +913,20 @@ mod tests {
             panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
         }
         assert!(code.is_some());
+    }
+
+    #[test]
+    fn big_render_threshold_handles_1440p_4k_and_upscaler_scales() {
+        assert!(!big_render_for(2560, 1440, 1.0));
+        assert!(!big_render_for(3840, 2160, 0.667));
+        assert!(big_render_for(3840, 2160, 0.77));
+        assert!(big_render_for(3840, 2160, 1.0));
+    }
+
+    #[test]
+    fn split_constants_cover_half_million_groups() {
+        assert_eq!(SPLIT, 8);
+        assert!(u64::from(SPLIT) * u64::from(PART) >= 524_280);
+        assert_eq!(u64::from(SPLIT) * PART_BYTES, 96);
     }
 }

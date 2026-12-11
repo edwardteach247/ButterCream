@@ -1,0 +1,423 @@
+//! The order in which the recording threads take a row's recording tasks:
+//! the longest first.
+//!
+//! What the code is (build 1.0.2.1, read in IDA):
+//! - The render thread walks the frame's draw lists in `sub_1443C38A0`. A
+//!   list whose kind may run on a worker (87 of the 91 kinds,
+//!   `sub_14355B800`) becomes a task (`sub_1455CC030`, 48 bytes in
+//!   `unk_149C3BE60`) and is put into a ring of 128 task pointers
+//!   (`qword_149C3BA30`, put index `dword_149C3BE48`, take index
+//!   `dword_149C3BE4C`, count `dword_149C3BE50`, all under the lock
+//!   `qword_149C3BE30`, `sub_144E9B640` and `sub_144E9B630`; both indices are
+//!   stepped before use and wrap at 128). A list of one of the other four
+//!   kinds is recorded by the render thread itself, after it has waited for
+//!   every task queued so far, one after the other in the order they were
+//!   made (`sub_1455ACF10` and a wait for the task's event): that order is
+//!   the order of submission, and it does not depend on which task a worker
+//!   ran first.
+//! - The recording threads (`sub_1443C4140`, as many as `subrender.rs`
+//!   gives the title) take tasks from the ring in the order they were put
+//!   there and run each with `sub_1443C4370`: the list's own function
+//!   `*(list + 8)` with `*(list + 16)` and the `u32` at `list + 24`. A thread
+//!   that takes a null leaves the row.
+//!
+//! - A task may take only so many command chunks (`sub_1400049B0`, the word
+//!   at `task + 40`: its share, the chunks taken, those taken from the
+//!   reserve). The shares `sub_1407D1550` deals out at a row's begin belong
+//!   to the lowest tasks not yet done, one for each rank below the rank
+//!   bound (`sub_1455CC030`, `sub_144DEB5A0`, `sub_144DEB640`; `subrender.rs`
+//!   raises the bound with the threads): the ones the threads run when they
+//!   take the tasks as queued. Any other task takes from the reserve
+//!   (`dword_149C3D7EC`), and with the reserve empty it waits until the
+//!   render thread waits for it.
+//!
+//! A row lasts until its last task ends: a long task that waits in the ring
+//! behind shorter ones ends later than the threads could. So the tasks still
+//! in the ring are put in the order of how long their list took in the rows
+//! before (by the list's function and its `u32`), longest first, whenever a
+//! task is made and whenever the render thread begins to wait for one. The
+//! same tasks, on the same threads, handed over in the same order. The
+//! threads then run tasks that hold no share while the lowest wait in the
+//! ring with theirs, and an empty reserve would stop every thread for good;
+//! so the reserve is set beyond what a row can take. What a row may hold is
+//! then bounded by the pool alone, as it is whenever the reserve lasts: a
+//! task that finds no free chunk waits for one of an earlier frame to come
+//! back (`sub_1400049B0`, its last loop).
+//!
+//! - Before a thread closes its task's list it hands the list of its second
+//!   context on by the task's number in the row (`sub_144FB3AB0`, called at
+//!   `0x1443C45F7`, to `sub_14010E170` with the number at `task + 44`): into
+//!   one of 64 places (`qword_1475E7088`, set anew for every row by
+//!   `sub_1455ACD00`), the place of the number modulo 64. A place takes a
+//!   number only once the number 64 below it has been handed on and
+//!   consumed, which happens in the order of the numbers (`sub_145378C70`
+//!   waits for that, on the thread); a list whose turn has not come is left
+//!   in its place and the thread goes on.
+//!
+//! So a task numbered 64 or more above a task that is not done holds its
+//! thread, and every thread held that way while the lower task still lies in
+//! the ring would wait for good. The order therefore takes a task only while
+//! it is fewer than 60 numbers above the lowest one left in the ring: every
+//! task 60 or more below it was taken before it.
+//!
+//! The code is checked on the image as the build has it ([`check`], before
+//! `subrender.rs` changes the rank bounds inside the task maker); the calls
+//! are hooked after that ([`install`]): they are calls `subrender.rs` leaves
+//! alone, and the words read here are not among the arrays it moves.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
+
+use larp_loader::callhook::{self, Regs};
+
+const PREFERRED: usize = 0x1_4000_0000;
+
+/// The call that makes a task (`sub_1455CC030`), in the render thread's row.
+const MADE_CALL: usize = 0x043c_3c67;
+const MADE: usize = 0x055c_c030;
+/// The call at which the render thread begins to wait for a task
+/// (`sub_1455ACF10`).
+const AWAITED_CALL: usize = 0x043c_3d4f;
+const AWAITED: usize = 0x055a_cf10;
+/// The call with which a thread runs a task (`sub_1443C4370`).
+const RUN_CALL: usize = 0x043c_430f;
+const RUN: usize = 0x043c_4370;
+/// The first call of a row (`sub_1407D1550`).
+const ROW_CALL: usize = 0x043c_3a45;
+const ROW: usize = 0x007d_1550;
+
+/// The ring of task pointers and its words.
+const RING: usize = 0x09c3_ba30;
+const RING_LEN: usize = 128;
+const RING_LOCK: usize = 0x09c3_be30;
+const TAKEN: usize = 0x09c3_be4c;
+const COUNT: usize = 0x09c3_be50;
+const LOCK: usize = 0x04e9_b640;
+const UNLOCK: usize = 0x04e9_b630;
+/// The row's tasks (48 bytes each, in the order they were made).
+const TASKS: usize = 0x09c3_be60;
+const TASK: usize = 48;
+/// How far above the lowest task left in the ring a task taken may be
+/// numbered: less than the 64 places the lists are handed on through.
+const REACH: usize = 60;
+/// The reserve of command chunks (`u32`), and what it is set to at a row's
+/// begin: more than a row can take.
+const RESERVE: usize = 0x09c3_d7ec;
+const MOST_RESERVE: u32 = 1 << 20;
+
+/// Code the order relies on, each piece whole, as the build has it: where it
+/// is, its length and FNV-1a 64 of its bytes (the game's code itself is not
+/// kept here). The task maker, the lock and the unlock, the render thread's
+/// put into the ring and a thread's take from it.
+const CODE: [(usize, usize, u64); 5] = [
+    (MADE, 0x87, 0x1762_5ee7_9484_4518),
+    (LOCK, 0x13, 0x3b56_e310_f333_2e03),
+    (UNLOCK, 0x0b, 0x25c7_4894_0aad_666f),
+    (0x043c_3c77, 0x56, 0x2bb4_349d_788b_c6f9),
+    (0x043c_42a9, 0x38, 0x4ed9_06d0_ed4b_735f),
+];
+
+/// The calls hooked: the site, the function it calls, what runs before it.
+/// (The row's call first: without it no row's reserve is raised.)
+const CALLS: [(usize, usize, callhook::Before); 4] = [
+    (ROW_CALL, ROW, row as callhook::Before),
+    (RUN_CALL, RUN, running as callhook::Before),
+    (MADE_CALL, MADE, made as callhook::Before),
+    (AWAITED_CALL, AWAITED, awaited as callhook::Before),
+];
+
+/// Whether [`check`] found the code as the build has it.
+static CHECKED: AtomicBool = AtomicBool::new(false);
+/// The title's image.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The stub a task's run returns to.
+static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// The stub the dealing out of a row's shares returns to.
+static DEALT: AtomicUsize = AtomicUsize::new(0);
+
+/// How long each list took, by its key: microseconds, smoothed over the rows.
+static KEYS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static MICROS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+thread_local! {
+    /// The task a thread is running: where its run returns to, its key, when
+    /// it began.
+    static RUNNING: Cell<Option<(u64, u64, Instant)>> = const { Cell::new(None) };
+    /// Where the dealing out of a row's shares returns to.
+    static DEALING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Where `key` is kept, taking a free place for it if it has none (`take`).
+fn place(key: u64, take: bool) -> Option<usize> {
+    let mut i = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+    for _ in 0..KEYS.len() {
+        match KEYS[i].load(Relaxed) {
+            k if k == key => return Some(i),
+            0 if take => match KEYS[i].compare_exchange(0, key, Relaxed, Relaxed) {
+                Ok(_) => return Some(i),
+                Err(k) if k == key => return Some(i),
+                Err(_) => {}
+            },
+            0 => return None,
+            _ => {}
+        }
+        i = (i + 1) % KEYS.len();
+    }
+    None
+}
+
+/// How long the list of `key` took in the rows before, 0 if it is not known.
+fn took(key: u64) -> u32 {
+    place(key, false).map_or(0, |i| MICROS[i].load(Relaxed))
+}
+
+/// The list of `key` took `micros` this time.
+fn learn(key: u64, micros: u32) {
+    if let Some(i) = place(key, true) {
+        let old = MICROS[i].load(Relaxed);
+        let new = if old == 0 { micros } else { ((u64::from(old) * 3 + u64::from(micros)) / 4) as u32 };
+        MICROS[i].store(new.max(1), Relaxed);
+    }
+}
+
+/// The order the ring's tasks are taken in: the longest first among those
+/// numbered fewer than `reach` above the lowest one left. `ring`: how long
+/// each takes, the task, its number among the row's tasks, in the ring's
+/// order.
+fn in_reach(ring: &[(u32, u64, usize)], reach: usize) -> Vec<(u32, u64, usize)> {
+    let mut left: Vec<(u32, u64, usize)> = ring.to_vec();
+    let mut order = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let lowest = left.iter().map(|t| t.2).min().unwrap_or(0);
+        // (The first of those that take longest: equals keep their order.)
+        let next = (0..left.len()).rev().filter(|&i| left[i].2 < lowest + reach).max_by_key(|&i| left[i].0).unwrap_or(0);
+        order.push(left.remove(next));
+    }
+    order
+}
+
+/// # Safety
+/// `at` is readable memory of the title's holding a `T`.
+unsafe fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: the caller's promise.
+    unsafe { (at as *const T).read_unaligned() }
+}
+
+/// The key of a task's list: its function (from the image's start) and its
+/// `u32`.
+///
+/// # Safety
+/// `task` is a task of the title's whose list lives (one in the ring, or one
+/// a thread runs).
+unsafe fn key_of(base: usize, task: u64) -> u64 {
+    // SAFETY: the task's first word is its list; the list's function and
+    // number as the thread reads them.
+    let (run, number) = unsafe {
+        let list: u64 = read(task as usize);
+        (read::<u64>(list as usize + 8), read::<u32>(list as usize + 24))
+    };
+    1 << 63 | (run.wrapping_sub(base as u64) & 0x7fff_ffff) << 32 | u64::from(number)
+}
+
+/// Puts the tasks still in the ring in order, the longest first, under the
+/// ring's lock.
+///
+/// # Safety
+/// On the render thread, in its row, holding no lock of the ring.
+unsafe fn order() {
+    let base = BASE.load(Relaxed);
+    type Locking = unsafe extern "system" fn(usize) -> u64;
+    // SAFETY: the title's lock and unlock, as its own code calls them with
+    // the ring's lock.
+    let (lock, unlock) = unsafe { (std::mem::transmute::<usize, Locking>(base + LOCK), std::mem::transmute::<usize, Locking>(base + UNLOCK)) };
+    // SAFETY: as above.
+    unsafe { lock(base + RING_LOCK) };
+    // SAFETY: the ring's words and entries, under its lock; every task in it
+    // lives until the render thread has waited for it.
+    unsafe {
+        let ring = (base + RING) as *mut u64;
+        let taken = read::<u32>(base + TAKEN) as usize;
+        let count = (read::<u32>(base + COUNT) as usize).min(RING_LEN);
+        let mut places = Vec::with_capacity(count);
+        let mut tasks = Vec::with_capacity(count);
+        for k in 1..=count {
+            let at = (taken + k) % RING_LEN;
+            let task = ring.add(at).read();
+            if task != 0 {
+                places.push(at);
+                let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
+                tasks.push((took(key_of(base, task)), task, number));
+            }
+        }
+        let order = in_reach(&tasks, REACH);
+        if order.iter().zip(&tasks).any(|(a, b)| a.1 != b.1) {
+            for (&at, &(_, task, _)) in places.iter().zip(&order) {
+                ring.add(at).write(task);
+            }
+        }
+    }
+    // SAFETY: as above.
+    unsafe { unlock(base + RING_LOCK) };
+}
+
+/// (Before a task is made.) The tasks made before it are put in order.
+unsafe extern "C" fn made(_regs: *mut Regs) {
+    // SAFETY: the render thread's row, before it takes the ring's lock for
+    // the new task.
+    unsafe { order() };
+}
+
+/// (Before the render thread waits for a task.) The tasks left in the ring
+/// are put in order.
+unsafe extern "C" fn awaited(_regs: *mut Regs) {
+    // SAFETY: the render thread's row, between its waits.
+    unsafe { order() };
+}
+
+/// (Before a thread runs a task.) Its run returns to [`ran`].
+unsafe extern "C" fn running(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers; `ret` is the return address,
+    // which the stub takes.
+    let regs = unsafe { &mut *regs };
+    // SAFETY: the task the thread took from the ring.
+    let key = unsafe { key_of(BASE.load(Relaxed), regs.rcx) };
+    RUNNING.set(Some((regs.ret, key, Instant::now())));
+    regs.ret = AFTER.load(Relaxed) as u64;
+}
+
+/// (A task's run returned.) How long its list took.
+unsafe extern "C" fn ran(_rax: u64, slot: *mut u64) {
+    let Some((ret, key, began)) = RUNNING.take() else {
+        // Nowhere to return to: cannot happen (each run that returns here
+        // was noted).
+        std::process::abort();
+    };
+    // SAFETY: the stub's slot for the return address.
+    unsafe { *slot = ret };
+    learn(key, began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+}
+
+/// (A row begins: before its shares of the chunks are dealt out.) The
+/// dealing returns to [`dealt`].
+unsafe extern "C" fn row(regs: *mut Regs) {
+    // SAFETY: the thunk's saved registers; `ret` is the return address,
+    // which the stub takes.
+    let regs = unsafe { &mut *regs };
+    DEALING.set(regs.ret);
+    regs.ret = DEALT.load(Relaxed) as u64;
+}
+
+/// (A row's shares are dealt out; no task of it is made yet.) The reserve
+/// that goes with tasks put in order.
+unsafe extern "C" fn dealt(_rax: u64, slot: *mut u64) {
+    // SAFETY: the stub's slot for the return address.
+    unsafe { *slot = DEALING.get() };
+    let base = BASE.load(Relaxed);
+    // SAFETY: the title's reserve word, which its own code changes with
+    // interlocked steps.
+    unsafe { &*((base + RESERVE) as *const AtomicU32) }.store(MOST_RESERVE, Relaxed);
+}
+
+fn bytes(base: usize, rva: usize, n: usize) -> &'static [u8] {
+    // SAFETY: inside the mapped image (the code is in its .text).
+    unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }
+}
+
+/// FNV-1a, 64 bits.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Checks the code the order relies on and the calls it hooks, on the image
+/// at `base` as the build has it: before `subrender.rs` changes it.
+pub fn check(base: usize) {
+    let code_ok = CODE.iter().all(|&(rva, len, fnv)| fnv1a64(bytes(base, rva, len)) == fnv);
+    let calls_ok = CALLS.iter().all(|&(site, target, _)| callhook::is_call_to(bytes(base, site, 5), base + site, base + target));
+    if !code_ok || !calls_ok {
+        tracing::warn!(
+            code_ok,
+            calls_ok,
+            "the title's row of recording tasks (0x1443c38a0) differs from build 1.0.2.1: its threads take the tasks as queued"
+        );
+        return;
+    }
+    CHECKED.store(true, Relaxed);
+}
+
+/// Hooks the row's calls (see the module), if [`check`] found the code as
+/// the build has it.
+///
+/// # Safety
+/// `base` is the title's mapped image, and no title code runs yet.
+pub unsafe fn install(base: usize) {
+    if !CHECKED.load(Relaxed) {
+        return;
+    }
+    if std::env::var("LARP_RECORD_ORDER").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("recording tasks as queued (LARP_RECORD_ORDER=0)");
+        return;
+    }
+    tracing::info!("recording tasks longest first (LARP_RECORD_ORDER=0 turns it off)");
+    let (stub, stub_dealt) = match (callhook::after_stub(ran), callhook::after_stub(dealt)) {
+        (Ok(ran), Ok(dealt)) => (ran, dealt),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e, "no stub for a recording task's return: the title's threads take the tasks as queued");
+            return;
+        }
+    };
+    BASE.store(base, Relaxed);
+    AFTER.store(stub, Relaxed);
+    DEALT.store(stub_dealt, Relaxed);
+    for (site, target, before) in CALLS {
+        // SAFETY: the caller's promise; [`check`] found the call there. A
+        // call left alone leaves the tasks as queued (nothing learnt, or
+        // nothing put in order).
+        if let Err(e) = unsafe { callhook::redirect_call(base + site, base + target, before) } {
+            tracing::warn!(
+                error = %e,
+                at = format_args!("{:#x}", PREFERRED + site),
+                "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
+            );
+            return;
+        }
+    }
+    tracing::info!("the title's recording threads take a row's recording tasks longest first");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn none_is_taken_far_above_the_lowest_left() {
+        // Ten tasks, the later the longer, a reach of four numbers.
+        let ring: Vec<(u32, u64, usize)> = (0..10).map(|n| (100 * n as u32, 1000 + n as u64, n)).collect();
+        let order: Vec<usize> = in_reach(&ring, 4).iter().map(|t| t.2).collect();
+        assert_eq!(order, [3, 2, 1, 0, 7, 6, 5, 4, 9, 8]);
+        for (at, &n) in order.iter().enumerate() {
+            // Every task four or more below it was taken before it.
+            assert!((0..10).filter(|&m| m + 4 <= n).all(|m| order[..at].contains(&m)));
+        }
+        // With all in reach: the longest first.
+        let order: Vec<usize> = in_reach(&ring, 48).iter().map(|t| t.2).collect();
+        assert_eq!(order, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_list_is_known_once_it_ran() {
+        let key = 1 << 63 | 0x0123_4567 << 32 | 7;
+        assert_eq!(took(key), 0);
+        learn(key, 800);
+        assert_eq!(took(key), 800);
+        learn(key, 400);
+        assert_eq!(took(key), 700);
+        assert_eq!(took(key ^ 1), 0);
+    }
+
+    #[test]
+    fn fnv1a64_matches_the_published_vectors() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+}

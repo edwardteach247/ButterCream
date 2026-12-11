@@ -180,6 +180,15 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
 /// unioned and disable `fast` placement. Pick the lowest-numbered domain only
 /// when it can provide all console processors; otherwise preserve the union.
+fn single_ccd_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_CCD_SINGLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     let largest = caches
         .iter()
@@ -197,7 +206,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
+    if single_ccd_enabled()
+        && masks.len() > 1
         && let Some(mask) = masks
             .iter()
             .copied()
@@ -333,7 +343,9 @@ fn warm_over() -> bool {
         SEEN_HOLD.store(true, Relaxed);
         return false;
     }
-    SEEN_HOLD.load(Relaxed)
+    // On warm-cache boots `holding_input()` never triggers; flip true once
+    // rendering is underway (>= 30 presented frames) so bulk pools actually pin.
+    SEEN_HOLD.load(Relaxed) || larp_gpu::frame::current() >= 30
 }
 
 /// Pins the calling bulk worker thread of `pool` to E-cores (`slow_cores()`)
@@ -715,6 +727,40 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
 
 /// The title's placement of a thread: not passed on, or translated from the
 /// console's processors to the host's, by the mode (the module's text).
+/// Console processors assigned to the title's command-list recording threads (8..=12).
+const RECORDING_PROCESSORS: u64 = 0x1F00;
+const PRIORITY_HIGHEST: i32 = 2;
+static RECORD_PRIORITY_RAISED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn recording_priority_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RECORD_PRIORITY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("recording threads: LARP_RECORD_PRIORITY=1; raising to THREAD_PRIORITY_HIGHEST");
+        }
+        on
+    })
+}
+
+fn maybe_raise_recording_priority(thread: *mut c_void, mask: u64) {
+    if !recording_priority_on() || mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, PRIORITY_HIGHEST) == 0 {
+        if RECORD_PRIORITY_RAISED[1].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "recording threads: SetThreadPriority(HIGHEST) refused");
+        }
+        return;
+    }
+    if RECORD_PRIORITY_RAISED[0].fetch_add(1, Relaxed) == 0 {
+        tracing::info!(console = listed(mask), "recording threads: raised to THREAD_PRIORITY_HIGHEST (LARP_RECORD_PRIORITY=1)");
+    }
+}
+
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
     affinity: *const GroupAffinity,
@@ -726,6 +772,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    maybe_raise_recording_priority(thread, asked.mask as u64);
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),

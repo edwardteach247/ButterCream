@@ -335,8 +335,16 @@ pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached_heap = 0usize;
     let mut cached_host: Option<&host::HostHeap> = None;
+    let mut batch = [(0u32, 0u32); 32];
+    let mut batch_len = 0usize;
     for &(heap, first, n) in items {
         if heap != cached_heap {
+            if batch_len > 0 {
+                if let Some(host) = cached_host {
+                    host.release_runs(&batch[..batch_len]);
+                }
+                batch_len = 0;
+            }
             cached_heap = heap;
             cached_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
                 // SAFETY: registered heaps are live (removed when dropped) while `heaps` is held.
@@ -345,9 +353,21 @@ pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
                 None
             };
         }
-        if let Some(host) = cached_host {
-            host.release(first, n);
+        if cached_host.is_some() {
+            batch[batch_len] = (first, n);
+            batch_len += 1;
+            if batch_len == batch.len() {
+                if let Some(host) = cached_host {
+                    host.release_runs(&batch[..batch_len]);
+                }
+                batch_len = 0;
+            }
         }
+    }
+    if batch_len > 0
+        && let Some(host) = cached_host
+    {
+        host.release_runs(&batch[..batch_len]);
     }
 }
 
@@ -379,7 +399,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -390,6 +410,17 @@ pub(crate) struct RtvRecord {
 // followed through the record itself (a draw state keeps the records of
 // the targets it set, and spare states are shared between threads).
 unsafe impl Send for RtvRecord {}
+impl RtvRecord {
+    pub(crate) const fn default_zeroed() -> Self {
+        Self {
+            tag: 0,
+            described: 0,
+            resource: std::ptr::null_mut(),
+            desc: [0; 6],
+        }
+    }
+}
+
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 

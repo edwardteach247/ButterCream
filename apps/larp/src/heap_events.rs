@@ -172,15 +172,25 @@ impl Marks {
     }
 }
 
+fn keep_clwb() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. On PC coherent RAM + D3D12 barriers make Xbox UMA `CLWB` loops a
+/// pure L1/L2 eviction penalty, so skip calling `original` unless
+/// `LARP_KEEP_CLWB=1`.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
-        return original(address, len);
+        if keep_clwb() {
+            // SAFETY: the function as it was.
+            let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+            return original(address, len);
+        }
+        return 0;
     }
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
@@ -195,7 +205,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    if keep_clwb() {
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+        return original(address, len);
+    }
+    0
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1104,9 +1119,18 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// Only when `saw_zero` or `after != before` or `(after as u32) != 0` do we
 /// execute `fence(SeqCst)` and synchronize with active setters.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+    let use_recomp = descriptor != 0 && larp_recomp::render::material_bind_enabled();
     if !heapfeed::on() || descriptor == 0 {
+        if use_recomp {
+            larp_recomp::render::recomp_bind_shader_material_params(
+                material as *const u8,
+                ctx as *mut u8,
+                descriptor as *const u8,
+            );
+            return 0;
+        }
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
         return original(material, ctx, descriptor);
     }
     let stripe_idx = setter_stripe(material);
@@ -1144,7 +1168,18 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             }
         }
     }
-    let result = original(material, ctx, descriptor);
+    let result = if use_recomp {
+        larp_recomp::render::recomp_bind_shader_material_params(
+            material as *const u8,
+            ctx as *mut u8,
+            descriptor as *const u8,
+        );
+        0
+    } else {
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+        original(material, ctx, descriptor)
+    };
     if !saw_zero {
         let after = stripe.load(Ordering::Acquire);
         if after == before && (after as u32) == 0 {

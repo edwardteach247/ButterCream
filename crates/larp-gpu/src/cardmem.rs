@@ -361,11 +361,12 @@ pub(crate) fn placed_since() -> u64 {
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
     let cap = effective_placeable_cap(f.budget);
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |since| {
+            let next = since.checked_add(bytes)?;
+            (f.used.checked_add(next)? <= cap).then_some(next)
+        })
+        .is_ok()
 }
 
 /// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures`, or auto below [`SHARE_UNDER`]).
@@ -402,6 +403,27 @@ pub(crate) fn share_pool() -> bool {
 /// Whether alias-pool buffers also share memory (false under `LARP_ALIAS_SHARE=textures`).
 pub(crate) fn share_buffers() -> bool {
     alias_mode() == AliasMode::All
+}
+
+fn pack_copies_for(is_amd: bool, budget: Option<u64>, env_override: Option<&str>) -> bool {
+    match env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => is_amd && budget.is_some_and(|b| b < SHARE_UNDER),
+    }
+}
+
+/// Whether 48–192 KiB shadow copies should be packed into shared 256 KiB
+/// `DEFAULT` heaps (`copyheaps.rs`, JAXE RMV AMD `<13 GiB` optimization).
+/// Always false on NVIDIA and `>=16 GB` GPUs unless `LARP_PACK_COPIES=1`.
+pub(crate) fn pack_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let budget = figures().map(|f| f.budget);
+        let env = std::env::var("LARP_PACK_COPIES").ok();
+        pack_copies_for(is_amd, budget, env.as_deref())
+    })
 }
 
 /// Budget under which aggressive 8 GB low-VRAM caps engage (`< 10 GiB` DXGI budget).
@@ -538,5 +560,17 @@ mod tests {
         let b16 = (14u64 << 30) + (800u64 << 20);
         assert!(!budget_triggers_low_vram(b16));
         assert!(!budget_triggers_share(b16));
+    }
+
+    #[test]
+    fn pack_copies_enabled_only_for_amd_under_13gb() {
+        use super::pack_copies_for;
+        let b12 = 11u64 << 30;
+        let b16 = 15u64 << 30;
+        assert!(!pack_copies_for(false, Some(b12), None));
+        assert!(!pack_copies_for(true, Some(b16), None));
+        assert!(pack_copies_for(true, Some(b12), None));
+        assert!(pack_copies_for(false, Some(b16), Some("1")));
+        assert!(!pack_copies_for(true, Some(b12), Some("0")));
     }
 }

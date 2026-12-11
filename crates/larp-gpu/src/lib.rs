@@ -31,8 +31,10 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod copyheaps;
 mod hostmem;
 mod poolheap;
+mod residency;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -91,10 +93,13 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod tonemap;
+pub(crate) mod posfetch;
 pub(crate) mod hudless;
 mod host;
 mod hostcaps;
 pub mod vendor;
+mod vrs;
 pub mod nvapi;
 mod indirect;
 pub mod list;

@@ -289,6 +289,7 @@ fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what:
     unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
         .map_err(|e| format!("{what} could not be made ({e})"))?;
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
+    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
     Ok(made)
 }

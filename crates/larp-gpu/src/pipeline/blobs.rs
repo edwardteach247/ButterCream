@@ -345,6 +345,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    super::opening::save_slow();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -669,6 +670,107 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+#[repr(C)]
+#[derive(Default)]
+struct SehFault {
+    code: u32,
+    access_kind: u32,
+    address: u64,
+    access_address: u64,
+}
+
+unsafe extern "C" {
+    fn larp_seh_call(
+        f: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+        fault: *mut SehFault,
+    ) -> i32;
+}
+
+/// Whether the host's `Create*PipelineState` runs under an SEH guard
+/// (`LARP_COMPILER_GUARD`: on or off; on AMD cards by default): a fault of the
+/// driver's shader compiler while a pipeline is made (seen as amdxc64 access
+/// violations) skips that pipeline, logged, instead of ending the game.
+fn compiler_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => crate::host::host().is_some_and(|h| h.is_amd()),
+    })
+}
+
+/// The module and offset of `address` (`amdxc64.dll+0x861b9f`).
+fn module_offset(address: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: a query of the module holding `address`; no reference taken.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return format!("{address:#x}");
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: a loaded module and the buffer's length.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    format!(
+        "{}+{:#x}",
+        path.rsplit('\\').next().unwrap_or(&path),
+        address.saturating_sub(module as usize)
+    )
+}
+
+/// `create` under the compiler guard ([`compiler_guard`]); a caught fault is
+/// an error for the caller, as a refused pipeline is.
+fn guarded<F>(mode: &str, create: F) -> windows::core::Result<ID3D12PipelineState>
+where
+    F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+{
+    if !compiler_guard() {
+        return create();
+    }
+    struct Ctx<F> {
+        func: Option<F>,
+        result: Option<windows::core::Result<ID3D12PipelineState>>,
+    }
+    unsafe extern "C" fn trampoline<F: FnOnce() -> windows::core::Result<ID3D12PipelineState>>(
+        raw: *mut std::ffi::c_void,
+    ) {
+        // SAFETY: `raw` is the `Ctx<F>` on `guarded`'s stack, live for the call.
+        let ctx = unsafe { &mut *raw.cast::<Ctx<F>>() };
+        if let Some(func) = ctx.func.take() {
+            ctx.result = Some(func());
+        }
+    }
+    let mut ctx = Ctx { func: Some(create), result: None };
+    let mut fault = SehFault::default();
+    // SAFETY: the trampoline runs inside the guard's frame, with `ctx` alive.
+    let ok = unsafe { larp_seh_call(trampoline::<F>, (&raw mut ctx).cast(), &raw mut fault) };
+    if ok != 0 {
+        return ctx
+            .result
+            .unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
+    }
+    tracing::error!(
+        mode,
+        shaders = %label_now(),
+        exception = %format_args!("{:#010x}", fault.code),
+        at = %module_offset(fault.address as usize),
+        access = %format_args!("{:#x}", fault.access_address),
+        "host pipeline: the driver's shader compiler faulted; the pipeline is skipped (LARP_COMPILER_GUARD)"
+    );
+    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. `cache` must be false when the
@@ -679,7 +781,13 @@ pub(crate) fn pipeline(
     cache: bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(cache.then(store).flatten(), name, kind, create, cached_blob)
+    pipeline_in(
+        cache.then(store).flatten(),
+        name,
+        kind,
+        |blob| guarded(if blob.is_some() { "load" } else { "make" }, || create(blob)),
+        cached_blob,
+    )
 }
 
 fn pipeline_in<T>(
@@ -1000,7 +1108,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::opening::slow_waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     if send(Job::Created) {
@@ -1012,7 +1120,7 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    if super::created::waiting() {
+    if super::created::waiting() || super::opening::slow_waiting() {
         save_created();
     }
     let began = Instant::now();

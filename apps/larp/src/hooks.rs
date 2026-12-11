@@ -331,8 +331,22 @@ mod ui_pool_tests {
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// (~4 GiB virtual reserve, zero extra committed RAM): the title turns the
+/// count into bytes in 32 bits (`0xFFFF << 16 == 0xFFFF_0000`, clearing
+/// 4K Ultra's `0x975D_0000`-byte placement demand).
+const ALIAS_PAGES: u32 = 0xFFFF;
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pages_fit_u32_bytes_and_4k_ultra_demand() {
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("ALIAS_PAGES * 64 KiB fits in u32");
+        assert_eq!((bytes + 0xFFFF) >> 16, ALIAS_PAGES);
+        assert!(u64::from(bytes) >= 0x975D_0000, "4K Ultra placer needs 0x975D_0000 bytes");
+    }
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -382,6 +396,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
+    reflection_resolution(c, base);
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -498,6 +513,65 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+}
+
+/// The title's ray-traced reflections at the full render size where
+/// `reflection_resolution` says full: the three reflection profiles'
+/// resolution shifts (1, half of each side) become 0, and their spatial
+/// filter is left out (`Capacities::reflection_filter_off`). Before the
+/// title runs.
+fn reflection_resolution(c: &larp_game::hooks::Capacities, base: usize) {
+    if !larp_hle::settings::full_reflections() {
+        return;
+    }
+    const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    let mut patched = 0;
+    for rva in c.reflection_shifts {
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // stock values are compared before the write; the title has not run.
+        match unsafe { larp_loader::patch(base + rva, &HALF, &[0; 12]) } {
+            Ok(()) => patched += 1,
+            Err(e) => tracing::warn!("hook: reflection profile at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    let mut filter = 0;
+    for &(rva, old, new) in &c.reflection_filter_off {
+        // SAFETY: as above; whole instructions of the same length.
+        match unsafe { larp_loader::patch(base + rva, old, new) } {
+            Ok(()) => filter += 1,
+            Err(e) => tracing::warn!("hook: reflection filter at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    tracing::info!(
+        "hook: ray-traced reflections at the full render size, {patched} of 3 profiles patched, spatial filter off ({filter} of 2)"
+    );
+}
+
+/// Takes out the title's limit on the camera's turn between two frames in
+/// the image at `base`, if it is a build we have it for
+/// (`larp_game::hooks::Hooks::turn_limit`): with it, a fast turn's motion
+/// vectors are short, and upscalers and frame generation ghost.
+/// `LARP_TURN_LIMIT=1` leaves it. The six bytes are compared first
+/// (`larp_loader::patch`): on any difference nothing is written. Call
+/// before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (camera frame): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; a conditional jump becomes nops of its length: the way of a slow turn.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.
@@ -2743,10 +2817,21 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// come and `rax` is passed back.
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
-    let result = original(player, b, c, d);
+    static KEEP_CLWB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP_CLWB.get_or_init(|| {
+        std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    });
+    // `tex_bink_writeback_frame_planes` only executes Xbox UMA `CLWB` cache-line
+    // writebacks on decoded video planes; coherent PC RAM makes it a pure L1/L2
+    // eviction cost. Skip `original` unless `LARP_KEEP_CLWB=1`.
+    let result = if keep {
+        // SAFETY: the function as it was.
+        let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
+        original(player, b, c, d)
+    } else {
+        0
+    };
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);

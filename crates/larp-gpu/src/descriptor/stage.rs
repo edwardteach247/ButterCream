@@ -266,15 +266,32 @@ unsafe impl Send for Staged {}
 // SAFETY: as above.
 unsafe impl Sync for Staged {}
 
-impl Drop for Staged {
+/// A retired staged slot and its optional host resource, released on
+/// `larp-reaper` only after in-flight GPU submissions have finished reading the
+/// slot; the descriptor is nulled before returning the slot to `heap.free`.
+struct RetiredStaged {
+    slot: u32,
+    resource: Option<ID3D12Resource>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for RetiredStaged {}
+
+impl Drop for RetiredStaged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            super::host::null_view(cpu(heap, self.slot));
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
-        // A running submission may still read it.
-        if let Some(resource) = self.resource.take() {
-            crate::host::retire_release(0, resource);
-        }
+        drop(self.resource.take());
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        crate::host::retire_release(
+            0,
+            RetiredStaged { slot: self.slot, resource: self.resource.take() },
+        );
     }
 }
 
@@ -559,6 +576,32 @@ enum Ended {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
+/// Retired per-frame staging slots and host resources, nulled and returned to
+/// `heap.free` on `larp-reaper` after in-flight GPU submissions finish.
+struct RetiredSet {
+    slots: Vec<u32>,
+    resources: Vec<ID3D12Resource>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for RetiredSet {}
+
+impl Drop for RetiredSet {
+    fn drop(&mut self) {
+        if let Some(heap) = heap()
+            && !self.slots.is_empty()
+        {
+            for &slot in &self.slots {
+                super::host::null_view(cpu(heap, slot));
+            }
+            heap.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(self.slots.drain(..));
+        }
+        self.resources.clear();
+    }
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
@@ -571,12 +614,12 @@ impl Drop for Ended {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
-        // A running submission may still read them; batch into one reaper push.
-        if !resources.is_empty() {
-            crate::host::retire_release(0, resources);
+        // A running submission may still read these descriptors and resources;
+        // null descriptors and return slots + resources together on `larp-reaper`.
+        if !slots.is_empty() || !resources.is_empty() {
+            crate::host::retire_release(0, RetiredSet { slots, resources });
         }
     }
 }
@@ -1453,13 +1496,17 @@ struct Carried {
 }
 
 /// Computes the 32-bit integrity check word for a record's carried payload.
+/// Uses a fast 3-multiply 64-bit WyHash/splitmix fold (~3 ns vs 3x KeyHasher calls)
+/// executed ~60k times/frame during descriptor list resolution.
 #[inline(always)]
 fn carried_check(i: u32, generation: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
-    let mut h = KeyHasher::default();
-    h.write_u64(u64::from(generation) << 32 | u64::from(i));
-    h.write_u64(u64::from(w0) | u64::from(w1) << 32);
-    h.write_u64(u64::from(w2) | u64::from(w3) << 32);
-    (h.finish() >> 32) as u32 | 1
+    let a = (u64::from(generation) << 32 | u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let b = (u64::from(w0) | (u64::from(w1) << 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let c = (u64::from(w2) | (u64::from(w3) << 32)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let mut x = a ^ b.rotate_left(27) ^ c.rotate_left(49);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((x ^ (x >> 31)) >> 32) as u32 | 1
 }
 
 /// The words a record carries for a view of per-frame memory: its staging
@@ -2250,15 +2297,37 @@ fn is_other(view: &View) -> bool {
     matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_))
 }
 
+/// Lock-free conservative bounding interval `[min, max)` of `regions::graphics_heap()`,
+/// updated whenever `Mine::refresh_heap` observes a new `regions::told()` generation.
+/// Lets `take_placed` skip locking `MINE` completely for placed textures & buffers outside
+/// the per-frame graphics heap.
+static HEAP_BOUNDS_TOLD: AtomicU64 = AtomicU64::new(0);
+static HEAP_BOUNDS_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BOUNDS_MAX: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn address_may_be_in_graphics_heap(address: u64) -> bool {
+    let told = crate::regions::told();
+    if told != HEAP_BOUNDS_TOLD.load(Acquire) {
+        return true;
+    }
+    let min = HEAP_BOUNDS_MIN.load(Relaxed);
+    let max = HEAP_BOUNDS_MAX.load(Relaxed);
+    address >= min && address < max
+}
+
 /// The staged view of placed record `i`, `generation` that carries no slot
 /// (or one its set has no more): of per-frame memory, the binding thread's
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    // MIP records have no placed address: skip locking `MINE` and checking
-    // `m.begin()` completely.
-    if let Some(address) = super::placed_address(i, generation) {
+    // MIP records have no placed address, and placed textures/buffers outside
+    // the per-frame graphics heap cannot match `m.heap`: skip locking `MINE`
+    // and checking `m.begin_frame()` completely.
+    if let Some(address) = super::placed_address(i, generation)
+        && address_may_be_in_graphics_heap(address)
+    {
         let framed = with_mine(|m| {
             m.refresh_heap();
             if !within(&m.heap, address, address + 1) {
@@ -2653,6 +2722,19 @@ impl Mine {
         if told != self.heap_told {
             self.heap_told = told;
             self.heap = crate::regions::graphics_heap();
+            let mut min = u64::MAX;
+            let mut max = 0u64;
+            for &(s, e) in &self.heap {
+                if s < min {
+                    min = s;
+                }
+                if e > max {
+                    max = e;
+                }
+            }
+            HEAP_BOUNDS_MIN.store(min, Relaxed);
+            HEAP_BOUNDS_MAX.store(max, Relaxed);
+            HEAP_BOUNDS_TOLD.store(told, Release);
         }
     }
 

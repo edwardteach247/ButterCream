@@ -706,6 +706,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The root parameter of the layer's constants (`crate::tonemap`, `b13 space50`),
+    /// where its replacement binds them.
+    pub(crate) layer_constants: Option<u32>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -1095,39 +1098,41 @@ impl HostPipeline {
         let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
         let mut stage_bindings: Vec<(
             Option<(u32, u32)>,
+            Option<u32>,
             Vec<(u8, u32)>,
             Vec<(u8, u32)>,
             Vec<(u8, u32)>,
         )> = Vec::with_capacity(stages.len());
         let mut sampler_places = Vec::new();
         let cache = true;
-        for &(shader, visibility, quad) in &stages {
+        // On AMD (`is_amd()`), hoist every stage's user-data root constants ahead
+        // of all root views/tables so per-draw constants stay in the first user-data
+        // SGPRs (`#5401`). On NVIDIA (`!is_amd`), `constants_first` is false so
+        // `params`, `param_keys`, `rs_flags`, and `root_blob` stay bit-identical.
+        static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
+        let hoisted_user_data = if constants_first(is_amd) {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| {
+                    Some((translation(shader, quad)?.host.user_data_dwords(), visibility))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &mut param_keys, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (stage_idx, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
-            let mut user_data = None;
+            let mut user_data = hoisted_user_data[stage_idx];
             let mut root_cbvs = Vec::new();
             let mut root_srvs = Vec::new();
             let mut root_uavs = Vec::new();
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && user_data.is_none() {
                 user_data = Some((params.len() as u32, dwords));
-                param_keys.push(RootParamKey::Constants {
-                    shader_register: 0,
-                    register_space: USER_DATA_SPACE,
-                    num_values: dwords,
-                    visibility: visibility.0,
-                });
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                push_user_data(&mut params, &mut param_keys, dwords, visibility);
             }
             for (slots, kind, out) in [
                 (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut root_cbvs),
@@ -1285,7 +1290,30 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            stage_bindings.push((user_data, root_cbvs, root_srvs, root_uavs));
+            let layer_constants = if crate::shader_replace::layer_constants(&shader.hash) {
+                let param = params.len() as u32;
+                param_keys.push(RootParamKey::Constants {
+                    shader_register: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                    register_space: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                    num_values: crate::tonemap::LAYER_CONSTANTS_DWORDS,
+                    visibility: visibility.0,
+                });
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                            RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                            Num32BitValues: crate::tonemap::LAYER_CONSTANTS_DWORDS,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                Some(param)
+            } else {
+                None
+            };
+            stage_bindings.push((user_data, layer_constants, root_cbvs, root_srvs, root_uavs));
         }
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1305,6 +1333,7 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let rs_flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        note_root_cost(&params);
         let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };
         let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
             Ok(root) => root,
@@ -1314,11 +1343,18 @@ impl HostPipeline {
                 return None;
             }
         };
-        let build_stages = |stage_bindings: Vec<(Option<(u32, u32)>, Vec<(u8, u32)>, Vec<(u8, u32)>, Vec<(u8, u32)>)>| -> Vec<Stage> {
+        let build_stages = |stage_bindings: Vec<(
+            Option<(u32, u32)>,
+            Option<u32>,
+            Vec<(u8, u32)>,
+            Vec<(u8, u32)>,
+            Vec<(u8, u32)>,
+        )>|
+         -> Vec<Stage> {
             stages
                 .iter()
                 .zip(stage_bindings)
-                .map(|(&(shader, _, quad), (user_data, root_cbvs, root_srvs, root_uavs))| {
+                .map(|(&(shader, _, quad), (user_data, layer_constants, root_cbvs, root_srvs, root_uavs))| {
                     let translated = translation(shader, quad).expect("validated shader translation");
                     let t = &translated.host;
                     Stage {
@@ -1331,6 +1367,7 @@ impl HostPipeline {
                             && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                         heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                         quad,
+                        layer_constants,
                         plan: translated.plan(),
                     }
                 })
@@ -1946,7 +1983,7 @@ fn code_bytes<'a>(code: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RootParamKey {
     Constants {
         shader_register: u32,
@@ -2087,9 +2124,8 @@ fn root_signature(
     let (sig, shared) = if let Some(hit) = bytes_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bytes) {
         (hit.0.clone(), hit.1.clone())
     } else {
-        // Create outside the cache lock so parallel PSO workers never serialize on the driver.
-        // SAFETY: valid serialized root signature bytes on our live device.
-        let created: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+        // Replay/append root signatures in deterministic creation order across runs (`roots.rs`).
+        let created: ID3D12RootSignature = super::roots::get(device, &bytes)?;
         let mut guard = bytes_cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(bytes.clone()).or_insert_with(|| {
             let shared: Arc<[u8]> = Arc::from(bytes);
@@ -2103,6 +2139,109 @@ fn root_signature(
         .entry(desc_key.clone())
         .or_insert_with(|| CachedRootSignature(sig.clone(), shared.clone()));
     Ok((sig, shared))
+}
+
+fn push_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    param_keys: &mut Vec<RootParamKey>,
+    dwords: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) {
+    param_keys.push(RootParamKey::Constants {
+        shader_register: 0,
+        register_space: USER_DATA_SPACE,
+        num_values: dwords,
+        visibility: visibility.0,
+    });
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+}
+
+fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    param_keys: &mut Vec<RootParamKey>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                push_user_data(params, param_keys, dwords, visibility);
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
+fn constants_first_with(is_amd: bool, env_override: Option<&str>) -> bool {
+    match env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => is_amd,
+    }
+}
+
+fn constants_first(is_amd: bool) -> bool {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    let ov = ENV.get_or_init(|| std::env::var("LARP_ROOT_CONSTANTS_FIRST").ok());
+    constants_first_with(is_amd, ov.as_deref())
+}
+
+const ROOT_DWORD_BUDGET: u32 = 13;
+
+fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
+    let mut total = 0u32;
+    let mut all = 0u32;
+    let mut vs = 0u32;
+    let mut ms = 0u32;
+    let mut ps = 0u32;
+    for p in params {
+        // SAFETY: `ParameterType` selects the active union field.
+        let cost = unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => p.Anonymous.Constants.Num32BitValues,
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            }
+        };
+        total += cost;
+        match p.ShaderVisibility {
+            D3D12_SHADER_VISIBILITY_ALL => all += cost,
+            D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
+            D3D12_SHADER_VISIBILITY_MESH => ms += cost,
+            D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            _ => {}
+        }
+    }
+    (total, all + vs.max(ms).max(ps))
+}
+
+fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+    let (total, most) = root_cost(params);
+    if most > ROOT_DWORD_BUDGET {
+        let over = OVER_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if over <= 8 || over.is_power_of_two() {
+            tracing::debug!(
+                over,
+                total_dwords = total,
+                max_stage_dwords = most,
+                budget = ROOT_DWORD_BUDGET,
+                "root signature exceeds AMD user-data SGPR budget"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2308,5 +2447,52 @@ mod graphics_state_tests {
         assert!(zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_uv)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", false, &vs_tile, Some(&ps_uv)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_prim)));
+    }
+
+    #[test]
+    fn constants_first_defaults_to_amd_only() {
+        assert!(constants_first_with(true, None));
+        assert!(!constants_first_with(false, None));
+        assert!(!constants_first_with(true, Some("0")));
+        assert!(constants_first_with(false, Some("1")));
+    }
+
+    #[test]
+    fn hoist_user_data_places_constants_at_slot_0_and_matches_param_keys() {
+        let mut params = Vec::new();
+        let mut keys = Vec::new();
+        let slots = hoist_user_data(
+            &mut params,
+            &mut keys,
+            &[
+                (4, D3D12_SHADER_VISIBILITY_MESH),
+                (0, D3D12_SHADER_VISIBILITY_VERTEX),
+                (6, D3D12_SHADER_VISIBILITY_PIXEL),
+            ],
+        );
+        assert_eq!(slots, vec![Some((0, 4)), None, Some((1, 6))]);
+        assert_eq!(params.len(), 2);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(
+            keys[0],
+            RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_values: 4,
+                visibility: D3D12_SHADER_VISIBILITY_MESH.0,
+            }
+        );
+        assert_eq!(
+            keys[1],
+            RootParamKey::Constants {
+                shader_register: 0,
+                register_space: USER_DATA_SPACE,
+                num_values: 6,
+                visibility: D3D12_SHADER_VISIBILITY_PIXEL.0,
+            }
+        );
+        assert_eq!(root_cost(&params), (10, 6));
     }
 }

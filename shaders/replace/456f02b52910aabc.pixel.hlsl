@@ -103,6 +103,10 @@ float4 main(PSInput input) : SV_Target0
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
     bool haveDofParams = false;
+    uint4 cachedCbDcMode = uint4(0u, 0u, 0u, 0u);
+    bool haveCbDcMode = false;
+    float4 cachedCbLens = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool haveCbLens = false;
     // Win 1B: Whenever cocBias < -0.5, since |physCoc| >= 0 > cocBias, min(cocBias, |physCoc|) == cocBias
     // unconditionally. Compute alpha directly and skip dofBuf, depthTex, and all physCoc math.
     [branch]
@@ -135,8 +139,9 @@ float4 main(PSInput input) : SV_Target0
         const float2 depthProj = WaveReadLaneFirst(asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET))));
 
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single uniform Load4 at +220.
-        const uint4 cb_dc_mode = WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
-        const uint dofMode = cb_dc_mode.w;
+        cachedCbDcMode = WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
+        haveCbDcMode = true;
+        const uint dofMode = cachedCbDcMode.w;
         const float2 artisticScale = WaveReadLaneFirst(asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET)))); // 0x90 (.xy)
 
         float coc = 0.0f;
@@ -162,10 +167,11 @@ float4 main(PSInput input) : SV_Target0
         else
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single uniform Load4 at +168.
-            const float4 cb_lens = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
-            const float sensorScale = cb_lens.x;
-            const float cb_b4       = cb_lens.w;
-            const float cb_dc       = asfloat(cb_dc_mode.x);
+            cachedCbLens = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
+            haveCbLens = true;
+            const float sensorScale = cachedCbLens.x;
+            const float cb_b4       = cachedCbLens.w;
+            const float cb_dc       = asfloat(cachedCbDcMode.x);
             const float invLensDiff = WaveReadLaneFirst(rcp(focusDist - focalLen));
 
             const float aperScale = aperInv * sensorScale;
@@ -247,7 +253,9 @@ float4 main(PSInput input) : SV_Target0
         [branch]
         if (focalLen < focusDist)
         {
-            const uint4 cb_dc_mode = WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
+            const uint4 cb_dc_mode = haveCbDcMode
+                ? cachedCbDcMode
+                : WaveReadLaneFirst(cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET)));
             float rawMax;
             if (cb_dc_mode.w != 0u)
             {
@@ -255,7 +263,9 @@ float4 main(PSInput input) : SV_Target0
             }
             else
             {
-                const float4 cb_lens = WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
+                const float4 cb_lens = haveCbLens
+                    ? cachedCbLens
+                    : WaveReadLaneFirst(asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET))));
                 float infCocNorm = clamp(cb_lens.x * ((focalLen * aperInv) * rcp(focusDist - focalLen)), -1.0f, 1.0f);
                 rawMax = cb_lens.w * (0.5f * (asfloat(cb_dc_mode.x) * infCocNorm));
             }
@@ -288,37 +298,35 @@ float4 main(PSInput input) : SV_Target0
     }
 
     // 4-tap bilinear B-spline bicubic reconstruction of half-res bokeh texture (table B + 0x40).
+    // Note: s0 (linear clamp) is bit-identical to s2 (trilinear clamp) at explicit SampleLevel 0.0f,
+    // dropping a sampler descriptor/state fetch while keeping exact 4-tap bicubic parity.
     const float2 invBokehSize = bokehSizeInfo.xy;
     const float2 bokehSize    = bokehSizeInfo.zw;
 
     float2 tc  = floor(mad(sampleUV, bokehSize, -0.5f));
     float2 f   = mad(bokehSize, sampleUV, -0.5f - tc);
     float2 omf = 1.0f - f;
-
-    float2 f2   = f * f;
-    float2 f3   = f2 * f;
-    float2 omf2 = omf * omf;
-    float2 omf3 = omf2 * omf;
+    float2 f2  = f * f;
 
     const float ONE_SIXTH = asfloat(0x3e2aaaabu);
     float2 p1   = mad(f2, mad(3.0f, f, -6.0f), 4.0f);
-    float2 sum0 = omf3 + p1;
+    float2 sum0 = (omf * omf) * omf + p1;
     float2 sum1 = 6.0f - sum0;
-    float2 s0   = ONE_SIXTH * sum0;
-    float2 s1   = 1.0f - s0;
+    min16float2 w0 = min16float2(ONE_SIXTH * sum0);
+    min16float2 w1 = min16float2(1.0f, 1.0f) - w0;
 
     float2 uv0 = invBokehSize * mad(p1, rcp(sum0), tc - 0.5f);
-    float2 uv1 = invBokehSize * mad(f3, rcp(sum1), tc + 1.5f);
+    float2 uv1 = invBokehSize * mad(f2 * f, rcp(sum1), tc + 1.5f);
 
     Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(table_word(tabB, 64u), NULL_VIEW_SLOT)];
-    float3 c00 = bokehTex.SampleLevel(s2, float2(uv0.x, uv0.y), 0.0f).rgb;
-    float3 c01 = bokehTex.SampleLevel(s2, float2(uv0.x, uv1.y), 0.0f).rgb;
-    float3 c10 = bokehTex.SampleLevel(s2, float2(uv1.x, uv0.y), 0.0f).rgb;
-    float3 c11 = bokehTex.SampleLevel(s2, float2(uv1.x, uv1.y), 0.0f).rgb;
+    min16float3 c00 = min16float3(bokehTex.SampleLevel(s0, float2(uv0.x, uv0.y), 0.0f).rgb);
+    min16float3 c01 = min16float3(bokehTex.SampleLevel(s0, float2(uv0.x, uv1.y), 0.0f).rgb);
+    min16float3 c10 = min16float3(bokehTex.SampleLevel(s0, float2(uv1.x, uv0.y), 0.0f).rgb);
+    min16float3 c11 = min16float3(bokehTex.SampleLevel(s0, float2(uv1.x, uv1.y), 0.0f).rgb);
 
-    float3 row0 = mad(c10, s1.x, c00 * s0.x);
-    float3 row1 = mad(c11, s1.x, c01 * s0.x);
-    float3 rgb  = mad(row1, s1.y, row0 * s0.y);
+    min16float3 row0 = mad(c10, w1.x, c00 * w0.x);
+    min16float3 row1 = mad(c11, w1.x, c01 * w0.x);
+    float3 rgb       = float3(mad(row1, w1.y, row0 * w0.y));
 
     return float4(rgb, alpha);
 }

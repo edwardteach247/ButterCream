@@ -294,6 +294,39 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
+/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
+/// opcodes at their bases), the inverse of [`Instruction::name`]: what a rewrite
+/// of a program's code (`crate::fold`) needs to write instructions.
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    use opcodes as t;
+    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
+    match encoding {
+        Encoding::Sop2 => find(t::SOP2),
+        Encoding::Sopk => find(t::SOPK),
+        Encoding::Sop1 => find(t::SOP1),
+        Encoding::Sopc => find(t::SOPC),
+        Encoding::Sopp => find(t::SOPP),
+        Encoding::Smem => find(t::SMEM),
+        Encoding::Vop2 => find(t::VOP2),
+        Encoding::Vop1 => find(t::VOP1),
+        Encoding::Vopc => find(t::VOPC),
+        Encoding::Vop3 => find(t::VOP3)
+            .or_else(|| find(t::VOPC))
+            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
+            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
+        Encoding::Vop3p => find(t::VOP3P),
+        Encoding::Vintrp => find(t::VINTRP),
+        Encoding::Ds => find(t::DS),
+        Encoding::Mubuf => find(t::MUBUF),
+        Encoding::Mtbuf => find(t::MTBUF),
+        Encoding::Mimg => find(t::MIMG),
+        Encoding::Exp => None,
+        Encoding::Flat => find(t::FLAT),
+        Encoding::Global => find(t::GLOBAL),
+        Encoding::Scratch => find(t::SCRATCH),
+    }
+}
+
 /// Builds a direct O(1) opcode lookup table at compile time from a sorted
 /// `(opcode, name)` slice.
 const fn lut<const N: usize>(entries: &[(u16, &'static str)]) -> [Option<&'static str>; N] {

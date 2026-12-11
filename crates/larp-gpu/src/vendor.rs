@@ -123,6 +123,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         .and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
         .unwrap_or(0) as u64;
     VENDOR.store(desc.VendorId, Relaxed);
+    crate::pipeline::set_driver_version(umd);
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
     let caps = crate::hostcaps::of(device);
@@ -130,6 +131,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let wave = effective_max_wave(caps.waves.0, caps.waves.1, asked.as_deref());
     larp_shader::emit::set_host_max_wave(wave);
     larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
+    larp_shader::emit::set_host_amd(desc.VendorId == AMD);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
     let card = String::from_utf16_lossy(&desc.Description)
         .trim_end_matches('\0')

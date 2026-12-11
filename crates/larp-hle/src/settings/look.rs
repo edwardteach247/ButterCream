@@ -70,7 +70,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits"]),
+            ("look.section.image", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
@@ -90,13 +90,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"])],
     ),
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "ray_tracing", "graphics"]),
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "fsr4_int8"]),
+            ("look.section.detail", &["taa", "texture_detail", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
         ],
     ),
     (
@@ -206,12 +206,21 @@ fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
+fn visible_indices(def: &larp_game::settings::Setting) -> Vec<usize> {
+    (0..=def.choices.len()).filter(|&idx| !menu::hidden(def, idx)).collect()
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => {
+            let vis = visible_indices(s.opts[o].def);
+            let cur = menu::index(s.opts[o].wanted);
+            let pos = vis.iter().position(|&idx| idx == cur).unwrap_or(0);
+            Some((vis.len(), pos))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -229,8 +238,11 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
+            let vis = visible_indices(s.opts[o].def);
+            if let Some(&raw_idx) = vis.get(to)
+                && menu::index(s.opts[o].wanted) != raw_idx
+            {
+                menu::change(s, o, menu::pick(raw_idx));
             }
         }
         Item::Style => {
@@ -262,7 +274,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
-pub(super) fn act_on(s: &mut State, act: u32) {
+pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -389,9 +401,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let steps = menu::repeat_steps(s.opts[o].def, repeat_for);
+                    let next = menu::step_choice_by(s.opts[o].def, now, back, steps);
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -689,7 +701,11 @@ fn view(s: &State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend(
+                (0..opt.def.choices.len())
+                    .filter(|&i| !menu::hidden(opt.def, i + 1))
+                    .map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))),
+            );
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);

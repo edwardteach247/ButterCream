@@ -12,8 +12,18 @@ pub fn set_present_size(width: u32, height: u32) {
     }
 }
 
+fn present_size_max() -> bool {
+    static MAX: OnceLock<bool> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_PRESENT_SIZE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("max"))
+    })
+}
+
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
-    resolve(SELECTED.get().copied(), scene, overlays)
+    let selected = if present_size_max() { None } else { SELECTED.get().copied() };
+    resolve(selected, scene, overlays)
 }
 
 fn resolve(selected: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {

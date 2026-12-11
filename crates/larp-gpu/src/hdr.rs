@@ -34,10 +34,21 @@ pub enum HdrMode {
 
 static INIT_ENV: Once = Once::new();
 static HDR_ENABLED: AtomicBool = AtomicBool::new(false);
-static PAPER_WHITE_BITS: AtomicU32 = AtomicU32::new(150.0f32.to_bits());
-/// 0.0 means automatic (use the monitor's EDID max luminance).
+/// `0` means automatic (Windows SDR content brightness via `QueryDisplayConfig`, fallback `150.0` nits).
+static PAPER_WHITE_BITS: AtomicU32 = AtomicU32::new(0);
+/// Cached Windows SDR white level in nits (`0` = unknown / not queried).
+static DISPLAY_SDR_WHITE_BITS: AtomicU32 = AtomicU32::new(0);
+static SDR_WHITE_QUERIED: AtomicBool = AtomicBool::new(false);
+/// `f32::NAN` means automatic (use monitor EDID min luminance); `0.0` is a valid OLED black-floor override.
+static MIN_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+/// `0.0` means automatic (use monitor EDID max luminance).
 static MAX_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
+/// `0.0` means automatic (use monitor EDID max full-frame luminance).
+static FULL_FRAME_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
 static HDR_MODE: AtomicU8 = AtomicU8::new(HdrMode::Off as u8);
+
+/// Fallback SDR paper white when Windows SDR white level is unavailable.
+const DEFAULT_PAPER_WHITE: f32 = 150.0;
 
 /// Cached raw monitor capabilities (lock-free read on frame-gen hot path).
 static DISPLAY_QUERIED: AtomicBool = AtomicBool::new(false);
@@ -62,7 +73,16 @@ fn ensure_env_init() {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
         {
-            PAPER_WHITE_BITS.store(pw.clamp(80.0, 500.0).to_bits(), Ordering::Relaxed);
+            PAPER_WHITE_BITS.store(pw.clamp(80.0, 2000.0).to_bits(), Ordering::Relaxed);
+        }
+
+        if let Some(min_nits) = std::env::var("LARP_HDR_MIN_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_MIN_NITS"))
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=0.1).contains(v))
+        {
+            MIN_NITS_OVERRIDE_BITS.store(min_nits.to_bits(), Ordering::Relaxed);
         }
 
         if let Some(max_nits) = std::env::var("LARP_HDR_MAX_NITS")
@@ -72,6 +92,15 @@ fn ensure_env_init() {
             .filter(|v| v.is_finite() && *v > 0.0)
         {
             MAX_NITS_OVERRIDE_BITS.store(max_nits.clamp(200.0, 10_000.0).to_bits(), Ordering::Relaxed);
+        }
+
+        if let Some(full_nits) = std::env::var("LARP_HDR_FULL_FRAME_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_FULL_FRAME_NITS"))
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            FULL_FRAME_NITS_OVERRIDE_BITS.store(full_nits.clamp(100.0, 10_000.0).to_bits(), Ordering::Relaxed);
         }
     });
 }
@@ -83,11 +112,24 @@ pub fn ask_hdr(enabled: bool) {
     HDR_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-/// Sets the live SDR UI paper-white brightness in nits (`80..=500`, default `150`).
-pub fn ask_paper_white(nits: f32) {
+/// Sets the live SDR UI paper-white brightness in nits (`None` = Windows SDR
+/// white level with 150 nits fallback, `Some(v)` clamped to `80..=2000`).
+pub fn ask_paper_white(nits: Option<f32>) {
     ensure_env_init();
-    let clamped = if nits.is_finite() { nits.clamp(80.0, 500.0) } else { 150.0 };
-    PAPER_WHITE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    let bits = nits
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, |v| v.clamp(80.0, 2000.0).to_bits());
+    PAPER_WHITE_BITS.store(bits, Ordering::Relaxed);
+}
+
+/// Sets the minimum black-floor luminance override in nits (`None` = auto EDID,
+/// `Some(v)` clamped to `0.0..=0.1` so `0.0` works for OLEDs).
+pub fn ask_min_nits(nits: Option<f32>) {
+    ensure_env_init();
+    let stored = nits
+        .filter(|v| v.is_finite())
+        .map_or(f32::NAN, |v| v.clamp(0.0, 0.1));
+    MIN_NITS_OVERRIDE_BITS.store(stored.to_bits(), Ordering::Relaxed);
 }
 
 /// Sets the peak mastering/tone-map luminance override in nits (`<= 0` = auto EDID,
@@ -96,6 +138,16 @@ pub fn ask_max_nits(nits: f32) {
     ensure_env_init();
     let stored = if nits.is_finite() && nits > 0.0 { nits.clamp(200.0, 10_000.0) } else { 0.0 };
     MAX_NITS_OVERRIDE_BITS.store(stored.to_bits(), Ordering::Relaxed);
+}
+
+/// Sets the max full-frame luminance override in nits (`None` or `<= 0` = auto EDID,
+/// otherwise clamped to `100..=10000`).
+pub fn ask_full_frame_nits(nits: Option<f32>) {
+    ensure_env_init();
+    let stored = nits
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(100.0, 10_000.0));
+    FULL_FRAME_NITS_OVERRIDE_BITS.store(stored.to_bits(), Ordering::Relaxed);
 }
 
 /// Whether HDR output is opted in (`LARP_HDR=1` or F10 `hdr = on`).
@@ -128,16 +180,110 @@ pub fn hdr_scrgb_active() -> bool {
     hdr_mode() == HdrMode::ScRgb
 }
 
-/// SDR UI paper white brightness in nits on an HDR output (`80..=500`, default `150`).
+/// Converts Windows `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel` (1000 = 80 nits)
+/// into clamped SDR paper-white nits (`80..=2000`).
+fn sdr_white_level_to_nits(raw: u32) -> Option<f32> {
+    if raw == 0 {
+        return None;
+    }
+    Some((raw as f32 * 0.08).clamp(80.0, 2000.0))
+}
+
+/// Queries Windows' SDR Content Brightness slider for the display matching
+/// `device_name` (`DXGI_OUTPUT_DESC1::DeviceName`).
+fn windows_sdr_white(device_name: &[u16; 32]) -> Option<f32> {
+    use windows::Win32::Devices::Display::*;
+    let (mut path_count, mut mode_count) = (0u32, 0u32);
+    // SAFETY: count pointers are writable and buffer sizes match the counts passed to QueryDisplayConfig.
+    unsafe {
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).is_err()
+            || path_count == 0
+        {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        for path in paths.iter().take(path_count as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of_val(&source) as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                || source.viewGdiDeviceName != *device_name
+            {
+                continue;
+            }
+            let mut level = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            level.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: std::mem::size_of_val(&level) as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            };
+            if DisplayConfigGetDeviceInfo(&mut level.header) == 0
+                && let Some(nits) = sdr_white_level_to_nits(level.SDRWhiteLevel)
+            {
+                tracing::info!(nits, raw = level.SDRWhiteLevel, "HDR: SDR UI paper white read from Windows");
+                return Some(nits);
+            }
+        }
+    }
+    None
+}
+
+/// SDR UI paper white brightness in nits on an HDR output (`80..=2000`;
+/// default reads Windows' SDR Content Brightness slider, fallback `150.0`).
 pub fn paper_white() -> f32 {
     ensure_env_init();
-    f32::from_bits(PAPER_WHITE_BITS.load(Ordering::Relaxed))
+    let manual = PAPER_WHITE_BITS.load(Ordering::Relaxed);
+    if manual != 0 {
+        return f32::from_bits(manual);
+    }
+    if !SDR_WHITE_QUERIED.load(Ordering::Acquire) {
+        if let Some(desc) = output_desc()
+            && let Some(nits) = windows_sdr_white(&desc.DeviceName)
+        {
+            DISPLAY_SDR_WHITE_BITS.store(nits.to_bits(), Ordering::Relaxed);
+        }
+        SDR_WHITE_QUERIED.store(true, Ordering::Release);
+    }
+    let win = DISPLAY_SDR_WHITE_BITS.load(Ordering::Relaxed);
+    if win != 0 { f32::from_bits(win) } else { DEFAULT_PAPER_WHITE }
+}
+
+/// Optional minimum black-floor luminance override in nits (`Some(0.0)` is valid for OLEDs).
+pub fn min_nits_override() -> Option<f32> {
+    ensure_env_init();
+    let v = f32::from_bits(MIN_NITS_OVERRIDE_BITS.load(Ordering::Relaxed));
+    (v.is_finite() && (0.0..=0.1).contains(&v)).then_some(v)
 }
 
 /// Optional peak luminance override in nits (`None` when automatic EDID luminance is used).
 pub fn max_nits_override() -> Option<f32> {
     ensure_env_init();
     let v = f32::from_bits(MAX_NITS_OVERRIDE_BITS.load(Ordering::Relaxed));
+    (v > 0.0 && v.is_finite()).then_some(v)
+}
+
+/// Optional max full-frame luminance override in nits (`None` when automatic EDID is used).
+pub fn full_frame_nits_override() -> Option<f32> {
+    ensure_env_init();
+    let v = f32::from_bits(FULL_FRAME_NITS_OVERRIDE_BITS.load(Ordering::Relaxed));
     (v > 0.0 && v.is_finite()).then_some(v)
 }
 
@@ -313,6 +459,10 @@ fn record_display_desc(d: Option<DXGI_OUTPUT_DESC1>, log: bool) {
     DISPLAY_MIN_NITS.store(min.to_bits(), Ordering::Relaxed);
     DISPLAY_MAX_NITS.store(max.to_bits(), Ordering::Relaxed);
     DISPLAY_MAX_FULL_NITS.store(max_full.to_bits(), Ordering::Relaxed);
+    if let Some(sdr_nits) = windows_sdr_white(&d.DeviceName) {
+        DISPLAY_SDR_WHITE_BITS.store(sdr_nits.to_bits(), Ordering::Relaxed);
+    }
+    SDR_WHITE_QUERIED.store(true, Ordering::Release);
     DISPLAY_IS_HDR.store(is_hdr, Ordering::Relaxed);
     DISPLAY_QUERIED.store(true, Ordering::Release);
     if log {
@@ -334,14 +484,14 @@ fn record_display_desc(d: Option<DXGI_OUTPUT_DESC1>, log: bool) {
 }
 
 fn effective_luminance() -> [f32; 3] {
-    let min = f32::from_bits(DISPLAY_MIN_NITS.load(Ordering::Relaxed));
+    let min = min_nits_override().unwrap_or_else(|| f32::from_bits(DISPLAY_MIN_NITS.load(Ordering::Relaxed)));
     let mut max = f32::from_bits(DISPLAY_MAX_NITS.load(Ordering::Relaxed));
-    let mut max_full = f32::from_bits(DISPLAY_MAX_FULL_NITS.load(Ordering::Relaxed));
+    let max_full = full_frame_nits_override()
+        .unwrap_or_else(|| f32::from_bits(DISPLAY_MAX_FULL_NITS.load(Ordering::Relaxed)));
     if let Some(m) = max_nits_override() {
         max = m;
-        max_full = max_full.min(m);
     }
-    [min, max, max_full]
+    [min, max, max_full.min(max)]
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
@@ -469,5 +619,28 @@ mod tests {
         assert_eq!(meta.MinMasteringLuminance, 50); // 0.005 nits = 50 * 0.0001 nits
         assert_eq!(meta.MaxContentLightLevel, 1000);
         assert_eq!(meta.MaxFrameAverageLightLevel, 400);
+    }
+
+    #[test]
+    fn oled_zero_min_nits_override_does_not_collapse_to_auto() {
+        ask_min_nits(None);
+        assert_eq!(min_nits_override(), None);
+        ask_min_nits(Some(0.0));
+        assert_eq!(min_nits_override(), Some(0.0));
+        assert_eq!(effective_luminance()[0], 0.0);
+        ask_min_nits(Some(0.05));
+        assert_eq!(min_nits_override(), Some(0.05));
+        ask_min_nits(None);
+        assert_eq!(min_nits_override(), None);
+    }
+
+    #[test]
+    fn windows_sdr_white_level_converts_to_nits() {
+        assert_eq!(sdr_white_level_to_nits(0), None);
+        assert_eq!(sdr_white_level_to_nits(1000), Some(80.0));
+        assert_eq!(sdr_white_level_to_nits(2500), Some(200.0));
+        assert_eq!(sdr_white_level_to_nits(3000), Some(240.0));
+        assert_eq!(sdr_white_level_to_nits(500), Some(80.0));
+        assert_eq!(sdr_white_level_to_nits(100_000), Some(2000.0));
     }
 }

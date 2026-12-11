@@ -356,6 +356,89 @@ pub fn prepare(library: Library) -> Result<String, String> {
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
+/// Opt-in FSR 4 INT8 model loader (`LARP_FSR4_INT8=1` or F10 `fsr4_int8 = on`,
+/// off by default; Darner a7ad1ec). Never downloads or ships a DLL; stages a
+/// player-supplied `amd_fidelityfx_upscaler_dx12.dll` from `LARP_FSR4_INT8_PATH`
+/// or `<exe_dir>/fsr4-int8/` alongside AMD's stock FidelityFX loader.
+static FSR4_INT8_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_fsr4_int8(on: bool) {
+    FSR4_INT8_ASKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fsr4_int8_enabled() -> bool {
+    if FSR4_INT8_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("LARP_FSR4_INT8")
+        .or_else(|_| std::env::var("DARNER_FSR4_INT8"))
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn stage_fsr4_int8(amd_folder: &str) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    const UPSCALER_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+    let amd = Path::new(amd_folder);
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("LARP_FSR4_INT8_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            candidates.push(if p.is_file() { p } else { p.join(UPSCALER_DLL) });
+        }
+    }
+    if let Some(dir) = &exe_dir {
+        candidates.push(dir.join("fsr4-int8").join(UPSCALER_DLL));
+    }
+    let Some(theirs) = candidates.into_iter().find(|p| p.is_file()) else {
+        tracing::warn!(
+            "FSR 4 INT8 enabled (LARP_FSR4_INT8=1), but {UPSCALER_DLL} was not found in LARP_FSR4_INT8_PATH or <exe_dir>\\fsr4-int8\\; falling back to stock FSR"
+        );
+        return None;
+    };
+    let stage_root = std::env::var("LARP_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or(exe_dir)?;
+    let made = stage_root.join("amd-fidelityfx-int8");
+    let fill = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&made)?;
+        for entry in std::fs::read_dir(amd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !entry.file_type()?.is_file() || name.to_string_lossy().eq_ignore_ascii_case(UPSCALER_DLL) {
+                continue;
+            }
+            let to = made.join(&name);
+            if std::fs::metadata(&to).map(|m| m.len()).ok() != Some(entry.metadata()?.len()) {
+                std::fs::copy(entry.path(), &to)?;
+            }
+        }
+        let to = made.join(UPSCALER_DLL);
+        if std::fs::metadata(&to).map(|m| m.len()).ok() != std::fs::metadata(&theirs).map(|m| m.len()).ok() {
+            std::fs::copy(&theirs, &to)?;
+        }
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => {
+            tracing::info!(
+                upscaler = %theirs.display(),
+                staged = %made.display(),
+                "FSR 4 INT8 model staged (LARP_FSR4_INT8=1)"
+            );
+            Some(made.join("amd_fidelityfx_loader_dx12.dll").display().to_string())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, staged = %made.display(), "FSR 4 INT8 staging failed; falling back to stock FSR");
+            None
+        }
+    }
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
@@ -363,7 +446,13 @@ fn library_path(library: Library) -> Result<String, String> {
         Library::Amd => {
             let folder =
                 named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-            Ok(format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+            let trimmed = folder.trim_end_matches(['\\', '/']);
+            if fsr4_int8_enabled()
+                && let Some(staged) = stage_fsr4_int8(trimmed)
+            {
+                return Ok(staged);
+            }
+            Ok(format!(r"{trimmed}\amd_fidelityfx_loader_dx12.dll"))
         }
         Library::Ditto => {
             let folder = match named("LARP_DITTOSR_PATH") {

@@ -541,6 +541,9 @@ struct Facts {
     compares_undo: Vec<(u8, V, V)>,
     or_pairs: FxHashSet<(V, V)>,
     or_pairs_undo: Vec<(V, V)>,
+    /// Provably tight unsigned upper bounds learned from dominating branches (`G6`, VIctory-xmem).
+    upper: FxHashMap<V, u32>,
+    upper_undo: Vec<(V, Option<u32>)>,
 }
 
 impl Facts {
@@ -552,6 +555,8 @@ impl Facts {
             compares_undo: Vec::new(),
             or_pairs: FxHashSet::default(),
             or_pairs_undo: Vec::new(),
+            upper: FxHashMap::default(),
+            upper_undo: Vec::new(),
         }
     }
 
@@ -691,6 +696,9 @@ impl Module {
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
                 }
+                if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) {
+                    changed |= self.fold_simple_diamonds();
+                }
                 if passes & WIDE != 0 {
                     changed |= self.coalesce_raw_loads();
                 }
@@ -720,6 +728,9 @@ impl Module {
         }
         if passes & FIXED != 0 && !self.blocks.is_empty() {
             self.place_descriptors();
+        }
+        if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
+            let _ = self.fold_simple_diamonds();
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
@@ -1093,12 +1104,30 @@ impl Module {
                     facts.record_or_pair(c, nf);
                 }
             }
-            // The opposite comparison of the same operands.
+            // The opposite comparison of the same operands, plus any constant
+            // unsigned upper bound implied by the active branch side (`G6`).
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
                 if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
                     e.insert(!holds);
                     facts.compares_undo.push(key);
+                }
+                let eff = if holds { p } else { opposite(p) };
+                let bound = match (eff, self.int_k(a), self.int_k(b)) {
+                    (pred::IULT, None, Some((32, k))) if k > 0 => Some((a, (k - 1) as u32)),
+                    (pred::IULE, None, Some((32, k))) => Some((a, k as u32)),
+                    (pred::IUGT, Some((32, k)), None) if k > 0 => Some((b, (k - 1) as u32)),
+                    (pred::IUGE, Some((32, k)), None) => Some((b, k as u32)),
+                    (pred::EQ, None, Some((32, k))) => Some((a, k as u32)),
+                    (pred::EQ, Some((32, k)), None) => Some((b, k as u32)),
+                    _ => None,
+                };
+                if let Some((var, hi)) = bound {
+                    let prev = facts.upper.get(&var).copied();
+                    if prev.is_none_or(|old| hi < old) {
+                        facts.upper.insert(var, hi);
+                        facts.upper_undo.push((var, prev));
+                    }
                 }
             }
             _ => {}
@@ -1149,63 +1178,205 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        self.bounded_in(v, depth, false)
+    }
+
+    /// [`Module::bounded`]; `joins`: through joins (a register's join is of
+    /// integers, read as a float by a cast). Also enforces exact integer width
+    /// bounds on `UiToFp`/`SiToFp` (`S5`, ReVIctory `bounded_in`).
+    fn bounded_in(&self, v: V, depth: u32, joins: bool) -> Option<f32> {
+        let mut budget = 64u32;
+        let mut memo: Vec<(u32, Option<f32>)> = Vec::new();
+        self.bounded_memo(v, depth, joins, &mut budget, &mut memo)
+    }
+
+    fn bounded_memo(
+        &self,
+        v: V,
+        depth: u32,
+        joins: bool,
+        budget: &mut u32,
+        memo: &mut Vec<(u32, Option<f32>)>,
+    ) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
+        if let Some(&(_, cached)) = memo.iter().find(|&&(id, _)| id == i) {
+            return cached;
+        }
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
-        // (A power that overflows, or might with rounding, is no bound.)
-        let held = |b: f32| (b < 126.0).then_some(b);
-        match &self.insts[i as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        // Insert sentinel `None` before recursing so Phi cycles terminate in 1 step.
+        let slot = memo.len();
+        memo.push((i, None));
+        let res = (|| -> Option<f32> {
+            if joins && !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+                return match &self.insts[i as usize].op {
+                    Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => {
+                        let mut most = f32::NEG_INFINITY;
+                        for &(x, _) in incoming {
+                            most = most.max(self.bounded_memo(x, depth, joins, budget, memo)?);
+                        }
+                        Some(most)
+                    }
+                    Op::Cast(Cast::Bitcast, x)
+                        if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) =>
+                    {
+                        self.bounded_memo(*x, depth, joins, budget, memo)
+                    }
+                    Op::Select(_, a, b) => Some(
+                        self.bounded_memo(*a, depth, joins, budget, memo)?
+                            .max(self.bounded_memo(*b, depth, joins, budget, memo)?),
+                    ),
+                    _ => None,
+                };
+            }
+            if joins {
+                match &self.insts[i as usize].op {
+                    Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => {
+                        let mut most = f32::NEG_INFINITY;
+                        for &(x, _) in incoming {
+                            most = most.max(self.bounded_memo(x, depth, joins, budget, memo)?);
+                        }
+                        return Some(most);
+                    }
+                    Op::Cast(Cast::Bitcast, x) => {
+                        if let Some(b) = self.bounded_memo(*x, depth, joins, budget, memo) {
+                            return Some(b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+                return None;
+            }
+            // (A power that overflows, or might with rounding, is no bound.)
+            let held = |b: f32| (b < 126.0).then_some(b);
+            match &self.insts[i as usize].op {
+                Op::Cast(Cast::UiToFp, x) => {
+                    let bits = self.int_bits(self.type_of(*x))?;
+                    if bits <= 32 {
+                        let ub = self.u32_upper_bound(*x, 4);
+                        let exp = if ub == 0 {
+                            0.0
+                        } else {
+                            (32 - ub.leading_zeros()) as f32
+                        };
+                        held(exp.min(bits as f32))
+                    } else {
+                        held(bits as f32)
+                    }
+                }
+                Op::Cast(Cast::SiToFp, x) => {
+                    let bits = self.int_bits(self.type_of(*x))?;
+                    held(bits.saturating_sub(1) as f32)
+                }
+                Op::Cast(Cast::Bitcast, x) => match *x {
+                    V::Inst(j) => match self.insts[j as usize].op {
+                        Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                            self.bounded_memo(y, depth, joins, budget, memo)
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 },
-                _ => None,
-            },
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
-            Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => {
-                let mut max = f32::NEG_INFINITY;
-                for &(x, _) in incoming {
-                    max = max.max(of(x)?);
+                Op::Bin(Bin::Mul, a, b) => held(
+                    self.bounded_memo(*a, depth, joins, budget, memo)?
+                        + self.bounded_memo(*b, depth, joins, budget, memo)?,
+                ),
+                Op::Bin(Bin::Add | Bin::Sub, a, b) => held(
+                    self.bounded_memo(*a, depth, joins, budget, memo)?
+                        .max(self.bounded_memo(*b, depth, joins, budget, memo)?)
+                        + 1.0,
+                ),
+                Op::Select(_, a, b) => Some(
+                    self.bounded_memo(*a, depth, joins, budget, memo)?
+                        .max(self.bounded_memo(*b, depth, joins, budget, memo)?),
+                ),
+                Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => {
+                    let mut max = f32::NEG_INFINITY;
+                    for &(x, _) in incoming {
+                        max = max.max(self.bounded_memo(x, depth, joins, budget, memo)?);
+                    }
+                    Some(max)
                 }
-                Some(max)
-            }
-            Op::Call(_, args) => {
-                let (_, code) = self.int_k(*args.first()?)?;
-                match (code, &args[1..]) {
-                    // Saturated, a fraction, a cosine or sine (of a number).
-                    (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
-                    // Of two numbers; or one of them the other way round: the
-                    // minimum (36) of a constant and a maximum of another.
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
-                        (Some(x), Some(y)) => Some(x.max(y)),
-                        _ => {
-                            let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
-                            let V::Inst(j) = inner else { return None };
-                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
-                            let (_, code) = self.int_k(*inner.first()?)?;
-                            let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
-                            (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                Op::Call(_, args) => {
+                    let (_, code) = self.int_k(*args.first()?)?;
+                    match (code, &args[1..]) {
+                        // Saturated, a fraction, a cosine or sine (of a number).
+                        (7, [_]) => Some(0.0),
+                        (6, [x]) => self.bounded_memo(*x, depth, joins, budget, memo),
+                        (22 | 12 | 13, [x]) => {
+                            self.bounded_memo(*x, depth, joins, budget, memo).map(|_| 0.0)
                         }
-                    },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
-                    _ => None,
+                        // Sqrt of a provably non-negative bounded value (`fabs` or `max(_, >= 0)`).
+                        (24, [x]) => {
+                            let nonneg = match *x {
+                                V::Inst(j) => match &self.insts[j as usize].op {
+                                    Op::Call(_, inner) => match inner.first().and_then(|a| self.int_k(*a)) {
+                                        Some((_, 6)) => true,
+                                        Some((_, 35)) => inner[1..]
+                                            .iter()
+                                            .any(|&o| self.float_k(o).is_some_and(|k| k >= 0.0)),
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                },
+                                _ => self.float_k(*x).is_some_and(|k| k >= 0.0),
+                            };
+                            nonneg
+                                .then(|| {
+                                    self.bounded_memo(*x, depth, joins, budget, memo)
+                                        .map(|b| (b * 0.5).ceil().max(0.0))
+                                })
+                                .flatten()
+                        }
+                        (26..=29, [x]) => {
+                            held(self.bounded_memo(*x, depth, joins, budget, memo)? + 1.0)
+                        }
+                        // Of two numbers; or one of them the other way round: the
+                        // minimum (36) of a constant and a maximum of another.
+                        (35 | 36, [a, b]) => match (
+                            self.bounded_memo(*a, depth, joins, budget, memo),
+                            self.bounded_memo(*b, depth, joins, budget, memo),
+                        ) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            _ => {
+                                let other = if code == 35 { 36 } else { 35 };
+                                let (inner, k) =
+                                    if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                                let k = self
+                                    .float_k(k)
+                                    .and_then(|_| self.bounded_memo(k, depth, joins, budget, memo))?;
+                                let V::Inst(j) = inner else { return None };
+                                let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                                    return None;
+                                };
+                                let (_, code) = self.int_k(*inner.first()?)?;
+                                let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
+                                (code == other).then_some(())?;
+                                Some(k.max(self.bounded_memo(*low, depth, joins, budget, memo)?))
+                            }
+                        },
+                        (46, [a, b, c]) => held(
+                            (self.bounded_memo(*a, depth, joins, budget, memo)?
+                                + self.bounded_memo(*b, depth, joins, budget, memo)?)
+                            .max(self.bounded_memo(*c, depth, joins, budget, memo)?)
+                                + 1.0,
+                        ),
+                        _ => None,
+                    }
                 }
+                _ => None,
             }
-            _ => None,
-        }
+        })();
+        memo[slot].1 = res;
+        res
     }
 
     fn match_mbcnt_clamped_32(&self, v: V) -> Option<V> {
@@ -1341,6 +1512,432 @@ impl Module {
             }
             _ => u32::MAX,
         }
+    }
+
+    /// True if float `v` is provably finite, non-zero, and non-subnormal (`f32::is_normal`),
+    /// peeling selects, sign/abs modifiers, `v_cndmask` bitcasts, and Frisvad/Duff ONB
+    /// same-sign offsets `x + select(x >= 0, k_pos, k_neg)` (`G6` VIctory-xmem + `G5` ReVIctory).
+    pub(crate) fn finite_nonzero(&self, v: V, depth: u32) -> bool {
+        let mut budget = 64u32;
+        self.finite_nonzero_budget(v, depth, &mut budget)
+    }
+
+    fn finite_nonzero_budget(&self, v: V, depth: u32, budget: &mut u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_normal();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match &self.insts[i as usize].op {
+            Op::Select(_, a, b) => {
+                self.finite_nonzero_budget(*a, depth, budget)
+                    && self.finite_nonzero_budget(*b, depth, budget)
+            }
+            Op::Bin(Bin::Sub, z, x) if self.float_k(*z) == Some(0.0) => {
+                self.finite_nonzero_budget(*x, depth, budget)
+            }
+            Op::Bin(Bin::Add, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                self.nonzero_same_sign_offset(*a, *b) || self.nonzero_same_sign_offset(*b, *a)
+            }
+            Op::Cast(Cast::Bitcast, x) if self.int_bits(self.type_of(*x)) == Some(32) => {
+                self.finite_nonzero_bits(*x, depth, budget)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
+                    return false;
+                };
+                code == 6 && args.len() == 2 && self.finite_nonzero_budget(args[1], depth, budget)
+            }
+            _ => false,
+        }
+    }
+
+    /// Recognizes Frisvad/Duff ONB `x + select(x >= 0, k_pos, k_neg)` where `x` is
+    /// bounded finite and `k_pos > 0`, `k_neg < 0` (guaranteeing strictly normal nonzero).
+    fn nonzero_same_sign_offset(&self, var: V, sel: V) -> bool {
+        if self.bounded(var, 8).is_none() {
+            return false;
+        }
+        let V::Inst(si) = sel else { return false };
+        let Op::Select(cond, tv, fv) = self.insts[si as usize].op else {
+            return false;
+        };
+        let (Some(kt), Some(kf)) = (self.float_k(tv), self.float_k(fv)) else {
+            return false;
+        };
+        if !kt.is_normal() || !kf.is_normal() {
+            return false;
+        }
+        let V::Inst(ci) = cond else { return false };
+        let Op::Cmp(p, lhs, rhs) = self.insts[ci as usize].op else {
+            return false;
+        };
+        if p > pred::TRUE || (p & 8) != 0 {
+            return false;
+        }
+        let (cmp_var, p_norm) = if self.float_k(rhs) == Some(0.0) {
+            (lhs, p)
+        } else if self.float_k(lhs) == Some(0.0) {
+            let sw = (p & 9) | ((p & 2) << 1) | ((p & 4) >> 1);
+            (rhs, sw)
+        } else {
+            return false;
+        };
+        if cmp_var != var {
+            return false;
+        }
+        let gt = (p_norm & 2) != 0;
+        let lt = (p_norm & 4) != 0;
+        if gt && !lt {
+            kt > 0.0 && kf < 0.0
+        } else if lt && !gt {
+            kt < 0.0 && kf > 0.0
+        } else {
+            false
+        }
+    }
+
+    fn finite_nonzero_bits(&self, v: V, depth: u32, budget: &mut u32) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return f32::from_bits(k as u32).is_normal();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(y).0 as usize], TypeDef::Float) =>
+            {
+                self.finite_nonzero_budget(y, depth, budget)
+            }
+            Op::Select(_, a, b) => {
+                self.finite_nonzero_bits(a, depth, budget)
+                    && self.finite_nonzero_bits(b, depth, budget)
+            }
+            Op::Bin(Bin::And, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x7FFF_FFFF)), _) => self.finite_nonzero_bits(b, depth, budget),
+                (_, Some((_, 0x7FFF_FFFF))) => self.finite_nonzero_bits(a, depth, budget),
+                _ => false,
+            },
+            Op::Bin(Bin::Xor, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x8000_0000)), _) => self.finite_nonzero_bits(b, depth, budget),
+                (_, Some((_, 0x8000_0000))) => self.finite_nonzero_bits(a, depth, budget),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Decomposes a 32-bit integer value as `coeff * base` (mod 2^32) for simple
+    /// linear multiples (`x`, `x << k`, `x * k`, `0 - x`) (`G6`, VIctory-xmem).
+    fn affine_mul(&self, v: V) -> (V, i64) {
+        if let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Shl, x, sh)
+                    if self.int_k(sh).is_some_and(|(b, s)| b == 32 && s < 31) =>
+                {
+                    let s = self.int_k(sh).unwrap().1;
+                    return (x, 1i64 << s);
+                }
+                Op::Bin(Bin::Mul, a, b) => {
+                    if let Some((32, k)) = self.int_k(b) {
+                        return (a, i64::from(k as u32 as i32));
+                    }
+                    if let Some((32, k)) = self.int_k(a) {
+                        return (b, i64::from(k as u32 as i32));
+                    }
+                }
+                Op::Bin(Bin::Sub, z, x) if self.int_k(z) == Some((32, 0)) => {
+                    return (x, -1);
+                }
+                _ => {}
+            }
+        }
+        (v, 1)
+    }
+
+    /// Sound inclusive unsigned 32-bit range `[lo, hi]` for `v`, using
+    /// `self.threads`, dominating branch upper bounds in `facts`, and acyclic
+    /// SSA arithmetic/PHI propagation (`G6`, VIctory-xmem). Strictly refuses to
+    /// propagate per-lane `facts.upper` through cross-lane `WaveReadLaneFirst`.
+    /// Memoized per DAG node with a 64-visit budget to prevent exponential
+    /// blowup on deep shared SSA integer DAGs.
+    fn u32_range(&self, v: V, facts: &Facts, depth: u32, visiting: &mut Vec<u32>) -> (u32, u32) {
+        let mut budget = 64u32;
+        let mut memo: Vec<(u32, (u32, u32))> = Vec::new();
+        self.u32_range_memo(v, facts, depth, &mut budget, visiting, &mut memo)
+    }
+
+    fn u32_range_memo(
+        &self,
+        v: V,
+        facts: &Facts,
+        depth: u32,
+        budget: &mut u32,
+        visiting: &mut Vec<u32>,
+        memo: &mut Vec<(u32, (u32, u32))>,
+    ) -> (u32, u32) {
+        let clamp_fact = |r: (u32, u32)| -> (u32, u32) {
+            if let Some(&hi) = facts.upper.get(&v) {
+                (r.0.min(hi), r.1.min(hi))
+            } else {
+                r
+            }
+        };
+        if let Some((32, k)) = self.int_k(v) {
+            let k = k as u32;
+            return (k, k);
+        }
+        let V::Inst(i) = v else {
+            return clamp_fact((0, u32::MAX));
+        };
+        if let Some(&(_, cached)) = memo.iter().find(|&&(id, _)| id == i) {
+            return cached;
+        }
+        if depth == 0 || *budget == 0 || visiting.contains(&i) {
+            return clamp_fact((0, u32::MAX));
+        }
+        *budget -= 1;
+        visiting.push(i);
+        let d = depth - 1;
+        let raw = match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (*a, *b);
+                match op {
+                    Bin::And => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if rb.0 == rb.1
+                            && (rb.0 == u32::MAX
+                                || ((rb.0.wrapping_add(1)).is_power_of_two() && ra.1 <= rb.0))
+                        {
+                            ra
+                        } else if ra.0 == ra.1
+                            && (ra.0 == u32::MAX
+                                || ((ra.0.wrapping_add(1)).is_power_of_two() && rb.1 <= ra.0))
+                        {
+                            rb
+                        } else {
+                            (0, ra.1.min(rb.1))
+                        }
+                    }
+                    Bin::Or => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        let bits = 32 - (ra.1 | rb.1).leading_zeros();
+                        let mask_hi = if bits >= 32 {
+                            u32::MAX
+                        } else {
+                            ((1u64 << bits) - 1) as u32
+                        };
+                        (ra.0.max(rb.0), mask_hi.min(ra.1.saturating_add(rb.1)))
+                    }
+                    Bin::LShr => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if rb.1 < 32 {
+                            (ra.0 >> rb.1, ra.1 >> rb.0)
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    Bin::Shl => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if rb.1 < 32 && (u64::from(ra.1) << rb.1) <= u64::from(u32::MAX) {
+                            (ra.0 << rb.0, ra.1 << rb.1)
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    Bin::Add => {
+                        let (ba, ca) = self.affine_mul(a);
+                        let (bb, cb) = self.affine_mul(b);
+                        let c = ca + cb;
+                        if ba == bb && c >= 0 {
+                            let rx = self.u32_range_memo(ba, facts, d, budget, visiting, memo);
+                            if (u64::from(rx.1)).saturating_mul(c as u64) <= u64::from(u32::MAX) {
+                                (rx.0 * c as u32, rx.1 * c as u32)
+                            } else {
+                                (0, u32::MAX)
+                            }
+                        } else {
+                            let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                            let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                            if u64::from(ra.1) + u64::from(rb.1) <= u64::from(u32::MAX) {
+                                (ra.0 + rb.0, ra.1 + rb.1)
+                            } else {
+                                (0, u32::MAX)
+                            }
+                        }
+                    }
+                    Bin::Sub => {
+                        let (ba, ca) = self.affine_mul(a);
+                        let (bb, cb) = self.affine_mul(b);
+                        let c = ca - cb;
+                        if ba == bb && c >= 0 {
+                            let rx = self.u32_range_memo(ba, facts, d, budget, visiting, memo);
+                            if (u64::from(rx.1)).saturating_mul(c as u64) <= u64::from(u32::MAX) {
+                                (rx.0 * c as u32, rx.1 * c as u32)
+                            } else {
+                                (0, u32::MAX)
+                            }
+                        } else {
+                            let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                            let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                            if ra.0 >= rb.1 {
+                                (ra.0 - rb.1, ra.1 - rb.0)
+                            } else {
+                                (0, u32::MAX)
+                            }
+                        }
+                    }
+                    Bin::Mul => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if u64::from(ra.1) * u64::from(rb.1) <= u64::from(u32::MAX) {
+                            (ra.0 * rb.0, ra.1 * rb.1)
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    Bin::UDiv => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if rb.0 >= 1 {
+                            (ra.0 / rb.1, ra.1 / rb.0)
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    Bin::URem => {
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        if rb.1 >= 1 {
+                            (0, ra.1.min(rb.1 - 1))
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    _ => (0, u32::MAX),
+                }
+            }
+            Op::Select(_, a, b) => {
+                if let Some(x) = self.match_mbcnt_excess_32(v) {
+                    let rx = self.u32_range_memo(x, facts, d, budget, visiting, memo);
+                    if rx.1 < u32::MAX {
+                        (rx.0.saturating_sub(32), rx.1.saturating_sub(32))
+                    } else {
+                        let (a, b) = (*a, *b);
+                        let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                        let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                        (ra.0.min(rb.0), ra.1.max(rb.1))
+                    }
+                } else {
+                    let (a, b) = (*a, *b);
+                    let ra = self.u32_range_memo(a, facts, d, budget, visiting, memo);
+                    let rb = self.u32_range_memo(b, facts, d, budget, visiting, memo);
+                    (ra.0.min(rb.0), ra.1.max(rb.1))
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => (0, ((1u64 << bits) - 1) as u32),
+                _ => (0, u32::MAX),
+            },
+            Op::Phi(inc) => {
+                if inc.is_empty() {
+                    (0, u32::MAX)
+                } else {
+                    let mut lo = u32::MAX;
+                    let mut hi = 0u32;
+                    let mut ok = true;
+                    for &(val, _) in inc {
+                        if let V::Inst(j) = val
+                            && visiting.contains(&j)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if matches!(
+                            val,
+                            V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        let r = self.u32_range_memo(val, facts, d, budget, visiting, memo);
+                        lo = lo.min(r.0);
+                        hi = hi.max(r.1);
+                    }
+                    if ok { (lo, hi) } else { (0, u32::MAX) }
+                }
+            }
+            Op::Call(_, args) => match args.first().and_then(|a| self.int_k(*a)) {
+                Some((32, 95)) if args.len() == 2 => match (self.threads, self.int_k(args[1])) {
+                    (Some(t), Some((_, dim))) if dim < 3 && t[dim as usize] > 0 => {
+                        (0, t[dim as usize] - 1)
+                    }
+                    _ => (0, u32::MAX),
+                },
+                Some((32, 96)) if args.len() == 1 => match self.threads {
+                    Some([x, y, z]) => {
+                        let total = x.saturating_mul(y).saturating_mul(z);
+                        if total > 0 {
+                            (0, total - 1)
+                        } else {
+                            (0, u32::MAX)
+                        }
+                    }
+                    None => (0, u32::MAX),
+                },
+                Some((32, 111)) if args.len() == 1 => {
+                    let mw = crate::emit::lower::host_max_wave();
+                    if mw > 0 && mw <= 64 {
+                        (0, mw - 1)
+                    } else {
+                        (0, 63)
+                    }
+                }
+                // Cross-lane read: global SSA bounds hold for every lane, but per-lane
+                // dominating branch facts in `facts.upper` need not hold on lane 0!
+                Some((32, 118)) if args.len() == 2 => {
+                    let empty = Facts::new(0);
+                    let mut fresh_memo = Vec::new();
+                    self.u32_range_memo(args[1], &empty, d, budget, visiting, &mut fresh_memo)
+                }
+                Some((32, 40)) if args.len() == 3 => {
+                    let ra = self.u32_range_memo(args[1], facts, d, budget, visiting, memo);
+                    let rb = self.u32_range_memo(args[2], facts, d, budget, visiting, memo);
+                    (ra.0.min(rb.0), ra.1.min(rb.1))
+                }
+                Some((32, 39)) if args.len() == 3 => {
+                    let ra = self.u32_range_memo(args[1], facts, d, budget, visiting, memo);
+                    let rb = self.u32_range_memo(args[2], facts, d, budget, visiting, memo);
+                    (ra.0.max(rb.0), ra.1.max(rb.1))
+                }
+                _ => (0, u32::MAX),
+            },
+            _ => (0, u32::MAX),
+        };
+        visiting.pop();
+        let res = clamp_fact(raw);
+        if *budget > 0 {
+            memo.push((i, res));
+        }
+        res
     }
 
     fn split_add_sub_k(&self, bits: u32, v: V) -> Option<(V, u64)> {
@@ -2142,7 +2739,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, facts: &Facts, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -2281,7 +2878,7 @@ impl Module {
                                     return None;
                                 }
                             }
-                            if self.u32_upper_bound(inner, 4) <= m32 {
+                            if self.u32_range(inner, facts, 16, &mut Vec::new()).1 <= m32 {
                                 return Some(inner);
                             }
                             if let V::Inst(ai) = inner
@@ -2510,6 +3107,46 @@ impl Module {
                         }
                     }
                 }
+                if bits == 32 {
+                    // Elide redundant `(x << s) >> s` extensions when `x` already fits (`G6`).
+                    if matches!(op, Bin::LShr | Bin::AShr)
+                        && let Some(s) = kb.filter(|&s| s > 0 && s < 32)
+                        && let V::Inst(j) = a
+                        && let Op::Bin(Bin::Shl, x, sh2) = self.insts[j as usize].op
+                        && self.int_k(sh2) == Some((32, s))
+                    {
+                        let s = s as u32;
+                        let (_, hi) = self.u32_range(x, facts, 16, &mut Vec::new());
+                        let fit = if op == Bin::LShr {
+                            u32::MAX >> s
+                        } else {
+                            (u32::MAX >> s) >> 1
+                        };
+                        if hi <= fit {
+                            return Some(x);
+                        }
+                    }
+                    // Modular affine cancellation (`(x << 2) + (x * -2) -> x << 1`, `G6`).
+                    if matches!(op, Bin::Add | Bin::Sub) {
+                        let (ba, ca) = self.affine_mul(a);
+                        let (bb, cb) = self.affine_mul(b);
+                        if ba == bb && (ca != 1 || cb != 1 || op == Bin::Sub) {
+                            let c = (if op == Bin::Add { ca + cb } else { ca - cb }) as i32 as u32;
+                            if c == 0 {
+                                return Some(self.k(ty, 32, 0));
+                            }
+                            if c == 1 {
+                                return Some(ba);
+                            }
+                            if c.is_power_of_two() {
+                                let sh = self.k(ty, 32, u64::from(c.trailing_zeros()));
+                                self.insts[i as usize].op = Op::Bin(Bin::Shl, ba, sh);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
+                }
                 None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
@@ -2558,6 +3195,26 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                if self.int_bits(self.type_of(a)) == Some(32)
+                    && matches!(p, pred::IULT | pred::IULE | pred::IUGT | pred::IUGE)
+                {
+                    let ra = self.u32_range(a, facts, 16, &mut Vec::new());
+                    let rb = self.u32_range(b, facts, 16, &mut Vec::new());
+                    let proven = match p {
+                        pred::IULT if ra.1 < rb.0 => Some(true),
+                        pred::IULT if ra.0 >= rb.1 => Some(false),
+                        pred::IULE if ra.1 <= rb.0 => Some(true),
+                        pred::IULE if ra.0 > rb.1 => Some(false),
+                        pred::IUGT if ra.0 > rb.1 => Some(true),
+                        pred::IUGT if ra.1 <= rb.0 => Some(false),
+                        pred::IUGE if ra.0 >= rb.1 => Some(true),
+                        pred::IUGE if ra.1 < rb.0 => Some(false),
+                        _ => None,
+                    };
+                    if let Some(holds) = proven {
+                        return Some(self.bool(holds));
+                    }
                 }
                 if let Some((32, kb)) = self.int_k(b) {
                     let ub = self.u32_upper_bound(a, 4);
@@ -2911,6 +3568,16 @@ impl Module {
                                 (37, 0x7FFF_FFFF) | (38, 0x8000_0000) => return Some(k),
                                 _ => {}
                             }
+                        }
+                    }
+                    if opcode == 40 {
+                        let ra = self.u32_range(a, facts, 16, &mut Vec::new());
+                        let rb = self.u32_range(b, facts, 16, &mut Vec::new());
+                        if ra.1 <= rb.0 {
+                            return Some(a);
+                        }
+                        if rb.1 <= ra.0 {
+                            return Some(b);
                         }
                     }
                     let ((_, x), (_, y)) = (self.int_k(a)?, self.int_k(b)?);
@@ -3372,6 +4039,38 @@ impl Module {
         self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
             matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize])
         })
+    }
+
+    /// Whether the program holds a store to a texture or an atomic (`G4`, OceanDrive).
+    fn stores_to_textures(&self) -> bool {
+        let is_store: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("textureStore") || name.starts_with("atomic")
+            })
+            .collect();
+        if !is_store.iter().any(|&s| s) {
+            return false;
+        }
+        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
+            matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize])
+        })
+    }
+
+    /// True if `handle` is an annotated SRV (neither UAV nor ROV bit set; `G4`, OceanDrive).
+    fn is_annotated_srv(&self, handle: V) -> bool {
+        let Some([_, _, V::Const(props)]) = self.call_args(handle, "dx.op.annotateHandle") else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[*props as usize].1 else {
+            return false;
+        };
+        fields
+            .first()
+            .and_then(|&w| self.int_k(V::Const(w)))
+            .is_some_and(|(_, kind)| kind & 0x3000 == 0)
     }
 
     fn fixed_funcs(&self) -> FixedFuncs {
@@ -3852,7 +4551,8 @@ impl Module {
                 ) if self.undef_value(*unused) && at != unused => {
                     let slot = self.host_table_slot(*h)?;
                     let safe = if slot == SLOT_TABLES {
-                        self.int_k(*load_mask) == Some((8, 1)) && self.fixed_table_offset(*at)
+                        matches!(self.int_k(*load_mask), Some((8, 1 | 3 | 7 | 15)))
+                            && self.fixed_table_offset(*at)
                     } else {
                         // The full stride/shift SRV is allocated once. The
                         // translator clamps the heap index to that range.
@@ -4300,13 +5000,13 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark) => {
+                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark, upper_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
@@ -4322,6 +5022,16 @@ impl Module {
                     for pair in facts.or_pairs_undo.drain(or_mark..) {
                         facts.or_pairs.remove(&pair);
                     }
+                    for (var, prev) in facts.upper_undo.drain(upper_mark..).rev() {
+                        match prev {
+                            Some(old) => {
+                                facts.upper.insert(var, old);
+                            }
+                            None => {
+                                facts.upper.remove(&var);
+                            }
+                        }
+                    }
                     continue;
                 }
             };
@@ -4330,6 +5040,7 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let or_mark = facts.or_pairs_undo.len();
+            let upper_mark = facts.upper_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -4405,7 +5116,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &facts, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -4511,7 +5222,14 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark));
+            steps.push(Step::Leave(
+                known_mark,
+                dom_mark,
+                bits_mark,
+                cmp_mark,
+                or_mark,
+                upper_mark,
+            ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -4745,6 +5463,7 @@ impl Module {
             inst: u32,
             handle: V,
             terms: Vec<V>,
+            shift: Option<V>,
             clamped_2gb: bool,
             off: u32,
             width: u32,
@@ -4756,7 +5475,7 @@ impl Module {
         for b in 0..num_blocks {
             let body_len = self.blocks[b].body.len();
             let mut region_id = 0usize;
-            let mut by_key: BTreeMap<(usize, V, Vec<V>, bool, u32), Vec<Candidate>> =
+            let mut by_key: BTreeMap<(usize, V, Vec<V>, Option<V>, bool, u32), Vec<Candidate>> =
                 BTreeMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
@@ -4791,20 +5510,22 @@ impl Module {
                     7 => 3,
                     _ => continue,
                 };
-                let Some((terms, off, clamped_2gb)) = self.raw_load_terms_offset(*index) else {
+                let Some((terms, shift, off, clamped_2gb)) = self.raw_load_terms_offset(*index)
+                else {
                     continue;
                 };
                 if !terms.is_empty() && off >= 0x1000_0000 {
                     continue;
                 }
                 by_key
-                    .entry((region_id, *handle, terms.clone(), clamped_2gb, f))
+                    .entry((region_id, *handle, terms.clone(), shift, clamped_2gb, f))
                     .or_default()
                     .push(Candidate {
                         pos,
                         inst: id,
                         handle: *handle,
                         terms,
+                        shift,
                         clamped_2gb,
                         off,
                         width,
@@ -4856,32 +5577,66 @@ impl Module {
                         .terms
                         .iter()
                         .all(|&t| is_before(t, b, first_pos))
+                        || min_cand
+                            .shift
+                            .is_some_and(|sh| !is_before(sh, b, first_pos))
                     {
                         continue;
                     }
                     let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
                     let wide_addr = if is_before(min_cand.addr, b, first_pos) {
                         min_cand.addr
-                    } else if !min_cand.terms.is_empty() {
-                        let mut acc = min_cand.terms[0];
-                        for &t in &min_cand.terms[1..] {
-                            let add_id = self.insts.len() as u32;
+                    } else if !min_cand.terms.is_empty() || min_cand.shift.is_some() {
+                        let mut acc = if !min_cand.terms.is_empty() {
+                            let mut a = min_cand.terms[0];
+                            for &t in &min_cand.terms[1..] {
+                                let add_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: i32_ty,
+                                    op: Op::Bin(Bin::Add, a, t),
+                                });
+                                insertions.push((first_pos, add_id));
+                                a = V::Inst(add_id);
+                            }
+                            if min_cand.off != 0 {
+                                let off_c = self.i32(min_cand.off);
+                                let add_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: i32_ty,
+                                    op: Op::Bin(Bin::Add, a, off_c),
+                                });
+                                insertions.push((first_pos, add_id));
+                                a = V::Inst(add_id);
+                            }
+                            a
+                        } else {
+                            self.i32(min_cand.off)
+                        };
+                        if let Some(shift_v) = min_cand.shift {
+                            let biased_id = self.insts.len() as u32;
                             self.insts.push(Inst {
                                 ty: i32_ty,
-                                op: Op::Bin(Bin::Add, acc, t),
+                                op: Op::Bin(Bin::Add, acc, shift_v),
                             });
-                            insertions.push((first_pos, add_id));
-                            acc = V::Inst(add_id);
-                        }
-                        if min_cand.off != 0 {
-                            let off_c = self.i32(min_cand.off);
-                            let add_id = self.insts.len() as u32;
+                            insertions.push((first_pos, biased_id));
+                            let biased = V::Inst(biased_id);
+                            let sig = self.func_ty(i32_ty, vec![i32_ty; 3]);
+                            let V::Func(bin_f) = self.function(
+                                "dx.op.binary.i32",
+                                sig,
+                                Some(Attr::ReadNone),
+                                false,
+                            ) else {
+                                unreachable!()
+                            };
+                            let k39 = self.i32(39);
+                            let umax_id = self.insts.len() as u32;
                             self.insts.push(Inst {
                                 ty: i32_ty,
-                                op: Op::Bin(Bin::Add, acc, off_c),
+                                op: Op::Call(bin_f, vec![k39, acc, biased]),
                             });
-                            insertions.push((first_pos, add_id));
-                            acc = V::Inst(add_id);
+                            insertions.push((first_pos, umax_id));
+                            acc = V::Inst(umax_id);
                         }
                         if min_cand.clamped_2gb {
                             let sig = self.func_ty(i32_ty, vec![i32_ty; 3]);
@@ -4967,29 +5722,74 @@ impl Module {
         any_changed
     }
 
-    fn raw_load_terms_offset(&self, v: V) -> Option<(Vec<V>, u32, bool)> {
-        // Peel the top-level 2 GiB Blackwell raw-buffer OOB clamp (`0x7fff_ffc0`,
-        // 64 KiB past `CONSTANTS_REACH = 0x7fff_0000`) when the inner address is
-        // split solely via provably non-wrapping additions/ORs.
-        if let Some(op) = self.op_of(v)
-            && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
-        {
+    /// Peels `shifted()` wrapping guards (`UMax(off, off + shift)` or
+    /// `Select(IULT(off + shift, shift), off, off + shift)`) around raw SRV load
+    /// addresses so `coalesce_raw_loads` widens shifted raw SRV loads (`G4`, OceanDrive + BC).
+    fn peel_shifted_srv_addr(&self, v: V) -> (V, Option<V>) {
+        if let V::Inst(id) = v {
+            match &self.insts[id as usize].op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.len() == 3
+                        && self.int_k(args[0]) == Some((32, 39)) =>
+                {
+                    let (x, y) = (args[1], args[2]);
+                    for (off_v, biased_v) in [(x, y), (y, x)] {
+                        if let V::Inst(b_id) = biased_v
+                            && let Op::Bin(Bin::Add, add_a, add_b) = self.insts[b_id as usize].op
+                        {
+                            if add_a == off_v {
+                                return (off_v, Some(add_b));
+                            }
+                            if add_b == off_v {
+                                return (off_v, Some(add_a));
+                            }
+                        }
+                    }
+                }
+                Op::Select(V::Inst(cond_id), off_v, biased_v) => {
+                    let (off_v, biased_v) = (*off_v, *biased_v);
+                    if let Op::Cmp(pred::IULT, cmp_lhs, cmp_rhs) =
+                        self.insts[*cond_id as usize].op
+                        && cmp_lhs == biased_v
+                        && let V::Inst(b_id) = biased_v
+                        && let Op::Bin(Bin::Add, add_a, add_b) = self.insts[b_id as usize].op
+                        && ((add_a == off_v && add_b == cmp_rhs)
+                            || (add_b == off_v && add_a == cmp_rhs))
+                    {
+                        return (off_v, Some(cmp_rhs));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (v, None)
+    }
+
+    fn raw_load_terms_offset(&self, v: V) -> Option<(Vec<V>, Option<V>, u32, bool)> {
+        let peel = |inner: V, shift: Option<V>, clamped_2gb: bool| {
             let mut terms = Vec::new();
             let mut offset = 0u32;
             self.split_byte_address(inner, 6, &mut terms, &mut offset);
+            if terms.len() == 1 && terms[0] == inner && offset == 0 {
+                let (base, off) = self.raw_addr_base_offset(inner)?;
+                let t = base.into_iter().collect();
+                return Some((t, shift, off, clamped_2gb));
+            }
             terms.sort_unstable();
-            return Some((terms, offset, true));
+            Some((terms, shift, offset, clamped_2gb))
+        };
+        // Peel the top-level 2 GiB Blackwell raw-buffer OOB clamp (`0x7fff_ffc0`,
+        // 64 KiB past `CONSTANTS_REACH = 0x7fff_0000`) plus any shifted-SRV guard.
+        if let Some(op) = self.op_of(v)
+            && let Some((inner, limit)) = self.umin_limit(op)
+            && limit >= 0x7fff_ffc0
+        {
+            let (inner, shift) = self.peel_shifted_srv_addr(inner);
+            return peel(inner, shift, true);
         }
-        let mut terms = Vec::new();
-        let mut offset = 0u32;
-        self.split_byte_address(v, 6, &mut terms, &mut offset);
-        if terms.len() == 1 && terms[0] == v && offset == 0 {
-            let (base, off) = self.raw_addr_base_offset(v)?;
-            let t = base.into_iter().collect();
-            return Some((t, off, false));
-        }
-        terms.sort_unstable();
-        Some((terms, offset, false))
+        let (inner, shift) = self.peel_shifted_srv_addr(v);
+        peel(inner, shift, false)
     }
 
     fn raw_addr_base_offset(&self, v: V) -> Option<(Option<V>, u32)> {
@@ -5503,11 +6303,202 @@ impl Module {
         }
     }
 
+    /// Folds small two-arm diamonds whose body contains only pure scalar/select/handle
+    /// ops into branchless `select`s, eliminating CFG overhead and unlocking CSE/LICM
+    /// (`G4`, OceanDrive).
+    fn fold_simple_diamonds(&mut self) -> bool {
+        let mut any_changed = false;
+        for _ in 0..8 {
+            if self.blocks.len() < 3 {
+                break;
+            }
+            let reached = self.reached();
+            let mut incoming_edges = vec![0usize; self.blocks.len()];
+            for (b, block) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &to in successors(block.term).iter() {
+                    incoming_edges[to] += 1;
+                }
+            }
+            let mut touched = vec![false; self.blocks.len()];
+            let mut repl = vec![None; self.insts.len()];
+            let mut changed = false;
+
+            for entry in 0..self.blocks.len() {
+                if !reached[entry] || touched[entry] {
+                    continue;
+                }
+                let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                    continue;
+                };
+                if t == f {
+                    continue;
+                }
+                let is_arm = |b: usize, m: usize, incoming: &[usize], touched: &[bool]| {
+                    b != 0
+                        && b != entry
+                        && b != m
+                        && !touched[b]
+                        && incoming[b] == 1
+                        && self.blocks[b].phis.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(x)) if x == m)
+                };
+
+                let Some(Term::Br(m)) = self.blocks[t].term else {
+                    continue;
+                };
+                if m == 0
+                    || m == entry
+                    || touched[m]
+                    || !is_arm(t, m, &incoming_edges, &touched)
+                    || !is_arm(f, m, &incoming_edges, &touched)
+                {
+                    continue;
+                }
+
+                let pure_inst = |i: u32| match &self.insts[i as usize].op {
+                    Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Gep(..) => {
+                        true
+                    }
+                    Op::Bin(op, ..) => !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem),
+                    Op::Call(func_id, args) => {
+                        let func = &self.funcs[*func_id as usize];
+                        if func.attr != Some(Attr::ReadNone) {
+                            return false;
+                        }
+                        let short = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                        if short.starts_with("deriv") {
+                            return false;
+                        }
+                        func.name != "dx.op.createHandleFromHeap"
+                            || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                    }
+                    _ => false,
+                };
+                let tb = &self.blocks[t].body;
+                let fb = &self.blocks[f].body;
+                if tb.len() + fb.len() > 6
+                    || !tb.iter().all(|&i| pure_inst(i))
+                    || !fb.iter().all(|&i| pure_inst(i))
+                {
+                    continue;
+                }
+
+                let mut phi_pairs = Vec::with_capacity(self.blocks[m].phis.len());
+                let mut phis_ok = true;
+                for &p in &self.blocks[m].phis {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        phis_ok = false;
+                        break;
+                    };
+                    let vt = incoming
+                        .iter()
+                        .rfind(|&&(_, from)| from == t)
+                        .map(|&(v, _)| v);
+                    let vf = incoming
+                        .iter()
+                        .rfind(|&&(_, from)| from == f)
+                        .map(|&(v, _)| v);
+                    let (Some(vt), Some(vf)) = (vt, vf) else {
+                        phis_ok = false;
+                        break;
+                    };
+                    let ty = self.insts[p as usize].ty;
+                    let select_legal = matches!(
+                        self.types[ty.0 as usize],
+                        TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
+                    );
+                    if vt != vf && !select_legal {
+                        phis_ok = false;
+                        break;
+                    }
+                    phi_pairs.push((p, vt, vf));
+                }
+                if !phis_ok {
+                    continue;
+                }
+
+                let arm_t = std::mem::take(&mut self.blocks[t]);
+                self.blocks[entry].body.extend(arm_t.body);
+                let arm_f = std::mem::take(&mut self.blocks[f]);
+                self.blocks[entry].body.extend(arm_f.body);
+                touched[t] = true;
+                touched[f] = true;
+
+                let mut remaining_phis = Vec::new();
+                for (p, vt, vf) in phi_pairs {
+                    let sel = if vt == vf {
+                        vt
+                    } else {
+                        self.select(entry, cond, vt, vf)
+                    };
+                    let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                        unreachable!()
+                    };
+                    incoming.retain(|&(_, from)| reached[from] && from != t && from != f);
+                    if incoming.is_empty() {
+                        repl[p as usize] = Some(sel);
+                    } else {
+                        incoming.push((sel, entry));
+                        remaining_phis.push(p);
+                    }
+                }
+                self.blocks[m].phis = remaining_phis;
+                self.blocks[entry].term = Some(Term::Br(m));
+                incoming_edges[m] = incoming_edges[m].saturating_sub(1);
+                touched[entry] = true;
+                touched[m] = true;
+                changed = true;
+            }
+
+            if !changed {
+                break;
+            }
+            any_changed = true;
+            if repl.iter().any(Option::is_some) {
+                repl.resize(self.insts.len(), None);
+                self.rewrite_values(&repl);
+            }
+        }
+        any_changed
+    }
+
     /// True if `idx` can execute in the loop preheader without altering faults or
     /// wave/quad semantics (`in_header`: block unconditionally executes whenever
-    /// the loop header runs).
-    fn is_hoistable_pure(&self, effects: &[Effect], idx: u32, in_header: bool) -> bool {
-        if self.class(effects, idx) != Effect::Pure {
+    /// the loop header runs; `G4`, OceanDrive LICM `Effect::Reads` upgrade).
+    fn is_hoistable_pure(
+        &self,
+        effects: &[Effect],
+        idx: u32,
+        in_header: bool,
+        stores_buf: bool,
+        stores_tex: bool,
+    ) -> bool {
+        let class = self.class(effects, idx);
+        if class == Effect::Reads {
+            if !in_header {
+                return false;
+            }
+            if !stores_buf && self.raw_srv_load(idx).is_some() {
+                return true;
+            }
+            if let Op::Call(f, args) = &self.insts[idx as usize].op {
+                let short = self.funcs[*f as usize]
+                    .name
+                    .strip_prefix("dx.op.")
+                    .unwrap_or(&self.funcs[*f as usize].name);
+                if ((short.starts_with("bufferLoad.") && !stores_buf)
+                    || (short.starts_with("textureLoad.") && !stores_tex))
+                    && args.get(1).is_some_and(|&h| self.is_annotated_srv(h))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if class != Effect::Pure {
             return false;
         }
         match &self.insts[idx as usize].op {
@@ -5522,13 +6513,19 @@ impl Module {
                     let non_uniform = args
                         .get(3)
                         .is_some_and(|&v| self.int_k(v) == Some((1, 1)));
-                    if non_uniform {
-                        return false;
-                    }
-                    return in_header || args.get(1).is_some_and(|&v| self.int_k(v).is_some());
+                    return !non_uniform;
                 }
                 if self.is_host_table_read(idx) {
-                    return in_header;
+                    return in_header
+                        || self.raw_srv_load(idx).is_some_and(|(_, _, src)| {
+                            matches!(
+                                self.host_table_slot(src),
+                                Some(SLOT_SHIFTS | SLOT_STRIDES)
+                            )
+                        });
+                }
+                if short.starts_with("cbufferLoadLegacy.") {
+                    return in_header || self.userdata_row(V::Inst(idx));
                 }
                 true
             }
@@ -5559,6 +6556,8 @@ impl Module {
         }
         let tree = self.dominator_tree();
         let effects = self.effects();
+        let stores_buf = self.stores_to_buffers();
+        let stores_tex = self.stores_to_textures();
         let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for &h in &tree.order {
             for &p in &tree.preds[h] {
@@ -5627,7 +6626,7 @@ impl Module {
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        if self.is_hoistable_pure(&effects, id, in_header)
+                        if self.is_hoistable_pure(&effects, id, in_header, stores_buf, stores_tex)
                             && self.operands_outside_loop(
                                 &def_block,
                                 &in_loop,
@@ -5681,14 +6680,28 @@ impl Module {
             if eff != Effect::Pure {
                 return false;
             }
-            matches!(
-                insts[id as usize].op,
-                Op::Bin(b, ..) if !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem)
-            ) || matches!(
-                insts[id as usize].op,
-                Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..)
-            )
+            match &insts[id as usize].op {
+                Op::Bin(b, ..) => !matches!(b, Bin::SDiv | Bin::UDiv | Bin::URem),
+                Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => true,
+                Op::Call(f, _) => {
+                    let name = funcs[*f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    !short.starts_with("deriv")
+                }
+                _ => false,
+            }
         };
+        let mut is_host_table = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if self.is_host_table_read(id) {
+                    is_host_table[id as usize] = true;
+                }
+            }
+        }
         let mut dead_q = Vec::new();
         let drop_dead_uses = |dead_q: &mut Vec<u32>,
                               uses: &mut [u32],
@@ -5696,7 +6709,9 @@ impl Module {
                               funcs: &[Func]| {
             while let Some(d) = dead_q.pop() {
                 let is_pure = match &insts[d as usize].op {
-                    Op::Call(f, _) => effect(&funcs[*f as usize]) == Effect::Pure,
+                    Op::Call(f, _) => {
+                        effect(&funcs[*f as usize]) == Effect::Pure || is_host_table[d as usize]
+                    }
                     Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
                     _ => true,
                 };
@@ -5715,6 +6730,54 @@ impl Module {
                 });
             }
         };
+        // S2 (OceanDrive dead-Select fix): seed dead uses before reverse walk so
+        // dead Select instructions cannot corrupt live shared operands (8f84b284/7967b3e8).
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if uses[id as usize] == 0 {
+                    dead_q.push(id);
+                }
+            }
+        }
+        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+
+        #[derive(Clone, Copy)]
+        enum GuardUse {
+            Unseen,
+            Same { block: usize, cond: V, want: bool, hits: u32 },
+            Blocked,
+        }
+        let mut state = vec![GuardUse::Unseen; self.insts.len()];
+        let note_guard = |state: &mut [GuardUse], block: usize, v: V, cond: V, want: bool| {
+            let V::Inst(u) = v else { return };
+            match &mut state[u as usize] {
+                s @ GuardUse::Unseen => {
+                    *s = GuardUse::Same { block, cond, want, hits: 1 };
+                }
+                GuardUse::Same { block: sb, cond: sc, want: sw, hits }
+                    if *sb == block && *sc == cond && *sw == want =>
+                {
+                    *hits += 1;
+                }
+                s => *s = GuardUse::Blocked,
+            }
+        };
+        let unwrap_select = |insts: &[Inst], mut v: V, cond: V, want: bool| -> V {
+            while let V::Inst(s2) = v
+                && let Op::Select(c2, t2, f2) = insts[s2 as usize].op
+                && c2 == cond
+            {
+                let next = if want { t2 } else { f2 };
+                if next == v {
+                    break;
+                }
+                v = next;
+            }
+            v
+        };
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -5723,57 +6786,93 @@ impl Module {
                 continue;
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
-                let s_id = self.blocks[b].body[idx];
-                let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
+                let id = self.blocks[b].body[idx];
+                if uses[id as usize] == 0 {
                     continue;
-                };
-                let mut stack = vec![(t, true), (f, false)];
-                let mut seen = HashSet::new();
-                while let Some((val, want)) = stack.pop() {
-                    let V::Inst(u) = val else {
-                        continue;
-                    };
-                    if uses[u as usize] != 1
-                        || !seen.insert(u)
-                        || !is_safe_passthrough(u, &self.insts, &self.funcs)
+                }
+                let outer_guard = match state[id as usize] {
+                    GuardUse::Same { block: sb, cond, want, hits }
+                        if sb == b && hits == uses[id as usize] =>
                     {
-                        continue;
+                        Some((cond, want))
                     }
-                    let mut op = self.insts[u as usize].op.clone();
-                    let mut local_changed = false;
-                    let mut next = Vec::new();
-                    map_operands(&mut op, |v| {
-                        if let V::Inst(s2) = v
-                            && let Op::Select(c2, t2, f2) = self.insts[s2 as usize].op
-                            && c2 == cond
-                        {
-                            let chosen = if want { t2 } else { f2 };
-                            if chosen != v {
-                                if uses[s2 as usize] > 0 {
-                                    uses[s2 as usize] -= 1;
-                                    if uses[s2 as usize] == 0 {
-                                        dead_q.push(s2);
+                    _ => None,
+                };
+
+                if let Op::Select(cond, t, f) = self.insts[id as usize].op {
+                    let mut new_t = unwrap_select(&self.insts, t, cond, true);
+                    let mut new_f = unwrap_select(&self.insts, f, cond, false);
+                    let mut new_cond = cond;
+                    if let Some((outer_c, outer_w)) = outer_guard
+                        && outer_c != cond
+                    {
+                        new_cond = unwrap_select(&self.insts, new_cond, outer_c, outer_w);
+                        new_t = unwrap_select(&self.insts, new_t, outer_c, outer_w);
+                        new_f = unwrap_select(&self.insts, new_f, outer_c, outer_w);
+                    }
+                    if new_cond != cond || new_t != t || new_f != f {
+                        for (old_v, next_v) in [(cond, new_cond), (t, new_t), (f, new_f)] {
+                            if old_v != next_v {
+                                if let V::Inst(oi) = old_v
+                                    && uses[oi as usize] > 0
+                                {
+                                    uses[oi as usize] -= 1;
+                                    if uses[oi as usize] == 0 {
+                                        dead_q.push(oi);
                                     }
                                 }
-                                if let V::Inst(cn) = chosen {
-                                    uses[cn as usize] += 1;
+                                if let V::Inst(ni) = next_v {
+                                    uses[ni as usize] += 1;
                                 }
-                                drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
-                                local_changed = true;
-                                next.push(chosen);
-                                return chosen;
                             }
                         }
-                        next.push(v);
-                        v
-                    });
-                    if local_changed {
-                        self.insts[u as usize].op = op;
+                        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+                        self.insts[id as usize].op = Op::Select(new_cond, new_t, new_f);
                         changed = true;
                     }
-                    for nv in next {
-                        stack.push((nv, want));
+                    if new_t != new_f {
+                        note_guard(&mut state, b, new_t, new_cond, true);
+                        note_guard(&mut state, b, new_f, new_cond, false);
                     }
+                    if let V::Inst(ci) = new_cond {
+                        state[ci as usize] = GuardUse::Blocked;
+                    }
+                    continue;
+                }
+
+                if let Some((cond, want)) = outer_guard
+                    && is_safe_passthrough(id, &self.insts, &self.funcs)
+                {
+                    let mut op = self.insts[id as usize].op.clone();
+                    let mut local_changed = false;
+                    map_operands(&mut op, |v| {
+                        let chosen = unwrap_select(&self.insts, v, cond, want);
+                        if chosen != v {
+                            if let V::Inst(oi) = v
+                                && uses[oi as usize] > 0
+                            {
+                                uses[oi as usize] -= 1;
+                                if uses[oi as usize] == 0 {
+                                    dead_q.push(oi);
+                                }
+                            }
+                            if let V::Inst(cn) = chosen {
+                                uses[cn as usize] += 1;
+                            }
+                            drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
+                            local_changed = true;
+                            chosen
+                        } else {
+                            v
+                        }
+                    });
+                    if local_changed {
+                        self.insts[id as usize].op = op;
+                        changed = true;
+                    }
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        note_guard(&mut state, b, v, cond, want);
+                    });
                 }
             }
         }
@@ -5821,7 +6920,8 @@ impl Module {
             };
             match &self.insts[id as usize].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
-                Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
+                Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => is_u(*v),
+                Op::Gep(_, p, idx) => is_u(*p) && idx.iter().all(|&x| is_u(x)),
                 Op::Select(c, t, f) => {
                     (is_u(*t) && is_u(*f))
                         && (is_u(*c)
@@ -5975,6 +7075,8 @@ impl Module {
                     | Op::Extract(..)
                     | Op::Select(..)
                     | Op::Phi(..)
+                    | Op::Gep(..)
+                    | Op::Load(..)
                     | Op::Call(..)
             ) {
                 uni[id as usize] = true;
@@ -6031,6 +7133,7 @@ impl Module {
         }
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut clear_nu: Vec<usize> = Vec::new();
+        let mut all_equal_ids: Vec<usize> = Vec::new();
         let mut any_repl = false;
         let is_u = |v: V| match v {
             V::Const(_) | V::Global(_) | V::Func(_) => true,
@@ -6039,11 +7142,55 @@ impl Module {
         for (id, inst) in self.insts.iter().enumerate() {
             if let Op::Call(f, args) = &inst.op {
                 let name = self.funcs[*f as usize].name.as_str();
-                if name.starts_with("dx.op.waveReadLaneFirst.")
+                if ((name.starts_with("dx.op.waveReadLaneFirst.")
                     && args
                         .first()
-                        .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                        .is_some_and(|&op| self.int_k(op) == Some((32, 118))))
+                    || (name.starts_with("dx.op.waveReadLaneAt.")
+                        && args
+                            .first()
+                            .is_some_and(|&op| self.int_k(op) == Some((32, 117))))
+                    || (name == "dx.op.waveAnyTrue"
+                        && args
+                            .first()
+                            .is_some_and(|&op| self.int_k(op) == Some((32, 113))))
+                    || (name == "dx.op.waveAllTrue"
+                        && args
+                            .first()
+                            .is_some_and(|&op| self.int_k(op) == Some((32, 114)))))
                     && let Some(&arg) = args.get(1)
+                    && is_u(arg)
+                {
+                    repl[id] = Some(arg);
+                    any_repl = true;
+                } else if name.starts_with("dx.op.waveActiveAllEqual.")
+                    && args
+                        .first()
+                        .is_some_and(|&op| self.int_k(op) == Some((32, 115)))
+                    && let Some(&arg) = args.get(1)
+                    && is_u(arg)
+                {
+                    all_equal_ids.push(id);
+                } else if name.starts_with("dx.op.waveActiveOp.")
+                    && args
+                        .first()
+                        .is_some_and(|&op| self.int_k(op) == Some((32, 119)))
+                    && let Some(&arg) = args.get(1)
+                    && args
+                        .get(2)
+                        .is_some_and(|&kind| matches!(self.int_k(kind), Some((8, 2 | 3))))
+                    && is_u(arg)
+                {
+                    repl[id] = Some(arg);
+                    any_repl = true;
+                } else if name.starts_with("dx.op.waveActiveBit.")
+                    && args
+                        .first()
+                        .is_some_and(|&op| self.int_k(op) == Some((32, 120)))
+                    && let Some(&arg) = args.get(1)
+                    && args
+                        .get(2)
+                        .is_some_and(|&kind| matches!(self.int_k(kind), Some((8, 0 | 1))))
                     && is_u(arg)
                 {
                     repl[id] = Some(arg);
@@ -6058,6 +7205,13 @@ impl Module {
                     clear_nu.push(id);
                 }
             }
+        }
+        if !all_equal_ids.is_empty() {
+            let kt = self.bool(true);
+            for id in all_equal_ids {
+                repl[id] = Some(kt);
+            }
+            any_repl = true;
         }
         if !any_repl && clear_nu.is_empty() {
             return false;
@@ -7235,12 +8389,13 @@ impl Module {
                 return false;
             }
             match &self.insts[id as usize].op {
-                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) => true,
+                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) | Op::Extract(..) => true,
                 Op::Call(f, args) => {
                     let f = &self.funcs[*f as usize];
-                    f.attr == Some(Attr::ReadNone)
-                        && (f.name != "dx.op.createHandleFromHeap"
-                            || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0))))
+                    self.is_host_table_read(id)
+                        || (f.attr == Some(Attr::ReadNone)
+                            && (f.name != "dx.op.createHandleFromHeap"
+                                || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))))
                 }
                 _ => false,
             }
@@ -7248,13 +8403,19 @@ impl Module {
 
         let mut needed = vec![false; self.insts.len()];
         let mut work = Vec::new();
+        let mut total_heap_handles = 0usize;
         for blk in &self.blocks {
             for &id in &blk.body {
-                if let Op::Call(f, args) = &self.insts[id as usize].op
-                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
-                    && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
-                    && !needed[id as usize]
-                {
+                let is_uniform_heap = matches!(
+                    &self.insts[id as usize].op,
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                );
+                if is_uniform_heap {
+                    total_heap_handles += 1;
+                }
+                if !needed[id as usize] && (is_uniform_heap || self.is_host_table_read(id)) {
                     needed[id as usize] = true;
                     work.push(id);
                 }
@@ -7263,6 +8424,19 @@ impl Module {
         if work.is_empty() {
             return false;
         }
+        // On AMD RDNA pixel shaders with >10 heap handles, cap handle hoisting so
+        // dozens of descriptors do not pin in Block 0 and overflow 106 SGPRs (`G5`, ReVIctory).
+        let cap_handle_hoist = self.cap_heap_handle_hoist && total_heap_handles > 10;
+        let is_handle_call = |inst: &Inst, funcs: &[Func]| -> bool {
+            matches!(
+                &inst.op,
+                Op::Call(f, _)
+                    if matches!(
+                        funcs[*f as usize].name.as_str(),
+                        "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                    )
+            )
+        };
         while let Some(id) = work.pop() {
             for_each_operand(&self.insts[id as usize].op, |v| {
                 if let V::Inst(u) = v
@@ -7287,7 +8461,7 @@ impl Module {
         }
 
         let mut any_changed = false;
-        for _ in 0..8 {
+        for _ in 0..24 {
             let tree = self.dominator_tree();
             if tree.order.len() < 3 {
                 break;
@@ -7340,6 +8514,23 @@ impl Module {
                 }
             }
 
+            let mut handles_in_blk = vec![0usize; n];
+            if cap_handle_hoist {
+                for &b in &tree.order {
+                    handles_in_blk[b] = self.blocks[b]
+                        .body
+                        .iter()
+                        .filter(|&&id| {
+                            matches!(
+                                &self.insts[id as usize].op,
+                                Op::Call(f, _)
+                                    if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            )
+                        })
+                        .count();
+                }
+            }
+
             let mut move_out = vec![false; self.insts.len()];
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut hoist_to: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -7358,6 +8549,16 @@ impl Module {
                     continue;
                 }
                 let rep = occs[0].1;
+                if cap_handle_hoist && is_handle_call(&self.insts[rep as usize], &self.funcs) {
+                    let max_delta = occs
+                        .iter()
+                        .map(|&(b, _)| depth[b].saturating_sub(depth[lca]))
+                        .max()
+                        .unwrap_or(0);
+                    if lca == 0 || max_delta > 2 || handles_in_blk[lca] >= 6 {
+                        continue;
+                    }
+                }
                 let mut ready = true;
                 for_each_operand(&self.insts[rep as usize].op, |v| {
                     if let V::Inst(op) = v {
@@ -7369,6 +8570,15 @@ impl Module {
                 });
                 if !ready {
                     continue;
+                }
+                if cap_handle_hoist
+                    && matches!(
+                        &self.insts[rep as usize].op,
+                        Op::Call(f, _)
+                            if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                {
+                    handles_in_blk[lca] += 1;
                 }
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);
@@ -11756,20 +12966,27 @@ mod pr3145_tests {
 
         m.optimise(ALL);
 
-        let heap_nu_flag = |b_idx: usize| -> Option<bool> {
-            m.blocks[b_idx].body.iter().find_map(|&id| {
-                if let Op::Call(f, args) = &m.insts[id as usize].op
-                    && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
-                    && let Some(&nu) = args.get(3)
-                    && let Some((1, v)) = m.int_k(nu)
-                {
-                    return Some(v != 0);
-                }
-                None
-            })
+        let heap_nu_flag_of = |handle: V| -> Option<bool> {
+            let V::Inst(id) = handle else { return None };
+            if let Op::Call(f, args) = &m.insts[id as usize].op
+                && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                && let Some(&nu) = args.get(3)
+                && let Some((1, v)) = m.int_k(nu)
+            {
+                return Some(v != 0);
+            }
+            None
         };
-        assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
-        assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+        assert_eq!(
+            heap_nu_flag_of(nu_cleared),
+            Some(false),
+            "uniform SRV + uniform Phi should clear nonUniformIndex"
+        );
+        assert_eq!(
+            heap_nu_flag_of(nu_kept),
+            Some(true),
+            "divergent diamond Phi/select must keep nonUniformIndex=true"
+        );
     }
 
     #[test]
@@ -12678,5 +13895,169 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn narrow_guarded_selects_skips_dead_selects() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure,
+            reads: _,
+            writes,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let k7 = m.i32(7);
+        let k1000 = m.i32(1000);
+
+        let flag = m.call(entry, load_input, vec![k0, k0]);
+        let new_val = m.call(entry, load_input, vec![k0, k1]);
+        let old_val = m.call(entry, load_input, vec![k0, k2]);
+        let cond = m.cmp(entry, pred::NE, flag, k0);
+
+        let s_inner = m.select(entry, cond, new_val, old_val);
+        let u = m.bin(entry, Bin::Add, s_inner, k1);
+        let call_res = m.call(entry, pure, vec![u, k1000]);
+        let s_mid = m.select(entry, cond, call_res, u);
+        let wrap_mid = m.bin(entry, Bin::Xor, s_mid, k7);
+        let s_outer = m.select(entry, cond, wrap_mid, old_val);
+        m.call(entry, writes, vec![s_outer, k0]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [[1u32, 50, 200], [0u32, 50, 200]];
+        let expected: Vec<_> = cases.iter().map(|inputs| run(&m, inputs)[0].1[0]).collect();
+
+        m.optimise(ALL);
+        for (inputs, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, inputs)[0].1[0], want);
+        }
+    }
+
+    #[test]
+    fn narrow_guarded_selects_handles_pure_calls_and_multi_use_dags() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure,
+            reads: _,
+            writes,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+        let k5 = m.i32(5);
+
+        let flag = m.call(entry, load_input, vec![k0, k0]);
+        let new_val = m.call(entry, load_input, vec![k0, k1]);
+        let old_val = m.call(entry, load_input, vec![k0, k2]);
+        let cond = m.cmp(entry, pred::NE, flag, k0);
+
+        let s_in = m.select(entry, cond, new_val, old_val);
+        let shared = m.call(entry, pure, vec![s_in, k5]);
+        let sq = m.bin(entry, Bin::Mul, shared, shared);
+        let side_a = m.bin(entry, Bin::Add, sq, k1);
+        let side_b = m.bin(entry, Bin::Xor, shared, k3);
+        let s_a = m.select(entry, cond, side_a, old_val);
+        let s_b = m.select(entry, cond, side_b, old_val);
+        m.call(entry, writes, vec![s_a, k0]);
+        m.call(entry, writes, vec![s_b, k1]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [[1u32, 7, 100], [0u32, 7, 100]];
+        let expected: Vec<_> = cases.iter().map(|inputs| run(&m, inputs)).collect();
+
+        m.optimise(ALL);
+        for (inputs, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, inputs), want);
+        }
+        let select_count = m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(select_count, 2, "inner select s_in should be eliminated");
+    }
+
+    #[test]
+    fn fold_simple_diamonds_collapses_small_pure_branch_preserving_results() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure: _,
+            reads: _,
+            writes,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2, k10, k20) = (m.i32(0), m.i32(1), m.i32(2), m.i32(10), m.i32(20));
+
+        let flag = m.call(entry, load_input, vec![k0, k0]);
+        let x = m.call(entry, load_input, vec![k0, k1]);
+        let cond = m.cmp(entry, pred::NE, flag, k0);
+        let arm_t = m.new_block();
+        let arm_f = m.new_block();
+        let merge = m.new_block();
+        m.terminate(entry, Term::CondBr(cond, arm_t, arm_f));
+
+        let vt = m.bin(arm_t, Bin::Add, x, k10);
+        m.terminate(arm_t, Term::Br(merge));
+        let vf = m.bin(arm_f, Bin::Mul, x, k20);
+        m.terminate(arm_f, Term::Br(merge));
+
+        let phi = m.phi(merge, i32t);
+        m.set_phi(phi, vec![(vt, arm_t), (vf, arm_f)]);
+        m.call(merge, writes, vec![phi, k2]);
+        m.terminate(merge, Term::Ret);
+
+        let cases = [[1u32, 7], [0u32, 7]];
+        let expected: Vec<_> = cases.iter().map(|inputs| run(&m, inputs)[0].1[0]).collect();
+
+        m.optimise(ALL);
+        for (inputs, want) in cases.iter().zip(expected) {
+            assert_eq!(run(&m, inputs)[0].1[0], want);
+        }
+        assert!(
+            matches!(m.blocks[entry].term, Some(Term::Ret)),
+            "folded diamond should merge into a single straight-line block"
+        );
+    }
+
+    #[test]
+    fn finite_nonzero_proves_frisvad_onb_and_u32_range_respects_wave_barrier() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_f = s.m.global("in_f", s.t.f32, 3);
+        let raw_nz = s.m.load(b, ptr_f);
+        let sat_nz = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[raw_nz]);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let fp1 = s.m.f32(1.0f32.to_bits());
+        let fm1 = s.m.f32((-1.0f32).to_bits());
+        let ge0 = s.m.cmp(b, pred::OGE, sat_nz, f0);
+        let sign = s.m.select(b, ge0, fp1, fm1);
+        let frisvad = s.m.bin(b, Bin::Add, sat_nz, sign);
+        assert!(
+            s.m.finite_nonzero(frisvad, 8),
+            "Frisvad ONB n.z + (n.z >= 0 ? 1 : -1) must be proven finite & nonzero"
+        );
+
+        // `u32_range` must NOT propagate per-lane dominating branch `facts.upper`
+        // through `dx.op.waveReadLaneFirst` (opcode 118).
+        let k0 = s.m.i32(0);
+        let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[k0]);
+        s.m.set_threads(Some([64, 1, 1]));
+        let rlf = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[tid]);
+        let mut facts = Facts::new(s.m.insts.len());
+        facts.upper.insert(tid, 3);
+        assert_eq!(s.m.u32_range(tid, &facts, 16, &mut Vec::new()), (0, 3));
+        assert_eq!(
+            s.m.u32_range(rlf, &facts, 16, &mut Vec::new()),
+            (0, 63),
+            "waveReadLaneFirst must ignore per-lane branch upper bound and keep thread-group bound"
+        );
     }
 }

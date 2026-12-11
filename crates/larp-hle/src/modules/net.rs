@@ -31,6 +31,7 @@ use crate::{HleExport, HleModule, hle_export};
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
 const WSAEINVAL: i32 = 10022;
+const WSAEOPNOTSUPP: i32 = 10045;
 const WSAEADDRNOTAVAIL: i32 = 10049;
 const WSAENETUNREACH: i32 = 10051;
 const WSASERVICE_NOT_FOUND: i32 = 10108;
@@ -320,9 +321,27 @@ pub extern "system" fn WSAConnectByList(
             return 0;
         }
     }
-    host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
-        s, list, local_len, local, remote_len, remote, timeout, reserved,
-    )
+    // Wine may not export WSAConnectByList; fail closed instead of panicking.
+    let Some(address) = crate::host::function("ws2_32.dll", "WSAConnectByList") else {
+        return connect_by_list_unavailable();
+    };
+    // SAFETY: the System32 export has the Winsock ABI used by this wrapper.
+    let connect: extern "system" fn(
+        Socket,
+        *const u8,
+        *mut u32,
+        *mut c_void,
+        *mut u32,
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    connect(s, list, local_len, local, remote_len, remote, timeout, reserved)
+}
+
+fn connect_by_list_unavailable() -> i32 {
+    wsa_error(WSAEOPNOTSUPP);
+    0
 }
 
 pub extern "system" fn WSAJoinLeaf(
@@ -580,9 +599,35 @@ pub extern "system" fn GetAddrInfoExA(
     if !resolvable(narrow(name)) {
         return WSAHOST_NOT_FOUND;
     }
-    host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
+    // Wine may not export GetAddrInfoExA; fail closed instead of panicking.
+    let Some(address) = crate::host::function("ws2_32.dll", "GetAddrInfoExA") else {
+        return get_addr_info_ex_unavailable(result);
+    };
+    // SAFETY: the System32 export has the Winsock ABI used by this wrapper.
+    let lookup: extern "system" fn(
+        *const c_char,
+        *const c_char,
+        u32,
+        *const c_void,
+        *const c_void,
+        *mut *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *const c_void,
+        *mut Handle,
+    ) -> i32 = unsafe { std::mem::transmute(address) };
+    lookup(
         name, service, namespace, provider, hints, result, timeout, overlapped, completion, handle,
     )
+}
+
+fn get_addr_info_ex_unavailable(result: *mut *mut c_void) -> i32 {
+    if !result.is_null() {
+        // SAFETY: a non-null result points to the caller's output slot.
+        unsafe { result.write(std::ptr::null_mut()) };
+    }
+    wsa_error(WSAEOPNOTSUPP);
+    WSAEOPNOTSUPP
 }
 
 pub extern "system" fn GetAddrInfoExW(
@@ -875,5 +920,22 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_wine_winsock_exports_fail_closed() {
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let last_error = host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32);
+        assert_eq!(connect_by_list_unavailable(), 0);
+        assert_eq!(last_error(), WSAEOPNOTSUPP);
+        let mut result = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(get_addr_info_ex_unavailable(&mut result), WSAEOPNOTSUPP);
+        assert!(result.is_null());
+        assert_eq!(last_error(), WSAEOPNOTSUPP);
     }
 }

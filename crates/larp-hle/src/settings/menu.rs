@@ -114,8 +114,8 @@ pub(super) struct Menu {
     rebind_swallow: bool,
     /// What was held at the last poll.
     held: u32,
-    /// The direction repeating and when it repeats next.
-    repeat: Option<(u32, Instant)>,
+    /// The direction repeating, when it repeats next, and when the hold began (for slider acceleration).
+    repeat: Option<(u32, Instant, Instant)>,
     /// Closed, and the title gets nothing until released or the deadline elapses.
     swallow_until: Option<Instant>,
     /// A line for the next panel (a confirmation or refused change).
@@ -228,6 +228,26 @@ pub(super) fn index(pick: Pick) -> usize {
 
 pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+/// Choice indices hidden on the current console (e.g. `native` / DLAA on Series S,
+/// which triggers the title's `+0x2219650` assertion).
+pub(super) fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
+    matches!(def.target, Target::UpscalerScale)
+        && pick(index).is_some_and(|i| def.choices[i].value >= 0.98)
+        && larp_gpu::console::current() == larp_gpu::console::Console::SeriesS
+}
+
+pub(super) fn step_choice(def: &larp_game::settings::Setting, cur: usize, back: bool) -> usize {
+    let n = def.choices.len() + 1;
+    let mut next = cur;
+    for _ in 0..n {
+        next = if back { (next + n - 1) % n } else { (next + 1) % n };
+        if !hidden(def, next) {
+            return next;
+        }
+    }
+    cur
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
@@ -379,20 +399,22 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     let now = Instant::now();
     let mut act = pressed;
+    let mut repeat_for = Duration::ZERO;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
-            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER, now));
         }
-        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
-        Some((d, at)) if now >= at => {
+        Some((d, _, _)) if held & d == 0 => s.menu.repeat = None,
+        Some((d, at, since)) if now >= at => {
             act |= d;
-            s.menu.repeat = Some((d, now + REPEAT_EVERY));
+            repeat_for = now.saturating_duration_since(since);
+            s.menu.repeat = Some((d, now + REPEAT_EVERY, since));
         }
         _ => {}
     }
     if act != 0 {
-        act_on(s, act);
+        act_on(s, act, repeat_for);
         if s.menu.open {
             show(s);
         }
@@ -425,9 +447,40 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
-fn act_on(s: &mut State, act: u32) {
+/// Accelerated step multiplier for held slider/calibration scrubbing (`03-gimzzy` `2973dff`).
+pub(super) fn repeat_steps(def: &larp_game::settings::Setting, repeat_for: Duration) -> usize {
+    if def.choices.len() < 8 {
+        return 1;
+    }
+    match repeat_for.as_millis() {
+        0..750 => 1,
+        750..1500 => 2,
+        1500..2500 => 4,
+        _ => 6,
+    }
+}
+
+pub(super) fn step_choice_by(
+    def: &larp_game::settings::Setting,
+    cur: usize,
+    back: bool,
+    steps: usize,
+) -> usize {
+    let mut at = cur;
+    for _ in 0..steps.max(1) {
+        let next = step_choice(def, at, back);
+        // On multi-step hold-scrubbing, stop cleanly at the ends instead of wrapping.
+        if steps > 1 && ((back && next > at) || (!back && next < at)) {
+            break;
+        }
+        at = next;
+    }
+    at
+}
+
+fn act_on(s: &mut State, act: u32, repeat_for: Duration) {
     if !classic(s) {
-        super::look::act_on(s, act);
+        super::look::act_on(s, act, repeat_for);
         return;
     }
     let page = s.menu.page;
@@ -444,11 +497,12 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let def = s.opts[o].def;
+        let steps = repeat_steps(def, repeat_for);
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step_choice_by(def, e, true, steps));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step_choice_by(def, e, false, steps));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
             change(s, o, pick(e));
@@ -674,6 +728,9 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    if hidden(opt.def, index(to)) {
+        return;
+    }
     if opt.wanted == to {
         return;
     }

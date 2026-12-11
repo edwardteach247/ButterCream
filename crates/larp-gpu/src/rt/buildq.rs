@@ -203,13 +203,15 @@ static RUNNING: Mutex<VecDeque<(u64, IdleList)>> = Mutex::new(VecDeque::new());
 
 fn take_list() -> Option<HostList> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    match idle {
+    let list = match idle {
         Some(IdleList(list)) => {
             list.open();
             Some(list)
         }
         None => crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok(),
-    }
+    }?;
+    crate::cardzones::own(&list, "layer: ray tracing BLAS build (async compute)");
+    Some(list)
 }
 
 pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
@@ -312,8 +314,9 @@ fn retire(q: &Queue) {
     }
     let mut reap = crate::host::DeferredReap::default();
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, IdleList(list)) in ran {
-        list.release_into(&mut reap);
+    for (_, IdleList(mut list)) in ran {
+        crate::cardzones::landed(crate::queues::COMPUTE, &list, crate::cardzones::Sending::default());
+        list.release_owned(&mut reap);
         if idle.len() < IDLE_MOST {
             idle.push(IdleList(list));
         }

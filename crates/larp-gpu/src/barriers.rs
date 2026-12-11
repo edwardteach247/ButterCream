@@ -89,6 +89,8 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
@@ -96,9 +98,158 @@ const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
 const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
+
+/// Per-list active shader stage bits (`P12A`, ReVIctory `4a2872c`/`2f5a326`).
+pub(crate) const STAGE_COMPUTE: u8 = 1 << 0;
+pub(crate) const STAGE_GFX_READ: u8 = 1 << 1;
+pub(crate) const STAGE_GFX_UAV: u8 = 1 << 2;
+pub(crate) const STAGE_CLEAR_UAV: u8 = 1 << 3;
+pub(crate) const STAGE_ALL: u8 = STAGE_COMPUTE | STAGE_GFX_READ | STAGE_GFX_UAV | STAGE_CLEAR_UAV;
+const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
+const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
+const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
+
+fn narrow_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_NARROW_BARRIERS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "barriers: per-list stage tracking SyncBefore narrowing (LARP_NARROW_BARRIERS)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn stage_state_after_compute(mut st: u8) -> u8 {
+    // A compute dispatch scheduled after a GFX->CS barrier means a subsequent
+    // CS->* barrier transitively orders those previously drained GFX stages too.
+    if st & DRAINED_GFX_READ_TO_CS != 0 {
+        st &= !(STAGE_GFX_READ | DRAINED_GFX_READ_TO_CS);
+    }
+    if st & DRAINED_GFX_UAV_TO_CS != 0 {
+        st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS);
+    }
+    if st & DRAINED_CLEAR_TO_CS != 0 {
+        st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS);
+    }
+    st | STAGE_COMPUTE
+}
+
+#[inline]
+pub(crate) fn stage_state_after_gfx(mut st: u8, writes_uav: bool) -> u8 {
+    st |= STAGE_GFX_READ;
+    st &= !DRAINED_GFX_READ_TO_CS;
+    if writes_uav {
+        st |= STAGE_GFX_UAV;
+        st &= !DRAINED_GFX_UAV_TO_CS;
+    }
+    st
+}
+
+const SHADER_NARROW_MASK: u32 = SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | SYNC_PIXEL_SHADING
+    | SYNC_VERTEX_SHADING
+    | SYNC_COMPUTE_SHADING
+    | SYNC_CLEAR_UAV;
+
+const GFX_ONLY_ACCESS: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_RENDER_TARGET
+    | ACCESS_DEPTH_STENCIL_WRITE
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+
+/// Narrows `sync_before` on shader-only global/buffer barriers when per-list
+/// stage tracking proves no graphics or clear-UAV work is in flight.
+fn narrow_sync_before_raw(sync_before: u32, access_before: u32, st: u8) -> (u32, bool) {
+    if sync_before == SYNC_NONE
+        || sync_before & SYNC_ALL != 0
+        || sync_before & !SHADER_NARROW_MASK != 0
+        || access_before & GFX_ONLY_ACCESS != 0
+    {
+        return (sync_before, false);
+    }
+    let mut s = sync_before;
+    if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 {
+        if s & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
+            s = (s & !(SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) | SYNC_COMPUTE_SHADING;
+        }
+        s &= !(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING);
+    }
+    if (st & STAGE_CLEAR_UAV) == 0 && (s & !SYNC_CLEAR_UAV) != 0 {
+        s &= !SYNC_CLEAR_UAV;
+    }
+    if s == SYNC_NONE || s == sync_before {
+        (sync_before, false)
+    } else {
+        (s, true)
+    }
+}
+
+fn narrow_sync_before(mut g: Global, st: u8) -> (Global, bool) {
+    let (s, changed) = narrow_sync_before_raw(g.sync[0], g.access[0], st);
+    if changed {
+        g.sync[0] = s;
+    }
+    (g, changed)
+}
+
+fn narrow_buffer_sync_before(mut b: Buffer, st: u8) -> (Buffer, bool) {
+    let (s, changed) = narrow_sync_before_raw(b.sync[0], b.access[0], st);
+    if changed {
+        b.sync[0] = s;
+    }
+    (b, changed)
+}
+
+/// Advances a list's in-flight stage mask after emitting a GLOBAL barrier `g`.
+/// Scoped buffer/texture barriers MUST NOT call this (they only drain one resource).
+fn advance_stage_state_on_global(mut st: u8, g: Global) -> u8 {
+    let sb = g.sync[0];
+    let sa = g.sync[1];
+    let ab = g.access[0];
+    if sb == SYNC_NONE || sa == SYNC_NONE {
+        return st;
+    }
+    let drains_gfx = sb & (SYNC_ALL | SYNC_ALL_SHADING) != 0;
+    let drains_cs = sb & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_COMPUTE_SHADING) != 0;
+    let drains_clear = sb & (SYNC_ALL | SYNC_CLEAR_UAV) != 0;
+    let covers_uav = ab == ACCESS_COMMON || (ab & ACCESS_UNORDERED_ACCESS) != 0;
+    let covers_read = ab == ACCESS_COMMON || (ab & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS)) != 0;
+
+    if sa & SYNC_ALL != 0 {
+        if drains_gfx && covers_read {
+            st &= !(STAGE_GFX_READ | DRAINED_GFX_READ_TO_CS);
+        }
+        if drains_gfx && covers_uav {
+            st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS);
+        }
+        if drains_cs && covers_uav {
+            st &= !STAGE_COMPUTE;
+        }
+        if drains_clear && covers_uav {
+            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS);
+        }
+        return st;
+    }
+    if sa & (SYNC_COMPUTE_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_ALL_SHADING) != 0 {
+        if drains_gfx && covers_read && (st & STAGE_GFX_READ) != 0 {
+            st |= DRAINED_GFX_READ_TO_CS;
+        }
+        if drains_gfx && covers_uav && (st & STAGE_GFX_UAV) != 0 {
+            st |= DRAINED_GFX_UAV_TO_CS;
+        }
+        if drains_clear && covers_uav && (st & STAGE_CLEAR_UAV) != 0 {
+            st |= DRAINED_CLEAR_TO_CS;
+        }
+    }
+    st
+}
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_VERTEX_BUFFER: u32 = 0x1;
@@ -389,13 +540,43 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether barrier range `sub` covers subresource `subresource` (by its
+/// index) of a texture of `shape` (`[mips, slices, planes]`).
+fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, _] = shape;
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let (mip, slice, plane) = (subresource % mips, (subresource / mips) % slices, subresource / (mips * slices));
+    let within = |at: u32, first: u32, count: u32| at >= first && at < first.saturating_add(count);
+    within(mip, sub[0], sub[1]) && within(slice, sub[2], sub[3]) && within(plane, sub[4], sub[5])
+}
+
+/// The layout of subresource `subresource` of a texture of `shape`, from
+/// `initial` with the barrier entries `(sub, layout)` applied in order;
+/// `None` past its last subresource.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    if subresource >= mips.checked_mul(slices)?.checked_mul(planes)? {
+        return None;
+    }
+    Some(entries.into_iter().fold(initial, |layout, (sub, stated)| {
+        if subresource_in_range(shape, sub, subresource) { stated } else { layout }
+    }))
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -1352,7 +1533,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     list.mark_gpu_barrier_work();
-    record(&list.list7, &[wait.global()], &[], &[]);
+    let g = wait.global();
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
+    record(&list.list7, &[g], &[], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals`, buffer barriers
@@ -1511,6 +1694,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         read.coalesce_globals();
         read.coalesce_buffers();
+        if narrow_barriers_enabled() && (!read.kept.is_empty() || !read.buffers.is_empty()) {
+            let mut st = list.stage_state();
+            for g in &mut read.kept {
+                let (ng, _) = narrow_sync_before(*g, st);
+                *g = ng;
+            }
+            for b in &mut read.buffers {
+                let (nb, _) = narrow_buffer_sync_before(*b, st);
+                *b = nb;
+            }
+            for g in &read.kept {
+                st = advance_stage_state_on_global(st, *g);
+            }
+            list.set_stage_state(st);
+        }
         for shadow in &read.buffer_copies {
             list.hold_copy(shadow);
         }
@@ -1781,6 +1979,85 @@ fn clear_aliased_rt(list: &HostList, texture: &ID3D12Resource, sub: [u32; 6]) {
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
+/// A queued legacy texture transition for batching (`#2112` / `P12B`).
+#[derive(Clone, Copy)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) sub: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+fn batch_transitions_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BATCH_TRANSITIONS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Splits legacy texture transitions into minimal runs where no resource repeats
+/// within a single run (preserving sequential ordering on the same texture) and
+/// each run stays within [`MOST_RECORDS`].
+fn transition_runs(items: &[Transition]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start + 1;
+        while end < items.len() && end - start < MOST_RECORDS as usize {
+            let r = items[end].resource;
+            if items[start..end].iter().any(|t| t.resource == r) {
+                break;
+            }
+            end += 1;
+        }
+        runs.push(start..end);
+        start = end;
+    }
+    runs
+}
+
+/// Batched legacy texture transitions (`ResourceBarrier` -> one enhanced
+/// `GROUP_TEXTURE` call per non-overlapping run via [`title_groups`]).
+pub(crate) fn title_transitions(list: &HostList, items: &[Transition]) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 || !batch_transitions_enabled() {
+        for t in items {
+            title_transition(list, t.resource, t.sub, t.before, t.after);
+        }
+        return;
+    }
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    for run in transition_runs(items) {
+        RECORDS.with_borrow_mut(|recs| {
+            recs.clear();
+            recs.reserve(run.len());
+            for t in &items[run] {
+                recs.push(TextureRecord {
+                    sync: [SYNC_ALL, SYNC_ALL],
+                    access: [ACCESS_COMMON, ACCESS_COMMON],
+                    layout: [state_layout(t.before), state_layout(t.after)],
+                    resource: t.resource,
+                    sub: [t.sub, 0, 0, 0, 0, 0],
+                    flags: 0,
+                    _pad: 0,
+                });
+            }
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: recs.len() as u32,
+                records: recs.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        });
+    }
+}
+
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
@@ -1801,6 +2078,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[], &[]);
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
     record(&list.list7, &[FULL], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -2409,5 +2687,63 @@ mod scoped_copy_tests {
         assert_eq!(r.buffers[0].resource, res_a);
         assert_eq!(r.buffers[0].access[1], ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER);
         assert_eq!(r.buffers[1].resource, res_b);
+    }
+
+    #[test]
+    fn narrow_sync_before_narrows_all_shading_only_when_no_gfx_in_flight() {
+        let g = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        // With STAGE_ALL (new list), must NOT narrow.
+        let (ng, changed) = narrow_sync_before(g, STAGE_ALL);
+        assert!(!changed);
+        assert_eq!(ng.sync[0], SYNC_ALL_SHADING);
+
+        // Compute-only in flight: narrows ALL_SHADING -> COMPUTE_SHADING.
+        let (ng, changed) = narrow_sync_before(g, STAGE_COMPUTE);
+        assert!(changed);
+        assert_eq!(ng.sync[0], SYNC_COMPUTE_SHADING);
+
+        // SYNC_ALL and vertex-buffer accesses are never narrowed.
+        let g_all = Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        assert!(!narrow_sync_before(g_all, STAGE_COMPUTE).1);
+        let g_vb = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_VERTEX_BUFFER, ACCESS_UNORDERED_ACCESS],
+        };
+        assert!(!narrow_sync_before(g_vb, STAGE_COMPUTE).1);
+    }
+
+    #[test]
+    fn advance_stage_state_handles_transitive_gfx_to_cs_to_all() {
+        let mut st = STAGE_ALL;
+        // Barrier 1: ALL_SHADING -> COMPUTE_SHADING marks GFX as drained-to-CS.
+        let b1 = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        st = advance_stage_state_on_global(st, b1);
+        assert_ne!(st & STAGE_GFX_READ, 0);
+        // Compute dispatch runs after Barrier 1: GFX is now transitively ordered behind CS.
+        st = stage_state_after_compute(st);
+        assert_eq!(st & (STAGE_GFX_READ | STAGE_GFX_UAV), 0);
+        assert_ne!(st & STAGE_COMPUTE, 0);
+        // Next ALL_SHADING barrier narrows cleanly to COMPUTE_SHADING!
+        let b2 = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let (nb2, changed) = narrow_sync_before(b2, st);
+        assert!(changed);
+        assert_eq!(nb2.sync[0], SYNC_COMPUTE_SHADING);
+    }
+
+    #[test]
+    fn transition_runs_splits_only_on_duplicate_resource() {
+        let t = |r| Transition { resource: r, sub: u32::MAX, before: 0, after: 1 };
+        assert_eq!(transition_runs(&[t(1), t(2), t(3)]), vec![0..3]);
+        assert_eq!(transition_runs(&[t(1), t(2), t(1), t(3)]), vec![0..2, 2..4]);
+        assert_eq!(transition_runs(&[t(5), t(5)]), vec![0..1, 1..2]);
     }
 }

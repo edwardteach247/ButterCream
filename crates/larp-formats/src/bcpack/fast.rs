@@ -387,11 +387,11 @@ pub fn unpack_in(
     pool: Option<&Pool>,
     records: Option<&mut Vec<u8>>,
 ) -> Result<usize, Error> {
-    unpack_into(bc, src, dst, tables, pool, true, records)
+    unpack_into(bc, src, dst, tables, pool, LaneMode::Auto, records)
 }
 
 /// [`unpack`]; `wide`: the lanes a round at once where the processor
-/// allows, else always one at a time (the tests take both).
+/// allows (AVX-512 -> AVX2 -> scalar), else always one at a time (the tests take both).
 pub(super) fn unpack_with(
     bc: u8,
     src: &[u8],
@@ -400,7 +400,26 @@ pub(super) fn unpack_with(
     pool: Option<&Pool>,
     wide: bool,
 ) -> Result<usize, Error> {
-    unpack_into(bc, src, dst, tables, pool, wide, None)
+    unpack_into(bc, src, dst, tables, pool, if wide { LaneMode::Auto } else { LaneMode::Scalar }, None)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn unpack_avx2(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    pool: Option<&Pool>,
+) -> Result<usize, Error> {
+    unpack_into(bc, src, dst, tables, pool, LaneMode::Avx2, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaneMode {
+    Scalar,
+    #[cfg(all(test, target_arch = "x86_64"))]
+    Avx2,
+    Auto,
 }
 
 /// [`unpack_with`], its records in `scratch` when given ([`unpack_in`]).
@@ -410,7 +429,7 @@ fn unpack_into(
     dst: &mut [u8],
     tables: &Tables,
     pool: Option<&Pool>,
-    wide: bool,
+    mode: LaneMode,
     scratch: Option<&mut Vec<u8>>,
 ) -> Result<usize, Error> {
     let (block, widths, per) = layout(bc)?;
@@ -432,14 +451,21 @@ fn unpack_into(
         }
     };
     #[cfg(target_arch = "x86_64")]
-    let wide = wide
-        .then(|| super::wide::lanes(tables, widths, per, count, src, &mut *records))
-        .flatten();
+    let simd_lanes = match mode {
+        LaneMode::Auto => super::wide::lanes(tables, widths, per, count, src, &mut *records)
+            .or_else(|| super::avx2::lanes(tables, widths, per, count, src, &mut *records)),
+        #[cfg(test)]
+        LaneMode::Avx2 => super::avx2::lanes_unchecked(tables, widths, per, count, src, &mut *records),
+        LaneMode::Scalar => None,
+    };
     #[cfg(not(target_arch = "x86_64"))]
-    let wide: Option<Result<usize, Error>> = wide.then_some(None).flatten();
+    let simd_lanes: Option<Result<usize, Error>> = {
+        let _ = mode;
+        None
+    };
     // The bytes the lanes took are not needed: bytes after the stream are
     // ignored, as `decode` ignores them.
-    match wide {
+    match simd_lanes {
         Some(result) => result?,
         None => {
             let mut next = src.iter().copied();
@@ -448,61 +474,251 @@ fn unpack_into(
     };
     let t = tables;
     let pool = pool.filter(|_| helped(bc));
+    #[cfg(target_arch = "x86_64")]
+    let use_sse = super::simd_pack::on();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_sse = false;
     match bc {
-        1 => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc1, &BC1, bc1_residual).resolver(),
-            bc1_pack,
-            pool,
-        ),
-        3 => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc3, &BC3, bc3_residual).resolver(),
-            bc3_pack,
-            pool,
-        ),
-        4 => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc4, &BC4, bc4_residual).resolver(),
-            bc4_pack,
-            pool,
-        ),
-        5 => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            Plains::new(t, &t.bc5, &BC5, bc5_residual).resolver(),
-            bc5_pack,
-            pool,
-        ),
-        6 => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            bc6_resolver(&t.bc6),
-            bc6_pack,
-            pool,
-        ),
-        _ => blocks(
-            records,
-            stride,
-            dst,
-            block,
-            bc7_resolver(t),
-            |v: &Bc7Value, out: &mut [u8]| bc7_pack(&v.ep, &v.ix, v.prec, out),
-            pool,
-        ),
+        1 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    plain_sse_resolver(t, 1),
+                    super::simd_pack::bc1_pack,
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc1, &BC1, bc1_residual).resolver(),
+                bc1_pack,
+                pool,
+            )
+        }
+        3 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    plain_sse_resolver(t, 3),
+                    super::simd_pack::bc3_pack,
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc3, &BC3, bc3_residual).resolver(),
+                bc3_pack,
+                pool,
+            )
+        }
+        4 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    plain_sse_resolver(t, 4),
+                    super::simd_pack::bc4_pack,
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc4, &BC4, bc4_residual).resolver(),
+                bc4_pack,
+                pool,
+            )
+        }
+        5 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    plain_sse_resolver(t, 5),
+                    super::simd_pack::bc5_pack,
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                Plains::new(t, &t.bc5, &BC5, bc5_residual).resolver(),
+                bc5_pack,
+                pool,
+            )
+        }
+        6 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    bc6_resolver(&t.bc6, true),
+                    super::simd_pack::bc6_pack,
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                bc6_resolver(&t.bc6, false),
+                bc6_pack,
+                pool,
+            )
+        }
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    bc7_resolver(t, true),
+                    |v: &Bc7Value, out: &mut [u8]| super::simd_pack::bc7_pack(&v.ep, &v.ix, v.prec, out),
+                    pool,
+                );
+            }
+            blocks(
+                records,
+                stride,
+                dst,
+                block,
+                bc7_resolver(t, false),
+                |v: &Bc7Value, out: &mut [u8]| bc7_pack(&v.ep, &v.ix, v.prec, out),
+                pool,
+            )
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn zz_add(v: u8, bits: u32, r: u8) -> u8 {
+    let mask = ((1u16 << bits) - 1) as u8;
+    super::zz(v, bits).wrapping_add(r) & mask
+}
+
+#[cfg(target_arch = "x86_64")]
+const BC1_EP_BITS: [u32; 6] = [5, 6, 5, 5, 6, 5];
+#[cfg(target_arch = "x86_64")]
+const BC3_EP_SPEC: [(usize, u32); 8] = [
+    (14, 5),
+    (16, 6),
+    (18, 5),
+    (15, 5),
+    (17, 6),
+    (19, 5),
+    (4, 8),
+    (5, 8),
+];
+
+#[cfg(target_arch = "x86_64")]
+fn plain_sse_resolver(t: &Tables, bc: u8) -> impl FnMut(usize, &[u8]) -> Result<Plain, Error> + '_ {
+    let (dictionary, paired): (&[Plain], bool) = match bc {
+        1 => (&t.bc1, BC1.paired),
+        3 => (&t.bc3, BC3.paired),
+        4 => (&t.bc4, BC4.paired),
+        _ => (&t.bc5, BC5.paired),
+    };
+    let mut history = vec![Plain::default(); HISTORY];
+    let zero = Plain::default();
+    move |i, s| {
+        let (ep_ref, ix_ref) = references(s, paired);
+        let r = pick(i, ep_ref, &history, dictionary, &zero);
+        let rx = pick(i, ix_ref, &history, dictionary, &zero);
+        let mut v = Plain::default();
+        // SAFETY: `simd_pack::on()` checked SSE4.1+SSSE3 before constructing this resolver,
+        // and `s` has at least the format's record stride (12/24/12/24 bytes).
+        unsafe {
+            match bc {
+                1 => {
+                    for k in 0..6 {
+                        v.ep[k] = zz_add(s[2 + k], BC1_EP_BITS[k], r.ep[k]);
+                    }
+                    super::simd_pack::quads_add(
+                        &t.rank1,
+                        s.as_ptr().add(8),
+                        rx.ix.as_ptr(),
+                        v.ix.as_mut_ptr(),
+                    );
+                }
+                3 => {
+                    for (k, &(at, bits)) in BC3_EP_SPEC.iter().enumerate() {
+                        v.ep[k] = zz_add(s[at], bits, r.ep[k]);
+                    }
+                    super::simd_pack::pairs_add(
+                        &t.rank3a,
+                        s.as_ptr().add(6),
+                        rx.ix.as_ptr(),
+                        v.ix.as_mut_ptr(),
+                    );
+                    super::simd_pack::quads_add(
+                        &t.rank3c,
+                        s.as_ptr().add(20),
+                        rx.ix.as_ptr().add(16),
+                        v.ix.as_mut_ptr().add(16),
+                    );
+                }
+                4 => {
+                    v.ep[0] = zz_add(s[2], 8, r.ep[0]);
+                    v.ep[1] = zz_add(s[3], 8, r.ep[1]);
+                    super::simd_pack::pairs_add(
+                        &t.rank4,
+                        s.as_ptr().add(4),
+                        rx.ix.as_ptr(),
+                        v.ix.as_mut_ptr(),
+                    );
+                }
+                _ => {
+                    for k in 0..4 {
+                        v.ep[k] = zz_add(s[4 + k], 8, r.ep[k]);
+                    }
+                    super::simd_pack::pairs_add(
+                        &t.rank5,
+                        s.as_ptr().add(8),
+                        rx.ix.as_ptr(),
+                        v.ix.as_mut_ptr(),
+                    );
+                    super::simd_pack::pairs_add(
+                        &t.rank5,
+                        s.as_ptr().add(16),
+                        rx.ix.as_ptr().add(16),
+                        v.ix.as_mut_ptr().add(16),
+                    );
+                }
+            }
+        }
+        history[i % HISTORY] = v;
+        Ok(v)
     }
 }
 
@@ -563,7 +779,7 @@ struct Bc7Value {
     prec: [u8; 4],
 }
 
-fn bc7_resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Bc7Value, Error> + '_ {
+fn bc7_resolver(t: &Tables, use_sse: bool) -> impl FnMut(usize, &[u8]) -> Result<Bc7Value, Error> + '_ {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     move |i, s| {
@@ -633,6 +849,31 @@ fn bc7_resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Bc7Value, Erro
             if bits[set] == 0 {
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
+            if use_sse {
+                let bytes = [
+                    s[offsets[0]],
+                    s[offsets[0] + 1],
+                    s[offsets[1]],
+                    s[offsets[1] + 1],
+                    s[offsets[2]],
+                    s[offsets[2] + 1],
+                    s[offsets[3]],
+                    s[offsets[3] + 1],
+                ];
+                // SAFETY: caller verified `simd_pack::on()` (SSE4.1+SSSE3).
+                unsafe {
+                    super::simd_pack::index_residuals(
+                        bytes.as_ptr(),
+                        bits[set],
+                        rx.ix[set].as_ptr(),
+                        rx.bits[set],
+                        ix.ix[set].as_mut_ptr(),
+                    );
+                }
+                continue;
+            }
+            let _ = use_sse;
             for (k, o) in offsets.into_iter().enumerate() {
                 for (b, &byte) in s[o..o + 2].iter().enumerate() {
                     let pair = nibbles(byte, k < 3);
@@ -650,14 +891,15 @@ fn bc7_resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Bc7Value, Erro
 
 /// A BC6H block resolved: its endpoints, indices and mode, and partition.
 #[derive(Clone, Copy, Default)]
-struct Bc6Value {
-    ep: Bc6Ep,
-    ix: Bc6Ix,
-    part: u8,
+pub(super) struct Bc6Value {
+    pub(super) ep: Bc6Ep,
+    pub(super) ix: Bc6Ix,
+    pub(super) part: u8,
 }
 
 fn bc6_resolver(
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    use_sse: bool,
 ) -> impl FnMut(usize, &[u8]) -> Result<Bc6Value, Error> + '_ {
     let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
@@ -669,9 +911,11 @@ fn bc6_resolver(
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
     let wide = |a: u8, b: u8| {
-        (0..8).fold(0u16, |acc, k| {
-            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
-        })
+        let mut x = u32::from(a) | u32::from(b) << 16;
+        x = (x | x << 4) & 0x0f0f_0f0f;
+        x = (x | x << 2) & 0x3333_3333;
+        x = (x | x << 1) & 0x5555_5555;
+        (x | x >> 15) as u16
     };
     move |i, s| {
         let (ep_ref, ix_ref) = references(s, true);
@@ -721,10 +965,34 @@ fn bc6_resolver(
             mode,
             ..Default::default()
         };
-        for k in 0..8 {
-            for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
-                let p = 2 * k + h;
-                ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
+        #[cfg(target_arch = "x86_64")]
+        if use_sse {
+            // SAFETY: caller verified `simd_pack::on()` (SSE4.1+SSSE3).
+            unsafe {
+                super::simd_pack::index_residuals(
+                    s[22..30].as_ptr(),
+                    bits,
+                    rx.ix.as_ptr(),
+                    bc6_index_bits(rx.mode),
+                    ix.ix.as_mut_ptr(),
+                );
+            }
+        } else {
+            for k in 0..8 {
+                for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
+                    let p = 2 * k + h;
+                    ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = use_sse;
+            for k in 0..8 {
+                for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
+                    let p = 2 * k + h;
+                    ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
+                }
             }
         }
         history[i % HISTORY] = (ep, ix);

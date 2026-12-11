@@ -78,10 +78,13 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
-const IDLE_PRESSURE_US: u64 = 250_000;
+const IDLE_PRESSURE_US: u64 = 500_000;
 
 fn current_idle_us() -> u64 {
-    if crate::cardmem::over_target() || crate::cardmem::low_vram() {
+    if crate::cardmem::over_target()
+        || crate::cardmem::low_vram()
+        || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 90)
+    {
         IDLE_PRESSURE_US
     } else {
         IDLE_US
@@ -283,6 +286,30 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Minimum dedicated VRAM (bytes) to commit streamed geometry buffers whole
+/// instead of using 4 MiB sparse reserved resources (LarpCity `#5499`).
+/// 16 GB cards typically report ~15.7–15.95 GiB after OS reserve, whereas
+/// 12 GB cards report <=12 GiB and stay safely on sparse tiled geometry.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
+fn geometry_whole(dedicated_vram: u64) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_GEOMETRY_WHOLE")
+            .ok()
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+    });
+    ov.unwrap_or_else(|| geometry_whole_fits(dedicated_vram))
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -290,6 +317,16 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        if class == Class::Geometry && geometry_whole(host.adapter_memory()) {
+            static WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    vram_mib = host.adapter_memory() >> 20,
+                    "sparse: committing streamed geometry whole (>=14 GiB GPU; LARP_GEOMETRY_WHOLE=0 forces sparse)"
+                );
+            }
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -536,9 +573,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-    let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+    let (mut maps, mut geo_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new());
+    // Whether a chunk of the pieces' buffers is among those mapped/unmapped on GRAPHICS.
     let mut geometry = false;
+    let mut geo_unmaps = false;
+    let stream_q = crate::host::stream_copy_queue_on();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -551,14 +590,19 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            let op = Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            };
+            if stream_q && e.class == Class::Geometry {
+                geo_maps.push(op);
+            } else {
+                geometry |= e.class == Class::Geometry;
+                maps.push(op);
+            }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -574,6 +618,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
+            geo_unmaps |= e.class == Class::Geometry;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
@@ -584,6 +629,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            geo_unmaps |= e.class == Class::Geometry;
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
@@ -603,9 +649,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        if stream_q && geo_unmaps {
+            host.geometry_tiles_sent();
+        }
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
+    }
+    if !geo_maps.is_empty() {
+        host.stream_tiles_send(|queue| update(queue, &mut geo_maps));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -618,7 +670,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         crate::hitch::record_extra(
             crate::hitch::Extra::SparseSend,
             t0.elapsed().as_micros() as u64,
-            (maps.len() + unmaps.len()) as u64,
+            (maps.len() + geo_maps.len() + unmaps.len()) as u64,
         );
     }
 }
@@ -711,5 +763,22 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits(GEOMETRY_WHOLE_VRAM - 1));
+        assert!(geometry_whole_fits(GEOMETRY_WHOLE_VRAM));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
     }
 }

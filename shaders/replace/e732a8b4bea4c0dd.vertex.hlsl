@@ -29,7 +29,7 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
@@ -62,7 +62,7 @@ static const float2 TILE_CORNERS[6] = {
 
 VSOutput main(uint vid : SV_VertexID, uint instId : SV_InstanceID)
 {
-    const uint tabB = ud[2].y;
+    const uint tabB = WaveReadLaneFirst(ud[2].y);
 
     // Tile coordinate list: Buffer<float4> at table B + 0x20 (dword 8, slot_view (1,1)).
     Buffer<float4> tileList = ResourceDescriptorHeap[min(table_word(tabB, 32u), NULL_VIEW_SLOT)];
@@ -72,7 +72,7 @@ VSOutput main(uint vid : SV_VertexID, uint instId : SV_InstanceID)
     // Screen inverse resolution: CBV at table B + 0xe0 (dword 56), float2 at byte +16.
     uint cb9Base;
     ByteAddressBuffer cb9 = open_cbv(tabB, 224u, cb9Base);
-    float2 invRes = asfloat(cb9.Load2(min(cb9Base + 16u, RAW_MAX_OFFSET)));
+    float2 invRes = WaveReadLaneFirst(asfloat(cb9.Load2(min(cb9Base + 16u, RAW_MAX_OFFSET))));
 
     float2 px = tileOrigin + TILE_CORNERS[vid % 6u];
     float2 ndc = mad(invRes + invRes, px, -1.0f);

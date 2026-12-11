@@ -417,6 +417,7 @@ fn start_warmer() {
                         // reflects only genuine foreground CreateHeap stalls.
                         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
                         let Some(heap) = made.ok().and(heap) else { break };
+                        crate::residency::set_heap(&host.device, &heap, residency_priority(kind));
                         crate::made::at("heap of placed buffers (prewarmed)", hs);
                         crate::hostmem::heap_of_pieces(kind.place(), hs);
                         crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
@@ -559,6 +560,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    crate::residency::set_heap(device, &heap, residency_priority(kind));
     crate::made::at("heap of placed buffers", hs);
     crate::hostmem::heap_of_pieces(kind.place(), hs);
     crate::host::name(&heap, || "a heap of placed buffers".into());
@@ -656,7 +658,10 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         // otherwise keep up to `spare_cap + BURST_SLACK` warm for `IDLE_MS`
         // so burst release waves reuse heaps instead of triggering 45 ms
         // `CreateHeap` driver locks on the next frame.
-        let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+        let card_pressure = is_card_idx(kind)
+            && (crate::cardmem::low_vram()
+                || crate::cardmem::over_target()
+                || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let mid_or_low = is_card_idx(kind) && crate::cardmem::mid_or_low_vram();
         let spare_cap = spare_cap_for(kind, card_pressure, mid_or_low);
         if now_empty && should_release_immediately(kind, pool.empty_count, spare_cap, card_pressure) {
@@ -681,7 +686,10 @@ pub(crate) fn trim_idle(now: u64) {
     let mut to_retire: Vec<(ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
-        let card_pressure = is_card_idx(kind) && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+        let card_pressure = is_card_idx(kind)
+            && (crate::cardmem::low_vram()
+                || crate::cardmem::over_target()
+                || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let mid_or_low = is_card_idx(kind) && crate::cardmem::mid_or_low_vram();
         let spare_cap = spare_cap_for(kind, card_pressure, mid_or_low);
         let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
@@ -705,6 +713,50 @@ pub(crate) fn trim_idle(now: u64) {
     for (heap, place, hs) in to_retire {
         retire_heap(heap, place, hs);
     }
+}
+
+fn residency_priority(kind: Kind) -> crate::residency::Priority {
+    match kind {
+        Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
+            crate::residency::Priority::Critical
+        }
+        Kind::CardUpload => crate::residency::Priority::Elevated,
+        Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
+    }
+}
+
+/// Immediately retires ALL empty card heaps (`in_use == 0`) off-thread via
+/// `retire_heap` when WDDM reports `used > budget` (`P8E` over-budget reclaim).
+/// Returns `(heaps_retired, bytes_retired)`.
+pub(crate) fn trim_empty_over_budget() -> (usize, u64) {
+    let mut to_retire: Vec<(ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for kind in 0..KINDS {
+        if !is_card_idx(kind) {
+            continue;
+        }
+        let hs = heap_size_idx(kind);
+        let Ok(mut guard) = POOLS[kind].try_lock() else { continue };
+        let p = &mut *guard;
+        if p.empty_count == 0 {
+            continue;
+        }
+        for slot in &mut p.heaps {
+            if slot.as_ref().is_some_and(|h| h.empty(hs))
+                && let Some(h) = slot.take()
+            {
+                p.total_free -= hs;
+                p.empty_count -= 1;
+                total_bytes += hs;
+                to_retire.push((h.heap, place_idx(kind), hs));
+            }
+        }
+    }
+    let count = to_retire.len();
+    for (heap, place, hs) in to_retire {
+        retire_heap(heap, place, hs);
+    }
+    (count, total_bytes)
 }
 
 /// Opt-in `LARP_MEM`: releases extra empty PC-memory placed-buffer heaps

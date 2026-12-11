@@ -4,7 +4,9 @@
 
 pub mod ahead;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -38,7 +40,11 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
+    /// True while `drain_held` has popped a `Held::Run` from `held` and dropped
+    /// the `held` lock to dispatch it without blocking concurrent `submit_cut`/
+    /// `signal`/`wait` callers on this queue.
+    running: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -62,6 +68,250 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free mirror of `!WAITING.is_empty()` for zero-contention fast-path return
+/// in `release_held` and `release_held_at_present`.
+static WAITING_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// Signalled whenever a value wait or held queue may have become ready so
+/// `release_held_at_present` wakes immediately without Windows `sleep()` overshoot.
+static VALUE_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn notify_value_wake() {
+    let mut g = lock(&VALUE_WAKE.0);
+    *g = g.wrapping_add(1);
+    drop(g);
+    VALUE_WAKE.1.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled async submit lane (`LARP_ASYNC_SUBMIT`, default ON when late):
+// Offloads `Host::execute_late` (AskOnce, Refresh, Steps, Preludes, CardBefore,
+// ExecuteCommandLists, Signal) onto dedicated thread `larp-submit` so the
+// title's render/submit thread returns immediately after `list::detach`.
+
+enum SubmitJob {
+    Run {
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    },
+    Signal {
+        fence: crate::fence::FenceRef,
+        value: u64,
+    },
+}
+
+// SAFETY: `Detached` and `FenceRef` are exclusively owned once detached/retained
+// and only accessed on `larp-submit` in strict FIFO order.
+unsafe impl Send for SubmitJob {}
+
+struct SubmitLaneState {
+    jobs: VecDeque<SubmitJob>,
+    busy: bool,
+    queued_runs: usize,
+}
+
+struct SubmitLane {
+    state: Mutex<SubmitLaneState>,
+    has_work: Condvar,
+    drained: Condvar,
+}
+
+const SUBMIT_LANE_MAX_RUNS: usize = 12;
+
+/// Number of `SubmitJob::Run`s enqueued or currently executing before `Host::submit`
+/// has incremented `STARTED`. Added to `host::submissions().0` so `retire_release`
+/// never frees textures/pieces ahead of queued async submissions.
+static PENDING_SUBMIT_RUNS: AtomicU64 = AtomicU64::new(0);
+/// Lock-free count of total queued + active jobs on `larp-submit` (both `Run` and `Signal`)
+/// so `drain_submit_lane()` returns in a single Acquire load when already drained.
+static SUBMIT_LANE_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static IN_SUBMIT_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn pending_submit_runs() -> u64 {
+    PENDING_SUBMIT_RUNS.load(Ordering::Acquire)
+}
+
+pub(crate) fn async_submit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::host::late()
+            && !std::env::var("LARP_ASYNC_SUBMIT")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if on {
+            tracing::info!("queues: decoupled async submit thread (larp-submit) enabled (LARP_ASYNC_SUBMIT=0 disables)");
+        }
+        on
+    })
+}
+
+fn submit_lane() -> Option<&'static SubmitLane> {
+    if !async_submit_enabled() {
+        return None;
+    }
+    static LANE: OnceLock<Option<SubmitLane>> = OnceLock::new();
+    LANE.get_or_init(|| {
+        let lane = SubmitLane {
+            state: Mutex::new(SubmitLaneState {
+                jobs: VecDeque::with_capacity(32),
+                busy: false,
+                queued_runs: 0,
+            }),
+            has_work: Condvar::new(),
+            drained: Condvar::new(),
+        };
+        let ptr: usize = std::ptr::from_ref(&lane) as usize;
+        let _ = ptr;
+        Some(lane)
+    })
+    .as_ref()
+}
+
+fn ensure_submit_worker(lane: &'static SubmitLane) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new()
+            .name("larp-submit".into())
+            .spawn(move || submit_worker(lane))
+        {
+            tracing::error!(error = %e, "queues: failed to spawn larp-submit thread");
+        }
+    });
+}
+
+fn submit_worker(lane: &'static SubmitLane) {
+    crate::host::frame_thread();
+    // Elevate `larp-submit` to MMCSS "Games" (fallback ABOVE_NORMAL) so
+    // `Host::submit` / `ExecuteCommandLists` is never preempted by the 8
+    // NORMAL-priority title recording threads or BELOW_NORMAL bulk workers.
+    let _mmcss = crate::host::boost_mmcss_games();
+    IN_SUBMIT_LANE.with(|c| c.set(true));
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    loop {
+        let job = {
+            let mut s = lock(&lane.state);
+            loop {
+                if let Some(job) = s.jobs.pop_front() {
+                    s.busy = true;
+                    break job;
+                }
+                s.busy = false;
+                lane.drained.notify_all();
+                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        match job {
+            SubmitJob::Run { lists, order, queue, after } => {
+                host.execute_late(lists, order, queue, after);
+                PENDING_SUBMIT_RUNS.fetch_sub(1, Ordering::Release);
+                {
+                    let mut s = lock(&lane.state);
+                    s.queued_runs = s.queued_runs.saturating_sub(1);
+                    if s.jobs.is_empty() {
+                        s.busy = false;
+                    }
+                    SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    lane.drained.notify_all();
+                }
+                if WAITING_NONEMPTY.load(Ordering::Acquire) {
+                    notify_value_wake();
+                    crate::host::poke_late_helper();
+                }
+            }
+            SubmitJob::Signal { fence, value } => {
+                if !crate::host::late_signal(fence.addr(), value) {
+                    if ahead::on() {
+                        ahead::fence_set(fence.addr(), value);
+                    }
+                    crate::fence::set(fence.as_this(), value);
+                }
+                {
+                    let mut s = lock(&lane.state);
+                    if s.jobs.is_empty() {
+                        s.busy = false;
+                    }
+                    SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    lane.drained.notify_all();
+                }
+                if WAITING_NONEMPTY.load(Ordering::Acquire) {
+                    notify_value_wake();
+                    crate::host::poke_late_helper();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn enqueue_execute_late(
+    host: &crate::host::Host,
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    queue: usize,
+    after: [u64; 2],
+) {
+    if order.is_empty() {
+        crate::list::recycle(lists, &order);
+        return;
+    }
+    if let Some(lane) = submit_lane()
+        && !IN_SUBMIT_LANE.with(std::cell::Cell::get)
+    {
+        ensure_submit_worker(lane);
+        let mut s = lock(&lane.state);
+        while s.queued_runs >= SUBMIT_LANE_MAX_RUNS {
+            s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        PENDING_SUBMIT_RUNS.fetch_add(1, Ordering::AcqRel);
+        SUBMIT_LANE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+        s.queued_runs += 1;
+        s.jobs.push_back(SubmitJob::Run { lists, order, queue, after });
+        drop(s);
+        lane.has_work.notify_one();
+        return;
+    }
+    host.execute_late(lists, order, queue, after);
+}
+
+fn enqueue_signal(fence: This, value: u64) -> bool {
+    if let Some(lane) = submit_lane()
+        && !IN_SUBMIT_LANE.with(std::cell::Cell::get)
+    {
+        let mut s = lock(&lane.state);
+        if s.busy || !s.jobs.is_empty() {
+            SUBMIT_LANE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+            s.jobs.push_back(SubmitJob::Signal {
+                fence: crate::fence::FenceRef::retain(fence),
+                value,
+            });
+            drop(s);
+            lane.has_work.notify_one();
+            return true;
+        }
+    }
+    false
+}
+
+/// Waits until all queued async submissions and signals have been handed to
+/// `Host::execute_late` / `late_signal`. Fast-path 1 Acquire load when idle.
+pub(crate) fn drain_submit_lane() {
+    if SUBMIT_LANE_INFLIGHT.load(Ordering::Acquire) == 0 || IN_SUBMIT_LANE.with(std::cell::Cell::get) {
+        return;
+    }
+    let Some(lane) = submit_lane() else {
+        return;
+    };
+    let mut s = lock(&lane.state);
+    while s.busy || !s.jobs.is_empty() {
+        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
@@ -160,10 +410,11 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
+            notify_value_wake();
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
             if seen <= 4 || seen.is_power_of_two() {
@@ -234,13 +485,17 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
+    let first = {
+        let q = queue(this);
+        let held = lock(&q.held);
+        if held.is_empty() && !q.running.load(Ordering::Acquire) {
+            lists
+                .iter()
+                .position(|&l| crate::list::cut_list(l))
+                .unwrap_or(lists.len())
+        } else {
+            0
+        }
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
@@ -264,7 +519,7 @@ fn submit_cut(this: This, lists: &[This]) {
             // from the title's lists (which it may reset before they have run)
             // and come back, with their tables' slots, when they are settled.
             let (taken, order) = crate::list::detach(&lists[..first]);
-            host.execute_late(taken, order, host_queue, [0; 2]);
+            enqueue_execute_late(host, taken, order, host_queue, [0; 2]);
         }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -300,12 +555,13 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
+            WAITING_NONEMPTY.store(true, Ordering::Release);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -314,16 +570,17 @@ fn submit_cut(this: This, lists: &[This]) {
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
-/// for a fence): whether it was added.
+/// for a fence) or is currently dispatching a held submission: whether it was added.
 fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if this.is_null() {
         return false;
     }
-    let mut held = lock(&queue(this).held);
-    if held.is_empty() {
+    let q = queue(this);
+    let mut held = lock(&q.held);
+    if held.is_empty() && !q.running.load(Ordering::Acquire) {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -339,10 +596,10 @@ fn drain_held(all: bool) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queue_ref = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&queue_ref.held);
             loop {
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
@@ -358,7 +615,7 @@ fn drain_held(all: bool) {
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                match held.pop_front().unwrap() {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -384,6 +641,11 @@ fn drain_held(all: bool) {
                         }
                     }
                     Held::Run(lists, order, after) => {
+                        // Mark queue as dispatching and drop `held` lock so concurrent
+                        // `submit_cut`/`signal`/`wait` never block during submission
+                        // while strict FIFO ordering is preserved via `queue_ref.running`.
+                        queue_ref.running.store(true, Ordering::Release);
+                        drop(held);
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -400,9 +662,13 @@ fn drain_held(all: bool) {
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let kind = queue_ref.kind;
+                            if all {
+                                drain_submit_lane();
+                                host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            } else {
+                                enqueue_execute_late(host, lists, order, crate::queues::for_kind(kind), after);
+                            }
                         } else {
                             let _ = after;
                             let ran = {
@@ -431,11 +697,15 @@ fn drain_held(all: bool) {
                                 );
                             }
                         }
+                        held = lock(&queue_ref.held);
+                        queue_ref.running.store(false, Ordering::Release);
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if !all && enqueue_signal(fence.as_this(), value) {
+                            // Ordered behind queued SubmitJob::Runs on `larp-submit`.
+                        } else if !crate::host::late_signal(fence.addr(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -443,7 +713,11 @@ fn drain_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                waiting.retain(|&w| w != q);
+                if waiting.is_empty() {
+                    WAITING_NONEMPTY.store(false, Ordering::Release);
+                }
             }
         }
         if !moved {
@@ -460,7 +734,7 @@ fn drain_held(all: bool) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if !WAITING_NONEMPTY.load(Ordering::Acquire) {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -501,7 +775,7 @@ fn present_wait_grace() -> std::time::Duration {
         let ms = std::env::var("LARP_PRESENT_WAIT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2)
+            .unwrap_or(1)
             .min(20);
         std::time::Duration::from_millis(ms)
     })
@@ -513,7 +787,7 @@ fn has_held_value_waits() -> bool {
         // SAFETY: queue entries stay live while present in `WAITING` (removed under lock).
         let held = unsafe { &(*(q as *const Queue)).held };
         if let Ok(h) = held.try_lock()
-            && matches!(h.first(), Some(Held::Value(_)))
+            && matches!(h.front(), Some(Held::Value(_)))
         {
             return true;
         }
@@ -521,12 +795,13 @@ fn has_held_value_waits() -> bool {
     false
 }
 
-/// At a present: drains ready work first, optionally polls briefly for any CPU-gate
-/// `Held::Value` wait to be written (`LARP_PRESENT_WAIT_MS`, default 2 ms) while
-/// releasing `RELEASING` between polls so `watch_values` and concurrent submitters
-/// never stall, and only forces remaining waits after the grace window expires.
+/// At a present: drains queued async submissions first, drains ready held work,
+/// briefly waits via spin/yield + condvar (zero Windows `sleep()` timer overshoot!)
+/// for any CPU-gate `Held::Value` wait (`LARP_PRESENT_WAIT_MS`, default 1 ms),
+/// and only forces remaining waits after the grace window expires.
 fn release_held_at_present(late: bool) {
-    if lock(&WAITING).is_empty() {
+    drain_submit_lane();
+    if !WAITING_NONEMPTY.load(Ordering::Acquire) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -537,26 +812,38 @@ fn release_held_at_present(late: bool) {
             RECHECK.store(false, Ordering::SeqCst);
             drain_held(false);
         }
-        if !lock(&WAITING).is_empty() && has_held_value_waits() {
+        drain_submit_lane();
+        if WAITING_NONEMPTY.load(Ordering::Acquire) && has_held_value_waits() {
             let started = std::time::Instant::now();
             while started.elapsed() < grace {
-                if started.elapsed() < std::time::Duration::from_micros(500) {
-                    std::hint::spin_loop();
+                let elapsed = started.elapsed();
+                if elapsed < std::time::Duration::from_micros(400) {
+                    for _ in 0..16 {
+                        std::hint::spin_loop();
+                    }
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    // Wait on VALUE_WAKE condvar (woken immediately by larp-submit
+                    // or larp-value-wait) capped tightly to remaining grace.
+                    let rem = grace.saturating_sub(elapsed).min(std::time::Duration::from_micros(250));
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let g = lock(&VALUE_WAKE.0);
+                    let _ = VALUE_WAKE.1.wait_timeout(g, rem);
                 }
                 {
                     let _guard = releasing(Releaser::Present);
                     RECHECK.store(false, Ordering::SeqCst);
                     drain_held(false);
                 }
-                if lock(&WAITING).is_empty() || !has_held_value_waits() {
+                drain_submit_lane();
+                if !WAITING_NONEMPTY.load(Ordering::Acquire) || !has_held_value_waits() {
                     break;
                 }
             }
         }
-        if lock(&WAITING).is_empty() {
+        if !WAITING_NONEMPTY.load(Ordering::Acquire) {
             return;
         }
     }
@@ -567,8 +854,10 @@ fn release_held_at_present(late: bool) {
     }
     drain_held(true);
     drop(guard);
+    drain_submit_lane();
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
+        drain_submit_lane();
     }
 }
 
@@ -590,7 +879,7 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
             Some(Held::Wait(fence, value)) => {
                 format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
@@ -660,6 +949,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        running: AtomicBool::new(false),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -720,6 +1010,9 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        if waiting.is_empty() {
+            WAITING_NONEMPTY.store(false, Ordering::Release);
+        }
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -855,6 +1148,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
+    // Behind queued async submissions on `larp-submit` if any are pending.
+    if enqueue_signal(fence, value) {
+        return S_OK;
+    }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     if crate::host::late_signal(fence as usize, value) {
@@ -891,10 +1188,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
+            let q = queue(this);
+            let mut held = lock(&q.held);
+            let behind = !held.is_empty() || q.running.load(Ordering::Acquire) || now < value;
             if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -914,6 +1212,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
+                    WAITING_NONEMPTY.store(true, Ordering::Release);
                 }
             }
             // The fence may have got there meanwhile.
