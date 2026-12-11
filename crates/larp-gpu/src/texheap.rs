@@ -386,18 +386,11 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 Alignment: spec.alignment,
                                 Flags: D3D12_HEAP_FLAGS(spec.flags as i32),
                             };
-                            let mut heap: Option<ID3D12Heap> = None;
-                            // SAFETY: live device, valid heap desc matching D3D12MA's `MemoryBlock::Init`.
+                            let prio = is_rtds(spec).then_some(crate::residency::Priority::Critical);
                             // Runs off-thread on `larp-texheap-warm` so intentionally excluded from
-                            // foreground `Extra::CreateHeap` hitch attribution.
-                            let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                            let made_ok = made.ok().and(heap);
-                            if let Some(h) = &made_ok
-                                && is_rtds(spec)
-                            {
-                                crate::residency::set_heap(&host.device, h, crate::residency::Priority::Critical);
-                            }
-                            made_ok
+                            // foreground `Extra::CreateHeap` hitch attribution; pre-warms WDDM
+                            // residency via `EnqueueMakeResident` before entering the spare pool.
+                            crate::residency::create_resident_heap(&host.device, &desc, prio).ok()
                         } else {
                             std::thread::sleep(std::time::Duration::from_millis(25));
                             None

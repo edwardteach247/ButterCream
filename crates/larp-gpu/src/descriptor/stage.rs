@@ -145,8 +145,11 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]). Sized to absorb large streaming
-/// bursts without overflowing into an 83k-slot `heap_buffers` rescan.
-const LOG: usize = 65_536;
+/// bursts without overflowing into an 85k-slot `heap_pass all=true` rescan;
+/// grows dynamically up to [`LOG_CAP`] while unread by `changes_in`.
+const LOG: usize = 262_144;
+const LOG_CAP: usize = 1_048_576;
+static CHANGES_CONSUMED: AtomicU64 = AtomicU64::new(0);
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -761,7 +764,8 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        let consumed = CHANGES_CONSUMED.load(Relaxed);
+        while log.len() >= LOG_CAP || (log.len() >= LOG && log.front().is_some_and(|c| c.0 <= consumed)) {
             log.pop_front();
         }
         log.push_back((seq, start, end));
@@ -858,7 +862,8 @@ pub(crate) fn changed_points(points: &[u64]) {
                 continue;
             }
             let seq = SEQ.fetch_add(1, SeqCst) + 1;
-            if log.len() == LOG {
+            let consumed = CHANGES_CONSUMED.load(Relaxed);
+            while log.len() >= LOG_CAP || (log.len() >= LOG && log.front().is_some_and(|c| c.0 <= consumed)) {
                 log.pop_front();
             }
             log.push_back((seq, p, end));
@@ -994,9 +999,11 @@ pub(crate) fn seq() -> u64 {
 /// of later counts.
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
+        CHANGES_CONSUMED.fetch_max(upto, Relaxed);
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    CHANGES_CONSUMED.fetch_max(upto, Relaxed);
     if log.front().is_none_or(|c| c.0 > after + 1) {
         return None;
     }

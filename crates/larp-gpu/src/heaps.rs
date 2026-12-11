@@ -435,13 +435,15 @@ fn start_warmer() {
                             break;
                         }
                         let desc = heap_desc(kind);
-                        let mut heap: Option<ID3D12Heap> = None;
-                        // SAFETY: plain D3D12 CreateHeap off the critical path, POOLS not held.
-                        // Intentionally not recorded in `Extra::CreateHeap` so hitch attribution
-                        // reflects only genuine foreground CreateHeap stalls.
-                        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-                        let Some(heap) = made.ok().and(heap) else { break };
-                        crate::residency::set_heap(&host.device, &heap, residency_priority(kind));
+                        // Runs off the critical path (POOLS not held), pre-warming WDDM residency
+                        // via `EnqueueMakeResident` before entering the spare pool.
+                        let Ok(heap) = crate::residency::create_resident_heap(
+                            &host.device,
+                            &desc,
+                            Some(residency_priority(kind)),
+                        ) else {
+                            break;
+                        };
                         crate::made::at("heap of placed buffers (prewarmed)", hs);
                         crate::hostmem::heap_of_pieces(kind.place(), hs);
                         crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
