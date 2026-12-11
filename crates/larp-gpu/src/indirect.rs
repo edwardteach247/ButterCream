@@ -35,9 +35,9 @@
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{PCSTR, s};
 
 use crate::host::{HostList, host};
 
@@ -78,10 +78,21 @@ static const uint SPLIT = 8;
 // compare and swap per record, 64 threads racing for one word, cost a
 // round for each record, and in memory the CPU maps (where the
 // budget was) every atomic crosses the bus on a card of its own.
+#ifndef FITS
+#define FITS 1
+#endif
+#ifndef DIAG_STATS
+#define DIAG_STATS 0
+#endif
 groupshared uint costs[64];
 groupshared uint fits[64];
+#if FITS
+groupshared uint group_all_fit;
+#endif
+#if DIAG_STATS
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -151,8 +162,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     if (gi == 0) {
+#if FITS
+        group_all_fit = 0;
+#endif
+#if DIAG_STATS
         largest_asked = 0;
         all_asked = 0;
+#endif
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -199,6 +215,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#if DIAG_STATS
     if (active && rkind > 2) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -207,12 +224,28 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
+#if FITS
+        // Single-CAS group-sum fast path (larpcity 81f6c0e): sum the group's
+        // costs once; when the whole group fits in remaining budget, charge it
+        // in one CAS and skip both inner record loops and per-lane `fits[]`.
+        uint total = 0;
+        for (uint i = 0; i < n; i++) {
+            uint c = costs[i];
+            if (c > BUDGET - total) {
+                total = BUDGET + 1u;
+                break;
+            }
+            total += c;
+        }
+        bool all_fit = false;
+#endif
         // What the records charge, from `before` on, in lane order: a
         // record that does not fit whole runs empty and takes the rest.
         // Only the group's own records are walked.
@@ -220,6 +253,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedOr(budget[0], 0, before);
         while (before < BUDGET) {
             uint next = before;
+#if FITS
+            all_fit = total <= BUDGET - before;
+            if (all_fit) {
+                next = before + total;
+            } else
+#endif
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
                 if (c > 0 && next < BUDGET) {
@@ -232,27 +271,41 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (prev == before) break;
             before = prev;
         }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+#if FITS
+        if (all_fit && before < BUDGET) {
+            group_all_fit = 1u;
+        } else
+#endif
+        {
+            uint at = before;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                }
+                fits[k] = fit;
             }
-            fits[k] = fit;
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#if DIAG_STATS
     if (gi == 0 && n > 0) {
         uint was;
         InterlockedMax(budget[1], largest_asked, was);
         InterlockedAdd(budget[2], all_asked, was);
     }
+#endif
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+#if FITS
+    bool over = (group_all_fit == 0u) && (fits[gi] == 0u);
+#else
+    bool over = fits[gi] == 0u;
+#endif
+#if DIAG_STATS
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
         // leave here other than the title wrote them (5), all (6).
@@ -270,6 +323,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], 1u, noted);
         }
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -342,17 +396,47 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+/// Default ON (`LARP_CLAMP_FITS=0` disables): enables the single-CAS group-sum
+/// fast path in the indirect-argument clamp compute shader.
+fn clamp_fits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CLAMP_FITS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            diag_stats = cfg!(feature = "diagnostics"),
+            "indirect: clamp group-sum fast path (LARP_CLAMP_FITS)"
+        );
+        on
+    })
+}
+
+fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
+    let defines = [
+        D3D_SHADER_MACRO {
+            Name: s!("FITS"),
+            Definition: if fits { s!("1") } else { s!("0") },
+        },
+        D3D_SHADER_MACRO {
+            Name: s!("DIAG_STATS"),
+            Definition: if diag_stats { s!("1") } else { s!("0") },
+        },
+        D3D_SHADER_MACRO {
+            Name: PCSTR::null(),
+            Definition: PCSTR::null(),
+        },
+    ];
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    // SAFETY: source, macro array, and entry strings live through the call.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            Some(defines.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -363,19 +447,27 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         )
     };
     if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
+        let text = errors.map(|b| {
+            // SAFETY: valid D3DBlob memory.
+            let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
+            String::from_utf8_lossy(slice).into_owned()
+        });
+        return Err((e, text));
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    code.ok_or_else(|| (windows::core::Error::empty(), None))
+}
+
+/// The clamp compiled from `source`.
+fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let code = match compile_source(source, clamp_fits_enabled(), cfg!(feature = "diagnostics")) {
+        Ok(c) => c,
+        Err((e, text)) => {
+            if let Some(text) = text {
+                tracing::warn!("argument clamp: its shader did not compile: {text}");
+            }
+            return Err(e);
+        }
+    };
     let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
@@ -886,33 +978,12 @@ mod tests {
 
     #[test]
     fn indirect_clamp_source_compiles_with_rect_expand() {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static HLSL source and entry strings live through the call.
-        let res = unsafe {
-            D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
-                s!("clamp"),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = res {
-            let msg = errors.map(|b| {
-                // SAFETY: valid D3DBlob memory.
-                let slice = unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) };
-                String::from_utf8_lossy(slice).into_owned()
-            });
-            panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
+        for (fits, diag) in [(true, false), (true, true), (false, false), (false, true)] {
+            match compile_source(SOURCE, fits, diag) {
+                Ok(code) => assert!(unsafe { code.GetBufferSize() } > 0),
+                Err((e, msg)) => panic!("indirect SOURCE failed (fits={fits}, diag={diag}): {e} {msg:?}"),
+            }
         }
-        assert!(code.is_some());
     }
 
     #[test]
