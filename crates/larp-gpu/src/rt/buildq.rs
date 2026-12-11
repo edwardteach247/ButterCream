@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 use crate::host::HostList;
 
@@ -67,9 +66,32 @@ pub(crate) fn guard(at: usize) {
     }
 }
 
-/// Movable builds: every structure is a BLAS with no post-build compacted-size query.
+/// `LARP_RT_BUILD_TLAS_COMPUTE` (default ON, `=0` disables): also routes
+/// in-place TLAS rebuilds (already registered in view-heap slots, with no
+/// post-build compacted-size query) onto the dedicated `COMPUTE` RT build
+/// queue so BLAS + TLAS builds execute back-to-back asynchronously without
+/// stalling the graphics queue between them.
+#[inline]
+fn tlas_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_BUILD_TLAS_COMPUTE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("LARP_RT_BUILD_TLAS_COMPUTE=0: keeping TLAS builds inline on graphics queue");
+        }
+        on
+    })
+}
+
+/// Movable builds: BLAS builds with no post-build compacted-size query, plus
+/// in-place TLAS rebuilds (`LARP_RT_BUILD_TLAS_COMPUTE=1`, default ON).
 pub(super) fn movable(jobs: &[super::Job]) -> bool {
-    jobs.iter().all(|j| !j.top && j.posts.is_empty())
+    let allow_top = tlas_compute_enabled();
+    jobs.iter().all(|j| {
+        j.posts.is_empty() && (!j.top || (allow_top && super::is_top_shown_built(j.dest)))
+    })
 }
 
 /// Number of created `Pending` BLAS compute lists that have not yet launched or dropped.
@@ -286,7 +308,7 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
             if let Some(m) = mark {
                 q.queue.Wait(fence, m)?;
             }
-            q.queue.ExecuteCommandLists(&[Some(list.list.cast::<ID3D12CommandList>()?)]);
+            q.queue.ExecuteCommandLists(&[Some(list.list.clone().into())]);
             q.queue.Signal(&q.fence, *value + 1)
         }
     })();
