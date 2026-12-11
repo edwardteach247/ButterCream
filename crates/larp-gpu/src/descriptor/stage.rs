@@ -1902,6 +1902,24 @@ pub(crate) fn read_staged<R>(
                 }
                 return ReadStaged::Miss;
             }
+            if let Some(q) = carried_kept(r) {
+                if q.index != word {
+                    return ReadStaged::Miss;
+                }
+                if let Some(ready) = is_ready(q.texture) {
+                    return ReadStaged::Ready(ready, q.texture);
+                }
+                if let Some(e) = entry_made(r.i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, r.generation)
+                        && key as u32 == word
+                        && let Some(kept) = kept_answering(e, key, r.generation, None)
+                    {
+                        return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                    }
+                }
+                return ReadStaged::Miss;
+            }
             let Some(e) = entry_made(r.i) else {
                 return ReadStaged::Miss;
             };
