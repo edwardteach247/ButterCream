@@ -2897,6 +2897,9 @@ pub(crate) struct HostList {
     has_copies_held: std::sync::atomic::AtomicBool,
     has_direct_held: std::sync::atomic::AtomicBool,
     has_held_spans: std::sync::atomic::AtomicBool,
+    /// Monotonic `HeapPass` stamp required before this list may execute on the GPU
+    /// (`0` if this list did not bind heap buffer tables or sync mode ran inline).
+    heap_pass_stamp: std::sync::atomic::AtomicU64,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -7962,6 +7965,7 @@ impl Host {
                 has_copies_held: std::sync::atomic::AtomicBool::new(false),
                 has_direct_held: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
+                heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -12066,6 +12070,27 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        // If `LARP_HEAP_PASS_ASYNC=1` offloaded this frame's descriptor-heap
+        // buffer sweep to `larp-heap-pass`, ensure it has finished and attach
+        // its buffer-copy refreshes before `plan_card_order` / `AskOnce`.
+        {
+            let mut heap_need = 0u64;
+            let mut heap_target: Option<&HostList> = None;
+            for &list in runs {
+                let s = list.heap_pass_stamp();
+                if s > 0 {
+                    if heap_target.is_none() {
+                        heap_target = Some(list);
+                    }
+                    if s > heap_need {
+                        heap_need = s;
+                    }
+                }
+            }
+            if let Some(target) = heap_target {
+                crate::draw::wait_async_heap_pass_for_submit(heap_need, target);
+            }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -13473,6 +13498,7 @@ impl HostList {
         *self.has_copies_held.get_mut() = false;
         *self.has_direct_held.get_mut() = false;
         *self.has_held_spans.get_mut() = false;
+        *self.heap_pass_stamp.get_mut() = 0;
         if std::mem::replace(self.has_scratch.get_mut(), false) {
             let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -13657,6 +13683,7 @@ impl HostList {
         self.has_copies_held.store(false, Ordering::Relaxed);
         self.has_direct_held.store(false, Ordering::Relaxed);
         self.has_held_spans.store(false, Ordering::Relaxed);
+        self.heap_pass_stamp.store(0, Ordering::Relaxed);
         if self.has_scratch.swap(false, Ordering::Relaxed) {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -14725,6 +14752,18 @@ impl HostList {
                 self.has_watched_refreshes.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Records that this list bound heap buffer tables under async `HeapPass` stamp `stamp`.
+    #[inline]
+    pub(crate) fn note_heap_pass_stamp(&self, stamp: u64) {
+        self.heap_pass_stamp.fetch_max(stamp, Ordering::Relaxed);
+    }
+
+    /// Highest async `HeapPass` stamp required before this list executes on the GPU (`0` if none).
+    #[inline]
+    pub(crate) fn heap_pass_stamp(&self) -> u64 {
+        self.heap_pass_stamp.load(Ordering::Relaxed)
     }
 
     /// Batched refresh/hold pass for `draw::State::heap_buffers`: acquires

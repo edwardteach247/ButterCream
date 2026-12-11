@@ -2852,6 +2852,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
+
+/// Drops one COM reference held by the layer on a title descriptor heap.
+pub(crate) fn release_heap(this: This) {
+    let _ = release(this);
+}
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
