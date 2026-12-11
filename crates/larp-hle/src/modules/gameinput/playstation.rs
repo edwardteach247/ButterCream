@@ -528,12 +528,23 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             continue;
         };
         // A release is no effect: the pad loop sends the pad its release.
-        let bytes = super::ps5_trigger::encode(effect);
+        let scaled = super::ps5_trigger::scaled(
+            effect,
+            TRIGGER_STRENGTH.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let bytes = super::ps5_trigger::encode(scaled);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
     }
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+}
+
+/// Adaptive trigger resistance strength percentage (`25..=100`, default `100`).
+static TRIGGER_STRENGTH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+
+pub fn set_trigger_strength(percent: u8) {
+    TRIGGER_STRENGTH.store(percent.clamp(25, 100), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in

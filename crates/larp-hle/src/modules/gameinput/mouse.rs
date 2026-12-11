@@ -57,7 +57,78 @@ pub fn mnk_enabled() -> bool {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static WHEEL_LAST_US: AtomicU64 = AtomicU64::new(0);
+const WHEEL_GAP_US: u64 = 150_000;
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static BUTTON_DOWN_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const BUTTON_STUCK_US: u64 = 150_000;
+
+fn button_down(bit: u32) {
+    if bit == 0 {
+        return;
+    }
+    BUTTON_DOWN_AT[bit.trailing_zeros() as usize].store(super::now(), Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    super::note_kb_mouse();
+}
+
+/// Releases mouse buttons stuck held via missed WM_*BUTTONUP after focus/clip loss (#1889).
+fn release_buttons_let_go() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    if held == 0 {
+        return;
+    }
+    let now = super::now();
+    // SAFETY: plain Win32 query.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = |bit: u32| -> i32 {
+        match bit {
+            MB_LEFT if swapped => 0x02,
+            MB_LEFT => 0x01,
+            MB_RIGHT if swapped => 0x01,
+            MB_RIGHT => 0x02,
+            MB_MIDDLE => 0x04,
+            MB_X1 => 0x05,
+            _ => 0x06,
+        }
+    };
+    let mut gone = 0u32;
+    for bit in [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2] {
+        if held & bit != 0
+            && now.saturating_sub(BUTTON_DOWN_AT[bit.trailing_zeros() as usize].load(Ordering::Relaxed))
+                > BUTTON_STUCK_US
+        {
+            // SAFETY: plain virtual-key physical state query.
+            if unsafe { GetAsyncKeyState(vk(bit)) } >= 0 {
+                gone |= bit;
+            }
+        }
+    }
+    if gone != 0 {
+        MOUSE_BUTTONS.fetch_and(!gone, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn apply_clip_rect(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    let mut rc = RECT::default();
+    // SAFETY: live window handle.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) != 0 {
+            let mut tl = POINT { x: rc.left, y: rc.top };
+            let mut br = POINT { x: rc.right, y: rc.bottom };
+            ClientToScreen(hwnd, &mut tl);
+            ClientToScreen(hwnd, &mut br);
+            let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            ClipCursor(&clip);
+        }
+    }
+}
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
@@ -1304,6 +1375,15 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
+            } else if CAPTURED.load(Ordering::Relaxed) {
+                // Re-apply ClipCursor after Alt-Tab return (#1890).
+                apply_clip_rect(hwnd);
+            }
+            false
+        }
+        wm::WM_SETFOCUS => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                apply_clip_rect(hwnd);
             }
             false
         }
@@ -1315,7 +1395,7 @@ pub fn handle_window_message(
                 set_capture(hwnd, true);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            button_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -1323,7 +1403,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
-            MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            button_down(MB_RIGHT);
             false
         }
         wm::WM_RBUTTONUP => {
@@ -1335,7 +1415,7 @@ pub fn handle_window_message(
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            button_down(MB_MIDDLE);
             false
         }
         wm::WM_MBUTTONUP => {
@@ -1354,9 +1434,9 @@ pub fn handle_window_message(
                 }
             }
             if hi == 1 {
-                MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                button_down(MB_X1);
             } else if hi == 2 {
-                MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                button_down(MB_X2);
             }
             false
         }
@@ -1371,13 +1451,19 @@ pub fn handle_window_message(
         }
         wm::WM_MOUSEWHEEL => {
             if CAPTURED.load(Ordering::Relaxed) {
-                let delta = ((wparam >> 16) as u16) as i16;
-                let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
-                    -i32::from(delta)
-                } else {
-                    i32::from(delta)
-                };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                let now = super::now();
+                let prev = WHEEL_LAST_US.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= WHEEL_GAP_US {
+                    WHEEL_LAST_US.store(now, Ordering::Relaxed);
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
+                        -i32::from(delta)
+                    } else {
+                        i32::from(delta)
+                    };
+                    WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                    super::note_kb_mouse();
+                }
             }
             false
         }
@@ -1445,6 +1531,7 @@ pub fn handle_window_message(
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
+                            super::note_kb_mouse();
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -1648,6 +1735,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
+        release_buttons_let_go();
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0

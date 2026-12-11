@@ -1,0 +1,237 @@
+//! VRR Auto Frame Cap & Smooth Pacing (`LARP_FRAME_CAP`, `LARP_FRAME_PACING`,
+//! ported from `05-larp-dilih`, GPL-3.0-or-later). Both off by default.
+//!
+//! - `frame_cap`: `off`, `auto` (`refresh - refresh^2 / 3600`, keeping G-SYNC/FreeSync
+//!   inside its VRR range), or a numeric FPS target (30..=360). FG-aware.
+//! - `frame_pacing`: `cap` (default) or `smooth` (holds game frames to the 90th
+//!   percentile of the last 120 frames + 3% so frame generation doesn't judder).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+fn refresh_hz() -> u32 {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let device: Option<Vec<u16>> = crate::monitor::chosen_device()
+        .map(|d| d.encode_utf16().chain(std::iter::once(0)).collect());
+    let name = device.as_ref().map_or(windows::core::PCWSTR::null(), |d| {
+        windows::core::PCWSTR(d.as_ptr())
+    });
+    // SAFETY: properly sized `DEVMODEW` and NUL-terminated device name (or null for primary).
+    let ok = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) };
+    if ok.as_bool() && mode.dmDisplayFrequency > 1 {
+        mode.dmDisplayFrequency
+    } else {
+        0
+    }
+}
+
+fn under_refresh(refresh: f64) -> f64 {
+    refresh - refresh * (refresh / 3600.0)
+}
+
+fn parse_cap(text: &str) -> Result<Option<Option<f64>>, ()> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "0" | "none" => Ok(None),
+        "auto" => Ok(Some(None)),
+        n => match n.parse::<f64>() {
+            Ok(cap) if (30.0..=360.0).contains(&cap) => Ok(Some(Some(cap))),
+            _ => Err(()),
+        },
+    }
+}
+
+static ASKED_CAP: Mutex<Option<String>> = Mutex::new(None);
+static ASKED_SMOOTH: AtomicBool = AtomicBool::new(false);
+
+pub fn ask_cap(text: Option<String>) {
+    *ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+pub fn ask_smooth(on: bool) {
+    ASKED_SMOOTH.store(on, Relaxed);
+}
+
+pub(crate) fn cap_fps() -> f64 {
+    static CAP: OnceLock<f64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let asked = std::env::var("LARP_FRAME_CAP")
+            .ok()
+            .or_else(|| ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default();
+        match parse_cap(&asked) {
+            Ok(None) => 0.0,
+            Ok(Some(None)) => match refresh_hz() {
+                0 => {
+                    tracing::warn!("frame cap: auto, but monitor refresh unknown; no cap");
+                    0.0
+                }
+                hz => {
+                    let cap = under_refresh(f64::from(hz));
+                    tracing::info!(
+                        refresh_hz = hz,
+                        cap = format_args!("{cap:.2}"),
+                        "frame cap: VRR auto"
+                    );
+                    cap
+                }
+            },
+            Ok(Some(Some(cap))) => {
+                tracing::info!(cap, "frame cap: active");
+                cap
+            }
+            Err(()) => {
+                tracing::warn!(
+                    value = asked.trim(),
+                    "frame cap: expected off, auto, or 30..=360 (LARP_FRAME_CAP); no cap"
+                );
+                0.0
+            }
+        }
+    })
+}
+
+fn smooth_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_FRAME_PACING") {
+            Ok(v) => v.trim().eq_ignore_ascii_case("smooth"),
+            Err(_) => ASKED_SMOOTH.load(Relaxed),
+        };
+        if on {
+            tracing::info!("frame pacing: smooth (p90 pacing active)");
+        }
+        on
+    })
+}
+
+fn shown_each() -> u32 {
+    if crate::dlssfg::running().is_some() {
+        crate::dlssfg::generated_each() + 1
+    } else {
+        1
+    }
+}
+
+static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
+
+fn frame_interval_us() -> u32 {
+    let cap = cap_fps();
+    let base = if cap <= 0.0 {
+        0
+    } else {
+        (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32
+    };
+    base.max(SMOOTH_US.load(Relaxed))
+}
+
+fn smooth_next(now: u32, p90: u32, looks: u32) -> u32 {
+    let next = if now == 0 || f64::from(p90) > f64::from(now) * 1.05 {
+        (f64::from(p90) * 1.03) as u32
+    } else if looks.is_multiple_of(4) && f64::from(p90) <= f64::from(now) * 1.01 {
+        (f64::from(now) * 0.97) as u32
+    } else {
+        now
+    };
+    next.min(50_000)
+}
+
+fn frame_took(gap: Duration) {
+    static RECENT: Mutex<(VecDeque<u32>, u32, u32)> = Mutex::new((VecDeque::new(), 0, 0));
+    let us = gap.as_micros().min(u128::from(u32::MAX)) as u32;
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    if us <= 250_000 {
+        if recent.0.len() == 120 {
+            recent.0.pop_front();
+        }
+        recent.0.push_back(us);
+    }
+    recent.1 += 1;
+    if recent.1 < 120 || recent.0.len() < 120 {
+        return;
+    }
+    recent.1 = 0;
+    recent.2 += 1;
+    let looks = recent.2;
+    let mut sorted: Vec<u32> = recent.0.iter().copied().collect();
+    drop(recent);
+    sorted.sort_unstable();
+    let p90 = sorted[sorted.len() * 9 / 10];
+    let now = SMOOTH_US.load(Relaxed);
+    let next = smooth_next(now, p90, looks);
+    if next != now {
+        SMOOTH_US.store(next, Relaxed);
+        tracing::debug!(interval_us = next, p90_us = p90, "frame pacing: updated");
+    }
+}
+
+pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
+    if cap_fps() <= 0.0 && !smooth_asked() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("frame cap: wait");
+    static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);
+    if game_frame && smooth_asked() {
+        let now = Instant::now();
+        if let Some(last) = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+            frame_took(now - last);
+        }
+    }
+    let frame = frame_interval_us();
+    let interval = u64::from(if all_pictures {
+        frame
+    } else {
+        frame / shown_each().max(1)
+    });
+    if interval == 0 {
+        return;
+    }
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let step = Duration::from_micros(interval);
+    let due = match *next {
+        Some(due) if due + step > now => due,
+        _ => now,
+    };
+    if due > now {
+        let coarse = Duration::from_micros(1500);
+        if due - now > coarse {
+            std::thread::sleep(due - now - coarse);
+        }
+        while Instant::now() < due {
+            std::hint::spin_loop();
+        }
+    }
+    *next = Some(due + step);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_is_just_under_the_refresh() {
+        assert!((under_refresh(240.0) - 224.0).abs() < 1e-9);
+        assert!((under_refresh(144.0) - 138.24).abs() < 1e-9);
+        assert!((under_refresh(120.0) - 116.0).abs() < 1e-9);
+        assert!((under_refresh(60.0) - 59.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cap_texts_and_smooth_step() {
+        assert_eq!(parse_cap("off"), Ok(None));
+        assert_eq!(parse_cap(" Auto "), Ok(Some(None)));
+        assert_eq!(parse_cap("141"), Ok(Some(Some(141.0))));
+        assert_eq!(parse_cap("10"), Err(()));
+        assert_eq!(smooth_next(0, 20_000, 1), 20_600);
+        assert_eq!(smooth_next(20_000, 22_000, 2), 22_660);
+        assert_eq!(smooth_next(20_000, 19_000, 3), 20_000);
+        assert_eq!(smooth_next(20_000, 19_000, 4), 19_400);
+    }
+}

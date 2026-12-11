@@ -1429,6 +1429,7 @@ impl Presenting {
             crate::antilag::before_fg_present(&self.swap_chain);
         }
         crate::host::presentq::before_present(host);
+        crate::framecap::pace(false, false);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         crate::host::presentq::after_present(host);

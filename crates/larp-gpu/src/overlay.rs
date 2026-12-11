@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+pub mod playtime;
+pub(crate) mod threads;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -126,17 +128,18 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
-    put_content(place, Content::Panel(panel));
-}
-
-fn put_content(place: Place, panel: Content) {
+fn put_content(place: Place, panel: Content) -> u64 {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+    number
+}
+
+fn put(place: Place, panel: Panel) -> u64 {
+    put_content(place, Content::Panel(panel))
 }
 
 fn take_away(place: Place) {
@@ -179,9 +182,28 @@ pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
 }
 
+/// Shows `panel` at the top and returns its sequence number for [`hide_top_if`].
+pub(crate) fn show_at_top_numbered(panel: Panel) -> u64 {
+    put(Place::Top, panel)
+}
+
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Hides the top banner only if `number` is still the active top panel.
+pub(crate) fn hide_top_if(number: u64) {
+    let slot = &SLOTS[Place::Top as usize];
+    let matches = slot
+        .panel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(n, _)| *n == number);
+    if matches {
+        take_away(Place::Top);
+    }
 }
 
 /// Whether a panel is to be drawn.
@@ -918,11 +940,31 @@ mod copy {
     /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
     /// are 18 pixels, a little above the system's own text. In eighths, so
     /// that the panel's edges fall the same from one drawing to the next.
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+
+    /// Corner placement for `Place::Corner` (default top-left: right=false, bottom=false).
+    static CORNER_RIGHT: AtomicBool = AtomicBool::new(false);
+    static CORNER_BOTTOM: AtomicBool = AtomicBool::new(false);
+    /// User scale multiplier in eighths (8 = 1.0x, range 6..=16 = 0.75x..2.0x).
+    static CORNER_SCALE_EIGHTHS: AtomicU32 = AtomicU32::new(8);
+
+    pub(super) fn set_corner(right: bool, bottom: bool) {
+        CORNER_RIGHT.store(right, AtomicOrdering::Relaxed);
+        CORNER_BOTTOM.store(bottom, AtomicOrdering::Relaxed);
+    }
+
+    pub(super) fn step_scale(delta: i32) {
+        let cur = CORNER_SCALE_EIGHTHS.load(AtomicOrdering::Relaxed) as i32;
+        let next = (cur + delta).clamp(6, 16) as u32;
+        CORNER_SCALE_EIGHTHS.store(next, AtomicOrdering::Relaxed);
+    }
+
     fn corner_scale(back_height: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        let user = CORNER_SCALE_EIGHTHS.load(AtomicOrdering::Relaxed) as f32 / 8.0;
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * user * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -973,7 +1015,12 @@ mod copy {
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        let scale_tag = if place == Place::Corner {
+            CORNER_SCALE_EIGHTHS.load(AtomicOrdering::Relaxed)
+        } else {
+            8
+        };
+        let output = (width, height, format.0, (sq.0, sq.1 ^ (scale_tag << 16)));
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -1049,7 +1096,19 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => {
+                let x = if CORNER_RIGHT.load(AtomicOrdering::Relaxed) {
+                    width.saturating_sub(f.Width + inset)
+                } else {
+                    inset
+                };
+                let y = if CORNER_BOTTOM.load(AtomicOrdering::Relaxed) {
+                    height.saturating_sub(f.Height + inset)
+                } else {
+                    inset
+                };
+                (x, y)
+            }
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {

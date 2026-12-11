@@ -95,6 +95,14 @@ pub enum Target {
     FirstPersonFov,
     /// Pause menu Exit Game clean shutdown (`larp_hle::exitgame`): 0 off, 1 on.
     ExitGame,
+    /// DualSense adaptive trigger strength percentage (`25..=100`, default `100`).
+    DsTriggerStrength,
+    /// VRR auto / explicit frame cap (`larp_gpu::framecap`): 0 off, -1 auto, else FPS.
+    FrameCap,
+    /// Smooth p90 frame pacing (`larp_gpu::framecap`): 0 cap-only, 1 smooth.
+    FramePacing,
+    /// Target monitor index (`larp_gpu::monitor`): 0 primary, 1..=4 monitor number.
+    Monitor,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -144,6 +152,10 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("title"),
             Target::ExitGame => Some("off"),
+            Target::DsTriggerStrength => Some("100%"),
+            Target::FrameCap => Some("off"),
+            Target::FramePacing => Some("cap"),
+            Target::Monitor => Some("primary"),
         }
     }
 
@@ -182,6 +194,10 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ExitGame
+            | Target::DsTriggerStrength
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::Monitor
             | Target::Language => false,
         }
     }
@@ -864,6 +880,55 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the pause menu hook is installed once at start"),
         env: Some("LARP_EXIT_GAME"),
+    },
+    Setting {
+        key: "ds_trigger_strength",
+        page: Page::Picture,
+        label: "DualSense trigger strength",
+        about: "Scales DualSense adaptive trigger resistance and vibration intensity (25% to 100%). Takes effect live.",
+        target: Target::DsTriggerStrength,
+        choices: &[c("25%", 25.0), c("50%", 50.0), c("75%", 75.0), c("100%", 100.0)],
+        when: When::Now,
+        env: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Present frame cap",
+        about: "Paces host presents: off, auto (VRR cap refresh - refresh^2/3600), or explicit FPS (30-360, FG-aware). Takes effect at the next start.",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", -1.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("240", 240.0),
+        ],
+        when: When::Start("the frame cap is initialised once before the first present"),
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "cap: obey frame cap only; smooth: hold game frames to p90 of recent frames +3% to prevent FG judder. Takes effect at the next start.",
+        target: Target::FramePacing,
+        choices: &[c("cap", 0.0), c("smooth", 1.0)],
+        when: When::Start("frame pacing mode is read before the first present"),
+        env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
+        key: "monitor",
+        page: Page::Picture,
+        label: "Monitor",
+        about: "Display on which the game window opens (primary, or 1-4 in Windows monitor order; LARP_MONITOR also accepts \\\\.\\DISPLAYn). Takes effect at the next start.",
+        target: Target::Monitor,
+        choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Start("the window is placed on its monitor once at startup"),
+        env: Some("LARP_MONITOR"),
     },
     Setting {
         key: "scaling_mode",

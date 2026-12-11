@@ -118,6 +118,23 @@ enum Command {
         /// Compile previously drawn graphics pipelines and all compute pipelines.
         #[arg(long)]
         used_only: bool,
+        /// Skip precompilation if a matching stamp file already exists in the shader cache.
+        #[arg(long)]
+        if_needed: bool,
+        /// Print machine-readable progress lines (`progress <done>/<total> ...`).
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Direct play shortcut: locates Game.exe via LARP_GAME_DIR (or cwd) and runs with --execute.
+    Play {
+        /// Optional explicit path to Game.exe (defaults to $LARP_GAME_DIR/Game.exe).
+        exe: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        #[arg(long, value_name = "MB")]
+        stream_budget: Option<u64>,
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -188,9 +205,20 @@ enum Console {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    // SAFETY: startup single-threaded environment check (`LARP_DEV=1` overrides).
+    unsafe { larp_core::sense::scrub_env() };
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme-FullNative starting");
+    // Support `--play` / `-p` convenience flag before clap subcommand parsing.
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cli = if raw_args.get(1).is_some_and(|a| a == "--play" || a == "-p") {
+        let mut rewritten = vec![raw_args[0].clone(), "play".to_owned()];
+        rewritten.extend(raw_args.iter().skip(2).cloned());
+        Cli::parse_from(rewritten)
+    } else {
+        Cli::parse()
+    };
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -223,13 +251,77 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Precompile { used_only } => {
+        Command::Precompile {
+            used_only,
+            if_needed,
+            progress,
+        } => {
             let cfg = larp_core::Config::load()?;
-            larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+            let shader_dir = cfg.cache_subdir("shaders")?;
+            let stamp = shader_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
+            if if_needed && stamp.is_file() {
+                if progress {
+                    println!("progress 1/1 up-to-date 0");
+                }
+                println!("precompile: cache already warm for build {}", env!("BC_BUILD_ID"));
+                return Ok(());
+            }
+            larp_hle::modules::d3d12x::use_shader_cache(shader_dir);
             larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+            let started = std::time::Instant::now();
             let completed = larp_hle::modules::d3d12x::precompile(used_only).map_err(anyhow::Error::msg)?;
-            println!("precompile: {completed} recorded pipelines processed");
+            let _ = std::fs::write(&stamp, format!("{completed}\n"));
+            if progress {
+                println!("progress {completed}/{completed} done 0");
+            }
+            println!(
+                "precompile: {completed} recorded pipelines processed in {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
             Ok(())
+        }
+        Command::Play {
+            exe,
+            console,
+            stream_budget,
+            card_budget,
+        } => {
+            let exe = match exe {
+                Some(p) => p,
+                None => {
+                    let cfg = larp_core::Config::load()?;
+                    cfg.game_dir
+                        .as_deref()
+                        .map(|d| d.join("Game.exe"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            let local = PathBuf::from("Game.exe");
+                            local.is_file().then_some(local)
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "play: Game.exe not found (pass a path or set LARP_GAME_DIR)"
+                            )
+                        })?
+                }
+            };
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let own_exe = std::env::current_exe().ok();
+            let host = host_name::apply();
+            advisor::check(own_exe.as_deref());
+            mods::load_all(host);
+            run::run(
+                &exe,
+                Unimplemented::Trap,
+                false,
+                true,
+                console,
+                stream_budget,
+                card_budget,
+                &[],
+            )
         }
         Command::Run {
             exe,
@@ -243,6 +335,8 @@ fn main() -> Result<()> {
         } => {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
