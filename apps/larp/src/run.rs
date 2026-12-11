@@ -281,6 +281,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Pause menu Exit Game clean shutdown (opt-in: `exit_game = on` or `LARP_EXIT_GAME=1`).
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe { larp_hle::exitgame::install(&hash, image.base()) };
     // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
     // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };
@@ -414,6 +417,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {

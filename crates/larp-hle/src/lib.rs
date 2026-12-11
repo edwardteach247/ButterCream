@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exitgame;
 pub mod firstperson;
 pub mod hookguard;
 mod host;
@@ -45,6 +46,7 @@ pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::antilag;
 pub use larp_gpu::bench_ipc;
 pub use larp_gpu::bvh;
 pub use larp_gpu::queue::ahead;
@@ -55,6 +57,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
+pub use larp_gpu::xess;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;

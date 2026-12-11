@@ -2222,6 +2222,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        // push rsi; push rbx; sub rsp, 0x98 (larpcity/larp #1871).
+        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
+        vfov_at: 0x70,
+        fov_mult_at: 0x4464,
+        zoom_x_at: 0x1B20,
     }),
     // ja rel32 (+0x326) -> 6x NOP: unclamps fast-turn motion vectors.
     turn_limit: Some(Load {
@@ -2250,6 +2255,11 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// First-person camera finalize routine (for `first_person_fov`).
+    pub finalize: Function,
+    pub vfov_at: usize,
+    pub fov_mult_at: usize,
+    pub zoom_x_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
+    AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -89,6 +91,10 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// First-person horizontal 16:9 FOV in degrees (70..=120; 0 = title default).
+    FirstPersonFov,
+    /// Pause menu Exit Game clean shutdown (`larp_hle::exitgame`): 0 off, 1 on.
+    ExitGame,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -120,6 +126,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("off"),
+            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -135,6 +142,8 @@ impl Target {
             Target::MfgUnlocker => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("title"),
+            Target::ExitGame => Some("off"),
         }
     }
 
@@ -145,6 +154,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -170,6 +180,8 @@ impl Target {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::ExitGame
             | Target::Language => false,
         }
     }
@@ -338,9 +350,12 @@ pub const SETTINGS: &[Setting] = &[
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
+            c("72", 72.0),
+            c("90", 90.0),
             c("92", 92.0),
             c("120", 120.0),
             c("144", 144.0),
+            c("165", 165.0),
             c("240", 240.0),
             c("uncapped", 1000.0),
         ],
@@ -351,9 +366,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (dittosr\\ beside larp.exe, or LARP_DITTOSR_PATH), or NVIDIA DLSS Ray Reconstruction (dlss-rr, denoising too; needs nvngx_dlssd.dll in the model folder and falls back to DLSS on frames without its inputs), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (dittosr\\ beside larp.exe, or LARP_DITTOSR_PATH), NVIDIA DLSS Ray Reconstruction (dlss-rr), or Intel XeSS (xess\\ beside larp.exe, or LARP_XESS_PATH), in place of the title's own TAAU (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0), c("xess", 5.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -702,6 +717,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: "anti_lag2",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "AMD driver tick pacing (amdxc64.dll) so input stays fresh on GPU-bound AMD Radeon cards; integrates with FSR 3/4 frame generation.",
+        target: Target::AntiLag2,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_ANTILAG2"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -807,6 +832,38 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal 16:9 field of view (70-120 deg, Hor+) for first-person view, preserving ADS zoom and sprint widening. Takes effect live.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "exit_game",
+        page: Page::Picture,
+        label: "Pause menu Exit Game",
+        about: "Shows the Exit Game item in the pause menu and cleanly shuts down the game (saving pipeline cache). Takes effect at the next start.",
+        target: Target::ExitGame,
+        choices: SWITCH,
+        when: When::Start("the pause menu hook is installed once at start"),
+        env: Some("LARP_EXIT_GAME"),
     },
     Setting {
         key: "scaling_mode",

@@ -1404,6 +1404,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             .map_err(|hr| fail(hr, "reading the source"))?;
         let mut scratch = bounce_slot.get(size);
         let n = unpack(request, bc, tables, &source, &mut scratch[..size], None)?;
+        crate::exitgame::patch_inflated(&mut scratch[..n]);
         if let Some(wanted) = &wanted {
             kept = stats::timed(Phase::Store, || wanted.keep(&scratch[..n]));
         } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
@@ -1421,6 +1422,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, &source, out, records)?;
+                if bc == 0 && (options & ZLIB != 0) {
+                    crate::exitgame::patch_inflated(&mut out[..n]);
+                }
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
