@@ -141,6 +141,8 @@ impl TableSlab {
 const STAGE_BIND_PERSISTENT_MAX: usize = 4;
 const STAGE_BIND_MADE_MAX: usize = 8;
 const STAGE_BIND_WAYS: usize = 4;
+#[cfg(not(feature = "diagnostics"))]
+const STAGE_BIND_DEFAULT_WAYS: usize = 1;
 
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -187,7 +189,7 @@ impl Default for StageBindCache {
 }
 
 /// Active associativity of `State::stage_bind_cache` (`LARP_STAGE_CACHE_WAYS=1..=4`,
-/// default 4-way MRU to prevent cache thrashing when alternating pipelines).
+/// default 1-way direct overwrite since 99.4% of stage binds update transient tables).
 #[cfg(not(feature = "diagnostics"))]
 #[inline]
 fn stage_cache_ways() -> usize {
@@ -197,7 +199,7 @@ fn stage_cache_ways() -> usize {
             let w = std::env::var("LARP_STAGE_CACHE_WAYS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .map_or(STAGE_BIND_WAYS, |n| n.clamp(1, STAGE_BIND_WAYS)) as u8;
+                .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.clamp(1, STAGE_BIND_WAYS)) as u8;
             WAYS.store(w, Ordering::Relaxed);
             usize::from(w)
         }
@@ -5908,8 +5910,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        let pso_raw = p.pso.as_raw() as usize;
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
+        {
+        let _zp = larp_tracy::zone_fine!("bind: heaps_root_pso");
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
@@ -5951,7 +5956,6 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let pso_raw = p.pso.as_raw() as usize;
         let changed_pipeline = self.host_pipeline != pso_raw;
         if changed_pipeline {
             // SAFETY: an open list and a live pipeline.
@@ -5968,6 +5972,7 @@ impl State {
             // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
             unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
             self.host_depth_bias = Some(bias);
+        }
         }
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
@@ -6110,8 +6115,10 @@ impl State {
                             }
                         }
                         if let Some(view) = cache_hit {
+                            let _zh = larp_tracy::zone_fine!("bind: tables_cache_hit");
                             Some(view)
                         } else {
+                            let _zm = larp_tracy::zone_fine!("bind: tables_miss");
                             let mut made_vec = std::mem::take(&mut self.scratch.made);
                             made_vec.clear();
                             let view = self.table_lists(list, bl, t, plan, compute, &mut made_vec, &mut stage_counts);
@@ -6133,7 +6140,10 @@ impl State {
                                     }
                                 }
                                 #[cfg(not(feature = "diagnostics"))]
-                                if stage_idx < 4 && !made_overflow {
+                                if stage_idx < 4
+                                    && !made_overflow
+                                    && let Some(now) = stage_counts
+                                {
                                     let v = _v;
                                     let mut p_len = 0usize;
                                     let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
@@ -6159,17 +6169,17 @@ impl State {
                                             }
                                         }
                                     }
-                                    if p_fits
-                                        && let Some(now) = stage_counts
-                                    {
+                                    if p_fits {
                                         let ways = stage_cache_ways();
                                         let set = &mut self.stage_bind_cache[bind_idx][stage_idx];
-                                        // Evict an existing slot for the same PSO if present, else shift LRU.
-                                        let slot = (0..ways)
-                                            .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
-                                            .unwrap_or(ways - 1);
-                                        for w in (1..=slot).rev() {
-                                            set[w] = set[w - 1];
+                                        if ways > 1 {
+                                            // Evict an existing slot for the same PSO if present, else shift LRU.
+                                            let slot = (0..ways)
+                                                .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
+                                                .unwrap_or(ways - 1);
+                                            for w in (1..=slot).rev() {
+                                                set[w] = set[w - 1];
+                                            }
                                         }
                                         set[0] = StageBindCache {
                                             list_id,
@@ -6226,6 +6236,7 @@ impl State {
             let writes = t.stores;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
+                let _zmem = larp_tracy::zone_fine!("bind: memory_ready");
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
@@ -6239,6 +6250,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _zu = larp_tracy::zone_fine!("bind: user_data");
                 let dwords_usize = dwords as usize;
                 let idx = bind_idx;
                 let mut spill = if dwords_usize > 64 {
@@ -6320,23 +6332,26 @@ impl State {
             }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for &(slot, param) in &stage.root_cbvs {
-                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
-                else {
-                    once!(slot, "root view: a shader reads one the title did not set");
-                    continue;
-                };
-                // A constant buffer view inside a block the list handed
-                // out: the block's bytes (on 256 bytes of it only).
-                let block = self
-                    .upload_view(list, address)
-                    .map(|(_, _, gpu, _)| gpu)
-                    .filter(|gpu| gpu % 256 == 0);
-                let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                    continue;
-                };
-                // SAFETY: an open list; the address is in live memory.
-                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+            if !stage.root_cbvs.is_empty() {
+                let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
+                for &(slot, param) in &stage.root_cbvs {
+                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    else {
+                        once!(slot, "root view: a shader reads one the title did not set");
+                        continue;
+                    };
+                    // A constant buffer view inside a block the list handed
+                    // out: the block's bytes (on 256 bytes of it only).
+                    let block = self
+                        .upload_view(list, address)
+                        .map(|(_, _, gpu, _)| gpu)
+                        .filter(|gpu| gpu % 256 == 0);
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                        continue;
+                    };
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                }
             }
             const SPECIAL_SRV_MIN: u8 = larp_shader::emit::sites::SLOT_RTAS;
             const _: () = assert!(
@@ -6345,6 +6360,8 @@ impl State {
                     && larp_shader::emit::SLOT_STRIDES >= SPECIAL_SRV_MIN
                     && larp_shader::emit::SLOT_SHIFTS >= SPECIAL_SRV_MIN
             );
+            if !stage.root_srvs.is_empty() {
+            let _zs = larp_tracy::zone_fine!("bind: root_srvs");
             for &(slot, param) in &stage.root_srvs {
                 if slot >= SPECIAL_SRV_MIN {
                     if slot == larp_shader::emit::SLOT_MEMORY {
@@ -6441,6 +6458,9 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            }
+            if !stage.root_uavs.is_empty() {
+            let _zuv = larp_tracy::zone_fine!("bind: root_uavs");
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -6488,6 +6508,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+            }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8543,6 +8564,7 @@ impl State {
                 let mut owing_hi = 0usize;
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
+                let hv_range = host.heap_view_range();
                 for i in 0..n_entries {
                     let old = built.entries[i];
                     let k = old & tablefill::INDEX;
@@ -8621,7 +8643,7 @@ impl State {
                     };
                     let bytes_word = match &parsed {
                         crate::descriptor::ParsedRecord::Staged(r) => {
-                            bytes_word_from(list, host, &mut self.fed_held_list, r)
+                            bytes_word_from_range(list, host, hv_range, &mut self.fed_held_list, r)
                         }
                         _ => None,
                     };
@@ -8632,8 +8654,8 @@ impl State {
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
                         None => {
-                            touched_counts = true;
-                            self.list_entry(
+                            let mut entry_touched = false;
+                            let e = self.list_entry(
                                 list,
                                 in_range,
                                 host,
@@ -8644,7 +8666,10 @@ impl State {
                                 read_k,
                                 kept,
                                 Some(parsed),
-                            )?
+                                Some(&mut entry_touched),
+                            )?;
+                            touched_counts |= entry_touched;
+                            e
                         }
                     };
                     if entry.owed {
@@ -8706,6 +8731,7 @@ impl State {
                 built.owed = 0;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
+                let hv_range = host.heap_view_range();
                 for i in 0..built.entries.len() {
                     let e = built.entries[i];
                     let k = e & tablefill::INDEX;
@@ -8722,7 +8748,7 @@ impl State {
                     };
                     let bytes_word = match &parsed {
                         crate::descriptor::ParsedRecord::Staged(r) => {
-                            bytes_word_from(list, host, &mut self.fed_held_list, r)
+                            bytes_word_from_range(list, host, hv_range, &mut self.fed_held_list, r)
                         }
                         _ => None,
                     };
@@ -8742,6 +8768,7 @@ impl State {
                             reads.has(k),
                             None,
                             Some(parsed),
+                            None,
                         )?,
                     };
                     if entry.owed {
@@ -8812,6 +8839,7 @@ impl State {
                     reads.has(k),
                     kept,
                     pre_parsed,
+                    None,
                 );
                 let Some(entry) = entry else {
                     built.made = false;
@@ -8954,7 +8982,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, None, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -9261,6 +9289,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         pre_parsed: Option<crate::descriptor::ParsedRecord>,
+        mut touched_counts: Option<&mut bool>,
     ) -> Option<Entry> {
         use crate::descriptor::{ParsedRecord, stage::{self, Found, Got}};
         #[cfg(feature = "diagnostics")]
@@ -9334,6 +9363,9 @@ impl State {
                 };
                 match got {
                     Got::Staged(taken) => {
+                        if let Some(t) = touched_counts.as_deref_mut() {
+                            *t = true;
+                        }
                         // What its making noted (a structured view read raw).
                         #[cfg(feature = "diagnostics")]
                         let why = taken.why();
@@ -9402,6 +9434,9 @@ impl State {
                     }
                     Got::Direct(view) | Got::Other(view) => Some(view),
                     Got::Refused(view) => {
+                        if let Some(t) = touched_counts.as_deref_mut() {
+                            *t = true;
+                        }
                         null_read(&view);
                         let index = match kept_as(Own::Refused) {
                             Some(index) => index,
@@ -9467,6 +9502,9 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
+                    if let Some(t) = touched_counts.as_deref_mut() {
+                        *t = true;
+                    }
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
@@ -9481,6 +9519,9 @@ impl State {
                 }
             },
             Some(view) => {
+                if let Some(t) = touched_counts.as_deref_mut() {
+                    *t = true;
+                }
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
                     None => {
@@ -10707,7 +10748,7 @@ fn hold_fed_list(
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let mut dummy = 0u64;
-    bytes_word_from(list, host, &mut dummy, &r)
+    bytes_word_from_range(list, host, None, &mut dummy, &r)
 }
 
 #[cold]
@@ -10725,9 +10766,10 @@ fn bytes_word_hold_slow(
 }
 
 #[inline(always)]
-fn bytes_word_from(
+fn bytes_word_from_range(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
+    hv_range: Option<(u64, u64)>,
     fed_held_list: &mut u64,
     r: &crate::descriptor::Record,
 ) -> Option<u32> {
@@ -10735,7 +10777,15 @@ fn bytes_word_from(
         return None;
     }
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
-    let units = host.heap_view(at, len)?;
+    let units = if let Some((start, end)) = hv_range {
+        if at >= start && at + u64::from(len) <= end && (at - start).is_multiple_of(16) {
+            ((at - start) / 16) as u32
+        } else {
+            return None;
+        }
+    } else {
+        host.heap_view(at, len)?
+    };
     #[cfg(not(feature = "diagnostics"))]
     if *fed_held_list == list.id() {
         return Some(larp_shader::emit::BYTES_IN_HEAP | units);

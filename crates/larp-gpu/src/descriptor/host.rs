@@ -1435,6 +1435,18 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     #[inline]
+    /// Returns the initialized fed-heap view address range `(start, end)` so
+    /// table-building loops can hoist the `Acquire` load out of per-entry loops.
+    pub(crate) fn heap_view_range(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let end = self.heap_view.0[1].load(Acquire);
+        if end != 0 {
+            Some((self.heap_view.0[0].load(Relaxed), end))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         // (The end is stored last with Release: Acquire synchronizes `start`.)
@@ -2215,7 +2227,7 @@ impl HostHeap {
                 }
                 self.note_buffer_known(index, stride_and_kind, true);
                 if prev_made != 0 {
-                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -2307,7 +2319,7 @@ impl HostHeap {
                 }
                 self.note_buffer_known(index, stride_and_kind, true);
                 if prev_made != 0 {
-                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -2450,6 +2462,29 @@ impl HostHeap {
             }
             return None;
         }
+        // Lock-free fast-return for `mirror_by_discard` (`CopyDescriptors` / write
+        // callers): if this non-registry slot already holds the exact permanent inline
+        // key published with `Release` after completion, skip `stripe.lock()`.
+        if !need_view && !again && !for_draw {
+            let reg_word = (index as usize) >> 6;
+            let reg_bit = 1u64 << (index & 63);
+            let was_reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+            if !was_reg_tex {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                if tag == VIEW_TAG {
+                    let key = u64::from(generation) << 32 | u64::from(i);
+                    if key != 0
+                        && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+                        && super::key_never_expires(i, generation)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
         if crate::viewhold::before_lock() {
             self.make_ahead(index, handle, again);
         }
@@ -2591,7 +2626,7 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -2646,7 +2681,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
+                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -2715,7 +2750,12 @@ impl HostHeap {
             {
                 crate::bufahead::written(address, len);
             }
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            // Clear `made` with Release before mutating the slot so lock-free `Acquire`
+            // readers wait on `stripe.lock()` until descriptor + shift + keep finish.
+            let mut final_made = if later { 0 } else { key };
+            if prev_made != 0 {
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2751,7 +2791,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
-                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        final_made = 0;
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -2800,6 +2840,9 @@ impl HostHeap {
                     (None, Some(t)) => self.keep_shown(index, t),
                     (None, None) => self.keep(index, None),
                 }
+            }
+            if final_made != 0 {
+                self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
             }
         }
         Some(view)

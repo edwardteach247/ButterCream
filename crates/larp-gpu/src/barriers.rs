@@ -975,6 +975,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             }
             match group.kind {
                 GROUP_BUFFER => {
+                    let _zb = larp_tracy::zone_fine!("barrier: read_buf");
                     // SAFETY: the group holds `count` buffer barriers.
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
@@ -1022,6 +1023,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     }
                 }
                 GROUP_TEXTURE => {
+                    let _zt = larp_tracy::zone_fine!("barrier: read_tex");
                     // SAFETY: the group holds `count` texture barriers.
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
@@ -1764,7 +1766,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        list.stated_batch(&read.copies, &read.textures, &read.says);
+        {
+            let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
+            list.stated_batch(&read.copies, &read.textures, &read.says);
+        }
         let invalidates_twin = read.textures.iter().any(Texture::discards_contents);
         if invalidates_twin {
             list.invalidate_twin_contents();
@@ -1817,7 +1822,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.mark_gpu_barrier_work();
             }
-            record(&list.list7, &read.kept, &read.buffers, &read.textures);
+            {
+                let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
+                record(&list.list7, &read.kept, &read.buffers, &read.textures);
+            }
             if pure_global && read.kept.len() == 1 {
                 list.set_last_global_barrier(read.kept[0]);
             }
