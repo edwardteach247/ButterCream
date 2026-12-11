@@ -1302,7 +1302,12 @@ pub(crate) struct HostTexture {
     /// ([`HostTexture::at_handle`]: the state its uploads' drains leave it
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
+    /// Whether this host texture is a depth texture / aliased pool texture.
     rest: Option<u32>,
+    /// True once `copyback::buffers` registers a CPU readback buffer for this texture.
+    /// Allows `HostList::uses` to skip locking `deferred.wrote` on the 99.5% of write
+    /// textures that the CPU never reads back (`LARP_UAV_USES_FAST=1`).
+    copyback_tracked: std::sync::atomic::AtomicBool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2176,7 +2181,20 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
             rest: None,
+            copyback_tracked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Marks this host texture as having a CPU readback buffer (`crate::copyback::buffers`).
+    #[inline]
+    pub(crate) fn mark_copyback_tracked(&self) {
+        self.copyback_tracked.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether `crate::copyback::buffers` tracks CPU readbacks for this texture.
+    #[inline]
+    pub(crate) fn copyback_tracked(&self) -> bool {
+        self.copyback_tracked.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether this host texture is a depth texture placed in an aliased heap
