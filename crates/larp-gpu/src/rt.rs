@@ -2511,6 +2511,14 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
+/// Whether top-level structure `dest` has already been built and registered in
+/// view-heap slots (`shown_built` takes its fast in-place path).
+pub(super) fn is_top_shown_built(dest: u64) -> bool {
+    heap_slots()
+        .as_ref()
+        .is_some_and(|s| s.built.contains_key(&dest))
+}
+
 /// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
 /// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
 /// submission has finished ([`Remake`]), the empty top level until then; else they keep what
@@ -4163,7 +4171,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
                     copy.refresh(t, *at, *len, Ask::sized(Who::RtRange, *len));
                 }
                 c.hold(Box::new(copies.iter().map(|(copy, ..)| copy.clone()).collect::<Vec<_>>()));
-                record_jobs(ready, c, jobs, rehydrate, true);
+                record_jobs(ready, c, t, jobs, rehydrate, true);
                 if let Some(f) = after.take() {
                     f(t);
                 }
@@ -4181,7 +4189,7 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate, false);
+        let passes = record_jobs(ready, l, l, jobs, rehydrate, false);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -4198,7 +4206,14 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, after: impl FnOnce(
 /// [`record`] on the host list `l` (`compute`: true when recording onto the dedicated
 /// `LARP_RT_BUILD_QUEUE=compute` list, so layer-owned scratch is used instead of transient
 /// title scratch); whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, compute: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    defer_list: &HostList,
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+    compute: bool,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     // `ID3D12GraphicsCommandList7` inherits `BuildRaytracingAccelerationStructure`
     // from `ID3D12GraphicsCommandList4` — zero COM QueryInterface per batch.
@@ -4916,6 +4931,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         unsafe { l4.ResourceBarrier(&before) };
     }
     l.note_rt_write();
+    if compute {
+        defer_list.note_rt_write();
+    }
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));
     // The copies of the positions, from what the builds read.
@@ -4974,7 +4992,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
+        shown_built(defer_list, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some((scratch_res, recycle)) = scratch {

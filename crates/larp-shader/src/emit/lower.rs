@@ -1092,8 +1092,14 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
+    /// The program writes UAVs: barriers fence them too (fallback when
+    /// `LARP_PRUNE_UAV_FENCES=0`).
     writes_uavs: bool,
+    /// Reachability-guided set of `s_barrier` sites `(block, inst)` that can
+    /// observe a prior UAV write AND have a reachable subsequent memory access
+    /// (`LARP_PRUNE_UAV_FENCES`, default ON). `None` when disabled or when
+    /// `!writes_uavs`.
+    uav_fenced: Option<HashSet<(usize, usize)>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3430,10 +3436,8 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(is_uav_write);
+        let uav_fenced = (writes_uavs && prune_uav_fences()).then(|| uav_fenced_barriers(p));
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3784,6 +3788,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_fenced,
             src0: None,
             console_lanes,
             split_lds,
@@ -8574,7 +8579,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let need_uav = match &self.uav_fenced {
+                    Some(fenced) => fenced.contains(&(b, i)),
+                    None => self.writes_uavs,
+                };
+                // DXIL requires at least one memory fence flag (`TGSM_FENCE = 8` or
+                // `UAV_FENCE_GLOBAL = 2`) on `dx.op.barrier`; pruning `2` leaves `1 | 8`.
+                let mode = if need_uav { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -17489,10 +17500,184 @@ mod int_image_load_tests {
     }
 }
 
+/// `LARP_PRUNE_UAV_FENCES` (default ON, `=0` disables): reachability-guided
+/// pruning of global device-memory UAV fences (`UAV_FENCE_GLOBAL`, bit 1) on
+/// `s_barrier` instructions that cannot lie between a UAV write and a
+/// subsequent memory access (e.g. LDS-only reduction/sort barriers executed
+/// before final UAV output stores). Registered in [`crate::SWITCHES`].
+fn prune_uav_fences() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PRUNE_UAV_FENCES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn is_uav_write(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+        && (inst.name().contains("store") || inst.name().contains("atomic"))
+}
+
+#[inline]
+fn is_uav_access(inst: &Inst) -> bool {
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+    )
+}
+
+/// Computes the exact subset of `s_barrier` sites `(block, inst)` in `p` that
+/// require `UAV_FENCE_GLOBAL` (bit 1): those reachable from at least one UAV
+/// write (`is_uav_write`) along any CFG path (including loop backedges) AND
+/// from which at least one memory access (`is_uav_access`) or indirect exit
+/// is reachable.
+fn uav_fenced_barriers(p: &Program) -> HashSet<(usize, usize)> {
+    let n = p.blocks.len();
+    let mut write_in = vec![false; n];
+    let mut write_out: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|blk| blk.insts.iter().any(is_uav_write))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if write_out[b] {
+                for succ in p.blocks[b].exit.successors() {
+                    if succ < n && !write_in[succ] {
+                        write_in[succ] = true;
+                        if !write_out[succ] {
+                            write_out[succ] = true;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut access_out: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|blk| matches!(blk.exit, crate::ir::Exit::Indirect))
+        .collect();
+    let mut access_in: Vec<bool> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, blk)| access_out[b] || blk.insts.iter().any(is_uav_access))
+        .collect();
+    changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if access_in[b] {
+                for &pred in &p.blocks[b].preds {
+                    if pred < n && !access_out[pred] {
+                        access_out[pred] = true;
+                        if !access_in[pred] {
+                            access_in[pred] = true;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fenced = HashSet::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        let has_barrier = blk
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier");
+        if !has_barrier {
+            continue;
+        }
+        let len = blk.insts.len();
+        let mut before = vec![false; len];
+        let mut seen_write = write_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            before[i] = seen_write;
+            if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+        let mut seen_access = access_out[b];
+        for (i, inst) in blk.insts.iter().enumerate().rev() {
+            if matches!(inst.fields, Fields::Sopp { .. })
+                && inst.name() == "s_barrier"
+                && before[i]
+                && seen_access
+            {
+                fenced.insert((b, i));
+            }
+            if is_uav_access(inst) {
+                seen_access = true;
+            }
+        }
+    }
+    fenced
+}
+
 #[cfg(test)]
 mod user_zero_tests {
-    use super::user_zero_for;
+    use super::{uav_fenced_barriers, user_zero_for};
+    use crate::gfx10::{Encoding, Fields, Instruction};
+    use crate::ir::{Block, Exit, Inst, Program};
     use crate::native::HwStage;
+
+    fn mk_inst(words: &[u32]) -> Inst {
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Append s_endpgm so gfx10::decode terminates cleanly.
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let decoded = crate::gfx10::decode(&bytes).expect("decode test inst");
+        let machine = decoded.into_iter().next().expect("decoded inst");
+        let fields = machine.fields(false);
+        Inst {
+            machine,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn mk_barrier() -> Inst {
+        let inst = mk_inst(&[0xBF8A_0000]);
+        assert_eq!(inst.name(), "s_barrier");
+        inst
+    }
+
+    fn mk_buf_store() -> Inst {
+        // MUBUF buffer_store_dword (GFX10 op 0x1c -> 0xE0700000 0x00000000)
+        let inst = mk_inst(&[0xE070_0000, 0x0000_0000]);
+        assert!(inst.name().contains("store"), "got {:?}", inst.name());
+        inst
+    }
+
+    fn mk_buf_load() -> Inst {
+        // MUBUF buffer_load_dword (GFX10 op 0x0c -> 0xE0300000 0x00000000)
+        let inst = mk_inst(&[0xE030_0000, 0x0000_0000]);
+        assert!(inst.name().contains("load"), "got {:?}", inst.name());
+        inst
+    }
+
+    fn mk_nop() -> Inst {
+        Inst {
+            machine: Instruction {
+                offset: 0,
+                encoding: Encoding::Sopp,
+                opcode: 0,
+                words: vec![0xBF80_0000],
+            },
+            fields: Fields::Sopp { imm: 0 },
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
 
     #[test]
     fn only_nvidia_graphics_stages_add_the_host_zero() {
@@ -17500,5 +17685,63 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+
+    #[test]
+    fn uav_fence_pruned_before_first_write_and_after_last_access() {
+        let p = Program {
+            wave64: false,
+            vgprs: 8,
+            inputs: Vec::new(),
+            blocks: vec![
+                // Block 0: barrier BEFORE any UAV write -> pruned!
+                Block {
+                    offset: 0,
+                    preds: vec![],
+                    phis: vec![],
+                    insts: vec![mk_nop(), mk_barrier(), mk_buf_store(), mk_barrier(), mk_nop()],
+                    exit: Exit::End,
+                },
+            ],
+        };
+        let fenced = uav_fenced_barriers(&p);
+        assert!(fenced.is_empty(), "expected both barriers pruned, got {fenced:?}");
+    }
+
+    #[test]
+    fn uav_fence_kept_between_write_and_load_and_across_loop_backedge() {
+        // Block 0 -> Block 1 (barrier, store) -> backedge to Block 1 or exit Block 2 (load)
+        let p = Program {
+            wave64: false,
+            vgprs: 8,
+            inputs: Vec::new(),
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: vec![],
+                    phis: vec![],
+                    insts: vec![mk_barrier()], // before loop: no write precedes it -> pruned!
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 4,
+                    preds: vec![0, 1],
+                    phis: vec![],
+                    insts: vec![mk_barrier(), mk_buf_store()], // loop backedge carries store to barrier -> KEPT!
+                    exit: Exit::Branch { taken: 1, not_taken: 2 },
+                },
+                Block {
+                    offset: 16,
+                    preds: vec![1],
+                    phis: vec![],
+                    insts: vec![mk_barrier(), mk_buf_load()], // write in block 1 -> barrier -> load -> KEPT!
+                    exit: Exit::End,
+                },
+            ],
+        };
+        let fenced = uav_fenced_barriers(&p);
+        assert!(!fenced.contains(&(0, 0)), "entry barrier before write must be pruned");
+        assert!(fenced.contains(&(1, 0)), "loop barrier reachable from backedge store must be fenced");
+        assert!(fenced.contains(&(2, 0)), "post-loop barrier before load must be fenced");
     }
 }
