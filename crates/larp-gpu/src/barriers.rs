@@ -442,6 +442,21 @@ pub(crate) fn scoped_buffer_barriers() -> bool {
     })
 }
 
+/// Phase 13A (`LARP_SCOPED_MULTI_BARRIER`, default ON; `0`/`off`/`false` disables):
+/// resolves multi-sub-buffer ranges (`shadow::existing_copies`, up to 8 backing copies),
+/// elides global barriers on unbacked registered buffers, and skips spurious global
+/// barriers on non-UAV depth-twin texture transitions.
+pub(crate) fn scoped_multi_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SCOPED_MULTI_BARRIER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
+        on
+    })
+}
+
 /// Whether `(sync, access)` can be emitted safely as a `D3D12_BUFFER_BARRIER`.
 fn buffer_barrier_eligible(sync: [u32; 2], access: [u32; 2]) -> bool {
     let g = Global { sync, access };
@@ -893,6 +908,8 @@ pub(crate) struct Read {
     /// and the host `Shadow`s keeping their `ID3D12Resource`s alive.
     buffers: Vec<Buffer>,
     buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Reusable scratch buffer for `shadow::existing_copies` (0 allocs per barrier call).
+    copy_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
@@ -999,6 +1016,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     let scoped_buf = scoped_buffer_barriers();
+                    let scoped_multi = scoped_buf && scoped_multi_barriers();
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -1013,27 +1031,58 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             && buffer_barrier_eligible(r.sync, r.access)
                             && let Some((ptr, len)) =
                                 crate::resource::buffer_bytes(r.resource as crate::object::This)
-                            && let Some(shadow) = crate::shadow::existing_single_copy(ptr as u64, len)
                         {
-                            let raw = shadow.buffer.as_raw();
-                            if !read
-                                .buffer_copies
-                                .iter()
-                                .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
-                            {
-                                read.buffer_copies.push(shadow);
+                            if scoped_multi {
+                                match crate::shadow::existing_copies(ptr as u64, len, &mut read.copy_scratch) {
+                                    crate::shadow::ExistingCopies::Scoped(_) => {
+                                        if g.orders_indirect() {
+                                            read.orders_indirect = true;
+                                        }
+                                        for shadow in read.copy_scratch.drain(..) {
+                                            let raw = shadow.buffer.as_raw();
+                                            if !read
+                                                .buffer_copies
+                                                .iter()
+                                                .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
+                                            {
+                                                read.buffer_copies.push(shadow);
+                                            }
+                                            read.buffers.push(Buffer {
+                                                sync: r.sync,
+                                                access: r.access,
+                                                resource: raw,
+                                                offset: 0,
+                                                size: u64::MAX,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    crate::shadow::ExistingCopies::NoneBacked => {
+                                        continue;
+                                    }
+                                    crate::shadow::ExistingCopies::Fallback => {}
+                                }
+                            } else if let Some(shadow) = crate::shadow::existing_single_copy(ptr as u64, len) {
+                                let raw = shadow.buffer.as_raw();
+                                if !read
+                                    .buffer_copies
+                                    .iter()
+                                    .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
+                                {
+                                    read.buffer_copies.push(shadow);
+                                }
+                                if g.orders_indirect() {
+                                    read.orders_indirect = true;
+                                }
+                                read.buffers.push(Buffer {
+                                    sync: r.sync,
+                                    access: r.access,
+                                    resource: raw,
+                                    offset: 0,
+                                    size: u64::MAX,
+                                });
+                                continue;
                             }
-                            if g.orders_indirect() {
-                                read.orders_indirect = true;
-                            }
-                            read.buffers.push(Buffer {
-                                sync: r.sync,
-                                access: r.access,
-                                resource: raw,
-                                offset: 0,
-                                size: u64::MAX,
-                            });
-                            continue;
                         }
                         read.take(g);
                     }
@@ -1254,12 +1303,16 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
+            // The shaders' unordered access is the twin's, a texture the
+            // entry does not name: emit its sync and access as a global
+            // barrier ONLY when either layout touches UNORDERED_ACCESS.
+            // Pure depth transitions (e.g. DEPTH_STENCIL_WRITE -> SHADER_RESOURCE)
+            // never touch the twin and are fully ordered by the host depth
+            // texture barrier below (avoiding spurious ANY_ACCESS global stalls).
+            if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS || !scoped_multi_barriers() {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
             // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
             // explicitly discarded by the title, so copying them is a no-op.
             let discard = (r.flags & 1) != 0;

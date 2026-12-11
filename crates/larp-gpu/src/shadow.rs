@@ -2078,7 +2078,9 @@ pub(crate) fn let_go_idle() {
         let (ns, nl) = next_cursor.unwrap_or((0, 0));
         SWEEP_START.store(ns, Ordering::Relaxed);
         SWEEP_LEN.store(nl, Ordering::Relaxed);
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let removed: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        LOOSE_COUNT.store(map.len(), Ordering::Release);
+        removed
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5369,6 +5371,144 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Outcome of [`existing_copies`] for scoped `D3D12_BUFFER_BARRIER` / UAV barrier emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingCopies {
+    /// Range resolved cleanly to `1..=8` existing host `Shadow`s pushed into `out`.
+    Scoped(usize),
+    /// Range is enclosed by a registered title buffer and has NO existing host GPU
+    /// shadow/window backing any overlapping slice yet (no host barrier needed).
+    NoneBacked,
+    /// Range is unregistered, has an out-of-class buffer object, spans `> 8` host
+    /// buffers, or touches arena memory not covered by a single piece: emit a global barrier.
+    Fallback,
+}
+
+const MAX_SCOPED_BARRIER_COPIES: usize = 8;
+
+/// Pure B-tree overlap scan used by [`existing_copies`] (and unit-tested directly).
+/// Returns `Some(enclosed)` when all overlapping entries are in-class and unique
+/// shadows fit within `max`, or `None` when the caller must fall back to a global barrier.
+fn collect_overlapping_entries<S: Clone>(
+    map: &BTreeMap<(u64, usize), Entry<S>>,
+    address: u64,
+    end: u64,
+    max: usize,
+    same_res: impl Fn(&S, &S) -> bool,
+    out: &mut Vec<S>,
+) -> Option<bool> {
+    let mut enclosed = false;
+    let mut push = |s: &S| -> bool {
+        if out.iter().any(|existing| same_res(existing, s)) {
+            return true;
+        }
+        if out.len() >= max {
+            return false;
+        }
+        out.push(s.clone());
+        true
+    };
+    for (_, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+        if e.end <= address {
+            continue;
+        }
+        if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+            out.clear();
+            return None;
+        }
+        if let Some(s) = &e.shadow
+            && !push(s)
+        {
+            out.clear();
+            return None;
+        }
+        if e.end >= end {
+            enclosed = true;
+        }
+    }
+    for (_, e) in map.range((
+        std::ops::Bound::Excluded((address, usize::MAX)),
+        std::ops::Bound::Excluded((end, 0)),
+    )) {
+        if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+            out.clear();
+            return None;
+        }
+        if let Some(s) = &e.shadow
+            && !push(s)
+        {
+            out.clear();
+            return None;
+        }
+    }
+    Some(enclosed)
+}
+
+/// Resolves all existing backing host [`Shadow`]s overlapping `[address, address + len)`
+/// WITHOUT creating new shadows or mutating tables, for scoped `D3D12_BUFFER_BARRIER`
+/// emission (`crate::barriers`, `crate::list`).
+pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> ExistingCopies {
+    out.clear();
+    if len == 0 {
+        return ExistingCopies::Fallback;
+    }
+    let Some(end) = address.checked_add(len) else {
+        return ExistingCopies::Fallback;
+    };
+    // Lock-free fast paths first (fed graphics heap, streamed pieces, TLS cache).
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        out.push(Arc::clone(fed));
+        return ExistingCopies::Scoped(1);
+    }
+    if crate::pieces::holds(address, len) {
+        return match crate::pieces::answer(address) {
+            Some(s) => {
+                out.push(s);
+                ExistingCopies::Scoped(1)
+            }
+            None => ExistingCopies::Fallback,
+        };
+    }
+    if let Some(copy) = kept_single_copy(address, end) {
+        out.push(copy);
+        return ExistingCopies::Scoped(1);
+    }
+    let same_raw = |a: &Arc<Shadow>, b: &Arc<Shadow>| -> bool {
+        use windows::core::Interface;
+        a.buffer.as_raw() == b.buffer.as_raw()
+    };
+    let Some(found_enclosing) = ({
+        let map = buffers();
+        collect_overlapping_entries(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, out)
+    }) else {
+        return ExistingCopies::Fallback;
+    };
+    // Check loose windows only when at least one window is alive (0 in steady-state gameplay).
+    if LOOSE_COUNT.load(Ordering::Acquire) > 0 {
+        let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, s) in loose.range((address.saturating_sub(WINDOW), 0)..(end, 0)) {
+            if k.0 + k.1 <= address {
+                continue;
+            }
+            if out.iter().any(|existing| same_raw(existing, s)) {
+                continue;
+            }
+            if out.len() >= MAX_SCOPED_BARRIER_COPIES {
+                out.clear();
+                return ExistingCopies::Fallback;
+            }
+            out.push(Arc::clone(s));
+        }
+    }
+    if !out.is_empty() {
+        ExistingCopies::Scoped(out.len())
+    } else if found_enclosing && !crate::pager::in_arena(address as usize, len as usize) {
+        ExistingCopies::NoneBacked
+    } else {
+        ExistingCopies::Fallback
+    }
+}
+
 /// Resolves the single existing backing host [`Shadow`] covering the entire
 /// `[address, address + len)` range WITHOUT creating a new shadow or mutating
 /// tables, for scoped `D3D12_BUFFER_BARRIER` emission (`crate::barriers`).
@@ -6406,6 +6546,8 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+/// Fast lock-free count of entries in [`LOOSE`] (updated under `LOOSE` lock).
+static LOOSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
@@ -6451,6 +6593,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(Shadow::owned_copy(start, len, true, false)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_COUNT.store(map.len(), Ordering::Release);
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
@@ -6494,6 +6637,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     note(&shadow);
     crate::cardmem::placeline::note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_COUNT.store(map.len(), Ordering::Release);
     crate::descriptor::stage::changed(start, start + len);
     crate::bufahead::note_created();
     Some(shadow)
@@ -6524,6 +6668,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
                 return false;
             }
             let old = map.remove(&(start, len));
+            LOOSE_COUNT.store(map.len(), Ordering::Release);
             crate::descriptor::stage::changed(start, start + len);
             old
         };
@@ -7310,7 +7455,7 @@ mod retire_and_carded_tests {
         }
     }
 
-    fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
+    fn test_entry<S>(end: u64, shadow: Option<S>) -> Entry<S> {
         Entry { end, shadow, taken: false, taken_ring: false, upload: false, object: None }
     }
 
@@ -7392,5 +7537,58 @@ mod retire_and_carded_tests {
         drop(winner);
         assert!(card_dirty_from(&carded, take_mock_dirty).is_empty());
         assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn collect_overlapping_entries_handles_nested_dedup_unbacked_and_cap() {
+        use super::{MAX_SCOPED_BARRIER_COPIES, collect_overlapping_entries};
+        // Outer 174 MiB buffer with 3 inner sub-buffers (two sharing resource 10, one unbacked).
+        let mut map = BTreeMap::from([
+            ((0x1000_0000, 1), test_entry(0x1ae0_0000, Some(10u32))),
+            ((0x1001_0000, 2), test_entry(0x1002_0000, Some(10u32))),
+            ((0x1005_0000, 3), test_entry(0x1006_0000, Some(20u32))),
+            ((0x1008_0000, 4), test_entry(0x1009_0000, None)),
+        ]);
+        let mut out = Vec::new();
+        let enclosed = collect_overlapping_entries(
+            &map,
+            0x1000_0000,
+            0x1ae0_0000,
+            MAX_SCOPED_BARRIER_COPIES,
+            |a, b| a == b,
+            &mut out,
+        );
+        assert_eq!(enclosed, Some(true));
+        assert_eq!(out, vec![10, 20]);
+
+        // Unbacked registered range (no shadow on outer or inner) -> enclosed=true, out=[].
+        let map_empty: BTreeMap<(u64, usize), Entry<u32>> = BTreeMap::from([
+            ((0x2000_0000, 1), test_entry(0x2010_0000, None)),
+            ((0x2002_0000, 2), test_entry(0x2003_0000, None)),
+        ]);
+        out.clear();
+        assert_eq!(
+            collect_overlapping_entries(&map_empty, 0x2000_0000, 0x2010_0000, MAX_SCOPED_BARRIER_COPIES, |a, b| a == b, &mut out),
+            Some(true),
+        );
+        assert!(out.is_empty());
+
+        // Unregistered range -> enclosed=false, out=[].
+        assert_eq!(
+            collect_overlapping_entries(&map_empty, 0x3000_0000, 0x3001_0000, MAX_SCOPED_BARRIER_COPIES, |a, b| a == b, &mut out),
+            Some(false),
+        );
+        assert!(out.is_empty());
+
+        // Exceeding MAX_SCOPED_BARRIER_COPIES returns None (caller falls back to global barrier).
+        for k in 0..=(MAX_SCOPED_BARRIER_COPIES as u64) {
+            map.insert((0x1100_0000 + k * 0x1000, 100 + k as usize), test_entry(0x1100_0800 + k * 0x1000, Some(100 + k as u32)));
+        }
+        out.clear();
+        assert_eq!(
+            collect_overlapping_entries(&map, 0x1000_0000, 0x1ae0_0000, MAX_SCOPED_BARRIER_COPIES, |a, b| a == b, &mut out),
+            None,
+        );
+        assert!(out.is_empty());
     }
 }

@@ -1538,30 +1538,56 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let mut saw_buffer = false;
         let mut need_null_uav = false;
         let mut scoped_bufs: Vec<usize> = Vec::new();
+        let mut copy_scratch = Vec::new();
         let scoped_on = crate::barriers::scoped_buffer_barriers();
+        let scoped_multi = scoped_on && crate::barriers::scoped_multi_barriers();
         for b in barriers {
             if b.kind != 1
                 && !b.first.is_null()
                 && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
             {
                 saw_buffer = true;
-                if scoped_on
-                    && !need_null_uav
-                    && len > 0
-                    && let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len)
-                {
-                    use windows::core::Interface;
-                    let raw = shadow.buffer.as_raw() as usize;
-                    if !scoped_bufs.contains(&raw) {
-                        scoped_bufs.push(raw);
-                        list.hold_copy(&shadow);
-                        host.push(Barrier {
-                            kind: 2,
-                            flags: 0,
-                            first: raw as This,
-                            second: 0,
-                            last: 0,
-                        });
+                if scoped_on && !need_null_uav && len > 0 {
+                    if scoped_multi {
+                        match crate::shadow::existing_copies(addr as u64, len, &mut copy_scratch) {
+                            crate::shadow::ExistingCopies::Scoped(_) => {
+                                use windows::core::Interface;
+                                for shadow in copy_scratch.drain(..) {
+                                    let raw = shadow.buffer.as_raw() as usize;
+                                    if !scoped_bufs.contains(&raw) {
+                                        scoped_bufs.push(raw);
+                                        list.hold_copy(&shadow);
+                                        host.push(Barrier {
+                                            kind: 2,
+                                            flags: 0,
+                                            first: raw as This,
+                                            second: 0,
+                                            last: 0,
+                                        });
+                                    }
+                                }
+                            }
+                            crate::shadow::ExistingCopies::NoneBacked => {}
+                            crate::shadow::ExistingCopies::Fallback => {
+                                need_null_uav = true;
+                            }
+                        }
+                    } else if let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len) {
+                        use windows::core::Interface;
+                        let raw = shadow.buffer.as_raw() as usize;
+                        if !scoped_bufs.contains(&raw) {
+                            scoped_bufs.push(raw);
+                            list.hold_copy(&shadow);
+                            host.push(Barrier {
+                                kind: 2,
+                                flags: 0,
+                                first: raw as This,
+                                second: 0,
+                                last: 0,
+                            });
+                        }
+                    } else {
+                        need_null_uav = true;
                     }
                 } else {
                     need_null_uav = true;
