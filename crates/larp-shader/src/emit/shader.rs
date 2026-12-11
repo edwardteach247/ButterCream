@@ -19,6 +19,9 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where canonical global static samplers (`CANONICAL_SAMPLERS[0..27]`) are
+/// bound (`s0..s26, space2`) for unified global root signatures (`LARP_GLOBAL_ROOT_SIG=1`).
+pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -362,6 +365,10 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    /// Bitmask of canonical static samplers (`0..27`) bound in [`GLOBAL_SAMPLER_SPACE`].
+    pub global_samplers: u32,
+    /// Bit n: canonical global sampler n is used for comparison sampling.
+    pub global_cmp_samplers: u32,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -462,6 +469,8 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            global_samplers: 0,
+            global_cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -744,6 +753,33 @@ impl Shader {
             0
         };
         self.annotate(block, h, 14 | cmp, 0)
+    }
+
+    /// The handle of canonical global static sampler `idx` (`0..27`) in
+    /// [`GLOBAL_SAMPLER_SPACE`].
+    pub fn global_sampler_handle(&mut self, block: usize, idx: u32, cmp: bool) -> V {
+        debug_assert!(idx < 32);
+        self.global_samplers |= 1u32 << idx;
+        if cmp {
+            self.global_cmp_samplers |= 1u32 << idx;
+        }
+        let bind = [
+            self.m.i32(idx),
+            self.m.i32(idx),
+            self.m.i32(GLOBAL_SAMPLER_SPACE),
+            self.m.i8(3), // sampler
+        ];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let (i, f) = (self.m.i32(idx), self.m.bool(false));
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, i, f],
+        );
+        self.annotate(block, h, 14 | if cmp { 0x8000 } else { 0 }, 0)
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1065,15 +1101,16 @@ impl Shader {
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
-            if self.samplers > 0 {
+            if self.samplers > 0 || self.global_samplers != 0 {
                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
+                let mut next_id = 0u32;
                 for n in 0..self.samplers {
                     let kind = (self.cmp_samplers >> n & 1) as u32;
                     let ops = vec![
-                        Some(i32c(&mut self, n)),
+                        Some(i32c(&mut self, next_id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, SAMPLER_SPACE)),
@@ -1083,11 +1120,36 @@ impl Shader {
                         Some(i32c(&mut self, kind)),
                         None,
                     ];
+                    next_id += 1;
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 1,
                         space: SAMPLER_SPACE,
                         register: n,
+                        dxil_kind: 14,
+                    });
+                }
+                let mut gmask = self.global_samplers;
+                while gmask != 0 {
+                    let idx = gmask.trailing_zeros();
+                    gmask &= gmask - 1;
+                    let kind = (self.global_cmp_samplers >> idx & 1) as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, next_id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, GLOBAL_SAMPLER_SPACE)),
+                        Some(i32c(&mut self, idx)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, kind)),
+                        None,
+                    ];
+                    next_id += 1;
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 1,
+                        space: GLOBAL_SAMPLER_SPACE,
+                        register: idx,
                         dxil_kind: 14,
                     });
                 }

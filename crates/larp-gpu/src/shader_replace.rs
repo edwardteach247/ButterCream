@@ -242,6 +242,19 @@ fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
     select_variant(file)
 }
 
+/// True when an active replacement DXIL exists for `(hash, stage)` and binds
+/// any immediate sampler in `space0` (`s<n> space0`). Those shaders must keep
+/// `space0` samplers during translation so `shader_replace::apply` accepts them
+/// (and fall back cleanly to a bespoke root signature).
+pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
+    if FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
+        return false;
+    }
+    ReplacementHash::parse(hash)
+        .and_then(|h| file(h, stage))
+        .is_some_and(|f| f.bindings.iter().any(|b| b.kind == 1 && b.space == SAMPLER_SPACE))
+}
+
 /// Said once by the host when its device is made (`crate::posfetch::after_device`).
 pub(crate) fn set_triangle_positions(supported: bool) {
     let set = *TRIANGLE_POSITIONS.get_or_init(|| supported);
@@ -1023,6 +1036,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
+        global_samplers_mask: 0,
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
