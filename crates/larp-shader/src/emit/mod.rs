@@ -684,8 +684,18 @@ fn emit_forms(
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
-    // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    // two host waves exchange them. With `LARP_WAVE32_NATIVE=1` (default ON), any un-ruled
+    // wave64 compute program with no guest LDS (or explicit `own_barriers`) that passes the
+    // exact `wave_local` proof also takes native Wave32 directly — eliminating all
+    // `exchange_halves` barriers while keeping every early-out and skip intact.
+    let lds_bytes = match native.io {
+        crate::native::StageIo::Cs(cs) => cs.lds_bytes(),
+        _ => 0,
+    };
+    let auto_local = lower::wave32_native()
+        && by_hash::rule(c).is_none()
+        && (lds_bytes == 0 || by_hash::current_lowering().own_barriers.is_some());
+    if (by_hash::rule(c) == Some(by_hash::Rule::LocalWaves) || auto_local)
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
@@ -767,6 +777,15 @@ fn emit_forms(
             let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
+            }
+        }
+        // With `LARP_WAVE32_NATIVE=1`, try exact `with_local_waves` on the unstripped program
+        // BEFORE `without_early_outs`/`without_skips` so wave-local LDS shaders keep their
+        // early-outs and drop `exchange_halves` barriers (while keeping `split_lds` for LDS).
+        if lower::wave32_native() && !exact_only && by_hash::rule(c).is_none() && idiom(p, st) {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];

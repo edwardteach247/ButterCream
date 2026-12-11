@@ -375,6 +375,10 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// Flatten 2D/3D compute thread groups to `[group, 1, 1]` even when `t[0] % wave == 0`
+    /// so every 32-lane host warp holds consecutive `flattenedThreadIdInGroup` indices
+    /// without a `wave_base()` LDS counter/barrier (`LARP_WAVE32_NATIVE=1`).
+    pub force_flat_group: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -388,7 +392,10 @@ impl Shader {
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
-                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                let prod = t.iter().product::<u32>();
+                wave != 0
+                    && prod % wave == 0
+                    && (t[0] % wave != 0 || (self.force_flat_group && (t[1] > 1 || t[2] > 1)))
             }
             _ => false,
         }
@@ -462,6 +469,7 @@ impl Shader {
             ordered_views: false,
             threads: None,
             wave_size: None,
+            force_flat_group: false,
             lds_dwords: 0,
             lds: None,
             main,
