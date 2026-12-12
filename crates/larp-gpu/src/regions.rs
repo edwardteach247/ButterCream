@@ -184,17 +184,56 @@ const TAKEN_PAGE_SIZE: usize = 1 << TAKEN_PAGE_SHIFT;
 const TAKEN_PAGE_WORDS: usize = 1024; // 65,536 pages = 4 GiB
 const TAKEN_PAGE_SPAN: usize = TAKEN_PAGE_WORDS * 64 * TAKEN_PAGE_SIZE;
 static TAKEN_PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
-static TAKEN_PAGE_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
 static TAKEN_PAGES: [AtomicU64; TAKEN_PAGE_WORDS] = [const { AtomicU64::new(0) }; TAKEN_PAGE_WORDS];
 
-/// Marks pages covered by `[start, end)` in [`TAKEN_PAGES`], or increments
-/// [`TAKEN_PAGE_OVERFLOW`] if outside the 4 GiB bitmap window. Must hold `OWNED.write()`.
-fn taken_pages_add(start: usize, end: usize) {
+/// Inline seqlock-guarded list of `Owner::Taken` spans lying outside the 4 GiB
+/// `TAKEN_PAGES` WC-heap window (e.g., coherent-heap readback buffers). Prevents
+/// a single coherent readback from poisoning the 64 KiB bitmap for the whole run.
+const TAKEN_OVERFLOW_INLINE: usize = 32;
+static TAKEN_OVERFLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_OVERFLOW_SPANS: [(AtomicUsize, AtomicUsize); TAKEN_OVERFLOW_INLINE] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; TAKEN_OVERFLOW_INLINE];
+
+/// Rebuilds [`TAKEN_OVERFLOW_SPANS`] from `owned` for all `Owner::Taken` entries
+/// outside `[base, base + TAKEN_PAGE_SPAN)`. Must hold `OWNED.write()`.
+fn owned_publish_taken_overflow(owned: &BTreeMap<usize, (usize, Owner)>, base: usize) {
+    let base_end = if base == 0 { 0 } else { base.saturating_add(TAKEN_PAGE_SPAN) };
+    let mut spans = [(0usize, 0usize); TAKEN_OVERFLOW_INLINE];
+    let mut count = 0usize;
+    let mut overflow = false;
+    for (&s, &(e, o)) in owned {
+        if o == Owner::Taken && (base == 0 || s < base || e > base_end) {
+            if count < TAKEN_OVERFLOW_INLINE {
+                spans[count] = (s, e);
+                count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    let seq = OWNED_SEQ.load(Relaxed);
+    OWNED_SEQ.store(seq.wrapping_add(1), Release);
+    std::sync::atomic::fence(Release);
+    if overflow {
+        TAKEN_OVERFLOW_COUNT.store(usize::MAX, Relaxed);
+    } else {
+        for (i, &(s, e)) in spans.iter().enumerate().take(count) {
+            TAKEN_OVERFLOW_SPANS[i].0.store(s, Relaxed);
+            TAKEN_OVERFLOW_SPANS[i].1.store(e, Relaxed);
+        }
+        TAKEN_OVERFLOW_COUNT.store(count, Relaxed);
+    }
+    OWNED_SEQ.store(seq.wrapping_add(2), Release);
+}
+
+/// Marks pages covered by `[start, end)` in [`TAKEN_PAGES`], or records the span
+/// in [`TAKEN_OVERFLOW_SPANS`] if outside the 4 GiB WC bitmap window. Must hold `OWNED.write()`.
+fn taken_pages_add(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
     let mut base = TAKEN_PAGE_BASE.load(Relaxed);
     if base == 0 {
         let wc_base = if WC_HEAPS.count.load(Acquire) > 0 {
-            let b = WC_HEAPS.slots[0].0.load(Relaxed) & !(TAKEN_PAGE_SIZE - 1);
-            if b != 0 && b <= start && end <= b.saturating_add(TAKEN_PAGE_SPAN) { b } else { 0 }
+            WC_HEAPS.slots[0].0.load(Relaxed) & !(TAKEN_PAGE_SIZE - 1)
         } else {
             0
         };
@@ -202,7 +241,7 @@ fn taken_pages_add(start: usize, end: usize) {
         TAKEN_PAGE_BASE.store(base, Release);
     }
     if start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
-        TAKEN_PAGE_OVERFLOW.fetch_add(1, Release);
+        owned_publish_taken_overflow(owned, base);
         return;
     }
     let first = (start - base) >> TAKEN_PAGE_SHIFT;
@@ -226,7 +265,7 @@ fn taken_pages_add(start: usize, end: usize) {
 fn taken_pages_remove(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
     let base = TAKEN_PAGE_BASE.load(Relaxed);
     if base == 0 || start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
-        TAKEN_PAGE_OVERFLOW.fetch_sub(1, Release);
+        owned_publish_taken_overflow(owned, base);
         return;
     }
     let first = (start - base) >> TAKEN_PAGE_SHIFT;
@@ -240,19 +279,61 @@ fn taken_pages_remove(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end
     }
 }
 
+/// Returns `true` if `[at, end)` is guaranteed to overlap NO out-of-window
+/// `Owner::Taken` buffer in [`TAKEN_OVERFLOW_SPANS`].
+#[inline]
+fn taken_overflow_empty(at: usize, end: usize) -> bool {
+    // Fast lock-free check: 0 overflow spans needs no seqlock read.
+    if TAKEN_OVERFLOW_COUNT.load(Acquire) == 0 {
+        return true;
+    }
+    loop {
+        let s1 = OWNED_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let count = TAKEN_OVERFLOW_COUNT.load(Relaxed);
+        if count > TAKEN_OVERFLOW_INLINE {
+            return false;
+        }
+        let mut hit = false;
+        for slot in TAKEN_OVERFLOW_SPANS.iter().take(count) {
+            let s = slot.0.load(Relaxed);
+            let e = slot.1.load(Relaxed);
+            if s < end && at < e {
+                hit = true;
+                break;
+            }
+        }
+        std::sync::atomic::fence(Acquire);
+        if OWNED_SEQ.load(Relaxed) == s1 {
+            return !hit;
+        }
+    }
+}
+
 /// Returns `true` if `[at, end)` is guaranteed to overlap NO `Owner::Taken`
-/// buffer according to the lock-free 64 KiB page bitmap.
+/// buffer according to [`TAKEN_OVERFLOW_SPANS`] + the lock-free 64 KiB page bitmap.
 #[inline]
 fn taken_pages_empty(at: usize, end: usize) -> bool {
-    if TAKEN_PAGE_OVERFLOW.load(Acquire) != 0 {
+    if !taken_overflow_empty(at, end) {
         return false;
     }
     let base = TAKEN_PAGE_BASE.load(Acquire);
-    if base == 0 || at < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
+    if base == 0 {
         return false;
     }
-    let first = (at - base) >> TAKEN_PAGE_SHIFT;
-    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
+    let base_end = base.saturating_add(TAKEN_PAGE_SPAN);
+    // Completely outside the 4 GiB bitmap window, and all out-of-window taken
+    // spans were checked above: guaranteed empty.
+    if end <= base || at >= base_end {
+        return true;
+    }
+    let clipped_at = at.max(base);
+    let clipped_end = end.min(base_end);
+    let first = (clipped_at - base) >> TAKEN_PAGE_SHIFT;
+    let last = (clipped_end - 1 - base) >> TAKEN_PAGE_SHIFT;
     if last - first > 256 {
         return false;
     }
@@ -271,6 +352,25 @@ fn taken_pages_empty(at: usize, end: usize) -> bool {
         }
     }
     TAKEN_PAGES[w1].load(Acquire) & (u64::MAX >> (63 - (last & 63))) == 0
+}
+
+/// Lightweight seqlock read of `(OWNED_TAKEN_MIN, OWNED_TAKEN_MAX)` only,
+/// skipping the 8-slot `pools` array initialization and loads for taken-only queries.
+#[inline]
+fn taken_bounds_snapshot() -> (usize, usize) {
+    loop {
+        let s1 = OWNED_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let taken_min = OWNED_TAKEN_MIN.load(Relaxed);
+        let taken_max = OWNED_TAKEN_MAX.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if OWNED_SEQ.load(Relaxed) == s1 {
+            return (taken_min, taken_max);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -710,8 +810,8 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
+    let (taken_min, taken_max) = taken_bounds_snapshot();
+    if end <= taken_min || at >= taken_max || taken_pages_empty(at, end) {
         return false;
     }
     touches_taken_slow(at, end)
@@ -730,8 +830,8 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
+    let (taken_min, taken_max) = taken_bounds_snapshot();
+    if end <= taken_min || at >= taken_max || taken_pages_empty(at, end) {
         return false;
     }
     in_taken_slow(at, end)
@@ -750,8 +850,8 @@ pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     if from >= to || !ANY_TAKEN.load(Acquire) {
         return Vec::new();
     }
-    let snap = owned_snapshot();
-    if to <= snap.taken_min || from >= snap.taken_max || taken_pages_empty(from, to) {
+    let (taken_min, taken_max) = taken_bounds_snapshot();
+    if to <= taken_min || from >= taken_max || taken_pages_empty(from, to) {
         return Vec::new();
     }
     taken_in_slow(from, to)
@@ -845,8 +945,8 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
         return Vec::new();
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    if end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end) {
+    let (taken_min, taken_max) = taken_bounds_snapshot();
+    if end <= taken_min || at >= taken_max || taken_pages_empty(at, end) {
         return Vec::new();
     }
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
@@ -862,7 +962,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
         return false;
     }
     owned.insert(start, (end, Owner::Taken));
-    taken_pages_add(start, end);
+    taken_pages_add(&owned, start, end);
     let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
     let prev_max = OWNED_TAKEN_MAX.load(Relaxed);
     let new_min = prev_min.min(start);

@@ -592,8 +592,11 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| fast_hash256(&s))
+        if s.len() < rb.len {
+            s.resize(rb.len, 0);
+        }
+        let slice = &mut s[..rb.len];
+        crate::host::read_title(rb.start as *const u8, slice).then(|| fast_hash256(slice))
     })
 }
 

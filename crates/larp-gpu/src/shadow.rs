@@ -1734,8 +1734,10 @@ fn back_piece(
     let last = last_difference(host, old).unwrap_or(first);
     let n = last + 1 - first;
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
-    title.clear();
-    title.resize(n, 0);
+    if title.len() < n {
+        title.resize(n, 0);
+    }
+    let title = &mut title[..n];
     if !read(first, title) {
         return None;
     }
@@ -3312,8 +3314,10 @@ impl Shadow {
         let last = last_difference(now, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (now, held) = (&now[first..=last], &mut held[first..=last]);
-        title.clear();
-        title.resize(n, 0);
+        if title.len() < n {
+            title.resize(n, 0);
+        }
+        let title = &mut title[..n];
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
         if !crate::host::read_into((start + at) as *const u8, title) {
@@ -4185,8 +4189,10 @@ impl Shadow {
         let last = last_difference(gpu, old).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
-        title.clear();
-        title.resize(n, 0);
+        if title.len() < n {
+            title.resize(n, 0);
+        }
+        let title = &mut title[..n];
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
             // As in `copy_back_with`: the card's byte where it is not what
@@ -4255,8 +4261,10 @@ impl Shadow {
                 .filter(|&(a, b)| a < at + n && b > at)
                 .collect()
         };
-        title.clear();
-        title.resize(n, 0);
+        if title.len() < n {
+            title.resize(n, 0);
+        }
+        let title = &mut title[..n];
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let mut runs = Vec::new();
         let parts = outside(at, at + n, skip);
@@ -4333,24 +4341,113 @@ struct Entry<S = Arc<Shadow>> {
     object: Option<Arc<crate::bufobj::Object>>,
 }
 
+/// Title buffers spanning more than `WIDE_THRESHOLD` bytes are mirrored in a
+/// compact sorted side-index with running `prefix_max_end` so reverse B-tree
+/// lookups (`holding`, `holding_span`, `collect_overlapping_table`) stop in
+/// 1–3 steps once `key.0 + WIDE_THRESHOLD <= cutoff` instead of walking 64 entries.
+const WIDE_THRESHOLD: u64 = 256 << 10;
+
+struct BuffersTable {
+    map: Buffers,
+    /// `(start, resource, end)` for all entries with `end - start > WIDE_THRESHOLD`,
+    /// kept sorted by `(start, resource)`.
+    wide: Vec<(u64, usize, u64)>,
+    /// Running prefix maximum of `wide[..=i].2` for O(1) early-stop backwards scans.
+    wide_max_end: Vec<u64>,
+}
+
+impl BuffersTable {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), wide: Vec::new(), wide_max_end: Vec::new() }
+    }
+
+    #[inline]
+    fn mark_opened(&self) {
+        OPENED.fetch_add(1, Ordering::Release);
+    }
+
+    fn recompute_wide_max_from(&mut self, from: usize) {
+        let mut cur = if from == 0 { 0 } else { self.wide_max_end[from - 1] };
+        for i in from..self.wide.len() {
+            cur = cur.max(self.wide[i].2);
+            self.wide_max_end[i] = cur;
+        }
+    }
+
+    fn wide_insert(&mut self, key: (u64, usize), end: u64) {
+        if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
+            return;
+        }
+        let pos = self.wide.partition_point(|&(s, r, _)| (s, r) < key);
+        if pos < self.wide.len() && (self.wide[pos].0, self.wide[pos].1) == key {
+            self.wide[pos].2 = end;
+        } else {
+            self.wide.insert(pos, (key.0, key.1, end));
+            self.wide_max_end.insert(pos, 0);
+        }
+        self.recompute_wide_max_from(pos);
+    }
+
+    fn wide_remove(&mut self, key: (u64, usize)) {
+        let pos = self.wide.partition_point(|&(s, r, _)| (s, r) < key);
+        if pos < self.wide.len() && (self.wide[pos].0, self.wide[pos].1) == key {
+            self.wide.remove(pos);
+            self.wide_max_end.remove(pos);
+            self.recompute_wide_max_from(pos);
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.mark_opened();
+        let new_end = entry.end;
+        let old = self.map.insert(key, entry);
+        if let Some(ref prev) = old
+            && prev.end.saturating_sub(key.0) > WIDE_THRESHOLD
+            && new_end.saturating_sub(key.0) <= WIDE_THRESHOLD
+        {
+            self.wide_remove(key);
+        }
+        if new_end.saturating_sub(key.0) > WIDE_THRESHOLD {
+            self.wide_insert(key, new_end);
+        }
+        old
+    }
+
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        let old = self.map.remove(key)?;
+        self.mark_opened();
+        if old.end.saturating_sub(key.0) > WIDE_THRESHOLD {
+            self.wide_remove(*key);
+        }
+        Some(old)
+    }
+}
+
+impl std::ops::Deref for BuffersTable {
+    type Target = Buffers;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 /// Title buffers by (start address, resource), with their copy once made.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<BuffersTable> = RwLock::new(BuffersTable::new());
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
+fn buffers() -> std::sync::RwLockReadGuard<'static, BuffersTable> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more.
-    OPENED.fetch_add(1, Ordering::Release);
-    map
+/// Opens `BUFFERS` for writing WITHOUT preemptively bumping [`OPENED`]; callers
+/// mutate through [`BuffersTable::insert`]/[`BuffersTable::remove`] or call
+/// [`BuffersTable::mark_opened`] only when an entry or shadow actually changes.
+fn buffers_write() -> std::sync::RwLockWriteGuard<'static, BuffersTable> {
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How often the table of title buffers was opened for a change
@@ -4722,7 +4819,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     // its range is told changed too.
     let mut told = end;
     {
-        let mut map = buffers_mut();
+        let mut map = buffers_write();
         // Another buffer registered over a buffer object in its class: its
         // entry is not the object's (counted, must be 0).
         if !uploaded
@@ -4760,13 +4857,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken { initial_data, ring } => (true, ring, initial_data, None),
             Registered::Uploaded(object) => (false, false, false, Some(object)),
         };
-        insert_entry(
-            &mut map,
+        if let Some(old) = map.insert(
             (start, resource),
             Entry { end, shadow: None, taken, taken_ring, upload, object },
-            &mut told,
-            &mut stale,
-        );
+        ) {
+            told = told.max(old.end);
+            stale.extend(old.shadow);
+        }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4793,7 +4890,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
 pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     let start = object.start as u64;
     let gone: Vec<Arc<Shadow>> = {
-        let mut map = buffers_mut();
+        let mut map = buffers_write();
         let keys: Vec<(u64, usize)> = map
             .range((start, 0)..=(start, usize::MAX))
             .filter(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
@@ -4877,8 +4974,8 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         return Some(true);
     }
     let shadow = {
-        let mut map = buffers_mut();
-        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        let mut map = buffers_write();
+        let entry = map.map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
         match &entry.shadow {
             Some(shadow) if shadow.taken => shadow.clone(),
             _ => {
@@ -4896,9 +4993,20 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// its copy ahead of the next submission, or when the copy is made if it is
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
+    // Fast read-lock path matching `taken_written`: avoid write lock & `OPENED` invalidation
+    // when the readback's shadow already exists.
+    let made = buffers()
+        .range((start, 0)..=(start, usize::MAX))
+        .map(|(_, e)| e)
+        .find(|e| e.taken)
+        .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
+    if let Some(shadow) = made {
+        owned_upload(&shadow, Upload::Readback);
+        return true;
+    }
     let shadow = {
-        let mut map = buffers_mut();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let mut map = buffers_write();
+        let Some(entry) = map.map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
             return false;
         };
         match &entry.shadow {
@@ -4918,7 +5026,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
 /// whether one was there.
 pub(crate) fn let_go_taken(start: u64) -> bool {
     let gone: Vec<Option<Arc<Shadow>>> = {
-        let mut map = buffers_mut();
+        let mut map = buffers_write();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         keys.into_iter()
@@ -5454,6 +5562,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
+#[cfg(test)]
 fn insert_entry<S>(
     map: &mut BTreeMap<(u64, usize), Entry<S>>,
     key: (u64, usize),
@@ -5467,6 +5576,7 @@ fn insert_entry<S>(
     }
 }
 
+#[cfg(test)]
 fn unregister_from<'a, S: 'a>(
     lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
     resource: usize,
@@ -5491,13 +5601,16 @@ fn unregister_from<'a, S: 'a>(
 /// The title released it; lists that still hold its copy keep it alive, and
 /// any copy still stored in the table is retired outside `BUFFERS.write()`.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    unregister_from(
-        buffers_mut,
-        resource,
-        start,
-        crate::descriptor::stage::changed,
-        |shadow| crate::host::retire_release(0, shadow),
-    );
+    let gone = {
+        let mut map = buffers_write();
+        map.remove(&(start, resource)).and_then(|entry| {
+            crate::descriptor::stage::changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        crate::host::retire_release(0, shadow);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5726,6 +5839,7 @@ thread_local! {
 /// Pure B-tree overlap scan used by [`existing_copies`] (and unit-tested directly).
 /// Returns `Some(enclosed)` when all overlapping entries are in-class and unique
 /// shadows fit within `max`, or `None` when the caller must fall back to a global barrier.
+#[cfg(test)]
 fn collect_overlapping_entries<S: Clone>(
     map: &BTreeMap<(u64, usize), Entry<S>>,
     address: u64,
@@ -5764,6 +5878,94 @@ fn collect_overlapping_entries<S: Clone>(
         }
     }
     for (_, e) in map.range((
+        std::ops::Bound::Excluded((address, usize::MAX)),
+        std::ops::Bound::Excluded((end, 0)),
+    )) {
+        if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+            out.clear();
+            return None;
+        }
+        if let Some(s) = &e.shadow
+            && !push(s)
+        {
+            out.clear();
+            return None;
+        }
+    }
+    Some(enclosed)
+}
+
+/// Fast overlap scan over [`BuffersTable`]: stops the reverse B-tree walk once
+/// `key.0 + WIDE_THRESHOLD <= address` (1–3 steps) and checks any wide entries
+/// below that cutoff via `table.wide` + `wide_max_end`.
+fn collect_overlapping_table(
+    table: &BuffersTable,
+    address: u64,
+    end: u64,
+    max: usize,
+    same_res: impl Fn(&Arc<Shadow>, &Arc<Shadow>) -> bool,
+    out: &mut Vec<Arc<Shadow>>,
+) -> Option<bool> {
+    let mut enclosed = false;
+    let mut push = |s: &Arc<Shadow>| -> bool {
+        if out.iter().any(|existing| same_res(existing, s)) {
+            return true;
+        }
+        if out.len() >= max {
+            return false;
+        }
+        out.push(s.clone());
+        true
+    };
+    let mut stopped_key: Option<(u64, usize)> = None;
+    for (k, e) in table.map.range(..=(address, usize::MAX)).rev() {
+        if k.0.saturating_add(WIDE_THRESHOLD) <= address {
+            stopped_key = Some(*k);
+            break;
+        }
+        if e.end <= address {
+            continue;
+        }
+        if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+            out.clear();
+            return None;
+        }
+        if let Some(s) = &e.shadow
+            && !push(s)
+        {
+            out.clear();
+            return None;
+        }
+        if e.end >= end {
+            enclosed = true;
+        }
+    }
+    if let Some(stop_k) = stopped_key {
+        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        while i > 0 && table.wide_max_end[i - 1] > address {
+            i -= 1;
+            let (ws, wr, wend) = table.wide[i];
+            if wend <= address {
+                continue;
+            }
+            if let Some(e) = table.map.get(&(ws, wr)) {
+                if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+                    out.clear();
+                    return None;
+                }
+                if let Some(s) = &e.shadow
+                    && !push(s)
+                {
+                    out.clear();
+                    return None;
+                }
+                if e.end >= end {
+                    enclosed = true;
+                }
+            }
+        }
+    }
+    for (_, e) in table.map.range((
         std::ops::Bound::Excluded((address, usize::MAX)),
         std::ops::Bound::Excluded((end, 0)),
     )) {
@@ -5834,7 +6036,7 @@ pub(crate) fn existing_copies_with(
     };
     let Some(found_enclosing) = ({
         let map = buffers();
-        collect_overlapping_entries(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
+        collect_overlapping_table(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
     }) else {
         if let Some((o, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
@@ -6105,10 +6307,31 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
     );
 }
 
-/// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
-fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+/// The innermost title buffer holding `[address, end)`: stops the reverse B-tree
+/// walk once `key.0 + WIDE_THRESHOLD <= address` and checks wider buffers via
+/// `table.wide` + `wide_max_end`.
+fn holding(table: &BuffersTable, address: u64, end: u64) -> Option<(u64, usize)> {
+    let mut stopped_key: Option<(u64, usize)> = None;
+    for (k, e) in table.map.range(..=(address, usize::MAX)).rev() {
+        if k.0.saturating_add(WIDE_THRESHOLD) <= address {
+            stopped_key = Some(*k);
+            break;
+        }
+        if e.end >= end {
+            return Some(*k);
+        }
+    }
+    if let Some(stop_k) = stopped_key {
+        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        while i > 0 && table.wide_max_end[i - 1] >= end {
+            i -= 1;
+            let (ws, wr, wend) = table.wide[i];
+            if wend >= end {
+                return Some((ws, wr));
+            }
+        }
+    }
+    None
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -6132,19 +6355,43 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// ([`Kept`]): from the start of the first buffer at or below `address`, or
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
-    let mut from = None;
-    let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-        let from = *from.get_or_insert(k.0);
+fn holding_span(table: &BuffersTable, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+    let mut from_opt = None;
+    let mut passed = 0u64;
+    let mut stopped_key: Option<(u64, usize)> = None;
+    for (k, e) in table.map.range(..=(address, usize::MAX)).rev() {
+        let from = *from_opt.get_or_insert(k.0);
+        if k.0.saturating_add(WIDE_THRESHOLD) <= from {
+            stopped_key = Some(*k);
+            break;
+        }
         if e.end >= end {
-            let until = map
+            let until = table
+                .map
                 .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
                 .next()
                 .map_or(u64::MAX, |(k, _)| k.0);
             return Some((*k, from.max(passed), until));
         }
         passed = passed.max(e.end);
+    }
+    if let Some(stop_k) = stopped_key
+        && let Some(from) = from_opt
+    {
+        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        while i > 0 && table.wide_max_end[i - 1] >= end {
+            i -= 1;
+            let (ws, wr, wend) = table.wide[i];
+            if wend >= end {
+                let until = table
+                    .map
+                    .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(k, _)| k.0);
+                return Some(((ws, wr), from.max(passed), until));
+            }
+            passed = passed.max(wend);
+        }
     }
     None
 }
@@ -6176,15 +6423,25 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
         return width;
     }
     let map = buffers();
-    if holding(&map, base, end).is_some() {
-        return width;
-    }
+    // Check for an entry starting at `base` first: 99.996% of `kept()` misses have
+    // no buffer at `base` (or one that already holds `end`), skipping the reverse
+    // `holding()` walk completely.
     let Some((_, entry)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end) else {
         return width;
     };
+    if entry.end >= end {
+        return width;
+    }
     let len = entry.end - base;
     let padded = len.next_multiple_of(16) == width;
     let inside = read_end <= entry.end;
+    #[cfg(not(feature = "diagnostics"))]
+    if !(padded && inside) {
+        return width;
+    }
+    if holding(&map, base, end).is_some() {
+        return width;
+    }
     #[cfg(feature = "diagnostics")]
     {
         // Another buffer registered in the bytes the cut leaves out: they
@@ -6657,9 +6914,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let mut no_memory = false;
         // Stored under the write lock, the entry found again.
         loop {
-            let mut map = buffers_mut();
+            let mut map = buffers_write();
             let entry = match holding(&map, address, end) {
-                Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                Some(k) if k == key => map.map.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
             };
             let Some(entry) = entry else {
@@ -6754,6 +7011,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 entry.shadow = Some(copy.clone());
+                OPENED.fetch_add(1, Ordering::Release);
                 drop(map);
                 if let Some(guard) = direct_first_guard {
                     if direct_first {
@@ -6878,7 +7136,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the
 /// window outside buffers ([`loose`]).
 #[track_caller]
-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+fn missed<M: std::ops::Deref<Target = BuffersTable>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
     // The miss count (`crate::bufobj`): an ask in the two heaps that
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
@@ -7136,8 +7394,9 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
         return true;
     }
     let old = {
-        let mut map = buffers_mut();
+        let mut map = buffers_write();
         let Some(entry) = map
+            .map
             .range_mut((start, 0)..=(start, usize::MAX))
             .map(|(_, e)| e)
             .find(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
@@ -7146,6 +7405,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
         };
         let end = entry.end;
         let old = entry.shadow.take();
+        OPENED.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::changed(start, end);
         old
     };

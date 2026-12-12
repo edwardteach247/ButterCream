@@ -189,7 +189,9 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static RELEASED_TARGETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static COPY_BARRIER_FOR: AtomicU64 = AtomicU64::new(0);
+/// Per-copy-queue frame-ahead barrier stamps (`[0]` = `copy_queue`, `[1]` = `stream_copy_queue`)
+/// so `stream_copy_queue` never consumes `copy_queue`'s frame-ahead barrier (and vice versa).
+static COPY_BARRIER_FOR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static QUEUE_BARRIER_FOR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRESENTS_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
@@ -429,25 +431,26 @@ pub(crate) fn is_outstanding() -> bool {
     outstanding().is_some()
 }
 
-pub(crate) fn copy_barrier(completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
+pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
     let Some((value, targets)) = outstanding() else {
         return (None, None);
     };
-    if COPY_BARRIER_FOR.load(Acquire) == value {
+    let slot = &COPY_BARRIER_FOR[queue_idx.min(1)];
+    if slot.load(Acquire) == value {
         return (Some(value), None);
     }
-    COPY_BARRIER_FOR.store(value, Release);
+    slot.store(value, Release);
     if !completed.iter().zip(targets).any(|(&c, t)| c < t) {
         return (Some(value), None);
     }
     (Some(value), (mode() == ONE).then_some(targets))
 }
 
-pub(crate) fn copy_sent(completed: [u64; 2], seen: Option<u64>) {
+pub(crate) fn copy_sent(queue_idx: usize, completed: [u64; 2], seen: Option<u64>) {
     let Some(seen_value) = seen else { return };
     let Some((value, targets)) = outstanding() else { return };
     if value == seen_value
-        && COPY_BARRIER_FOR.load(Acquire) != value
+        && COPY_BARRIER_FOR[queue_idx.min(1)].load(Acquire) != value
         && completed.iter().zip(targets).any(|(&c, t)| c < t)
     {
         hazard(Z_COPY, format_args!("copy-queue send after release of {value:#x} without GPU barrier"));

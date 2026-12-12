@@ -763,7 +763,8 @@ unsafe fn mac_tiled_avx(
     }
 }
 
-/// 2-pair tiled fused AVX+FMA complex MAC (halves `yr/yi` L1 load/store traffic).
+/// Bin-tiled fused AVX+FMA complex MAC: keeps 16 bins (`ar0/ai0/ar1/ai1`) in YMM
+/// registers across all active partitions, eliminating intermediate `yr/yi` loads/stores.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -779,115 +780,88 @@ unsafe fn mac_tiled_avx_fma(
 ) {
     use std::arch::x86_64::*;
 
+    if pairs.is_empty() {
+        yr.fill(0.0);
+        yi.fill(0.0);
+        return;
+    }
+
     let hr_base = h_re.as_ptr();
     let hi_base = h_im.as_ptr();
     let xr_base = x_re.as_ptr();
     let xi_base = x_im.as_ptr();
     let sr = yr.as_mut_ptr();
     let si = yi.as_mut_ptr();
+    let (h_first, x_first) = pairs[0];
+    let rest = &pairs[1..];
 
-    let mut p_idx = 0;
-    if pairs.len() >= 2 {
-        let (h0, x0) = pairs[0];
-        let (h1, x1) = pairs[1];
-        let mut k = 0;
-        while k < b {
-            unsafe {
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(hr_base.add(h0 + k)),
-                    _mm256_loadu_ps(hi_base.add(h0 + k)),
-                    _mm256_loadu_ps(xr_base.add(x0 + k)),
-                    _mm256_loadu_ps(xi_base.add(x0 + k)),
-                );
-                let mut ar = _mm256_mul_ps(xr0, hr0);
-                let mut ai = _mm256_mul_ps(xr0, hi0);
-                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
-                ai = _mm256_fmadd_ps(xi0, hr0, ai);
+    let mut k = 0;
+    while k + 16 <= b {
+        unsafe {
+            let hr0 = _mm256_loadu_ps(hr_base.add(h_first + k));
+            let hi0 = _mm256_loadu_ps(hi_base.add(h_first + k));
+            let xr0 = _mm256_loadu_ps(xr_base.add(x_first + k));
+            let xi0 = _mm256_loadu_ps(xi_base.add(x_first + k));
+            let mut ar0 = _mm256_fnmadd_ps(xi0, hi0, _mm256_mul_ps(xr0, hr0));
+            let mut ai0 = _mm256_fmadd_ps(xi0, hr0, _mm256_mul_ps(xr0, hi0));
 
-                let (hr1, hi1, xr1, xi1) = (
-                    _mm256_loadu_ps(hr_base.add(h1 + k)),
-                    _mm256_loadu_ps(hi_base.add(h1 + k)),
-                    _mm256_loadu_ps(xr_base.add(x1 + k)),
-                    _mm256_loadu_ps(xi_base.add(x1 + k)),
-                );
-                ar = _mm256_fmadd_ps(xr1, hr1, ar);
-                ai = _mm256_fmadd_ps(xr1, hi1, ai);
-                ar = _mm256_fnmadd_ps(xi1, hi1, ar);
-                ai = _mm256_fmadd_ps(xi1, hr1, ai);
+            let hr1 = _mm256_loadu_ps(hr_base.add(h_first + k + 8));
+            let hi1 = _mm256_loadu_ps(hi_base.add(h_first + k + 8));
+            let xr1 = _mm256_loadu_ps(xr_base.add(x_first + k + 8));
+            let xi1 = _mm256_loadu_ps(xi_base.add(x_first + k + 8));
+            let mut ar1 = _mm256_fnmadd_ps(xi1, hi1, _mm256_mul_ps(xr1, hr1));
+            let mut ai1 = _mm256_fmadd_ps(xi1, hr1, _mm256_mul_ps(xr1, hi1));
 
-                _mm256_storeu_ps(sr.add(k), ar);
-                _mm256_storeu_ps(si.add(k), ai);
+            for &(hp, xp) in rest {
+                let hr0 = _mm256_loadu_ps(hr_base.add(hp + k));
+                let hi0 = _mm256_loadu_ps(hi_base.add(hp + k));
+                let xr0 = _mm256_loadu_ps(xr_base.add(xp + k));
+                let xi0 = _mm256_loadu_ps(xi_base.add(xp + k));
+                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                let hr1 = _mm256_loadu_ps(hr_base.add(hp + k + 8));
+                let hi1 = _mm256_loadu_ps(hi_base.add(hp + k + 8));
+                let xr1 = _mm256_loadu_ps(xr_base.add(xp + k + 8));
+                let xi1 = _mm256_loadu_ps(xi_base.add(xp + k + 8));
+                ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
             }
-            k += 8;
+
+            _mm256_storeu_ps(sr.add(k), ar0);
+            _mm256_storeu_ps(si.add(k), ai0);
+            _mm256_storeu_ps(sr.add(k + 8), ar1);
+            _mm256_storeu_ps(si.add(k + 8), ai1);
         }
-        p_idx = 2;
-    } else {
-        yr.fill(0.0);
-        yi.fill(0.0);
+        k += 16;
     }
 
-    while p_idx + 2 <= pairs.len() {
-        let (h0, x0) = pairs[p_idx];
-        let (h1, x1) = pairs[p_idx + 1];
-        let mut k = 0;
-        while k < b {
-            unsafe {
-                let mut ar = _mm256_loadu_ps(sr.add(k));
-                let mut ai = _mm256_loadu_ps(si.add(k));
-
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(hr_base.add(h0 + k)),
-                    _mm256_loadu_ps(hi_base.add(h0 + k)),
-                    _mm256_loadu_ps(xr_base.add(x0 + k)),
-                    _mm256_loadu_ps(xi_base.add(x0 + k)),
-                );
-                ar = _mm256_fmadd_ps(xr0, hr0, ar);
-                ai = _mm256_fmadd_ps(xr0, hi0, ai);
-                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
-                ai = _mm256_fmadd_ps(xi0, hr0, ai);
-
-                let (hr1, hi1, xr1, xi1) = (
-                    _mm256_loadu_ps(hr_base.add(h1 + k)),
-                    _mm256_loadu_ps(hi_base.add(h1 + k)),
-                    _mm256_loadu_ps(xr_base.add(x1 + k)),
-                    _mm256_loadu_ps(xi_base.add(x1 + k)),
-                );
-                ar = _mm256_fmadd_ps(xr1, hr1, ar);
-                ai = _mm256_fmadd_ps(xr1, hi1, ai);
-                ar = _mm256_fnmadd_ps(xi1, hi1, ar);
-                ai = _mm256_fmadd_ps(xi1, hr1, ai);
-
-                _mm256_storeu_ps(sr.add(k), ar);
-                _mm256_storeu_ps(si.add(k), ai);
+    while k < b {
+        unsafe {
+            let hr0 = _mm256_loadu_ps(hr_base.add(h_first + k));
+            let hi0 = _mm256_loadu_ps(hi_base.add(h_first + k));
+            let xr0 = _mm256_loadu_ps(xr_base.add(x_first + k));
+            let xi0 = _mm256_loadu_ps(xi_base.add(x_first + k));
+            let mut ar0 = _mm256_fnmadd_ps(xi0, hi0, _mm256_mul_ps(xr0, hr0));
+            let mut ai0 = _mm256_fmadd_ps(xi0, hr0, _mm256_mul_ps(xr0, hi0));
+            for &(hp, xp) in rest {
+                let hr0 = _mm256_loadu_ps(hr_base.add(hp + k));
+                let hi0 = _mm256_loadu_ps(hi_base.add(hp + k));
+                let xr0 = _mm256_loadu_ps(xr_base.add(xp + k));
+                let xi0 = _mm256_loadu_ps(xi_base.add(xp + k));
+                ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
             }
-            k += 8;
+            _mm256_storeu_ps(sr.add(k), ar0);
+            _mm256_storeu_ps(si.add(k), ai0);
         }
-        p_idx += 2;
-    }
-
-    while p_idx < pairs.len() {
-        let (h0, x0) = pairs[p_idx];
-        let mut k = 0;
-        while k < b {
-            unsafe {
-                let mut ar = _mm256_loadu_ps(sr.add(k));
-                let mut ai = _mm256_loadu_ps(si.add(k));
-                let (hr0, hi0, xr0, xi0) = (
-                    _mm256_loadu_ps(hr_base.add(h0 + k)),
-                    _mm256_loadu_ps(hi_base.add(h0 + k)),
-                    _mm256_loadu_ps(xr_base.add(x0 + k)),
-                    _mm256_loadu_ps(xi_base.add(x0 + k)),
-                );
-                ar = _mm256_fmadd_ps(xr0, hr0, ar);
-                ai = _mm256_fmadd_ps(xr0, hi0, ai);
-                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
-                ai = _mm256_fmadd_ps(xi0, hr0, ai);
-                _mm256_storeu_ps(sr.add(k), ar);
-                _mm256_storeu_ps(si.add(k), ai);
-            }
-            k += 8;
-        }
-        p_idx += 1;
+        k += 8;
     }
 }
 

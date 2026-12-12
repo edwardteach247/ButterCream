@@ -2816,7 +2816,7 @@ fn mirror_heap_slot(
 }
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
-    const CHUNK: usize = 32;
+    const CHUNK: usize = 128;
     let _retire_batch = crate::descriptor::host::batch_retire_guard();
     // SAFETY: valid for the duration of the active job.
     let heap = unsafe { &*job.heap };
@@ -2920,12 +2920,12 @@ impl HeapMirrorPool {
         }
         let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shared = self.shared;
-        // Scale helper wake count gently (~1024 slots per helper) so medium sweeps
-        // avoid waking cold threads while large bursts (>= 4096 slots) engage all cores.
-        let wake_helpers = if slots.len() >= 4096 {
+        // Scale helper wake count (~512 slots per helper) so medium streaming bursts
+        // (512-2047 slots) parallelize cleanly while large bursts engage all cores.
+        let wake_helpers = if slots.len() >= 3072 {
             self.helpers
         } else {
-            (slots.len() / 1024).clamp(1, self.helpers)
+            (slots.len() / 512).clamp(1, self.helpers)
         };
         if wake_helpers == 0 {
             for (k, &index) in slots.iter().enumerate() {
@@ -3275,7 +3275,7 @@ fn run_heap_pass_core(
     if all {
         why[3] = slots.len() as u64;
         if picks.passes == 0 && slots.len() > 1024 {
-            picks.by_entry.reserve(slots.len() / 2);
+            picks.by_entry.reserve(slots.len());
             picks.spans.reserve(8192);
         }
     }
@@ -3310,7 +3310,7 @@ fn run_heap_pass_core(
     #[cfg(not(feature = "diagnostics"))]
     let par_len = slots.len();
     let mut t_pool = t_collect;
-    let serial_start = if par_len >= 2048 && heap_pass_parallel_enabled() {
+    let serial_start = if par_len >= 512 && heap_pass_parallel_enabled() {
         let mut results = std::mem::take(&mut picks.results_scratch);
         results.clear();
         results.resize_with(par_len, || None);
@@ -3639,11 +3639,16 @@ fn span_vec_dec(v: &mut Vec<(u64, u32)>, key: u64) -> bool {
     false
 }
 
-/// Start/end range multiset for one [`Span`]: inline for the 90%+ of copies
-/// whose views share a single `(from, to)` range, flat sorted `Small` up to
-/// [`SPAN_SMALL_MAX`] distinct endpoints, spilling to dual `BTreeMap`s (`Multi`)
-/// only for high-cardinality buffers.
+/// Start/end range multiset for one [`Span`]:
+/// - `CountOnly(u32)` for `shadow.only_held()` copies (fed graphics heap, streamed
+///   pieces, uploaded bufobjs, taken wcheap buffers — ~85–95% of all heap slots!)
+///   whose per-view `(from, to)` endpoints are never read by `cached_spans()`,
+///   eliminating 4 cold 60k-node `BTreeMap` lookups per streaming slot!
+/// - `Single` inline for mirrored copies sharing one `(from, to)` range,
+/// - `Small` flat sorted `Vec` up to [`SPAN_SMALL_MAX`] endpoints,
+/// - `Multi` dual `BTreeMap`s only for high-cardinality mirrored buffers.
 enum SpanEnds {
+    CountOnly(u32),
     Single {
         from: u64,
         to: u64,
@@ -3664,14 +3669,25 @@ enum SpanEnds {
 }
 
 impl SpanEnds {
+    #[cfg(test)]
     #[inline]
     fn new(from: u64, to: u64) -> Self {
         Self::Single { from, to, count: 1 }
     }
 
     #[inline]
+    fn new_for_shadow(shadow: &crate::shadow::Shadow, from: u64, to: u64) -> Self {
+        if shadow.only_held() {
+            Self::CountOnly(1)
+        } else {
+            Self::Single { from, to, count: 1 }
+        }
+    }
+
+    #[inline]
     fn bounds(&self) -> Option<(u64, u64)> {
         match self {
+            Self::CountOnly(n) => (*n > 0).then_some((0, 0)),
             Self::Single { from, to, count } => (*count > 0).then_some((*from, *to)),
             Self::Small { min_from, max_to, from, .. } => (!from.is_empty()).then_some((*min_from, *max_to)),
             Self::Multi { min_from, max_to, from, .. } => (!from.is_empty()).then_some((*min_from, *max_to)),
@@ -3681,6 +3697,10 @@ impl SpanEnds {
     /// Inserts `(f, t)`. Returns `true` if the overall `(min_from, max_to)` changed.
     fn insert(&mut self, f: u64, t: u64) -> bool {
         match self {
+            Self::CountOnly(n) => {
+                *n += 1;
+                false
+            }
             Self::Single { from, to, count } => {
                 if f == *from && t == *to {
                     *count += 1;
@@ -3748,6 +3768,11 @@ impl SpanEnds {
     /// Removes one occurrence of `(f, t)`. Returns `(is_empty, bounds_changed)`.
     fn remove(&mut self, f: u64, t: u64) -> (bool, bool) {
         match self {
+            Self::CountOnly(n) => {
+                *n = n.saturating_sub(1);
+                let empty = *n == 0;
+                (empty, empty)
+            }
             Self::Single { from, to, count } => {
                 if f == *from && t == *to && *count > 0 {
                     *count -= 1;
@@ -3827,7 +3852,7 @@ impl SpanEnds {
     /// Replaces one occurrence of `(old_f, old_t)` with `(new_f, new_t)` in place.
     /// Returns `true` if `(min_from, max_to)` changed.
     fn replace_range(&mut self, old_f: u64, old_t: u64, new_f: u64, new_t: u64) -> bool {
-        if old_f == new_f && old_t == new_t {
+        if matches!(self, Self::CountOnly(_)) || (old_f == new_f && old_t == new_t) {
             return false;
         }
         if let Self::Single { from, to, count } = self {
@@ -4083,7 +4108,9 @@ impl Picks {
                 let same_shadow_range = if !same_copy {
                     match (&was.copy, &cur.copy) {
                         (Some((sa, fa, ta)), Some((sb, fb, tb))) if std::sync::Arc::ptr_eq(sa, sb) => {
-                            Some((std::sync::Arc::as_ptr(sa) as usize, *fa, *ta, *fb, *tb))
+                            // For `only_held()` shadows (`SpanEnds::CountOnly`), endpoint changes
+                            // do not change the span count or cached spans at all.
+                            Some((!sa.only_held(), std::sync::Arc::as_ptr(sa) as usize, *fa, *ta, *fb, *tb))
                         }
                         _ => None,
                     }
@@ -4103,12 +4130,31 @@ impl Picks {
                     self.slot_entry_mut(slot).unwrap().entry_pos = new_entry_pos;
                 }
                 if was.watch != cur_watch {
-                    self.remove_watch(slot, was.watch, was_watch_pos);
-                    let new_watch_pos = self.insert_watch(slot, cur_watch);
-                    self.slot_entry_mut(slot).unwrap().watch_pos = new_watch_pos;
+                    // Fast path: when both old and new watches lie in the same single 4 MiB
+                    // bucket, update the bucket entry in place (avoids `swap_remove` and the
+                    // random DRAM miss chasing `moved_slot`).
+                    let updated_in_place = if let (Some((ob0, None)), Some((nb0, None))) =
+                        (small_watch_buckets(was.watch), small_watch_buckets(cur_watch))
+                        && ob0 == nb0
+                        && let Some(bucket) = self.by_watch_small.get_mut(&ob0)
+                        && let Some(entry) = bucket.get_mut(was_watch_pos[0] as usize)
+                    {
+                        debug_assert_eq!(entry.2, slot);
+                        entry.0 = cur_watch.0;
+                        entry.1 = cur_watch.1;
+                        true
+                    } else {
+                        false
+                    };
+                    if !updated_in_place {
+                        self.remove_watch(slot, was.watch, was_watch_pos);
+                        let new_watch_pos = self.insert_watch(slot, cur_watch);
+                        self.slot_entry_mut(slot).unwrap().watch_pos = new_watch_pos;
+                    }
                 }
-                if let Some((key, old_f, old_t, new_f, new_t)) = same_shadow_range {
-                    if let Some(span) = self.spans.get_mut(&key)
+                if let Some((needs_update, key, old_f, old_t, new_f, new_t)) = same_shadow_range {
+                    if needs_update
+                        && let Some(span) = self.spans.get_mut(&key)
                         && span.ends.replace_range(old_f, old_t, new_f, new_t)
                     {
                         self.invalidate_spans_cache();
@@ -4158,7 +4204,7 @@ impl Picks {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(Span {
                     shadow: shadow.clone(),
-                    ends: SpanEnds::new(from, to),
+                    ends: SpanEnds::new_for_shadow(shadow, from, to),
                 });
                 true
             }
@@ -4299,8 +4345,12 @@ impl Picks {
             let Some((from, to)) = span.ends.bounds() else {
                 continue;
             };
-            total_bytes += to.saturating_sub(from);
             let shadow = &span.shadow;
+            total_bytes += if matches!(span.ends, SpanEnds::CountOnly(_)) {
+                shadow.span().1
+            } else {
+                to.saturating_sub(from)
+            };
             let ptr = std::sync::Arc::as_ptr(shadow) as usize;
             all.push(shadow.clone());
             #[cfg(feature = "diagnostics")]
@@ -4525,6 +4575,11 @@ impl Default for InlineConst {
 /// check/update `(kind, value)` without striding over `Vec<u32>` constant blocks.
 struct Sent {
     kinds: [[u8; SENT_INLINE]; 2],
+    /// Direct O(1) map from inline root param (`p < SENT_INLINE`) to slot in
+    /// `inline_consts` (`u8::MAX` = unmapped), eliminating the 4-slot search loop.
+    const_slot: [[u8; SENT_INLINE]; 2],
+    const_used: [u8; 2],
+    root_arg_range: bool,
     values: [[u64; SENT_INLINE]; 2],
     extra: [Vec<(u8, u64)>; 2],
     inline_consts: [[InlineConst; SENT_CONST_SLOTS]; 2],
@@ -4535,6 +4590,9 @@ impl Default for Sent {
     fn default() -> Self {
         Self {
             kinds: [[0; SENT_INLINE]; 2],
+            const_slot: [[u8::MAX; SENT_INLINE]; 2],
+            const_used: [0; 2],
+            root_arg_range: root_arg_range_enabled(),
             values: [[0; SENT_INLINE]; 2],
             extra: Default::default(),
             inline_consts: [[InlineConst::default(); SENT_CONST_SLOTS]; 2],
@@ -4559,18 +4617,88 @@ fn root_arg_range_enabled() -> bool {
 
 /// Returns `Some((start, end))` for the minimal differing slice `old[start..end]`
 /// vs `new[start..end]` when lengths match, or `None` when identical.
+/// Uses AVX2 8-dword comparisons when compiled with `target-feature=+avx2` (`x86-64-v3`)
+/// and `u64` 2-dword pairs otherwise.
 #[inline]
 fn constant_diff_span(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
     debug_assert_eq!(old.len(), new.len());
     let len = new.len();
     let mut start = 0usize;
-    while start < len && old[start] == new[start] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        while start + 8 <= len {
+            // SAFETY: `start + 8 <= len` guarantees 32 readable bytes in both slices.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(old.as_ptr().add(start).cast());
+                let b = _mm256_loadu_si256(new.as_ptr().add(start).cast());
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))) as u32
+            };
+            let diff = (!eq) & 0xFF;
+            if diff != 0 {
+                start += diff.trailing_zeros() as usize;
+                break;
+            }
+            start += 8;
+        }
+    }
+    while start + 2 <= len {
+        // SAFETY: `start + 2 <= len` guarantees 8 readable bytes in both slices.
+        let (a, b) = unsafe {
+            (
+                old.as_ptr().add(start).cast::<u64>().read_unaligned(),
+                new.as_ptr().add(start).cast::<u64>().read_unaligned(),
+            )
+        };
+        if a != b {
+            if old[start] == new[start] {
+                start += 1;
+            }
+            break;
+        }
+        start += 2;
+    }
+    if start < len && old[start] == new[start] {
         start += 1;
     }
-    if start == len {
+    if start >= len {
         return None;
     }
     let mut end = len;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        while end >= start + 8 {
+            // SAFETY: `end - 8 >= start` and `end <= len` guarantees 32 readable bytes.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(old.as_ptr().add(end - 8).cast());
+                let b = _mm256_loadu_si256(new.as_ptr().add(end - 8).cast());
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))) as u32
+            };
+            let diff = (!eq) & 0xFF;
+            if diff != 0 {
+                end -= (diff.leading_zeros() - 24) as usize;
+                return Some((start, end));
+            }
+            end -= 8;
+        }
+    }
+    while end >= start + 2 {
+        // SAFETY: `end - 2 >= start` and `end <= len` guarantees 8 readable bytes.
+        let (a, b) = unsafe {
+            (
+                old.as_ptr().add(end - 2).cast::<u64>().read_unaligned(),
+                new.as_ptr().add(end - 2).cast::<u64>().read_unaligned(),
+            )
+        };
+        if a != b {
+            if old[end - 1] == new[end - 1] {
+                end -= 1;
+            }
+            return Some((start, end));
+        }
+        end -= 2;
+    }
     while end > start + 1 && old[end - 1] == new[end - 1] {
         end -= 1;
     }
@@ -4584,8 +4712,12 @@ impl Sent {
     fn begin(&mut self, compute: bool) {
         let c = usize::from(compute);
         self.kinds[c].fill(0);
-        for ic in &mut self.inline_consts[c] {
-            ic.param = u8::MAX;
+        if self.const_used[c] != 0 {
+            self.const_slot[c].fill(u8::MAX);
+            self.const_used[c] = 0;
+            for ic in &mut self.inline_consts[c] {
+                ic.param = u8::MAX;
+            }
         }
         if !self.extra[c].is_empty() {
             self.extra[c].iter_mut().for_each(|e| e.0 = 0);
@@ -4598,15 +4730,22 @@ impl Sent {
         let p = param as usize;
         if p < SENT_INLINE {
             self.kinds[c][p] = 0;
-        } else if let Some(e) = self.extra[c].get_mut(p - SENT_INLINE) {
-            e.0 = 0;
-        }
-        if param < u32::from(u8::MAX) {
-            let p8 = param as u8;
-            for ic in &mut self.inline_consts[c] {
-                if ic.param == p8 {
-                    ic.param = u8::MAX;
-                    break;
+            let s = self.const_slot[c][p];
+            if s != u8::MAX {
+                self.const_slot[c][p] = u8::MAX;
+                self.inline_consts[c][s as usize].param = u8::MAX;
+            }
+        } else {
+            if let Some(e) = self.extra[c].get_mut(p - SENT_INLINE) {
+                e.0 = 0;
+            }
+            if param < u32::from(u8::MAX) {
+                let p8 = param as u8;
+                for ic in &mut self.inline_consts[c] {
+                    if ic.param == p8 {
+                        ic.param = u8::MAX;
+                        break;
+                    }
                 }
             }
         }
@@ -4701,39 +4840,58 @@ impl Sent {
         } else {
             self.extra[c].get(p - SENT_INLINE).is_some_and(|e| e.0 == k)
         };
-        let inline_slot = if param < u32::from(u8::MAX) {
-            let p8 = param as u8;
-            let mut found = None;
-            let mut empty = None;
-            for (idx, ic) in self.inline_consts[c].iter().enumerate() {
-                if ic.param == p8 {
-                    found = Some(idx);
-                    break;
-                }
-                if empty.is_none() && ic.param == u8::MAX {
-                    empty = Some(idx);
-                }
-            }
-            (found, empty)
-        } else {
-            (None, None)
-        };
         let use_inline = if values.len() <= SENT_WORDS_INLINE {
-            match inline_slot {
-                (Some(idx), _) => Some((idx, true)),
-                (None, Some(idx)) if !was_const => Some((idx, false)),
-                _ => None,
+            if p < SENT_INLINE {
+                let s = self.const_slot[c][p];
+                if s != u8::MAX {
+                    Some((s as usize, true))
+                } else if !was_const {
+                    let next = self.const_used[c] as usize;
+                    if next < SENT_CONST_SLOTS {
+                        self.const_used[c] = (next + 1) as u8;
+                        self.const_slot[c][p] = next as u8;
+                        Some((next, false))
+                    } else if let Some(empty) = self.inline_consts[c].iter().position(|ic| ic.param == u8::MAX) {
+                        self.const_slot[c][p] = empty as u8;
+                        Some((empty, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if param < u32::from(u8::MAX) {
+                let p8 = param as u8;
+                let mut found = None;
+                let mut empty = None;
+                for (idx, ic) in self.inline_consts[c].iter().enumerate() {
+                    if ic.param == p8 {
+                        found = Some(idx);
+                        break;
+                    }
+                    if empty.is_none() && ic.param == u8::MAX {
+                        empty = Some(idx);
+                    }
+                }
+                match (found, empty) {
+                    (Some(idx), _) => Some((idx, true)),
+                    (None, Some(idx)) if !was_const => Some((idx, false)),
+                    _ => None,
+                }
+            } else {
+                None
             }
         } else {
             None
         };
+        let range_enabled = self.root_arg_range;
         let (start, end) = if let Some((slot_idx, matched)) = use_inline {
             let ic = &mut self.inline_consts[c][slot_idx];
             let old_len = if was_const && matched { ic.len as usize } else { 0 };
             let buf = &mut ic.words;
             if was_const && old_len > 0 {
                 if old_len == values.len() {
-                    if root_arg_range_enabled() {
+                    if range_enabled {
                         let Some((s, e)) = constant_diff_span(&buf[..old_len], values) else {
                             add(N::RootConstantsSame, 1);
                             return;
@@ -4748,7 +4906,7 @@ impl Sent {
                         buf[..values.len()].copy_from_slice(values);
                         (0, values.len())
                     }
-                } else if root_arg_range_enabled() {
+                } else if range_enabled {
                     let common = old_len.min(values.len());
                     if values.len() <= old_len {
                         let Some((s, e)) = constant_diff_span(&buf[..common], values) else {
@@ -4778,7 +4936,21 @@ impl Sent {
         } else {
             // Spill path: >4 distinct constant params on one bind point or >24 dwords.
             // If this param previously lived in an inline slot, migrate its words out first.
-            if let (Some(slot_idx), _) = inline_slot {
+            let prev_slot = if p < SENT_INLINE {
+                let s = self.const_slot[c][p];
+                if s != u8::MAX {
+                    self.const_slot[c][p] = u8::MAX;
+                    Some(s as usize)
+                } else {
+                    None
+                }
+            } else if param < u32::from(u8::MAX) {
+                let p8 = param as u8;
+                self.inline_consts[c].iter().position(|ic| ic.param == p8)
+            } else {
+                None
+            };
+            if let Some(slot_idx) = prev_slot {
                 let ic = &mut self.inline_consts[c][slot_idx];
                 let prev_len = if was_const { ic.len as usize } else { 0 };
                 let migrated = ic.words;
@@ -4793,7 +4965,7 @@ impl Sent {
             let had_words = self.words_mut(compute, param);
             if was_const && !had_words.is_empty() {
                 if had_words.len() == values.len() {
-                    if root_arg_range_enabled() {
+                    if range_enabled {
                         let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
                             add(N::RootConstantsSame, 1);
                             return;
@@ -4808,7 +4980,7 @@ impl Sent {
                         had_words.copy_from_slice(values);
                         (0, values.len())
                     }
-                } else if root_arg_range_enabled() {
+                } else if range_enabled {
                     // Global Root Signature (`LARP_GLOBAL_ROOT_SIG=1`): consecutive PSOs sharing
                     // the same root signature may use different `user_data_dwords()` lengths on
                     // the same constant param; D3D12 preserves untouched words outside [start, end).
@@ -7579,37 +7751,59 @@ impl State {
         wait: bool,
     ) -> Option<usize> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
-        let mut kept = if wait {
-            HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            match HEAP_PICKS.try_lock() {
-                Ok(kept) => kept,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return None,
+        // Check `passes > 0` and drain `buffer_changes` BEFORE mirroring outside
+        // `HEAP_PICKS.lock()` so `larp-heap-pass` never stalls behind serial mirroring.
+        let slots = {
+            let kept = if wait {
+                HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                match HEAP_PICKS.try_lock() {
+                    Ok(kept) => kept,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                }
+            };
+            let Some(picks) = kept.as_ref().and_then(|m| m.get(&(std::ptr::from_ref(host) as usize))) else {
+                return None;
+            };
+            if picks.passes == 0 {
+                return None;
             }
+            host.buffer_changes()
         };
-        let picks = kept.as_mut()?.get_mut(&(std::ptr::from_ref(host) as usize))?;
-        if picks.passes == 0 {
-            return None;
-        }
-        let mut slots = host.buffer_changes();
         if slots.is_empty() {
             return Some(0);
         }
-        slots.sort_unstable();
-        slots.dedup();
-        let mut asks = Vec::with_capacity(slots.len());
-        {
+        // Mirror slots completely unlocked (using `HeapMirrorPool` if >= 512 slots!).
+        let mut results: Vec<Option<Picked>> = Vec::with_capacity(slots.len());
+        if slots.len() >= 512 && heap_pass_parallel_enabled() {
+            results.resize_with(slots.len(), || None);
+            HeapMirrorPool::get().run(heap, host, &slots, &mut results);
+        } else {
             let _retire_batch = crate::descriptor::host::batch_retire_guard();
             for &index in &slots {
-                let now = mirror_heap_slot(heap, host, index);
-                if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
-                    asks.push((shadow.clone(), *from, *to));
-                }
-                picks.replace(index, now);
+                results.push(mirror_heap_slot(heap, host, index));
             }
         }
-        drop(kept);
+        let mut asks = Vec::new();
+        let mut seen_only_held = crate::host::FastSet::default();
+        {
+            let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&(std::ptr::from_ref(host) as usize))) {
+                for (&index, now) in slots.iter().zip(results.into_iter()) {
+                    if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                        if shadow.only_held() {
+                            if seen_only_held.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                                asks.push((shadow.clone(), *from, *to));
+                            }
+                        } else {
+                            asks.push((shadow.clone(), *from, *to));
+                        }
+                    }
+                    picks.replace(index, now);
+                }
+            }
+        }
         for (shadow, from, to) in asks {
             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
@@ -9741,15 +9935,32 @@ impl State {
                 built.entries.clear();
                 built.bytes.clear();
                 let count = tablefill::entries(described, &mut built.entries)?;
-                built.words.clear();
-                built.words.resize(count.max(1) as usize, host.title_null());
-                built.at.clear();
-                built.at.resize(built.words.len(), 0);
+                let n_words = count.max(1) as usize;
+                let title_null = host.title_null();
+                if built.words.len() >= n_words {
+                    built.words.truncate(n_words);
+                    built.words.fill(title_null);
+                } else {
+                    built.words.fill(title_null);
+                    built.words.resize(n_words, title_null);
+                }
+                if built.at.len() >= n_words {
+                    built.at.truncate(n_words);
+                    built.at.fill(0);
+                } else {
+                    built.at.fill(0);
+                    built.at.resize(n_words, 0);
+                }
                 built.records.clear();
                 built.records.reserve(built.entries.len());
-                let owing_words = built.words.len().div_ceil(64);
-                built.owing.clear();
-                built.owing.resize(owing_words, 0);
+                let owing_words = n_words.div_ceil(64);
+                if built.owing.len() >= owing_words {
+                    built.owing.truncate(owing_words);
+                    built.owing.fill(0);
+                } else {
+                    built.owing.fill(0);
+                    built.owing.resize(owing_words, 0);
+                }
                 built.owed = 0;
                 let mut lasts_mask = 0u8;
                 let mut owing_lo = usize::MAX;
@@ -11527,9 +11738,7 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let exempt = based.and_then(|_| p.indirect_bound.resolve());
         // Lazily resolve the split signature only when actually splitting (avoids
         // eager TLS lookup on every non-split indirect call).
         let parts = based.filter(|_| exempt.is_none()).and_then(|b| {

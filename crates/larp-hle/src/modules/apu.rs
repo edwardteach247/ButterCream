@@ -760,17 +760,37 @@ impl Stream {
                 count
             }
             None => {
-                let chunks = bytes.as_chunks::<4>().0;
-                let count = chunks.len() / channels;
-                converter.input.reserve(count * channels);
+                let n_f32 = bytes.len() / 4;
+                let count = n_f32 / channels;
+                let total = count * channels;
+                converter.input.reserve(total);
                 if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
+                    let chunks = bytes.as_chunks::<4>().0;
                     for i in 0..count {
                         converter.input.push(f32::from_le_bytes(chunks[i]));
                         converter.input.push(f32::from_le_bytes(chunks[count + i]));
                     }
-                } else {
-                    for b in &chunks[..count * channels] {
-                        converter.input.push(f32::from_le_bytes(*b));
+                } else if total > 0 {
+                    #[cfg(target_endian = "little")]
+                    {
+                        let base = converter.input.len();
+                        // SAFETY: `total` f32s reserved; `bytes` has at least `total * 4` bytes;
+                        // LE `f32` bytes match native layout regardless of source alignment.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                converter.input.as_mut_ptr().add(base).cast::<u8>(),
+                                total * 4,
+                            );
+                            converter.input.set_len(base + total);
+                        }
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        let chunks = bytes.as_chunks::<4>().0;
+                        for b in &chunks[..total] {
+                            converter.input.push(f32::from_le_bytes(*b));
+                        }
                     }
                 }
                 count
@@ -787,21 +807,38 @@ impl Stream {
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
-        // SAFETY: inside the title's output buffer of `output_length` bytes
-        // (checked against `room` above), written as bytes: it need not be
-        // aligned.
-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        for i in 0..give {
+        if give > 0 {
             if deinterleaved {
-                write(i, converter.output[2 * i]);
-                write(chunk + i, converter.output[2 * i + 1]);
+                // SAFETY: `give <= chunk` and `chunk + give <= room = output_length / 4`.
+                let write = |at: usize, v: f32| unsafe {
+                    output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+                };
+                for i in 0..give {
+                    write(i, converter.output[2 * i]);
+                    write(chunk + i, converter.output[2 * i + 1]);
+                }
             } else {
-                for c in 0..channels {
-                    write(i * channels + c, converter.output[i * channels + c]);
+                #[cfg(target_endian = "little")]
+                // SAFETY: `give * channels <= room = output_length / 4`; unaligned byte copy.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        converter.output.as_ptr().cast::<u8>(),
+                        output,
+                        give * channels * 4,
+                    );
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let write = |at: usize, v: f32| unsafe {
+                        output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes())
+                    };
+                    for i in 0..give * channels {
+                        write(i, converter.output[i]);
+                    }
                 }
             }
+            converter.output.drain(..give * channels);
         }
-        converter.output.drain(..give * channels);
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -1032,6 +1069,139 @@ unsafe fn fir_stereo_avx2(samples: *const f32, r0: *const f32, r1: *const f32, f
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn resample_sinc_up_batch_avx2(
+    input: &[f32],
+    frames: usize,
+    channels: usize,
+    lut: &[[f32; 8]; 65],
+    pos: &mut f64,
+    pitch: f32,
+    out: &mut Vec<f32>,
+) {
+    let in_ptr = input.as_ptr();
+    let step = f64::from(pitch);
+    let mut p = *pos;
+    if channels == 1 {
+        while {
+            let i = p as usize;
+            i >= 3 && i + 4 < frames
+        } {
+            let i = p as usize;
+            let t = p - i as f64;
+            let scaled = t * 64.0;
+            let phase = (scaled as usize).min(63);
+            let frac = (scaled - phase as f64) as f32;
+            // SAFETY: `i >= 3 && i + 4 < frames` => `[i - 3 .. i + 5]` in bounds; `phase < 64`.
+            let y = unsafe {
+                fir8_mono_avx2(
+                    in_ptr.add(i - 3),
+                    lut.get_unchecked(phase).as_ptr(),
+                    lut.get_unchecked(phase + 1).as_ptr(),
+                    frac,
+                )
+            };
+            out.push(y);
+            p += step;
+        }
+    } else {
+        while {
+            let i = p as usize;
+            i >= 3 && i + 4 < frames
+        } {
+            let i = p as usize;
+            let t = p - i as f64;
+            let scaled = t * 64.0;
+            let phase = (scaled as usize).min(63);
+            let frac = (scaled - phase as f64) as f32;
+            // SAFETY: `i >= 3 && i + 4 < frames` => 8 stereo pairs from `(i - 3) * 2` in bounds.
+            let (yl, yr) = unsafe {
+                fir_stereo_avx2(
+                    in_ptr.add((i - 3) * 2),
+                    lut.get_unchecked(phase).as_ptr(),
+                    lut.get_unchecked(phase + 1).as_ptr(),
+                    frac,
+                    8,
+                )
+            };
+            out.push(yl);
+            out.push(yr);
+            p += step;
+        }
+    }
+    *pos = p;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resample_sinc_down_batch_avx2(
+    input: &[f32],
+    channels: usize,
+    band: &DownBand,
+    slot_off: usize,
+    taps: usize,
+    min_i: usize,
+    max_i_incl: usize,
+    pos: &mut f64,
+    pitch: f32,
+    out: &mut Vec<f32>,
+) {
+    let in_ptr = input.as_ptr();
+    let step = f64::from(pitch);
+    let mut p = *pos;
+    if channels == 1 {
+        while {
+            let i = p as usize;
+            i >= min_i && i <= max_i_incl
+        } {
+            let i = p as usize;
+            let t = p - i as f64;
+            let scaled = t * 64.0;
+            let phase = (scaled as usize).min(63);
+            let frac = (scaled - phase as f64) as f32;
+            // SAFETY: `i >= min_i && i <= max_i_incl` guarantees `[i - min_i .. i - min_i + taps]` in bounds.
+            let y = unsafe {
+                fir_mono_avx2(
+                    in_ptr.add(i - min_i),
+                    band.rows.get_unchecked(phase).as_ptr().add(slot_off),
+                    band.rows.get_unchecked(phase + 1).as_ptr().add(slot_off),
+                    frac,
+                    taps,
+                )
+            };
+            out.push(y);
+            p += step;
+        }
+    } else {
+        while {
+            let i = p as usize;
+            i >= min_i && i <= max_i_incl
+        } {
+            let i = p as usize;
+            let t = p - i as f64;
+            let scaled = t * 64.0;
+            let phase = (scaled as usize).min(63);
+            let frac = (scaled - phase as f64) as f32;
+            // SAFETY: stereo range `[(i - min_i) * 2 .. + 2 * taps]` in bounds.
+            let (yl, yr) = unsafe {
+                fir_stereo_avx2(
+                    in_ptr.add((i - min_i) * 2),
+                    band.rows.get_unchecked(phase).as_ptr().add(slot_off),
+                    band.rows.get_unchecked(phase + 1).as_ptr().add(slot_off),
+                    frac,
+                    taps,
+                )
+            };
+            out.push(yl);
+            out.push(yr);
+            p += step;
+        }
+    }
+    *pos = p;
+}
+
 /// Cross-packet history depth in frames (16 frames covers `half <= 16` up to 8× downsampling).
 const HISTORY_FRAMES: usize = 16;
 
@@ -1051,7 +1221,7 @@ struct Converter {
     /// `history[15]` is frame `-1`, `history[16 - k]` is frame `-k`.
     history: [[f32; 2]; HISTORY_FRAMES],
     /// Converted frames not given out yet (interleaved).
-    output: VecDeque<f32>,
+    output: Vec<f32>,
 }
 
 impl Converter {
@@ -1064,7 +1234,7 @@ impl Converter {
             input: Vec::new(),
             pos: 0.0,
             history: [[0.0; 2]; HISTORY_FRAMES],
-            output: VecDeque::new(),
+            output: Vec::new(),
         }
     }
 
@@ -1132,6 +1302,7 @@ impl Converter {
             #[cfg(target_arch = "x86_64")]
             let has_avx2 = std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("fma");
+            let mut band_idx = if self.pitch > 1.0 { down_band_index(self.pitch) } else { 0 };
 
             loop {
                 let lookahead = match mode {
@@ -1141,7 +1312,7 @@ impl Converter {
                         if self.pitch <= 1.0 {
                             4usize
                         } else {
-                            down_lut[down_band_index(self.pitch)].half
+                            down_lut[band_idx].half
                         }
                     }
                 };
@@ -1153,6 +1324,58 @@ impl Converter {
                 } else if i + lookahead >= frames {
                     break;
                 }
+                // Single-entry AVX2+FMA interior batch path when pitch is steady:
+                // eliminates per-sample `vzeroupper`, `down_band_index` (`log2`), and branch overhead.
+                #[cfg(target_arch = "x86_64")]
+                if mode == SrcMode::Sinc && has_avx2 && self.pitch == target {
+                    if self.pitch <= 1.0 {
+                        if i >= 3 && i + 4 < frames {
+                            let est = ((frames - 4 - i) as f64 / f64::from(self.pitch)) as usize + 1;
+                            self.output.reserve(est * channels);
+                            // SAFETY: `has_avx2` verified; interior bounds checked inside batch loop.
+                            unsafe {
+                                resample_sinc_up_batch_avx2(
+                                    &self.input,
+                                    frames,
+                                    channels,
+                                    lut,
+                                    &mut self.pos,
+                                    self.pitch,
+                                    &mut self.output,
+                                );
+                            }
+                            continue;
+                        }
+                    } else {
+                        let band = &down_lut[band_idx];
+                        let (slot_off, taps) = if band.half <= 8 { (8usize, 16usize) } else { (0usize, 32usize) };
+                        let min_i = 15 - slot_off;
+                        let need_right = taps - min_i;
+                        if frames >= need_right {
+                            let max_i_incl = frames - need_right;
+                            if i >= min_i && i <= max_i_incl {
+                                let est = ((max_i_incl - i) as f64 / f64::from(self.pitch)) as usize + 1;
+                                self.output.reserve(est * channels);
+                                // SAFETY: `has_avx2` verified; `[i - min_i .. + taps]` in bounds & `i + half < frames`.
+                                unsafe {
+                                    resample_sinc_down_batch_avx2(
+                                        &self.input,
+                                        channels,
+                                        band,
+                                        slot_off,
+                                        taps,
+                                        min_i,
+                                        max_i_incl,
+                                        &mut self.pos,
+                                        self.pitch,
+                                        &mut self.output,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let t = self.pos - i as f64;
                 let base = i as isize;
                 match mode {
@@ -1161,7 +1384,7 @@ impl Converter {
                         for c in 0..channels {
                             let a = self.sample_at(base, c, frames);
                             let b = self.sample_at(base + 1, c, frames);
-                            self.output.push_back(a + (b - a) * tf);
+                            self.output.push(a + (b - a) * tf);
                         }
                     }
                     SrcMode::Cubic => {
@@ -1174,7 +1397,7 @@ impl Converter {
                             let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
                             let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
                             let a2 = -0.5 * y0 + 0.5 * y2;
-                            self.output.push_back(((a0 * tf + a1) * tf + a2) * tf + y1);
+                            self.output.push(((a0 * tf + a1) * tf + a2) * tf + y1);
                         }
                     }
                     SrcMode::Sinc if self.pitch <= 1.0 => {
@@ -1191,14 +1414,14 @@ impl Converter {
                                 let y = unsafe {
                                     fir8_mono_avx2(self.input.as_ptr().add(start), r0.as_ptr(), r1.as_ptr(), frac)
                                 };
-                                self.output.push_back(y);
+                                self.output.push(y);
                             } else {
                                 // SAFETY: `has_avx2` verified; `i - 3 + 8 <= frames` stereo pairs.
                                 let (yl, yr) = unsafe {
                                     fir_stereo_avx2(self.input.as_ptr().add(start), r0.as_ptr(), r1.as_ptr(), frac, 8)
                                 };
-                                self.output.push_back(yl);
-                                self.output.push_back(yr);
+                                self.output.push(yl);
+                                self.output.push(yr);
                             }
                         } else {
                             let mut w = [0.0f32; 8];
@@ -1210,7 +1433,7 @@ impl Converter {
                                 for (k, &wk) in w.iter().enumerate() {
                                     acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
                                 }
-                                self.output.push_back(acc);
+                                self.output.push(acc);
                             }
                         }
                         #[cfg(not(target_arch = "x86_64"))]
@@ -1224,12 +1447,12 @@ impl Converter {
                                 for (k, &wk) in w.iter().enumerate() {
                                     acc += self.sample_at(base + (k as isize - 3), c, frames) * wk;
                                 }
-                                self.output.push_back(acc);
+                                self.output.push(acc);
                             }
                         }
                     }
                     SrcMode::Sinc => {
-                        let band = &down_lut[down_band_index(self.pitch)];
+                        let band = &down_lut[band_idx];
                         let scaled = t * 64.0;
                         let phase = (scaled as usize).min(63);
                         let frac = (scaled - phase as f64) as f32;
@@ -1254,7 +1477,7 @@ impl Converter {
                                         taps,
                                     )
                                 };
-                                self.output.push_back(y);
+                                self.output.push(y);
                             } else {
                                 // SAFETY: `has_avx2` verified and stereo range is in bounds.
                                 let (yl, yr) = unsafe {
@@ -1266,8 +1489,8 @@ impl Converter {
                                         taps,
                                     )
                                 };
-                                self.output.push_back(yl);
-                                self.output.push_back(yr);
+                                self.output.push(yl);
+                                self.output.push(yr);
                             }
                         } else {
                             let mut acc = [0.0f32; 2];
@@ -1279,7 +1502,7 @@ impl Converter {
                                 }
                             }
                             for &val in acc.iter().take(channels) {
-                                self.output.push_back(val);
+                                self.output.push(val);
                             }
                         }
                         #[cfg(not(target_arch = "x86_64"))]
@@ -1293,20 +1516,26 @@ impl Converter {
                                 }
                             }
                             for &val in acc.iter().take(channels) {
-                                self.output.push_back(val);
+                                self.output.push(val);
                             }
                         }
                     }
                 }
                 self.pos += f64::from(self.pitch);
                 // No ramp: straight to the target.
-                self.pitch = if ramp == 0.0 {
+                let next_pitch = if ramp == 0.0 {
                     target
                 } else if self.pitch < target {
                     (self.pitch + ramp).min(target)
                 } else {
                     (self.pitch - ramp).max(target)
                 };
+                if next_pitch != self.pitch {
+                    self.pitch = next_pitch;
+                    if self.pitch > 1.0 {
+                        band_idx = down_band_index(self.pitch);
+                    }
+                }
             }
         }
 
@@ -1413,6 +1642,12 @@ fn process(decoder: &mut Decoder, pcm: &mut Vec<f32>, options: u32, command: &Pr
                 right[i] = frame[1].to_le_bytes();
             }
         } else {
+            #[cfg(target_endian = "little")]
+            // SAFETY: `out.len() == kept.len() * 4`; unaligned byte copy on LE host.
+            unsafe {
+                std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), out.as_mut_ptr(), bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
             for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
                 *dst = sample.to_le_bytes();
             }

@@ -157,18 +157,76 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
 /// pairs `(packed_key, val)` for `(packed_key >> 2) == (key & 0x3fff_ffff)`,
 /// and returns `1` as soon as a valid entry (`(packed_key & 3) == 0` and
 /// `val != u32::MAX`) is found.
-pub extern "win64" fn recomp_lookup_shader_param(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lookup_shader_param_avx2(
     array: *const *const *const u8,
-    count: u16,
-    key: u32,
+    count: usize,
+    needle: u32,
 ) -> u8 {
-    if count == 0 {
-        return 0;
-    }
-    let needle = key & 0x3fff_ffff;
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_loadu_si256,
+        _mm256_movemask_ps, _mm256_set1_epi32,
+    };
+
+    let v_mask = _mm256_set1_epi32(!3u32 as i32);
+    let v_needle = _mm256_set1_epi32((needle << 2) as i32);
+
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
     unsafe {
-        for i in 0..usize::from(count) {
+        for i in 0..count {
+            let obj = *(*array.add(i));
+            let table = (obj.add(0xc98) as *const *const u8).read().add(8);
+            let n = table.add(3).read() as usize;
+            if n == 0 {
+                continue;
+            }
+            let off = (table.add(0x0e) as *const u16).read() as usize;
+            let pairs = table.add(off) as *const u32;
+            let mut j = 0usize;
+            let mut matched = false;
+            while j + 4 <= n {
+                let p = pairs.add(j * 2);
+                let v = _mm256_loadu_si256(p as *const __m256i);
+                let eq = _mm256_cmpeq_epi32(_mm256_and_si256(v, v_mask), v_needle);
+                let hit = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0x55;
+                if hit != 0 {
+                    let lane = hit.trailing_zeros() as usize;
+                    let packed = p.add(lane).read();
+                    if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
+                        return 1;
+                    }
+                    matched = true;
+                    break;
+                }
+                j += 4;
+            }
+            if !matched {
+                while j < n {
+                    let packed = pairs.add(j * 2).read();
+                    if (packed >> 2) == needle {
+                        if (packed & 3) == 0 && pairs.add(j * 2 + 1).read() != u32::MAX {
+                            return 1;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+unsafe fn lookup_shader_param_scalar(
+    array: *const *const *const u8,
+    count: usize,
+    needle: u32,
+) -> u8 {
+    // SAFETY: `array` holds `count` valid double-indirected parameter tables.
+    unsafe {
+        for i in 0..count {
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
             let n = table.add(3).read() as usize;
@@ -189,6 +247,33 @@ pub extern "win64" fn recomp_lookup_shader_param(
         }
     }
     0
+}
+
+pub extern "win64" fn recomp_lookup_shader_param(
+    array: *const *const *const u8,
+    count: u16,
+    key: u32,
+) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    let needle = key & 0x3fff_ffff;
+    let count = usize::from(count);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: AVX2 enabled at compile time; `array` satisfies title contract.
+        unsafe { lookup_shader_param_avx2(array, count, needle) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime; `array` satisfies title contract.
+            return unsafe { lookup_shader_param_avx2(array, count, needle) };
+        }
+        // SAFETY: `array` satisfies title contract.
+        unsafe { lookup_shader_param_scalar(array, count, needle) }
+    }
 }
 
 /// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
@@ -635,5 +720,48 @@ mod tests {
         assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 53, 60, 99), 99);
         assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 53, 12, 99), 99);
         assert_eq!(recomp_lookup_chained_map_u32(buckets.as_ptr(), 0, 7, 99), 99);
+    }
+
+    #[test]
+    fn shader_param_avx2_matches_scalar_across_lengths_and_break_semantics() {
+        for n in 0usize..=15 {
+            // Table layout: 8-byte header prefix, then `table`:
+            // table[3] = n (u8), table[0x0e..0x10] = offset (u16 = 0x10), pairs at table + 0x10.
+            let mut raw_table = vec![0u8; 8 + 0x10 + n * 8 + 32];
+            raw_table[8 + 3] = n as u8;
+            raw_table[8 + 0x0e..8 + 0x10].copy_from_slice(&0x10u16.to_le_bytes());
+            let pairs = unsafe { raw_table.as_mut_ptr().add(8 + 0x10) as *mut u32 };
+            for j in 0..n {
+                let (k, flags, val) = match j {
+                    2 => (0x100 + j as u32, 1u32, 77u32),          // non-zero low flags -> break without match
+                    5 => (0x100 + j as u32, 0u32, u32::MAX),       // sentinel val -> break without match
+                    6 => (0x100 + 2, 0u32, 99u32),                 // duplicate key after j=2 (must NOT match due to break!)
+                    _ => (0x100 + j as u32, 0u32, 1000 + j as u32),
+                };
+                unsafe {
+                    pairs.add(j * 2).write((k << 2) | flags);
+                    pairs.add(j * 2 + 1).write(val);
+                }
+            }
+            let mut obj = vec![0u8; 0xca0];
+            unsafe {
+                (obj.as_mut_ptr().add(0xc98) as *mut *const u8).write(raw_table.as_ptr());
+            }
+            let obj_ptr = obj.as_ptr();
+            let entry: *const *const u8 = &obj_ptr;
+            let array = [entry];
+
+            for probe in [0x99u32, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x107, 0x10e, 0xc000_0103] {
+                let needle = probe & 0x3fff_ffff;
+                let expected = unsafe { lookup_shader_param_scalar(array.as_ptr(), 1, needle) };
+                let got = recomp_lookup_shader_param(array.as_ptr(), 1, probe);
+                assert_eq!(got, expected, "n={n} probe={probe:#x}");
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let got_avx2 = unsafe { lookup_shader_param_avx2(array.as_ptr(), 1, needle) };
+                    assert_eq!(got_avx2, expected, "avx2 n={n} probe={probe:#x}");
+                }
+            }
+        }
     }
 }

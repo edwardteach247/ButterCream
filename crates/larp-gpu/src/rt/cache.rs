@@ -147,14 +147,18 @@ fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
     }
     SCRATCH.with_borrow_mut(|buf| {
         let mut take = |h: &mut Hasher, from: u64, n: u64| -> Result<(), usize> {
-            buf.resize(n as usize, 0);
-            match crate::pieces::read_unwritten_into(at, from, buf) {
+            let n = n as usize;
+            if buf.len() < n {
+                buf.resize(n, 0);
+            }
+            let slice = &mut buf[..n];
+            match crate::pieces::read_unwritten_into(at, from, slice) {
                 crate::pieces::UnwrittenRead::Ok => {}
                 crate::pieces::UnwrittenRead::Owned => return Err(W_OWNED),
                 crate::pieces::UnwrittenRead::Unreadable => return Err(W_UNREADABLE),
             }
             h.word(from);
-            h.bytes(buf);
+            h.bytes(slice);
             Ok(())
         };
         if full || len <= 8 << 10 {
