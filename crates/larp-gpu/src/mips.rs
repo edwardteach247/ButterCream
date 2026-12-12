@@ -330,6 +330,7 @@ pub struct TitleSlot {
     pub entries: u32,
 }
 
+mod keptagain;
 mod keptorder;
 pub use keptorder::order_signals;
 
@@ -1885,6 +1886,8 @@ struct Store {
     /// Budget-evicted parked `ID3D12Resource` handles from `texheap::make::evict_for_budget`,
     /// drained outside `MIPS` lock via `host::retire_release`.
     evicted_resources: Vec<ID3D12Resource>,
+    /// SLRU/2Q protection for recently dropped textures that were asked for again quickly.
+    again: keptagain::Guard,
 }
 
 impl Store {
@@ -1893,6 +1896,9 @@ impl Store {
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
+            if keptagain::on() {
+                self.again.asked((name.path, name.index, name.first), keptagain::now_ms(), keptagain::limit(self.kept.len()));
+            }
             add(NOT_FOUND, 1);
             return None;
         };
@@ -1912,6 +1918,9 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
+            if keptagain::on() {
+                self.again.found((name.path, name.index, name.first), keptagain::now_ms());
+            }
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1998,10 +2007,16 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let settling = crate::cardmem::settling();
+        self.limit = kept_limit(f.target(), f.used, settling, kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let room_asked = crate::cardmem::take_room_asked();
+        let asked = f
+            .used
+            .saturating_add(f.reserve())
+            .saturating_sub(f.target())
+            .saturating_add(room_asked);
         if asked == 0 {
             return;
         }
@@ -2031,9 +2046,14 @@ impl Store {
     }
 
     /// Drops kept textures until `need` bytes are freed: in title mip-slot
-    /// priority order (`LARP_KEPT_ORDER`) when available, falling back to FIFO.
+    /// priority order (`LARP_KEPT_ORDER`) with SLRU protection (`LARP_KEPT_AGAIN`)
+    /// when available, falling back to FIFO.
     fn drop_for(&mut self, need: u64, frame: u64) -> u64 {
         let mut freed = 0u64;
+        let protect = keptagain::on();
+        let now = if protect { keptagain::now_ms() } else { 0 };
+        let max_passes = self.kept.len();
+        let mut passes = 0usize;
         if let Some(base) = keptorder::use_base() {
             let by_name = &self.by_name;
             let order = keptorder::victims(
@@ -2043,28 +2063,58 @@ impl Store {
                 }),
                 need,
             );
-            for (_, since) in order {
+            for (_, _, since) in order {
                 if freed >= need {
                     break;
                 }
-                if let Some(bytes) = self.drop_at(since, frame) {
+                if protect && passes < max_passes && self.maybe_pass_over(since, now) {
+                    passes += 1;
+                    continue;
+                }
+                if let Some(bytes) = self.drop_at(since, frame, protect, now) {
                     freed += bytes;
                 }
             }
         }
         while freed < need {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some((&since, _)) = self.kept.first_key_value() else { break };
+            if protect && passes < max_passes && self.maybe_pass_over(since, now) {
+                passes += 1;
+                continue;
+            }
+            let Some(bytes) = self.drop_at(since, frame, protect, now) else { break };
             freed += bytes;
         }
         freed
     }
 
-    fn drop_at(&mut self, since: u64, frame: u64) -> Option<u64> {
+    /// Passes over a protected kept entry once by moving its `since` tick to the
+    /// newest end of `self.kept`; returns true if it was protected and spared.
+    fn maybe_pass_over(&mut self, since: u64, now: u64) -> bool {
+        let Some(&name) = self.kept.get(&since) else { return false };
+        let bytes = self.by_name.get(&name).map_or(0, |s| s.bytes);
+        if !self.again.pass_over((name.path, name.index, name.first), bytes, now) {
+            return false;
+        }
+        self.kept.remove(&since);
+        self.tick += 1;
+        let fresh = self.tick;
+        self.kept.insert(fresh, name);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            s.since = fresh;
+        }
+        true
+    }
+
+    fn drop_at(&mut self, since: u64, frame: u64, record_again: bool, now: u64) -> Option<u64> {
         let name = self.kept.remove(&since)?;
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        if record_again {
+            self.again.dropped((name.path, name.index, name.first), now);
+        }
         self.going.push_back((crate::host::started(), frame, bytes));
         self.evicted.push(s);
         add(DROPPED, 1);
@@ -2078,30 +2128,55 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (&since, _) = self.kept.first_key_value()?;
-        self.drop_at(since, frame)
+        let protect = keptagain::on();
+        let now = if protect { keptagain::now_ms() } else { 0 };
+        self.drop_at(since, frame, protect, now)
     }
 }
 
-/// An explicit launch limit (`LARP_KEPT_MIPS_MB` / `LARP_KEPT_MAX_MB` / F10 Texture Cache Cap)
-/// takes precedence. When unset:
-/// - Low-VRAM cards (`target < 9 GiB`, e.g. 8 GB GPUs) cap kept mips to `target / 24`
-///   (`128..512 MiB`).
-/// - Mid-VRAM cards (`9 GiB <= target < 13 GiB`, e.g. 10-12 GB GPUs) cap kept mips to
-///   `target / 32` (`192..320 MiB`), leaving headroom for the 128 MiB shape-keyed mip
-///   recycler (`texheap::make`) while staying comfortably below the 12 GB WDDM paging cliff.
-/// - High-VRAM cards (`target >= 13 GiB`, 16-24 GB GPUs) cap kept mips to `target / 24`
-///   (`128..1024 MiB`) instead of growing unbounded over long sessions (B3).
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+/// Headroom-adaptive kept-mip ceiling (`LARP_KEPT_MIPS_MB` / `LARP_KEPT_MAX_MB` /
+/// F10 Texture Cache Cap takes precedence).
+///
+/// When unset:
+/// - Tight / 1440p VRAM (`headroom <= 2 GiB` on 10–12 GB GPUs, or `<= 1 GiB` on other
+///   tiers, or post-burst `settling`): holds the conservative VRAM-tiered floor
+///   (`192..320 MiB` on 10–12 GB, `128..512 MiB` on <9 GB, `target / 24` up to `1 GiB`
+///   on >=16 GB) so light 1440p scenes never mint extra fragmented 32 MiB D3D12MA blocks
+///   that remain pinned when later dense scenes push VRAM toward the WDDM cliff.
+/// - Deep headroom (`headroom > 2 GiB` on 12 GB GPUs, e.g. UltraHighFPS / MaxFPS ~5.5–6.5 GB
+///   used vs 10.2 GB target): expands smoothly above the floor up to `640 MiB` on 12 GB GPUs
+///   (`1 GiB` on >=16 GB, `512 MiB` on <9 GB), eliminating tens of thousands of kept-mip
+///   evictions & `create_tex` re-uploads without bloating peak 1440p VRAM.
+fn kept_limit(target: u64, used: u64, settling: bool, cap: Option<u64>) -> u64 {
     const MID_VRAM_TARGET: u64 = 9 << 30;
     const HIGH_VRAM_TARGET: u64 = 13 << 30;
     cap.unwrap_or_else(|| {
-        if target >= HIGH_VRAM_TARGET {
+        let base = if target >= HIGH_VRAM_TARGET {
             (target / 24).clamp(128 << 20, 1 << 30)
         } else if target >= MID_VRAM_TARGET {
             (target / 32).clamp(192 << 20, 320 << 20)
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
+        };
+        let min_headroom = if target >= MID_VRAM_TARGET && target < HIGH_VRAM_TARGET {
+            2 << 30
+        } else {
+            1 << 30
+        };
+        let headroom = target.saturating_sub(used);
+        if settling || headroom <= min_headroom {
+            return base;
         }
+        let max_expanded = if target >= HIGH_VRAM_TARGET {
+            1 << 30
+        } else if target >= MID_VRAM_TARGET {
+            640 << 20
+        } else {
+            512 << 20
+        };
+        let surplus = headroom - min_headroom;
+        let expanded = base.saturating_add(surplus / 3).min(max_expanded);
+        base.max(expanded)
     })
 }
 
@@ -2162,15 +2237,22 @@ mod kept_cap_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(10 << 30, None), 320 << 20);
-        assert_eq!(kept_limit(13 << 30, None), (13u64 << 30) / 24);
-        assert_eq!(kept_limit(24 << 30, None), 1 << 30);
-        assert_eq!(kept_limit(32 << 30, None), 1 << 30);
-        assert_eq!(kept_limit(13 << 30, Some(u64::MAX)), u64::MAX);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        // Tight VRAM (used near target): holds conservative VRAM-tiered floor.
+        assert_eq!(kept_limit(0, 0, false, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, 7400 << 20, false, None), 320 << 20);
+        assert_eq!(kept_limit(10 << 30, (10 << 30) - (256 << 20), false, None), 320 << 20);
+        assert_eq!(kept_limit(13 << 30, (13 << 30) - (256 << 20), false, None), (13u64 << 30) / 24);
+        assert_eq!(kept_limit(24 << 30, (24 << 30) - (256 << 20), false, None), 1 << 30);
+        // Tight / 1440p VRAM on 12 GB card (used = 8.5 GiB -> headroom 1.5 GiB <= 2 GiB): holds 320 MiB floor.
+        assert_eq!(kept_limit(10 << 30, (8 << 30) + (512 << 20), false, None), 320 << 20);
+        // Deep headroom on 12 GB card (UltraHighFPS ~5 GiB / 10 GiB -> surplus 3 GiB): caps at 640 MiB.
+        assert_eq!(kept_limit(10 << 30, 5 << 30, false, None), 640 << 20);
+        // Post-burst settling holds the tight floor even with headroom.
+        assert_eq!(kept_limit(10 << 30, 5 << 30, true, None), 320 << 20);
+        // Explicit user/F10 cap overrides everything.
+        assert_eq!(kept_limit(13 << 30, 0, false, Some(u64::MAX)), u64::MAX);
+        assert_eq!(kept_limit(7680 << 20, 0, false, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, 0, false, Some(1024 << 20)), 1024 << 20);
     }
 
     #[test]

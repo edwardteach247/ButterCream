@@ -2888,6 +2888,16 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
             done_cond: std::sync::Condvar::new(),
         }));
         let spawned = std::thread::Builder::new().name("larp-heap-pass".into()).spawn(move || {
+            // Raise `larp-heap-pass` above NORMAL so title recording workers (HIGHEST)
+            // never preempt it and cause priority-inversion stalls when `larp-submit`
+            // (MMCSS Games) joins `wait_async_heap_pass_for_submit` (`dsvk/bandaid` a0dd1ec).
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             loop {
                 let (heap_addr, stamp, frame) = {
                     let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());

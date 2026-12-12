@@ -770,8 +770,10 @@ pub fn unlocking(lock: Lock) {
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
     if let Some(object) = lock_object(&lock) {
+        crate::bufobj::close_begins(&object);
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
+        crate::bufobj::close_ends(&object);
         crate::bufobj::closed(&object, how);
         return;
     }

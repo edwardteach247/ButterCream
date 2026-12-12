@@ -110,24 +110,27 @@ fn tier(base: usize, slot: Option<TitleSlot>, first: u32) -> u8 {
 }
 
 /// Orders oldest kept textures `(since, bytes, slot, first_level)` into
-/// `(tier, since)` eviction order until `need` bytes of non-`REQUESTED`
+/// `(tier, fine_rank, since)` eviction order until `need` bytes of non-`REQUESTED`
 /// textures are covered (scanning between `SCAN_MIN` and `SCAN_MAX` entries).
+/// Within `FAR`/`UNKNOWN` tiers, fine mips (`first <= 1`) sort before tiny shared
+/// coarse mips (`first >= 2`) so each eviction reclaims 4–16x more VRAM (Atlas Package).
 pub(super) fn victims(
     base: usize,
     kept: impl Iterator<Item = (u64, u64, Option<TitleSlot>, u32)>,
     need: u64,
-) -> Vec<(u8, u64)> {
-    let mut v: Vec<(u8, u64)> = Vec::new();
+) -> Vec<(u8, u8, u64)> {
+    let mut v: Vec<(u8, u8, u64)> = Vec::new();
     let mut covered = 0u64;
     for (since, bytes, slot, first) in kept {
         if v.len() >= SCAN_MAX {
             break;
         }
         let t = tier(base, slot, first);
+        let fine_rank = if t <= UNKNOWN && first <= 1 { 0u8 } else { 1u8 };
         if t < REQUESTED {
             covered = covered.saturating_add(bytes);
         }
-        v.push((t, since));
+        v.push((t, fine_rank, since));
         if v.len() >= SCAN_MIN && covered >= need {
             break;
         }

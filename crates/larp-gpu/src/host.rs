@@ -1095,9 +1095,13 @@ fn sweep() {
     over_budget_reclaim(now);
 }
 
-/// Active VRAM reclaim when WDDM reports `used > budget` (`P8E` + `P6C`),
-/// throttled to at most once every 5 s. Refreshing `cardmem::figures()` here
-/// also keeps `LAST_USED` fresh even when no texture allocates during a spike.
+/// Two-tier preemptive VRAM reclaim (`P8E` + `P6C`, adapted from `ReVIctory` `faa3fc5a`
+/// and `larp-dilih` `2409bb1a` / `DelusionFix` `e7fcdccd0`):
+/// - **Tier 1 (`>= 88%` of budget, throttled every 2 s):** safely trims idle RT transient
+///   UAV/IO pools (up to 56 MiB) + adaptive texture spares before nearing the WDDM cliff.
+/// - **Tier 2 (`> 100%` of budget on any GPU, or `>= 93%` on `<= 12 GiB` GPUs with 88%
+///   hysteresis release, throttled every 3 s):** runs full reclaim (empty card heaps,
+///   RT cache relief, and texture heap spare trim) *before* WDDM paging stalls frames.
 fn over_budget_reclaim(now: u64) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let on = *ENABLED.get_or_init(|| {
@@ -1109,26 +1113,63 @@ fn over_budget_reclaim(now: u64) {
         return;
     }
     let Some(f) = crate::cardmem::figures() else { return };
-    if f.budget == 0 || f.used <= f.budget {
+    if f.budget == 0 {
         return;
+    }
+    static PREEMPT_TRIM_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let tier1_line = f.budget / 100 * 85;
+    if f.used < tier1_line {
+        PREEMPT_TRIM_ACTIVE.store(false, Ordering::Relaxed);
+        return;
+    }
+    // Tier 1: lightweight idle RT transient pool trim at >= 85% of budget.
+    static LAST_TIER1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last1 = LAST_TIER1.load(Ordering::Relaxed);
+    if now.saturating_sub(last1) >= 2_000
+        && LAST_TIER1
+            .compare_exchange(last1, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let rt_idle_b = crate::rt::trim_pools();
+        crate::texheap::maybe_trim_to_adaptive();
+        if rt_idle_b > 0 {
+            tracing::debug!(
+                used_mib = f.used >> 20,
+                budget_mib = f.budget >> 20,
+                rt_idle_mib = rt_idle_b >> 20,
+                "vram: preemptive tier-1 RT pool trim (>=85% budget)"
+            );
+        }
+    }
+    // Tier 2: full reclaim when > 100% budget (any GPU) or >= target (90% budget) on <= 12 GiB GPUs
+    // (latched with hysteresis until VRAM drops back below 85%).
+    let tier2_line = f.target();
+    let preempt_due = crate::cardmem::mid_or_low_vram()
+        && (f.used >= tier2_line || PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed));
+    if f.used <= f.budget && !preempt_due {
+        return;
+    }
+    if f.used >= tier2_line && crate::cardmem::mid_or_low_vram() {
+        PREEMPT_TRIM_ACTIVE.store(true, Ordering::Relaxed);
     }
     static LAST_RECLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let last = LAST_RECLAIM.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 5_000
+    if now.saturating_sub(last) < 3_000
         || LAST_RECLAIM
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
-    let over = f.used - f.budget;
+    let over = f.used.saturating_sub(f.budget).max(f.used.saturating_sub(f.target()));
     let (heaps_n, heaps_b) = crate::heaps::trim_empty_over_budget();
-    let rt_b = crate::rt::trim_for_vram_pressure(over);
+    let rt_b = crate::rt::trim_for_vram_pressure(over.max(64 << 20));
     crate::texheap::request_trim(over);
     tracing::info!(
         used_mib = f.used >> 20,
         budget_mib = f.budget >> 20,
         over_mib = over >> 20,
+        preemptive = f.used <= f.budget,
         heaps_n,
         heaps_mib = heaps_b >> 20,
         rt_pool_mib = rt_b >> 20,
@@ -1435,7 +1476,7 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
@@ -5553,12 +5594,35 @@ struct Sent {
     /// for ends a group of the submission's lists, [`Host::submit`]).
     writes: Vec<(usize, crate::queue::Written, usize, u64)>,
     /// What its lists touch, for the other host queue's work sent while
-    /// it may run.
-    touch: Option<Box<Touch>>,
+    /// it may run (either eager or lazily materialized on demand via `FlightTouch::Later`).
+    touch: Option<FlightTouch>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+}
+
+/// What a flight's lists touch (`larpcity/larp` #1447, ExzoTikStyle):
+/// eagerly materialized when the opposite host queue has work in flight or
+/// when `Flight` does not retain the host lists (`execute_own`), or deferred
+/// into a `OnceLock` and only materialized if the opposite queue queries
+/// `Host::flights()` before this flight lands.
+enum FlightTouch {
+    Ready(Box<Touch>),
+    Later {
+        noted: PreludeNotes,
+        from: u64,
+        made: OnceLock<Box<Touch>>,
+    },
+}
+
+impl FlightTouch {
+    fn get_or_make(&self, make: impl FnOnce(&PreludeNotes, u64) -> Touch) -> &Touch {
+        match self {
+            FlightTouch::Ready(t) => t,
+            FlightTouch::Later { noted, from, made } => made.get_or_init(|| Box::new(make(noted, *from))),
+        }
+    }
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -5577,13 +5641,22 @@ struct Flight {
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
     /// As [`Sent`]'s.
-    touch: Option<Box<Touch>>,
+    touch: Option<FlightTouch>,
     /// As [`Sent`]'s, landed with its lists.
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
     /// `LARP_FRAME_AHEAD`: whether landing this flight writes back to title memory.
     effects: bool,
+}
+
+impl Flight {
+    fn touch_ref(&self) -> Option<&Touch> {
+        Some(self.touch.as_ref()?.get_or_make(|noted, from| {
+            let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
+            Touch::of(&runs, self.card.as_ref(), noted, from)
+        }))
+    }
 }
 
 /// `LARP_FRAME_AHEAD`: whether landing the submission writes back into title memory
@@ -7833,18 +7906,23 @@ fn late_line(frames: f64) {
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
-/// One list's lock at a time: a submission may name a list twice.
+/// Uses an O(1) `FastMap` by `Arc` pointer (replacing O(N^2) linear `Vec::find`)
+/// while preserving exact insertion order (`larpcity/larp` #1447 / `larp-dilih` `c39a5354`).
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
+    let mut index: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if let Some(&pos) = index.get(&key) {
+            let ranges = &mut back[pos].1;
+            if !ranges.contains(&range) {
+                ranges.push(range);
             }
-            None => back.push((shadow.clone(), vec![range])),
+        } else {
+            let pos = back.len();
+            index.insert(key, pos);
+            back.push((shadow.clone(), vec![range]));
         }
     };
     for list in runs {
@@ -11991,6 +12069,35 @@ impl Host {
     /// touches (`None`: not known), given to `f` under the line's lock,
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
+    /// Lock-free check whether host queue `of` may still be running work signalled
+    /// above `floor` (`larpcity/larp` #1447 `LARP_LAZY_TOUCH`).
+    fn flies_above(&self, of: usize, floor: u64) -> bool {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return false;
+        }
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        latest > floor.max(done)
+    }
+
+    /// [`Host::compute_lists`] fast path when no graphics flight is in the air above `floor`.
+    fn compute_lists_no_flights(&self, title: u64, setup: bool) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let mut need = (title, crate::queues::WHY_TITLE);
+        let mut raise = |value: u64, why: usize| {
+            if value > need.0 {
+                need = (value, why);
+            }
+        };
+        if setup {
+            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+        }
+        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        let (value, why) = need;
+        self.order(COMPUTE, value, why);
+    }
+
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
@@ -12005,7 +12112,7 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch.as_deref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
                 _ => None,
             })
             .collect();
@@ -12978,6 +13085,12 @@ impl Host {
                 if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
                     continue;
                 }
+                // Skip redundant whole-buffer re-upload when the write lock closed
+                // after the list recorded its use and the close's fresher upload is
+                // already queued ahead of this submission (`larp-dilih` `opensend.rs`).
+                if object.close_queued() {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(
                     crate::shadow::object_written_at_submit(object, this_submission),
@@ -13052,16 +13165,29 @@ impl Host {
                 || compute_in_flight);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
-        // flights they need. (Every signal of a host queue is made under the
-        // submission lock: the next on `queue` is this submission's first.)
-        let touch = need_touch.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
-        if let Some(t) = &touch {
-            if queue == crate::queues::GRAPHICS {
-                self.graphics_lists(t, floor);
-            } else {
-                self.compute_lists(t, after[crate::queues::GRAPHICS], floor, setup);
+        // flights they need. When the opposite queue has no flights above
+        // `floor` (and `!own` so `Flight` retains `lists`/`card`), defer
+        // `Touch::of` construction lazily into `FlightTouch::Later` (`larpcity/larp` #1447).
+        let touch = if !need_touch {
+            None
+        } else if !own && !self.flies_above(crate::queues::other(queue), floor) {
+            if queue == crate::queues::COMPUTE {
+                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
             }
-        }
+            Some(FlightTouch::Later {
+                noted,
+                from: submitted[queue],
+                made: OnceLock::new(),
+            })
+        } else {
+            let t = Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue]));
+            if queue == crate::queues::GRAPHICS {
+                self.graphics_lists(&t, floor);
+            } else {
+                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+            }
+            Some(FlightTouch::Ready(t))
+        };
         let staged_directories = self.stage_memory_directories(runs, this_submission);
         if late {
             let mut pre_count = 0usize;

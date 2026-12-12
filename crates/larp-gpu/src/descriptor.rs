@@ -2313,26 +2313,41 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (hash, generation) = {
+        let (hash, generation, other_resources) = {
             let Some((view, generation)) = views.list.get(i as usize) else {
                 continue;
             };
-            if !view.resources().contains(&resource) {
+            let resources = view.resources();
+            if !resources.contains(&resource) {
                 continue;
             }
             let hash = view_hash(view);
             if views.index.get(hash, view, &views.list) != Some(i) {
                 continue;
             }
-            (hash, *generation)
+            (hash, *generation, resources)
         };
         // Entries freed through a view's other resource may hold another
         // view by now.
         views.index.remove(hash, i);
+        // Clean up the view's paired resource (e.g. UAV counter buffer) in
+        // `by_resource` so stale index lists do not accumulate across long runs.
+        for other in other_resources {
+            if other != 0 && other != resource {
+                let mut empty = false;
+                if let Some(list) = views.by_resource.get_mut(&other) {
+                    if let Some(pos) = list.iter().position(|&x| x == i) {
+                        list.swap_remove(pos);
+                    }
+                    empty = list.is_empty();
+                }
+                if empty {
+                    views.by_resource.remove(&other);
+                }
+            }
+        }
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
         views.free.push(i);
         let consumed = ENDED_CONSUMED.load(std::sync::atomic::Ordering::Relaxed);
         while ended.len() >= ENDED_LOG_CAP

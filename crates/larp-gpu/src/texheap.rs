@@ -108,11 +108,16 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
 }
 
 fn effective_spare_target() -> usize {
-    adaptive_spare_target(
+    let base = adaptive_spare_target(
         spare_target_env(),
         crate::cardmem::used_target_percent(),
         crate::host::available_physical_ram(),
-    )
+    );
+    if spare_target_env().is_none() && crate::cardmem::settling() {
+        base.min(2)
+    } else {
+        base
+    }
 }
 
 /// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
@@ -566,12 +571,12 @@ unsafe extern "C" {
         rtds_high_priority: i32,
         heaps: *mut *mut c_void,
     ) -> HRESULT;
-    fn larp_d3d12ma_texture(
+    fn larp_d3d12ma_texture_late(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
+        late_grow: extern "C" fn(u64) -> i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -579,11 +584,11 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
-    fn larp_d3d12ma_alloc(
+    fn larp_d3d12ma_alloc_late(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
-        grow: i32,
+        late_grow: extern "C" fn(u64) -> i32,
         allow_4k: i32,
         out_heap: *mut *mut c_void,
         out_offset: *mut u64,
@@ -595,6 +600,10 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_attach_piece(texture: *mut c_void, piece: *mut c_void) -> HRESULT;
     fn larp_d3d12ma_release_piece(piece: *mut c_void);
+}
+
+extern "C" fn late_may_grow(block: u64) -> i32 {
+    i32::from(crate::cardmem::may_grow(block))
 }
 
 /// The size of a heap of the pools': 64 MiB on 16+ GB GPUs, and 32 MiB on
@@ -716,17 +725,17 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_size());
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
+    // description the caller holds; the out pointers are ours. `late_may_grow`
+    // is invoked only when existing heaps have no free block and a new heap is needed.
     let made = unsafe {
-        larp_d3d12ma_texture(
+        larp_d3d12ma_texture_late(
             allocator.0,
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            late_may_grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -793,20 +802,20 @@ pub(crate) fn place_texture2(
         return None;
     }
     let allocator = allocator(host)?;
-    let grow = crate::cardmem::may_grow(block_size());
     let allow_4k = casts.is_none();
     let mut heap_raw = std::ptr::null_mut();
     let mut offset = 0u64;
     let mut piece = std::ptr::null_mut();
     let (mut bytes, mut alignment, mut how, mut saved) = (0u64, 0u64, 0u32, 0u64);
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-    // SAFETY: live allocator/device and valid out pointers.
+    // SAFETY: live allocator/device and valid out pointers. `late_may_grow` is
+    // queried only when existing pools cannot fit the allocation.
     let alloc_hr = unsafe {
-        larp_d3d12ma_alloc(
+        larp_d3d12ma_alloc_late(
             allocator.0,
             host.device.as_raw(),
             plain,
-            grow.into(),
+            late_may_grow,
             allow_4k.into(),
             &mut heap_raw,
             &mut offset,

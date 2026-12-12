@@ -231,6 +231,7 @@ fn look() -> (Option<Figures>, u64) {
     let out = (l.figures, l.heaps);
     drop(l);
     if let Some(f) = out.0 {
+        note_spike(f);
         if f.used > f.target() {
             crate::texheap::request_trim(f.used - f.target());
         } else {
@@ -447,6 +448,122 @@ fn budget_triggers_share(budget: u64) -> bool {
     budget < SHARE_UNDER
 }
 
+/// Extra VRAM bytes requested back by other pools (`heaps::take` allocating a new
+/// card heap while `over_target()`) so `mips::Store::trim()` sheds matching kept-mip
+/// bytes on the very next frame (`larp-dilih` `2409bb1a` `cardmem::ask_room`).
+const MAX_ROOM_ASKED: u64 = 512 << 20;
+static ROOM_ASKED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn ask_room(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = ROOM_ASKED.fetch_update(Relaxed, Relaxed, |cur| {
+        Some(cur.saturating_add(bytes).min(MAX_ROOM_ASKED))
+    });
+}
+
+pub(crate) fn take_room_asked() -> u64 {
+    ROOM_ASKED.swap(0, Relaxed)
+}
+
+// ------------------------------------------------------------ post-burst spike give-back
+
+/// `LARP_SPIKE_GIVE_BACK` (default ON; `0`/`off`/`false`/`no` disables):
+/// adapted from `larp-dilih` `2409bb1a` (ParkerMcI + Claude Opus 5.5, GPL-3.0-or-later).
+/// Detects VRAM bursts (`used > budget` or `+10%` of budget within 10 s, e.g. map/cutscene);
+/// once VRAM stays settled back under budget for 10 s, holds a 60 s tight-spare window
+/// so accumulated empty heaps/spares return cleanly instead of staying pinned.
+const SPIKE_WINDOW_MS: u64 = 10_000;
+const SPIKE_SETTLE_MS: u64 = 10_000;
+const SPIKE_BURST_MOST_MS: u64 = 60_000;
+const SPIKE_HOLD_MS: u64 = 60_000;
+
+fn spike_give_back_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SPIKE_GIVE_BACK").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[inline]
+fn spike_now_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpikePhase {
+    Calm { low: u64, low_at: u64 },
+    Burst { peak: u64, began: u64, back_since: Option<u64> },
+    Hold { until: u64 },
+}
+
+impl SpikePhase {
+    fn step(&mut self, used: u64, budget: u64, now: u64) {
+        if budget == 0 {
+            return;
+        }
+        let rise = budget / 10;
+        let is_burst = |low: u64| used > budget || used >= low.saturating_add(rise);
+        match *self {
+            SpikePhase::Calm { low, low_at } => {
+                if is_burst(low) {
+                    *self = SpikePhase::Burst { peak: used, began: now, back_since: None };
+                } else if used <= low || now.saturating_sub(low_at) > SPIKE_WINDOW_MS {
+                    *self = SpikePhase::Calm { low: used, low_at: now };
+                }
+            }
+            SpikePhase::Burst { peak, began, back_since } => {
+                let peak = peak.max(used);
+                let back = used <= budget
+                    && (peak.saturating_sub(used) >= budget / 20 || now.saturating_sub(began) >= SPIKE_BURST_MOST_MS);
+                let back_since = if back { Some(back_since.unwrap_or(now)) } else { None };
+                if back_since.is_some_and(|t| now.saturating_sub(t) >= SPIKE_SETTLE_MS) {
+                    *self = SpikePhase::Hold { until: now.saturating_add(SPIKE_HOLD_MS) };
+                } else {
+                    *self = SpikePhase::Burst { peak, began, back_since };
+                }
+            }
+            SpikePhase::Hold { until } => {
+                if used > budget {
+                    *self = SpikePhase::Burst { peak: used, began: now, back_since: None };
+                } else if now >= until {
+                    *self = SpikePhase::Calm { low: used, low_at: now };
+                }
+            }
+        }
+    }
+}
+
+static SPIKE_STATE: Mutex<Option<SpikePhase>> = Mutex::new(None);
+static SETTLING_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free check: true while post-burst spare give-back is active (`LARP_SPIKE_GIVE_BACK`).
+#[inline]
+pub(crate) fn settling() -> bool {
+    let until = SETTLING_UNTIL.load(Relaxed);
+    until != 0 && spike_now_ms() < until
+}
+
+fn note_spike(f: Figures) {
+    if !spike_give_back_on() || f.budget == 0 {
+        return;
+    }
+    let now = spike_now_ms();
+    let Ok(mut g) = SPIKE_STATE.try_lock() else { return };
+    let phase = g.get_or_insert(SpikePhase::Calm { low: f.used, low_at: now });
+    phase.step(f.used, f.budget, now);
+    if let SpikePhase::Hold { until } = *phase {
+        SETTLING_UNTIL.store(until, Relaxed);
+    } else {
+        SETTLING_UNTIL.store(0, Relaxed);
+    }
+}
+
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
@@ -572,5 +689,20 @@ mod tests {
         assert!(pack_copies_for(true, Some(b12), None));
         assert!(pack_copies_for(false, Some(b16), Some("1")));
         assert!(!pack_copies_for(true, Some(b12), Some("0")));
+    }
+
+    #[test]
+    fn spike_phase_transitions_calm_burst_hold_calm() {
+        use super::{SPIKE_HOLD_MS, SPIKE_SETTLE_MS, SpikePhase};
+        let budget = 10u64 << 30;
+        let mut p = SpikePhase::Calm { low: 5 << 30, low_at: 0 };
+        p.step((6 << 30) + (512 << 20), budget, 2_000);
+        assert!(matches!(p, SpikePhase::Burst { .. }));
+        p.step(5 << 30, budget, 5_000);
+        assert!(matches!(p, SpikePhase::Burst { back_since: Some(5_000), .. }));
+        p.step(5 << 30, budget, 5_000 + SPIKE_SETTLE_MS);
+        assert!(matches!(p, SpikePhase::Hold { .. }));
+        p.step(5 << 30, budget, 5_000 + SPIKE_SETTLE_MS + SPIKE_HOLD_MS + 1);
+        assert!(matches!(p, SpikePhase::Calm { .. }));
     }
 }

@@ -146,6 +146,8 @@ pub(crate) struct Object {
     left: AtomicU8,
     /// Write locks open on it now.
     open: AtomicU32,
+    /// Write-lock closes whose upload is currently in flight (`close_begins`..`close_ends`).
+    closing: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
@@ -197,6 +199,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            closing: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
             borrowed,
@@ -216,6 +219,16 @@ impl Object {
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
+    }
+
+    /// Whether every write lock on this object has closed AND its close upload
+    /// has already been queued (`open == 0 && closing == 0`, SeqCst). Adapted from
+    /// `larp-dilih` `c39a5354` (`host/opensend.rs`): allows `Host::submit` to skip
+    /// redundant whole-buffer re-uploads when the close already queued fresher bytes.
+    #[inline]
+    pub(crate) fn close_queued(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.open.load(SeqCst) == 0 && self.closing.load(SeqCst) == 0
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -519,7 +532,7 @@ pub(crate) fn any_open_lock() -> bool {
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    object.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
@@ -537,10 +550,31 @@ pub(crate) fn opened() -> u64 {
     OPENED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// A close of a write lock on `object` begins (before [`lock_closing`]); paired
+/// with [`close_ends`] once its upload is queued so [`Object::close_queued`] never
+/// skips an in-flight close upload.
+#[inline]
+pub(crate) fn close_begins(object: &Object) {
+    object.closing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The close started by [`close_begins`] has finished queueing its upload.
+#[inline]
+pub(crate) fn close_ends(object: &Object) {
+    object.closing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object
+        .open
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok();
     if seen {
         let _ = OPEN_NOW.fetch_update(
             std::sync::atomic::Ordering::Release,
