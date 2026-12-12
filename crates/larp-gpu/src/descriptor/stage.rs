@@ -258,8 +258,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
-    view: View,
-    is_buffer: bool,
+    null_shape: super::host::NullShape,
     resource: Option<ID3D12Resource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
@@ -278,8 +277,7 @@ unsafe impl Sync for Staged {}
 struct RetiredStaged {
     slot: u32,
     index: u32,
-    view: View,
-    is_buffer: bool,
+    null_shape: super::host::NullShape,
     resource: Option<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -288,7 +286,7 @@ unsafe impl Send for RetiredStaged {}
 impl Drop for RetiredStaged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            super::host::null_for_kind(&self.view, cpu(heap, self.slot), self.is_buffer);
+            super::host::null_for_shape(self.null_shape, cpu(heap, self.slot));
             super::host::write_shift(heap.shifts.as_deref(), self.index, 0);
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
@@ -303,8 +301,7 @@ impl Drop for Staged {
             RetiredStaged {
                 slot: self.slot,
                 index: self.index,
-                view: self.view.clone(),
-                is_buffer: self.is_buffer,
+                null_shape: self.null_shape,
                 resource: self.resource.take(),
             },
         );
@@ -417,7 +414,7 @@ impl Drop for FrameSet {
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
     view: View,
-    is_buffer: bool,
+    null_shape: super::host::NullShape,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
@@ -597,7 +594,7 @@ unsafe impl Send for Ended {}
 /// view kind and raw-view shift cleared before returning to `heap.free` on
 /// `larp-reaper` after in-flight GPU submissions finish.
 struct RetiredSet {
-    entries: Vec<(u32, u32, View, bool)>,
+    entries: Vec<(u32, u32, super::host::NullShape)>,
     resources: Vec<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -608,14 +605,14 @@ impl Drop for RetiredSet {
         if let Some(heap) = heap()
             && !self.entries.is_empty()
         {
-            for &(slot, index, ref view, is_buffer) in &self.entries {
-                super::host::null_for_kind(view, cpu(heap, slot), is_buffer);
+            for &(slot, index, null_shape) in &self.entries {
+                super::host::null_for_shape(null_shape, cpu(heap, slot));
                 super::host::write_shift(heap.shifts.as_deref(), index, 0);
             }
             heap.free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .extend(self.entries.drain(..).map(|(slot, _, _, _)| slot));
+                .extend(self.entries.drain(..).map(|(slot, _, _)| slot));
         }
         self.resources.clear();
     }
@@ -634,8 +631,8 @@ impl Drop for Ended {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
         }
-        let entries: Vec<(u32, u32, View, bool)> =
-            framed.iter().map(|f| (f.slot, f.index, f.view.clone(), f.is_buffer)).collect();
+        let entries: Vec<(u32, u32, super::host::NullShape)> =
+            framed.iter().map(|f| (f.slot, f.index, f.null_shape)).collect();
         drop(framed);
         // A running submission may still read these descriptors and resources;
         // null descriptors and return slots + resources together on `larp-reaper`.
@@ -1130,21 +1127,63 @@ struct Entry {
     generation: AtomicU32,
 }
 const PAGE: usize = 1 << 12;
+const PAGE_WORDS: usize = PAGE / 64;
 const PAGES: usize = 1 << 10;
 
+/// One page of [`Table`] entries paired with a 512-byte active bitset so
+/// [`sweep`] scans only slots that actually hold a kept view (~5% of slots)
+/// instead of walking ~127k cold entries every 4 frames on `larp-submit`.
+struct TablePage {
+    entries: Box<[Entry]>,
+    active: [AtomicU64; PAGE_WORDS],
+}
+
+impl TablePage {
+    fn new() -> Self {
+        Self {
+            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            active: [const { AtomicU64::new(0) }; PAGE_WORDS],
+        }
+    }
+
+    #[inline]
+    fn mark_active(&self, n: usize) {
+        let word = &self.active[n >> 6];
+        let bit = 1u64 << (n & 63);
+        if word.load(Relaxed) & bit == 0 {
+            word.fetch_or(bit, Release);
+        }
+    }
+
+    #[inline]
+    fn clear_active(&self, n: usize) {
+        let word = &self.active[n >> 6];
+        let bit = 1u64 << (n & 63);
+        word.fetch_and(!bit, Release);
+    }
+}
+
 /// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+struct Table([OnceLock<TablePage>; PAGES]);
 
 impl Table {
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
-        page.get(i as usize % PAGE)
+        let page = self.0.get(i as usize / PAGE)?.get_or_init(TablePage::new);
+        page.entries.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+        self.0.get(i as usize / PAGE)?.get()?.entries.get(i as usize % PAGE)
+    }
+
+    /// Marks entry `i` active in its page's sweep bitset (called under `e.kept` lock).
+    #[inline]
+    fn mark_active(&self, i: u32) {
+        if let Some(page) = self.0.get(i as usize / PAGE).and_then(OnceLock::get) {
+            page.mark_active(i as usize % PAGE);
+        }
     }
 }
 
@@ -1328,6 +1367,38 @@ static RANGED: std::sync::RwLock<Option<Ranged<u32, u32>>> = std::sync::RwLock::
 /// The same of [`PLACED_TABLE`]'s.
 static RANGED_ENTRIES: std::sync::RwLock<Option<Ranged<u32, u32>>> = std::sync::RwLock::new(None);
 
+/// Inline single-entry storage for [`Named::by_place`]: avoids allocating
+/// ~100k 1-element `Vec<(u32, u64)>` heap blocks for placed textures/mips.
+enum PlaceEntries {
+    One((u32, u64)),
+    Many(Vec<(u32, u64)>),
+}
+
+impl PlaceEntries {
+    #[inline]
+    fn push(&mut self, item: (u32, u64)) {
+        match self {
+            Self::One(first) => {
+                let prev = *first;
+                *self = Self::Many(vec![prev, item]);
+            }
+            Self::Many(v) => v.push(item),
+        }
+    }
+
+    #[inline]
+    fn for_each(self, mut f: impl FnMut((u32, u64))) {
+        match self {
+            Self::One(item) => f(item),
+            Self::Many(v) => {
+                for item in v {
+                    f(item);
+                }
+            }
+        }
+    }
+}
+
 /// Which records name which entries of [`PLACED_TABLE`].
 #[derive(Default)]
 struct Named {
@@ -1336,7 +1407,7 @@ struct Named {
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
     /// one): the entries given out there, with their records' words.
-    by_place: std::collections::BTreeMap<u64, Vec<(u32, u64)>>,
+    by_place: std::collections::BTreeMap<u64, PlaceEntries>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1369,7 +1440,14 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    match named.by_place.entry(place) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(PlaceEntries::One((i, key)));
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            o.get_mut().push((i, key));
+        }
+    }
     count(N::Named);
     Some((i, generation))
 }
@@ -1385,22 +1463,42 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
+    let mut range_iter = named.by_place.range(start..end);
+    let Some((&first_place, _)) = range_iter.next() else { return };
+    let mut places: Vec<u64> = Vec::new();
+    let single = match range_iter.next() {
+        None => Some(first_place),
+        Some((&second_place, _)) => {
+            places.push(first_place);
+            places.push(second_place);
+            places.extend(range_iter.map(|(&p, _)| p));
+            None
+        }
+    };
+    let mut remove_place = |place: u64| {
+        if let Some(entries) = named.by_place.remove(&place) {
+            entries.for_each(|(i, key)| {
+                named.by_record.remove(&key);
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    // The generation first: a making that stores its view after
+                    // this looks at it again and clears what it stored
+                    // ([`take_entry`]).
+                    let generation = e.generation.load(Acquire);
+                    e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                    if e.key.swap(0, AcqRel) != 0 {
+                        moved_now();
+                    }
                 }
-            }
-            named.free.push(i);
-            count(N::NamedEnded);
+                named.free.push(i);
+                count(N::NamedEnded);
+            });
+        }
+    };
+    if let Some(place) = single {
+        remove_place(place);
+    } else {
+        for place in places {
+            remove_place(place);
         }
     }
 }
@@ -1612,6 +1710,7 @@ fn stage_tls_cache_enabled() -> bool {
 }
 
 const STAGE_TLS_SLOTS: usize = 2048;
+const STAGE_TLS_SHARED_SLOTS: usize = 64;
 /// Refresh every 2 frames (strictly `< IDLE_FRAMES = 4`) so `sweep()` keeps live views warm.
 const STAGE_TLS_FRAME_MASK: u64 = !1;
 const TLS_TEX_BIT: u32 = 1u32 << 31;
@@ -1664,6 +1763,12 @@ struct StageTlsCache {
     epoch: u32,
     keys: [TlsKey; STAGE_TLS_SLOTS],
     kepts: [*const Kept; STAGE_TLS_SLOTS],
+    /// 64-entry direct-mapped TLS cache for kept-by-address [`SHARED`] views
+    /// (`take_placed_ctx`, ~3k/f): shares `self.epoch` so `moved_now()` in
+    /// `changed()` and `sweep()` invalidates both tables in O(1).
+    shared_tags: [u64; STAGE_TLS_SHARED_SLOTS],
+    shared_epochs: [u32; STAGE_TLS_SHARED_SLOTS],
+    shared_kepts: [*const Kept; STAGE_TLS_SHARED_SLOTS],
 }
 
 impl StageTlsCache {
@@ -1674,6 +1779,9 @@ impl StageTlsCache {
             epoch: 0,
             keys: [TlsKey::EMPTY; STAGE_TLS_SLOTS],
             kepts: [std::ptr::null(); STAGE_TLS_SLOTS],
+            shared_tags: [0; STAGE_TLS_SHARED_SLOTS],
+            shared_epochs: [0; STAGE_TLS_SHARED_SLOTS],
+            shared_kepts: [std::ptr::null(); STAGE_TLS_SHARED_SLOTS],
         }
     }
 
@@ -1685,6 +1793,12 @@ impl StageTlsCache {
     }
 
     #[inline(always)]
+    fn shared_slot_idx(words: u64) -> usize {
+        let h = words.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> 58) as usize) & (STAGE_TLS_SHARED_SLOTS - 1)
+    }
+
+    #[inline(always)]
     fn sync_epoch(&mut self, m: u64, bucket: u64) {
         if self.moved != m || self.frame_bucket != bucket {
             self.moved = m;
@@ -1693,6 +1807,7 @@ impl StageTlsCache {
             if self.epoch == 0 {
                 self.epoch = 1;
                 self.keys.fill(TlsKey::EMPTY);
+                self.shared_epochs.fill(0);
             }
         }
     }
@@ -1740,6 +1855,32 @@ impl StageTlsCache {
         self.keys[idx] = TlsKey { tag: words, packed, epoch: self.epoch };
         self.kepts[idx] = kept;
     }
+
+    #[inline(always)]
+    fn get_shared(&mut self, m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
+        if key == 0 {
+            return None;
+        }
+        self.sync_epoch(m, bucket);
+        let idx = Self::shared_slot_idx(key);
+        if self.shared_tags[idx] == key && self.shared_epochs[idx] == self.epoch {
+            Some(self.shared_kepts[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn put_shared(&mut self, m: u64, bucket: u64, key: u64, kept: *const Kept) {
+        if key == 0 || kept.is_null() {
+            return;
+        }
+        self.sync_epoch(m, bucket);
+        let idx = Self::shared_slot_idx(key);
+        self.shared_tags[idx] = key;
+        self.shared_epochs[idx] = self.epoch;
+        self.shared_kepts[idx] = kept;
+    }
 }
 
 thread_local! {
@@ -1777,6 +1918,22 @@ fn tls_kept_put(m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept
     STAGE_TLS.with(|cell| {
         // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::put_kept`.
         unsafe { (&mut *cell.get()).put_kept(m, bucket, words, index, texture, kept) }
+    });
+}
+
+#[inline(always)]
+fn tls_shared_get(m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
+    STAGE_TLS.with(|cell| {
+        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::get_shared`.
+        unsafe { (&mut *cell.get()).get_shared(m, bucket, key) }
+    })
+}
+
+#[inline(always)]
+fn tls_shared_put(m: u64, bucket: u64, key: u64, kept: *const Kept) {
+    STAGE_TLS.with(|cell| {
+        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::put_shared`.
+        unsafe { (&mut *cell.get()).put_shared(m, bucket, key, kept) }
     });
 }
 
@@ -2183,7 +2340,12 @@ pub(crate) fn read_staged<R>(
             let texture = ((key >> 32) as u32) & TEXTURE != 0;
             if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
                 if use_tls && moved() == m {
-                    tls_kept_put_quick(m, bucket, words, word, texture);
+                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
+                        touch(&e.used, now());
+                        tls_kept_put(m, bucket, words, word, texture, kept);
+                    } else {
+                        tls_kept_put_quick(m, bucket, words, word, texture);
+                    }
                 }
                 return ReadStaged::Ready(ready, texture);
             }
@@ -2261,7 +2423,12 @@ fn read_staged_placed_entry<R>(
     let texture = ((key >> 32) as u32) & TEXTURE != 0;
     if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
         if use_tls && moved() == m {
-            tls_kept_put_quick(m, bucket, words, word, texture);
+            if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+                touch(&e.used, now());
+                tls_kept_put(m, bucket, words, word, texture, kept);
+            } else {
+                tls_kept_put_quick(m, bucket, words, word, texture);
+            }
         }
         return ReadStaged::Ready(ready, texture);
     }
@@ -2352,7 +2519,12 @@ pub(crate) fn quick_or_take_ctx<R>(
                         };
                         if let Some(res) = f(q) {
                             if use_tls && moved() == m {
-                                tls_kept_put_quick(m, bucket, words, index, texture);
+                                if let Some(kept) = kept_answering(e, key, r.generation, None) {
+                                    touch(&e.used, now());
+                                    tls_kept_put(m, bucket, words, index, texture, kept);
+                                } else {
+                                    tls_kept_put_quick(m, bucket, words, index, texture);
+                                }
                             }
                             return QuickOrTake::Quick(q, res);
                         }
@@ -2384,7 +2556,7 @@ pub(crate) fn quick_or_take_ctx<R>(
                     return QuickOrTake::Taken(Got::Staged(taken));
                 }
                 // `carried(r)` guarantees `position != ENTRY`, so skip `carried_entry`.
-                QuickOrTake::Taken(take_placed(r.i, r.generation, true))
+                QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)))
             } else {
                 take_entry_with_quick_ctx(r, ctx, on_quick)
             };
@@ -2410,7 +2582,7 @@ fn take_entry_with_quick_ctx<R>(
     on_quick: impl FnOnce(Quick) -> Option<R>,
 ) -> QuickOrTake<R> {
     if r.carried[3] != ENTRY {
-        return QuickOrTake::Taken(take_placed(r.i, r.generation, true));
+        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let use_tls = ctx.use_tls;
@@ -2433,10 +2605,10 @@ fn take_entry_with_quick_ctx<R>(
         }
     }
     let Some((i, generation)) = carried_entry(r) else {
-        return QuickOrTake::Taken(take_placed(r.i, r.generation, true));
+        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return QuickOrTake::Taken(take_placed(r.i, r.generation, true));
+        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
     };
     let key = e.key.load(Acquire);
     if answers(key, generation) {
@@ -2450,7 +2622,12 @@ fn take_entry_with_quick_ctx<R>(
             };
             if let Some(res) = f(q) {
                 if use_tls && moved() == m {
-                    tls_kept_put_quick(m, bucket, words, index, texture);
+                    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+                        touch(&e.used, now());
+                        tls_kept_put(m, bucket, words, index, texture, kept);
+                    } else {
+                        tls_kept_put_quick(m, bucket, words, index, texture);
+                    }
                 }
                 return QuickOrTake::Quick(q, res);
             }
@@ -2628,7 +2805,9 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        let old = put_kept(e, &mut held, &kept, new, now);
+        TABLE.mark_active(i);
+        old
     };
     drop(held);
     if let Some(old) = old {
@@ -2720,7 +2899,9 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        let old = put_kept(e, &mut held, &kept, new, now);
+        PLACED_TABLE.mark_active(i);
+        old
     };
     drop(held);
     if let Some(old) = old {
@@ -2763,7 +2944,17 @@ fn address_may_be_in_graphics_heap(address: u64) -> bool {
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+    take_placed_ctx(i, generation, make, None)
+}
+
+fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupCtx>) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
+    if let Some(c) = ctx
+        && c.use_tls
+        && let Some(kept) = tls_shared_get(c.moved, c.frame_bucket, key)
+    {
+        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Fallback, made: false });
+    }
     // MIP records have no placed address, and placed textures/buffers outside
     // the per-frame graphics heap cannot match `m.heap`: skip locking `MINE`
     // and checking `m.begin_frame()` completely.
@@ -2817,6 +3008,12 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             && !found.met.load(Acquire)
         {
             touch(&found.used, now);
+            if let Some(c) = ctx
+                && c.use_tls
+                && moved() == c.moved
+            {
+                tls_shared_put(c.moved, c.frame_bucket, key, Arc::as_ptr(found));
+            }
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
     }
@@ -2968,11 +3165,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
     let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
+    let null_shape = super::host::NullShape::of(&view, is_buffer);
     let staged = Staged {
         slot,
         index: heap.base + slot,
-        view: view.clone(),
-        is_buffer,
+        null_shape,
         resource,
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
@@ -3241,9 +3438,10 @@ impl Mine {
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
+        let null_shape = super::host::NullShape::of(&view, is_buffer);
         let framed = Framed {
             view,
-            is_buffer,
+            null_shape,
             slot,
             index: heap.base + slot,
             range,
@@ -3375,32 +3573,46 @@ pub(crate) fn sweep() {
         let mut gone_count = 0u64;
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
-            for (n, e) in page.iter().enumerate() {
-                let used = e.used.load(Relaxed);
-                if used == 0 {
-                    continue;
+            for w in 0..PAGE_WORDS {
+                let mut bits = page.active[w].load(Acquire);
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let n = (w << 6) | b;
+                    let e = &page.entries[n];
+                    let used = e.used.load(Relaxed);
+                    if used == 0 {
+                        if let Ok(_held) = e.kept.try_lock()
+                            && e.used.load(Relaxed) == 0
+                            && e.key.load(Acquire) == 0
+                        {
+                            page.clear_active(n);
+                        }
+                        continue;
+                    }
+                    let key = e.key.load(Acquire);
+                    if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                        continue;
+                    }
+                    if key != 0 {
+                        any_moved = true;
+                    }
+                    // (Busy: a making; looked at again next time.)
+                    let Ok(mut held) = e.kept.try_lock() else { continue };
+                    if e.key.load(Acquire) != 0 {
+                        continue;
+                    }
+                    e.used.store(0, Relaxed);
+                    // Its key cleared, then its place: it answers no more, and
+                    // ends.
+                    e.view.store(std::ptr::null_mut(), Release);
+                    page.clear_active(n);
+                    if let Some(kept) = held.take() {
+                        gone_count += 1;
+                        retired.push(Ended::Kept(kept));
+                    }
+                    to_unindex.push((p * PAGE + n) as u32);
                 }
-                let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                    continue;
-                }
-                if key != 0 {
-                    any_moved = true;
-                }
-                // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = e.kept.try_lock() else { continue };
-                if e.key.load(Acquire) != 0 {
-                    continue;
-                }
-                e.used.store(0, Relaxed);
-                // Its key cleared, then its place: it answers no more, and
-                // ends.
-                e.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    gone_count += 1;
-                    retired.push(Ended::Kept(kept));
-                }
-                to_unindex.push((p * PAGE + n) as u32);
             }
         }
         if any_moved {
@@ -3417,7 +3629,16 @@ pub(crate) fn sweep() {
             }
         }
     }
+    let mut any_shared_moved = false;
     for shared in &SHARED {
+        // Fast read-only pre-check avoids exclusive write locks on shards with no idle entries.
+        let has_idle = {
+            let rd = shared.0.read().unwrap_or_else(|e| e.into_inner());
+            rd.as_ref().is_some_and(|m| m.values().any(|v| v.used.load(Relaxed) + IDLE_FRAMES < now))
+        };
+        if !has_idle {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.0.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -3427,6 +3648,7 @@ pub(crate) fn sweep() {
                 .map(|(key, _)| *key)
                 .collect();
             if !idle.is_empty() {
+                any_shared_moved = true;
                 let mut gone: Vec<Arc<Kept>> = Vec::with_capacity(idle.len());
                 gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
                 if gone.iter().any(|view| view.range.is_some())
@@ -3439,6 +3661,10 @@ pub(crate) fn sweep() {
             }
         }
         drop(unindexed);
+    }
+    if any_shared_moved {
+        // Invalidate `STAGE_TLS` shared cache before retiring any `SHARED` entries.
+        moved_now();
     }
     if !retired.is_empty() {
         retire_all(retired);
@@ -3663,11 +3889,11 @@ pub(crate) fn line(frames: f64) {
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
     for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept_named += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
@@ -3886,10 +4112,39 @@ mod ranged_tests {
         cache.put_kept(11, 0, table_words, 1234, true, dummy_table);
         assert!(cache.get_key(11, 2, table_words).is_none(), "2-frame bucket advance must invalidate cache");
 
-        // Epoch u32 wraparound clears keys cleanly without aliasing stale entries.
+        // Epoch u32 wraparound clears keys and shared cache cleanly without aliasing stale entries.
+        cache.put_shared(11, 0, placed_words, dummy_placed);
+        assert_eq!(cache.get_shared(11, 0, placed_words), Some(dummy_placed));
+        assert_eq!(cache.get_shared(12, 0, placed_words), None, "moved bump must invalidate shared cache");
+
+        cache.put_kept(12, 2, table_words, 1234, true, dummy_table);
+        cache.put_shared(12, 2, placed_words, dummy_placed);
         cache.epoch = u32::MAX;
-        cache.put_kept(11, 2, table_words, 1234, true, dummy_table);
-        assert!(cache.get_key(12, 2, table_words).is_none(), "u32 epoch wrap must clear cache");
+        assert!(cache.get_key(13, 2, table_words).is_none(), "u32 epoch wrap must clear cache");
+        assert!(cache.get_shared(13, 2, placed_words).is_none(), "u32 epoch wrap must clear shared cache");
         assert_eq!(cache.epoch, 1);
+    }
+
+    #[test]
+    fn place_entries_and_table_page_bitset_round_trip() {
+        use super::{PlaceEntries, TablePage};
+        use std::sync::atomic::Ordering::Acquire;
+
+        let mut pe = PlaceEntries::One((1, 0x11));
+        pe.push((2, 0x22));
+        let mut out = Vec::new();
+        pe.for_each(|x| out.push(x));
+        assert_eq!(out, vec![(1, 0x11), (2, 0x22)]);
+
+        let page = TablePage::new();
+        page.mark_active(0);
+        page.mark_active(63);
+        page.mark_active(64);
+        page.mark_active(4095);
+        assert_eq!(page.active[0].load(Acquire), 1 | (1u64 << 63));
+        assert_eq!(page.active[1].load(Acquire), 1);
+        assert_eq!(page.active[63].load(Acquire), 1u64 << 63);
+        page.clear_active(63);
+        assert_eq!(page.active[0].load(Acquire), 1);
     }
 }

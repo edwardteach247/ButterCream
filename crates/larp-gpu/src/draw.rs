@@ -733,6 +733,62 @@ pub(crate) struct State {
     /// Fast 1-byte guard avoiding a 4-slot loop in `clear_rect_indirect_cache()`
     /// across all `dispatch` and `execute_indirect` calls when no rect cache entry exists.
     has_rect_indirect_cache: bool,
+    /// Per-slot resolved root-SRV fast cache for `only_held` buffers on the active list,
+    /// guarded by a 1-byte per-bind-point valid bitmask so `State::clear_into` touches
+    /// zero cache lines on lists that bound no root SRVs.
+    #[cfg(not(feature = "diagnostics"))]
+    root_srv_cache_mask: [u8; 2],
+    #[cfg(not(feature = "diagnostics"))]
+    root_srv_cache: [[RootSrvCache; ROOT_SRV_CACHE_SLOTS]; 2],
+    /// 1-entry inline span caches for indirect argument & count buffers (`only_held` shadows).
+    #[cfg(not(feature = "diagnostics"))]
+    indirect_args_cache: IndirectBufCache,
+    #[cfg(not(feature = "diagnostics"))]
+    indirect_count_cache: IndirectBufCache,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+const ROOT_SRV_CACHE_SLOTS: usize = 8;
+
+#[cfg(not(feature = "diagnostics"))]
+#[derive(Clone, Copy, Default)]
+struct RootSrvCache {
+    list_id: u64,
+    seq: u64,
+    opened: u64,
+    address: u64,
+    size: u64,
+    gpu: u64,
+    biased: bool,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[derive(Clone, Copy, Default)]
+struct IndirectBufCache {
+    list_id: u64,
+    seq: u64,
+    opened: u64,
+    start: u64,
+    end: u64,
+    base: u64,
+    buf_raw: usize,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl IndirectBufCache {
+    #[inline(always)]
+    fn hit(&self, list_id: u64, seq: u64, opened: u64, addr: u64, len: u64) -> Option<(*mut std::ffi::c_void, u64)> {
+        if self.list_id == list_id
+            && self.seq == seq
+            && self.opened == opened
+            && addr >= self.start
+            && addr.checked_add(len).is_some_and(|e| e <= self.end)
+        {
+            Some((self.buf_raw as *mut std::ffi::c_void, self.base + (addr - self.start)))
+        } else {
+            None
+        }
+    }
 }
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
@@ -1397,6 +1453,11 @@ struct Built {
     writes: u64,
     /// The counts its entries' words and work stand under.
     counts: Counts,
+    /// Bitmask of non-`OWED` [`Lasts`] variants currently present in `entries`
+    /// (`LASTS_MASK_COUNTS | LASTS_MASK_OPENING`; adapted from `01-vodka` `2d1dc51`),
+    /// letting `fast_placed` and `stand()` skip count-change rescans when no entry
+    /// depends on the bumped counter.
+    lasts_mask: u8,
     /// The table's size in slots.
     count: u32,
     /// The entries its layout names, each its index in the table, its class
@@ -1711,6 +1772,7 @@ impl Built {
         self.owed = 0;
         self.owing_lo = 0;
         self.owing_hi = 0;
+        self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1795,6 +1857,8 @@ const OWN_SHIFT: u32 = 30;
 const OWED: u32 = 1 << 29;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 27;
+const LASTS_MASK_COUNTS: u8 = 1 << 0;
+const LASTS_MASK_OPENING: u8 = 1 << 1;
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -1812,11 +1876,21 @@ enum Lasts {
 }
 
 impl Lasts {
+    #[inline(always)]
     fn of(entry: u32) -> Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
             2 => Lasts::List,
             _ => Lasts::Counts,
+        }
+    }
+
+    #[inline(always)]
+    fn mask_bit(self) -> u8 {
+        match self {
+            Lasts::Counts => LASTS_MASK_COUNTS,
+            Lasts::Opening => LASTS_MASK_OPENING,
+            Lasts::List => 0,
         }
     }
 }
@@ -2398,17 +2472,17 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -4230,6 +4304,25 @@ enum Arg {
 
 /// D3D12 root signatures have at most 64 DWORDs, so root parameter indices are < 64.
 const SENT_INLINE: usize = 64;
+/// Compact 4-slot keyed inline root-constant history per bind point (idea adapted
+/// from `01-vodka` `9ac7af7`), covering any root constant parameter index (`param < 255`,
+/// e.g. `GlobalCompute` param 14 and `GlobalMesh`/`GlobalVs` params 7–8) up to 24 dwords
+/// in just 800 bytes total inside `State` (zero nested `Vec<Vec<u32>>` pointer chases).
+const SENT_CONST_SLOTS: usize = 4;
+const SENT_WORDS_INLINE: usize = 24;
+
+#[derive(Clone, Copy)]
+struct InlineConst {
+    param: u8,
+    len: u8,
+    words: [u32; SENT_WORDS_INLINE],
+}
+
+impl Default for InlineConst {
+    fn default() -> Self {
+        Self { param: u8::MAX, len: 0, words: [0; SENT_WORDS_INLINE] }
+    }
+}
 
 /// Cache-dense root argument tracker: 64-byte `kinds` arrays (one cache line
 /// per bind point) let `Sent::begin` clear in one SIMD store and `Sent::set`
@@ -4238,6 +4331,7 @@ struct Sent {
     kinds: [[u8; SENT_INLINE]; 2],
     values: [[u64; SENT_INLINE]; 2],
     extra: [Vec<(u8, u64)>; 2],
+    inline_consts: [[InlineConst; SENT_CONST_SLOTS]; 2],
     words: [Vec<Vec<u32>>; 2],
 }
 
@@ -4247,6 +4341,7 @@ impl Default for Sent {
             kinds: [[0; SENT_INLINE]; 2],
             values: [[0; SENT_INLINE]; 2],
             extra: Default::default(),
+            inline_consts: [[InlineConst::default(); SENT_CONST_SLOTS]; 2],
             words: Default::default(),
         }
     }
@@ -4293,6 +4388,9 @@ impl Sent {
     fn begin(&mut self, compute: bool) {
         let c = usize::from(compute);
         self.kinds[c].fill(0);
+        for ic in &mut self.inline_consts[c] {
+            ic.param = u8::MAX;
+        }
         if !self.extra[c].is_empty() {
             self.extra[c].iter_mut().for_each(|e| e.0 = 0);
         }
@@ -4306,6 +4404,15 @@ impl Sent {
             self.kinds[c][p] = 0;
         } else if let Some(e) = self.extra[c].get_mut(p - SENT_INLINE) {
             e.0 = 0;
+        }
+        if param < u32::from(u8::MAX) {
+            let p8 = param as u8;
+            for ic in &mut self.inline_consts[c] {
+                if ic.param == p8 {
+                    ic.param = u8::MAX;
+                    break;
+                }
+            }
         }
     }
 
@@ -4398,52 +4505,142 @@ impl Sent {
         } else {
             self.extra[c].get(p - SENT_INLINE).is_some_and(|e| e.0 == k)
         };
-        let had_words = self.words_mut(compute, param);
-        let (start, end) = if was_const && !had_words.is_empty() {
-            if had_words.len() == values.len() {
-                if root_arg_range_enabled() {
-                    let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
-                        add(N::RootConstantsSame, 1);
-                        return;
-                    };
-                    had_words[s..e].copy_from_slice(&values[s..e]);
-                    (s, e)
-                } else {
-                    if had_words.as_slice() == values {
-                        add(N::RootConstantsSame, 1);
-                        return;
+        let inline_slot = if param < u32::from(u8::MAX) {
+            let p8 = param as u8;
+            let mut found = None;
+            let mut empty = None;
+            for (idx, ic) in self.inline_consts[c].iter().enumerate() {
+                if ic.param == p8 {
+                    found = Some(idx);
+                    break;
+                }
+                if empty.is_none() && ic.param == u8::MAX {
+                    empty = Some(idx);
+                }
+            }
+            (found, empty)
+        } else {
+            (None, None)
+        };
+        let use_inline = if values.len() <= SENT_WORDS_INLINE {
+            match inline_slot {
+                (Some(idx), _) => Some((idx, true)),
+                (None, Some(idx)) if !was_const => Some((idx, false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (start, end) = if let Some((slot_idx, matched)) = use_inline {
+            let ic = &mut self.inline_consts[c][slot_idx];
+            let old_len = if was_const && matched { ic.len as usize } else { 0 };
+            let buf = &mut ic.words;
+            if was_const && old_len > 0 {
+                if old_len == values.len() {
+                    if root_arg_range_enabled() {
+                        let Some((s, e)) = constant_diff_span(&buf[..old_len], values) else {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        };
+                        buf[s..e].copy_from_slice(&values[s..e]);
+                        (s, e)
+                    } else {
+                        if &buf[..old_len] == values {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        }
+                        buf[..values.len()].copy_from_slice(values);
+                        (0, values.len())
                     }
-                    had_words.copy_from_slice(values);
+                } else if root_arg_range_enabled() {
+                    let common = old_len.min(values.len());
+                    if values.len() <= old_len {
+                        let Some((s, e)) = constant_diff_span(&buf[..common], values) else {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        };
+                        buf[s..e].copy_from_slice(&values[s..e]);
+                        (s, e)
+                    } else {
+                        let s = constant_diff_span(&buf[..common], &values[..common])
+                            .map_or(common, |(s, _)| s);
+                        buf[s..values.len()].copy_from_slice(&values[s..]);
+                        ic.len = values.len() as u8;
+                        (s, values.len())
+                    }
+                } else {
+                    buf[..values.len()].copy_from_slice(values);
+                    ic.len = values.len() as u8;
                     (0, values.len())
                 }
-            } else if root_arg_range_enabled() {
-                // Global Root Signature (`LARP_GLOBAL_ROOT_SIG=1`): consecutive PSOs sharing
-                // the same root signature may use different `user_data_dwords()` lengths on
-                // the same constant param; D3D12 preserves untouched words outside [start, end).
-                let common = had_words.len().min(values.len());
-                if values.len() <= had_words.len() {
-                    let Some((s, e)) = constant_diff_span(&had_words[..common], values) else {
-                        add(N::RootConstantsSame, 1);
-                        return;
-                    };
-                    had_words[s..e].copy_from_slice(&values[s..e]);
-                    (s, e)
+            } else {
+                ic.param = param as u8;
+                ic.len = values.len() as u8;
+                buf[..values.len()].copy_from_slice(values);
+                (0, values.len())
+            }
+        } else {
+            // Spill path: >4 distinct constant params on one bind point or >24 dwords.
+            // If this param previously lived in an inline slot, migrate its words out first.
+            if let (Some(slot_idx), _) = inline_slot {
+                let ic = &mut self.inline_consts[c][slot_idx];
+                let prev_len = if was_const { ic.len as usize } else { 0 };
+                let migrated = ic.words;
+                ic.param = u8::MAX;
+                ic.len = 0;
+                let had_words = self.words_mut(compute, param);
+                had_words.clear();
+                if prev_len > 0 {
+                    had_words.extend_from_slice(&migrated[..prev_len]);
+                }
+            }
+            let had_words = self.words_mut(compute, param);
+            if was_const && !had_words.is_empty() {
+                if had_words.len() == values.len() {
+                    if root_arg_range_enabled() {
+                        let Some((s, e)) = constant_diff_span(had_words.as_slice(), values) else {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        };
+                        had_words[s..e].copy_from_slice(&values[s..e]);
+                        (s, e)
+                    } else {
+                        if had_words.as_slice() == values {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        }
+                        had_words.copy_from_slice(values);
+                        (0, values.len())
+                    }
+                } else if root_arg_range_enabled() {
+                    // Global Root Signature (`LARP_GLOBAL_ROOT_SIG=1`): consecutive PSOs sharing
+                    // the same root signature may use different `user_data_dwords()` lengths on
+                    // the same constant param; D3D12 preserves untouched words outside [start, end).
+                    let common = had_words.len().min(values.len());
+                    if values.len() <= had_words.len() {
+                        let Some((s, e)) = constant_diff_span(&had_words[..common], values) else {
+                            add(N::RootConstantsSame, 1);
+                            return;
+                        };
+                        had_words[s..e].copy_from_slice(&values[s..e]);
+                        (s, e)
+                    } else {
+                        let s = constant_diff_span(&had_words[..common], &values[..common])
+                            .map_or(common, |(s, _)| s);
+                        had_words.resize(values.len(), 0);
+                        had_words[s..values.len()].copy_from_slice(&values[s..]);
+                        (s, values.len())
+                    }
                 } else {
-                    let s = constant_diff_span(&had_words[..common], &values[..common])
-                        .map_or(common, |(s, _)| s);
-                    had_words.resize(values.len(), 0);
-                    had_words[s..values.len()].copy_from_slice(&values[s..]);
-                    (s, values.len())
+                    had_words.clear();
+                    had_words.extend_from_slice(values);
+                    (0, values.len())
                 }
             } else {
                 had_words.clear();
                 had_words.extend_from_slice(values);
                 (0, values.len())
             }
-        } else {
-            had_words.clear();
-            had_words.extend_from_slice(values);
-            (0, values.len())
         };
         if p < SENT_INLINE {
             self.kinds[c][p] = k;
@@ -4591,6 +4788,14 @@ impl State {
             input_copies,
             rect_indirect_cache,
             has_rect_indirect_cache,
+            #[cfg(not(feature = "diagnostics"))]
+            root_srv_cache_mask,
+            #[cfg(not(feature = "diagnostics"))]
+            root_srv_cache: _,
+            #[cfg(not(feature = "diagnostics"))]
+            indirect_args_cache,
+            #[cfg(not(feature = "diagnostics"))]
+            indirect_count_cache,
         } = self;
         if !dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(dynamic);
@@ -4708,6 +4913,12 @@ impl State {
                 *slot = None;
             }
             *has_rect_indirect_cache = false;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            *root_srv_cache_mask = [0; 2];
+            indirect_args_cache.list_id = 0;
+            indirect_count_cache.list_id = 0;
         }
     }
 
@@ -5103,7 +5314,9 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
             mutated = true;
-            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            // Preserve `at.built` (transient carry-build history) across interleaved
+            // persistent table binds; `at.built` is only ever read for `Described::Transient`.
+            (at.table, at.described) = (handle, crate::tablefill::unfilled(handle));
         }
         let roots = self.roots(compute);
         if !matches!(roots.get(s), Some(Root::Table(prev)) if *prev == handle) {
@@ -5120,6 +5333,10 @@ impl State {
         let roots = if compute { &self.compute } else { &self.graphics };
         if matches!(roots.get(s), Some(Root::View(a, sz)) if *a == address && *sz == size) {
             return;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if s < ROOT_SRV_CACHE_SLOTS {
+            self.root_srv_cache_mask[usize::from(compute)] &= !(1u8 << s);
         }
         set(self.roots(compute), slot, Root::View(address, size));
     }
@@ -6130,73 +6347,93 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         let pso_raw = p.pso.as_raw() as usize;
+        let root = p.root.as_raw() as usize;
+        let bind_idx = usize::from(compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
+        // set after them. Fast-exit when heaps, root signature, and PSO all match.
         {
         let _zp = larp_tracy::zone_fine!("bind: heaps_root_pso");
-        if self.host_heaps != self.heaps {
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n = 0usize;
-            let mut staged0 = false;
-            for (hi, &h) in self.heaps.iter().enumerate() {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    if hi == 0 {
-                        staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
-                    }
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
-                    }
-                }
-            }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
-            list.set_bound_view_heap(self.heaps[0]);
-            self.host_heaps = self.heaps;
-            self.host_heaps_staged = staged0;
-            self.host_roots = [0; 2];
-        }
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            }
-            self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.root);
-        }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        let changed_pipeline = self.host_pipeline != pso_raw;
-        if changed_pipeline {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = pso_raw;
-            list.used_pipeline(p.name_id);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-        }
-        if let Some(bias) = p.depth_bias
-            && (changed_pipeline || self.host_depth_bias != Some(bias))
-            && let Some(list9) = list.list9.as_ref()
+        if self.host_heaps != self.heaps
+            || self.host_roots[bind_idx] != root
+            || self.host_pipeline != pso_raw
         {
-            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
-            unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
-            self.host_depth_bias = Some(bias);
+            if self.host_heaps != self.heaps {
+                let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+                let mut n = 0usize;
+                let mut staged0 = false;
+                for (hi, &h) in self.heaps.iter().enumerate() {
+                    if h != 0
+                        && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                    {
+                        if hi == 0 {
+                            staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
+                        }
+                        list.keep(&host_heap.heap);
+                        if n < heaps.len() {
+                            heaps[n] = Some(host_heap.heap.clone());
+                            n += 1;
+                        }
+                    }
+                }
+                // SAFETY: an open list and shader-visible heaps.
+                unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+                list.set_bound_view_heap(self.heaps[0]);
+                self.host_heaps = self.heaps;
+                self.host_heaps_staged = staged0;
+                self.host_roots = [0; 2];
+            }
+            if self.host_roots[bind_idx] != root {
+                // SAFETY: an open list and a live root signature.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
+                }
+                self.host_roots[bind_idx] = root;
+                self.sent.begin(compute);
+                // Global root signatures live for the process lifetime in `'static OnceLock`;
+                // only per-pipeline root signatures need per-list keep tracking.
+                if !crate::pipeline::host::is_global_root_raw(root) {
+                    list.keep(&p.root);
+                }
+            }
+            // By host object: a title pipeline released and another made at its
+            // address is another host pipeline (the list keeps the old one).
+            let changed_pipeline = self.host_pipeline != pso_raw;
+            if changed_pipeline {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+                self.host_pipeline = pso_raw;
+                list.used_pipeline(p.name_id);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                match p.depth_bias {
+                    Some(bias) if self.host_depth_bias != Some(bias) => {
+                        if let Some(list9) = list.list9.as_ref() {
+                            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+                            unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
+                            self.host_depth_bias = Some(bias);
+                        }
+                    }
+                    None => {
+                        self.host_depth_bias = None;
+                    }
+                    _ => {}
+                }
+            } else if let Some(bias) = p.depth_bias
+                && self.host_depth_bias != Some(bias)
+                && let Some(list9) = list.list9.as_ref()
+            {
+                // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+                unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
+                self.host_depth_bias = Some(bias);
+            }
         }
         }
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
-        let bind_idx = usize::from(compute);
         let list_id = list.id();
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
@@ -6611,6 +6848,8 @@ impl State {
             );
             if !stage.root_srvs.is_empty() {
             let _zs = larp_tracy::zone_fine!("bind: root_srvs");
+            #[cfg(not(feature = "diagnostics"))]
+            let mut srv_epochs: Option<(u64, u64)> = None;
             for &(slot, param) in &stage.root_srvs {
                 if slot >= SPECIAL_SRV_MIN {
                     if slot == larp_shader::emit::SLOT_MEMORY {
@@ -6700,7 +6939,19 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
                 // The shader adds the bytes a raw view begins early by.
+                #[cfg(feature = "diagnostics")]
                 let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                #[cfg(not(feature = "diagnostics"))]
+                let gpu = self.root_srv_cached(
+                    list,
+                    list_id,
+                    bind_idx,
+                    slot,
+                    address,
+                    size,
+                    plan.biased(slot),
+                    &mut srv_epochs,
+                );
                 if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                     return false;
                 }
@@ -6866,6 +7117,74 @@ impl State {
     /// streams of a cutscene frame reach further, and what lay past the
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
+    #[cfg(not(feature = "diagnostics"))]
+    #[allow(clippy::too_many_arguments)]
+    fn root_srv_cached(
+        &mut self,
+        list: &HostList,
+        list_id: u64,
+        bind_idx: usize,
+        slot: u8,
+        address: u64,
+        size: u64,
+        biased: bool,
+        epochs: &mut Option<(u64, u64)>,
+    ) -> Option<u64> {
+        let (seq, opened) = *epochs.get_or_insert_with(|| (crate::descriptor::stage::seq(), crate::bufobj::opened()));
+        let s_idx = slot as usize;
+        if s_idx < ROOT_SRV_CACHE_SLOTS && (self.root_srv_cache_mask[bind_idx] & (1u8 << s_idx)) != 0 {
+            let c = self.root_srv_cache[bind_idx][s_idx];
+            if c.list_id == list_id
+                && c.address == address
+                && c.size == size
+                && c.biased == biased
+                && c.seq == seq
+                && c.opened == opened
+            {
+                return Some(c.gpu);
+            }
+        }
+        if crate::shadow::in_null_page(address) {
+            return None;
+        }
+        let (gpu, offset, cacheable) = if self.in_upload_block(address) {
+            let (_, offset, gpu, _) = self.upload_view(list, address)?;
+            (gpu, offset, false)
+        } else {
+            let s = self.memo.find_ref(address, 1, Asker::RootSrv)?;
+            let cacheable = s.only_held() && s.uploaded_object().is_none_or(|o| !o.lock_open());
+            refresh_root_srv(list, s, address, size, s.left(address));
+            (s.gpu(address), s.offset(address), cacheable)
+        };
+        let resolved = match (biased, offset & 15) {
+            (true, bias) => Some(gpu - bias),
+            (false, 0) => Some(gpu),
+            (false, _) => {
+                once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
+                None
+            }
+        };
+        if cacheable
+            && s_idx < ROOT_SRV_CACHE_SLOTS
+            && let Some(gpu_val) = resolved
+            && crate::descriptor::stage::seq() == seq
+            && crate::bufobj::opened() == opened
+        {
+            self.root_srv_cache[bind_idx][s_idx] = RootSrvCache {
+                list_id,
+                seq,
+                opened,
+                address,
+                size,
+                gpu: gpu_val,
+                biased,
+            };
+            self.root_srv_cache_mask[bind_idx] |= 1u8 << s_idx;
+        }
+        resolved
+    }
+
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
@@ -7247,8 +7566,10 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        self.clear_rect_indirect_cache();
-        list.bump_indirect_epoch();
+        if self.has_rect_indirect_cache {
+            self.clear_rect_indirect_cache();
+            list.bump_indirect_epoch();
+        }
         let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -7298,8 +7619,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        list.mark_gpu_work();
-        list.note_compute_stage();
+        list.note_compute_work();
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -8126,8 +8446,10 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        self.clear_rect_indirect_cache();
-        list.bump_indirect_epoch();
+        if self.has_rect_indirect_cache {
+            self.clear_rect_indirect_cache();
+            list.bump_indirect_epoch();
+        }
         if self.masked_out() {
             return;
         }
@@ -8160,8 +8482,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list with everything set; `list7` inherits `List6::DispatchMesh`.
-            list.mark_gpu_work();
-            list.note_gfx_stage(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
+            list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -8510,7 +8831,10 @@ impl State {
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
-                    && b.counts == now
+                    && b.counts.moved == now.moved
+                    && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
+                        || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
+                    && ((b.lasts_mask & LASTS_MASK_OPENING) == 0 || b.counts.objects == now.objects)
                     && (b.owed == 0 || !built_owes_reads(b, reads))
                 {
                     let owed = b.owed;
@@ -8996,6 +9320,7 @@ impl State {
                     built.owing[built.owing_lo..built.owing_hi].fill(0);
                 }
                 built.owed = 0;
+                let mut lasts_mask = 0u8;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
                 let n_entries = built.entries.len().min(built.records.len());
@@ -9039,6 +9364,7 @@ impl State {
                             self.carry_checked(list, in_range, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
                         }
                         if counts_clean && (old & OWED) == 0 {
+                            lasts_mask |= Lasts::of(old).mask_bit();
                             if was_bytes {
                                 built.bytes.push(slot);
                             }
@@ -9063,6 +9389,8 @@ impl State {
                             built.owed += 1;
                             owing_lo = owing_lo.min(w);
                             owing_hi = owing_hi.max(w + 1);
+                        } else {
+                            lasts_mask |= Lasts::of(next_e).mask_bit();
                         }
                         if was_bytes {
                             built.bytes.push(slot);
@@ -9149,12 +9477,15 @@ impl State {
                             }
                             built.found[w] |= 1 << (k % 64);
                         }
+                    } else {
+                        lasts_mask |= entry.lasts.mask_bit();
                     }
                     changed |= entry.word != built.words[k as usize];
                     built.words[k as usize] = entry.word;
                     built.records[i] = record;
                     built.entries[i] = walked(old, &entry);
                 }
+                built.lasts_mask = lasts_mask;
                 if built.owed == 0 {
                     built.owing_lo = 0;
                     built.owing_hi = 0;
@@ -9192,6 +9523,7 @@ impl State {
                 built.owing.clear();
                 built.owing.resize(owing_words, 0);
                 built.owed = 0;
+                let mut lasts_mask = 0u8;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
                 let hv_range = host.heap_view_range();
@@ -9269,12 +9601,15 @@ impl State {
                         built.owed += 1;
                         owing_lo = owing_lo.min(w);
                         owing_hi = owing_hi.max(w + 1);
+                    } else {
+                        lasts_mask |= entry.lasts.mask_bit();
                     }
                     built.words[k as usize] = entry.word;
                     built.at[k as usize] = i as u16 + 1;
                     built.records.push(record);
                     built.entries[i] = walked(e, &entry);
                 }
+                built.lasts_mask = lasts_mask;
                 if built.owed == 0 {
                     built.owing_lo = 0;
                     built.owing_hi = 0;
@@ -9360,20 +9695,24 @@ impl State {
             // emptied, a write lock on a buffer object opened.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
             let opened = built.counts.objects != now.objects;
-            if emptied {
-                tablefill::add(N::Emptied, 1);
-            }
-            if opened {
-                tablefill::add(N::Opened, 1);
-            }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
+            let need_emptied = emptied && (built.lasts_mask & LASTS_MASK_COUNTS) != 0;
+            let need_opened = opened && (built.lasts_mask & LASTS_MASK_OPENING) != 0;
+            if need_emptied || need_opened {
+                if need_emptied {
+                    tablefill::add(N::Emptied, 1);
                 }
+                if need_opened {
+                    tablefill::add(N::Opened, 1);
+                }
+                for e in &mut built.entries {
+                    match Lasts::of(*e) {
+                        Lasts::Counts if need_emptied => *e |= OWED,
+                        Lasts::Opening if need_opened => *e |= OWED,
+                        _ => {}
+                    }
+                }
+                built.owe();
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -9412,6 +9751,7 @@ impl State {
                 let cached_raw = built.records.get(i);
                 if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                    built.lasts_mask |= lasts.mask_bit();
                     built.owed -= 1;
                     cleared |= 1u64 << bit;
                 }
@@ -9431,6 +9771,7 @@ impl State {
                 let cached_raw = built.records.get(i);
                 if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                    built.lasts_mask |= lasts.mask_bit();
                     built.owed -= 1;
                     built.owing[k as usize / 64] &= !(1 << (k % 64));
                 }
@@ -10405,8 +10746,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            list.mark_gpu_work();
-            list.note_gfx_stage(writes_uav);
+            list.note_draw_work(writes_uav);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -10699,8 +11039,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            list.mark_gpu_work();
-            list.note_gfx_stage(writes_uav);
+            list.note_draw_work(writes_uav);
             unsafe {
                 if expand_rects {
                     list.list.DrawInstanced(
@@ -10818,33 +11157,107 @@ impl State {
             arguments
         };
         let len = u64::from(stride) * u64::from(max.max(1));
-        // Lookup + refresh arguments & optional count via `find_ref` (zero cross-core
-        // `Arc<Shadow>` atomic refcount bouncing); `hold_copy` guarantees both host
-        // buffers stay alive for the entire command list past `ExecuteIndirect`.
-        let (args_buf_raw, offset, _args_diag) = {
-            let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
-                why("arguments outside title buffers");
-                return IndirectOutcome::Dropped;
+        // Lookup + refresh arguments & optional count via 1-entry inline span cache
+        // (release builds, `only_held` shadows) or `find_ref` (zero cross-core `Arc`
+        // refcount bouncing); `hold_copy` guarantees both host buffers stay alive for
+        // the entire command list past `ExecuteIndirect`.
+        #[cfg(not(feature = "diagnostics"))]
+        let (args_buf_raw, offset, counter_raw) = {
+            let list_id = list.id();
+            let seq = crate::descriptor::stage::seq();
+            let opened = crate::bufobj::opened();
+            let (args_buf_raw, offset) =
+                if let Some(hit) = self.indirect_args_cache.hit(list_id, seq, opened, arguments, len) {
+                    hit
+                } else {
+                    let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
+                        why("arguments outside title buffers");
+                        return IndirectOutcome::Dropped;
+                    };
+                    let cacheable = args.only_held() && args.uploaded_object().is_none_or(|o| !o.lock_open());
+                    args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                    let raw = args.buffer.as_raw();
+                    let off = args.offset(arguments);
+                    if cacheable
+                        && crate::descriptor::stage::seq() == seq
+                        && crate::bufobj::opened() == opened
+                    {
+                        let (start, span_len) = args.span();
+                        self.indirect_args_cache = IndirectBufCache {
+                            list_id,
+                            seq,
+                            opened,
+                            start,
+                            end: start.saturating_add(span_len),
+                            base: args.offset(start),
+                            buf_raw: raw as usize,
+                        };
+                    }
+                    (raw, off)
+                };
+            let counter_raw = match count {
+                Some(at) => {
+                    if let Some(hit) = self.indirect_count_cache.hit(list_id, seq, opened, at, 4) {
+                        Some(hit)
+                    } else {
+                        match self.memo.find_ref(at, 4, Asker::Indirect) {
+                            Some(s) => {
+                                let cacheable = s.only_held() && s.uploaded_object().is_none_or(|o| !o.lock_open());
+                                s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+                                let raw = s.buffer.as_raw();
+                                let off = s.offset(at);
+                                if cacheable
+                                    && crate::descriptor::stage::seq() == seq
+                                    && crate::bufobj::opened() == opened
+                                {
+                                    let (start, span_len) = s.span();
+                                    self.indirect_count_cache = IndirectBufCache {
+                                        list_id,
+                                        seq,
+                                        opened,
+                                        start,
+                                        end: start.saturating_add(span_len),
+                                        base: s.offset(start),
+                                        buf_raw: raw as usize,
+                                    };
+                                }
+                                Some((raw, off))
+                            }
+                            None => {
+                                why("count outside title buffers");
+                                return IndirectOutcome::Dropped;
+                            }
+                        }
+                    }
+                }
+                None => None,
             };
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            #[cfg(feature = "diagnostics")]
-            let diag = (args.id(), args.placement());
-            #[cfg(not(feature = "diagnostics"))]
-            let diag = ();
-            (args.buffer.as_raw(), args.offset(arguments), diag)
+            (args_buf_raw, offset, counter_raw)
         };
-        let counter_raw = match count {
-            Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect) {
-                Some(s) => {
-                    s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
-                    Some((s.buffer.as_raw(), s.offset(at)))
-                }
-                None => {
-                    why("count outside title buffers");
+        #[cfg(feature = "diagnostics")]
+        let (args_buf_raw, offset, _args_diag, counter_raw) = {
+            let (args_buf_raw, offset, diag) = {
+                let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
+                    why("arguments outside title buffers");
                     return IndirectOutcome::Dropped;
-                }
-            },
-            None => None,
+                };
+                args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                (args.buffer.as_raw(), args.offset(arguments), (args.id(), args.placement()))
+            };
+            let counter_raw = match count {
+                Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect) {
+                    Some(s) => {
+                        s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+                        Some((s.buffer.as_raw(), s.offset(at)))
+                    }
+                    None => {
+                        why("count outside title buffers");
+                        return IndirectOutcome::Dropped;
+                    }
+                },
+                None => None,
+            };
+            (args_buf_raw, offset, diag, counter_raw)
         };
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -10998,7 +11411,7 @@ impl State {
         {
             crate::rrspec::traced(trace, &self.table_views(p, true));
         }
-        if matches!(kind, DISPATCH | MESH) || p.any_stores {
+        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
             list.bump_indirect_epoch();
             self.clear_rect_indirect_cache();
         }
@@ -11034,11 +11447,10 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by `_keep_owned` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
-        list.mark_gpu_work();
         if kind == DISPATCH {
-            list.note_compute_stage();
+            list.note_compute_work();
         } else {
-            list.note_gfx_stage(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
+            list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
         }
         unsafe {
             let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
@@ -11374,6 +11786,7 @@ impl Built {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        let mut lasts_mask = 0u8;
         let mut lo = usize::MAX;
         let mut hi = 0usize;
         for &e in &self.entries {
@@ -11384,8 +11797,11 @@ impl Built {
                 self.owed += 1;
                 lo = lo.min(w);
                 hi = hi.max(w + 1);
+            } else {
+                lasts_mask |= Lasts::of(e).mask_bit();
             }
         }
+        self.lasts_mask = lasts_mask;
         if self.owed == 0 {
             self.owing_lo = 0;
             self.owing_hi = 0;

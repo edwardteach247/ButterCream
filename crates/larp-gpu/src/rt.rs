@@ -2750,12 +2750,27 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    thread_local! {
+        static SEEN_HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let h = {
+        let mut v = 0xcbf2_9ce4_8422_2325u64;
+        for b in hash.as_bytes() {
+            v ^= u64::from(*b);
+            v = v.wrapping_mul(0x1000_0000_01b3);
+        }
+        v | 1
+    };
+    if SEEN_HASH.with(|c| c.get() == h) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
+    if !said.iter().any(|s| s == hash) {
         said.push(hash.to_owned());
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
+    SEEN_HASH.with(|c| c.set(h));
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a
@@ -2775,16 +2790,28 @@ pub(crate) fn drop_unbuilt_walks() -> bool {
 }
 
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    thread_local! {
+        static SEEN_UNBUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let h = {
+        let mut v = 0xcbf2_9ce4_8422_2325u64;
+        for b in hash.as_bytes() {
+            v ^= u64::from(*b);
+            v = v.wrapping_mul(0x1000_0000_01b3);
+        }
+        v | 1
+    };
+    if SEEN_UNBUILT.with(|c| c.get() != h) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
+        if !said.iter().any(|s| s == hash) {
             said.push(hash.to_owned());
             tracing::warn!(
                 hash,
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
             );
         }
+        SEEN_UNBUILT.with(|c| c.set(h));
     }
     #[cfg(feature = "diagnostics")]
     {

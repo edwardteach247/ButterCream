@@ -2303,7 +2303,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from_with(index, handle, by, true, true, None, None, false);
+        let _ = self.make_from_with(index, handle, by, true, true, None, None, false, None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2325,7 +2325,7 @@ impl HostHeap {
     ) -> Option<(View, Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
         let mut entry = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true)?;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true, None)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((view, entry, watched))
     }
@@ -2340,7 +2340,7 @@ impl HostHeap {
     ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
         let mut entry = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true)?;
+        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true, None)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((entry, watched))
     }
@@ -2374,7 +2374,7 @@ impl HostHeap {
             }
         }
         if self.sampler || index >= self.count {
-            let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
+            let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false, None);
             return;
         }
         // Precompute pure view properties before acquiring `made_locks` so the
@@ -2435,7 +2435,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false);
+        let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false, None);
     }
 
     /// Specialized fast path of [`HostHeap::mirror_written_buffer`] for
@@ -2464,7 +2464,7 @@ impl HostHeap {
             }
         }
         if self.sampler || index >= self.count {
-            let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false);
+            let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false, None);
             return;
         }
         let wanted = NULL_KIND_BUF_SRV;
@@ -2530,7 +2530,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false);
+        let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false, None);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -2538,14 +2538,21 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from_with(index, handle, by, false, true, None, None, true)
+        self.make_from_with(index, handle, by, false, true, None, None, true, None)
     }
 
     /// Like [`HostHeap::mirror_by`], for write/copy callers that discard the
     /// returned `Option<View>`: skips `view_at` reconstruction completely when
     /// `!again && prev_made == key` on a permanent inline key.
     pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
-        let _ = self.make_from_with(index, handle, by, false, true, None, None, false);
+        let _ = self.make_from_with(index, handle, by, false, true, None, None, false, None);
+    }
+
+    /// Like [`HostHeap::mirror_by_discard`], when the caller (`copy_run`) already
+    /// holds `[tag, i, generation]` in registers right after copying the slot:
+    /// skips `super::read_record::<3>(handle)` seqlock reads on the lock-free fast return.
+    pub(crate) fn mirror_by_discard_known(&self, index: u32, handle: u64, head: [u32; 3], by: By) {
+        let _ = self.make_from_with(index, handle, by, false, true, None, None, false, Some(head));
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2622,6 +2629,7 @@ impl HostHeap {
         mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
         out_entry: Option<&mut Option<u32>>,
         need_view: bool,
+        known_head: Option<[u32; 3]>,
     ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -2660,7 +2668,7 @@ impl HostHeap {
                 .get(reg_word)
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
             if !was_reg_tex {
-                let [tag, i, generation] = super::read_record::<3>(handle);
+                let [tag, i, generation] = known_head.unwrap_or_else(|| super::read_record::<3>(handle));
                 let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
                 if tag == VIEW_TAG {
                     let key = u64::from(generation) << 32 | u64::from(i);
@@ -5011,11 +5019,142 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     write_null(view, at, is_buffer);
 }
 
+/// Compact 1-byte descriptor nulling shape extracted once at staged/framed view
+/// creation, replacing 128-byte `View` clones in `Staged`, `RetiredStaged`,
+/// `Framed`, and `RetiredSet` (`~11x` smaller retired per-frame sets, zero `View::clone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum NullShape {
+    DefaultSrv = 0,
+    Cbv = 1,
+    BufSrv = 2,
+    BufUav = 3,
+    TexSrv1D = 4,
+    TexSrv1DArray = 5,
+    TexSrv2D = 6,
+    TexSrv2DArray = 7,
+    TexSrv2DMs = 8,
+    TexSrv2DMsArray = 9,
+    TexSrv3D = 10,
+    TexSrvCube = 11,
+    TexSrvCubeArray = 12,
+    TexUav1D = 13,
+    TexUav1DArray = 14,
+    TexUav2D = 15,
+    TexUav2DArray = 16,
+    TexUav3D = 17,
+}
+
+impl NullShape {
+    pub(super) fn of(view: &View, is_buffer: bool) -> Self {
+        match view {
+            View::Unordered(_, _, desc) => {
+                if is_buffer || desc.is_some_and(|d| d[1] == 1) {
+                    Self::BufUav
+                } else {
+                    Self::uav_dim(desc.map(|d| d[1]))
+                }
+            }
+            View::Placed(true, resource, desc) => {
+                if resource[0] == 1 {
+                    Self::BufUav
+                } else {
+                    Self::uav_dim(Some(desc[1]))
+                }
+            }
+            View::Shader(_, desc) if is_buffer || desc.is_some_and(|d| d[1] == 1) => Self::BufSrv,
+            View::Placed(false, resource, _) if resource[0] == 1 => Self::BufSrv,
+            View::Shader(_, Some(desc)) => Self::srv_dim(desc[1]),
+            View::Placed(false, _, desc) => Self::srv_dim(desc[1]),
+            View::Constant(..) => Self::Cbv,
+            _ => Self::DefaultSrv,
+        }
+    }
+
+    #[inline]
+    fn srv_dim(dim: u32) -> Self {
+        match dim {
+            2 => Self::TexSrv1D,
+            3 => Self::TexSrv1DArray,
+            4 => Self::TexSrv2D,
+            5 => Self::TexSrv2DArray,
+            6 => Self::TexSrv2DMs,
+            7 => Self::TexSrv2DMsArray,
+            8 => Self::TexSrv3D,
+            9 => Self::TexSrvCube,
+            10 => Self::TexSrvCubeArray,
+            _ => Self::DefaultSrv,
+        }
+    }
+
+    #[inline]
+    fn uav_dim(dim: Option<u32>) -> Self {
+        match dim.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
+            Some(D3D12_UAV_DIMENSION_TEXTURE1D) => Self::TexUav1D,
+            Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => Self::TexUav1DArray,
+            Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => Self::TexUav2DArray,
+            Some(D3D12_UAV_DIMENSION_TEXTURE3D) => Self::TexUav3D,
+            _ => Self::TexUav2D,
+        }
+    }
+}
+
+/// Writes the exact type-matched null descriptor encoded in `shape` without
+/// needing a 128-byte `View` copy.
+pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let dim_uav = match shape {
+        NullShape::DefaultSrv => return null_view(at),
+        NullShape::Cbv => {
+            let Some(host) = host() else { return };
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+            return crate::shows::wrote(at, None, "null");
+        }
+        NullShape::BufSrv => return null_buffer_view(at),
+        NullShape::TexSrv1D => return null_like(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv1DArray => return null_like(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv2D => return null_like(&[0, 4, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv2DArray => return null_like(&[0, 5, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv2DMs => return null_like(&[0, 6, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv2DMsArray => return null_like(&[0, 7, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrv3D => return null_like(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrvCube => return null_like(&[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::TexSrvCubeArray => return null_like(&[0, 10, 0, 0, 0, 0, 0, 0, 0, 0], at),
+        NullShape::BufUav => None,
+        NullShape::TexUav1D => Some(D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32),
+        NullShape::TexUav1DArray => Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0 as u32),
+        NullShape::TexUav2D => Some(D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32),
+        NullShape::TexUav2DArray => Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32),
+        NullShape::TexUav3D => Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32),
+    };
+    let Some(host) = host() else { return };
+    let desc = match dim_uav {
+        None => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        },
+        Some(d) => null_uav_desc(Some(d)),
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            None::<&ID3D12Resource>,
+            None::<&ID3D12Resource>,
+            Some(&desc),
+            at,
+        )
+    };
+    crate::shows::wrote(at, None, "null");
+}
+
 /// Like [`null_for`], for a retired staging slot whose title object pointer
 /// may already have been freed: uses the precomputed `is_buffer` flag without
 /// dereferencing any title resource pointer.
+#[allow(dead_code)]
 pub(super) fn null_for_kind(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: bool) {
-    write_null(view, at, |_| is_buffer);
+    null_for_shape(NullShape::of(view, is_buffer), at);
 }
 
 /// Returns whether `view` refers to a buffer resource (while the title object is live).

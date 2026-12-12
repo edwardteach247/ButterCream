@@ -107,8 +107,8 @@ pub(crate) struct Host {
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
-    /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    /// last, or found reached ([`Host::behind_copies`], serialized under submission lock).
+    copy_waited: [std::sync::atomic::AtomicU64; 2],
     /// Dedicated streaming copy queue (`LARP_STREAM_COPY_QUEUE`, default ON) for
     /// `CopyClass::Pieces` uploads and geometry `UpdateTileMappings`, eliminating
     /// circular `GRAPHICS -> tiles_fence -> copy_queue -> copy_fence -> GRAPHICS`
@@ -116,7 +116,7 @@ pub(crate) struct Host {
     stream_copy_queue: ID3D12CommandQueue,
     stream_copy_fence: ID3D12Fence,
     stream_copy_sent: std::sync::atomic::AtomicU64,
-    stream_copy_waited: Mutex<[u64; 2]>,
+    stream_copy_waited: [std::sync::atomic::AtomicU64; 2],
     stream_tiles_waited: std::sync::atomic::AtomicU64,
     /// Signalled on the graphics queue behind each send that maps (legacy) or unmaps
     /// chunks of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
@@ -2537,11 +2537,11 @@ fn create() -> windows::core::Result<Host> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             stream_copy_queue,
             stream_copy_fence,
             stream_copy_sent: std::sync::atomic::AtomicU64::new(0),
-            stream_copy_waited: Mutex::new([0; 2]),
+            stream_copy_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             stream_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
@@ -9603,29 +9603,25 @@ impl Host {
         let mut waited_any = false;
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
-        {
-            let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-            if value > waited[queue] {
-                waited[queue] = value;
-                COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                // SAFETY: a plain query.
-                if unsafe { self.copy_fence.GetCompletedValue() } < value {
-                    // SAFETY: our queue and the copy queue's fence, at a value whose
-                    // signal is on the copy queue.
-                    if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-                        fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
-                    }
-                    COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
-                    waited_any = true;
+        if value > self.copy_waited[queue].load(Ordering::Relaxed) {
+            self.copy_waited[queue].store(value, Ordering::Relaxed);
+            COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a plain query.
+            if unsafe { self.copy_fence.GetCompletedValue() } < value {
+                // SAFETY: our queue and the copy queue's fence, at a value whose
+                // signal is on the copy queue.
+                if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+                    fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                 }
+                COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+                waited_any = true;
             }
         }
         if stream_copy_queue_on() {
             self.signal_stream_copies();
             let s_val = self.stream_copy_sent.load(Ordering::Acquire);
-            let mut s_waited = self.stream_copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-            if s_val > s_waited[queue] {
-                s_waited[queue] = s_val;
+            if s_val > self.stream_copy_waited[queue].load(Ordering::Relaxed) {
+                self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                 COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
                 // SAFETY: a plain query.
                 if unsafe { self.stream_copy_fence.GetCompletedValue() } < s_val {
@@ -11892,6 +11888,17 @@ impl Host {
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
     /// this one was not told to wait for (diagnostics).
+    /// One-time per-submission WC buffer flush + submitter thread ID publication
+    /// hoisted out of `execute_split` so multi-group submissions (`ends` / RT boundaries)
+    /// execute it once instead of per group.
+    #[inline]
+    fn prepare_execute_flush(&self) {
+        crate::heapfeed::flush_wc();
+        crate::shadow::flush_direct_bufobj_wc();
+        // SAFETY: plain query of the current thread ID for the F9 overlay thread tracker.
+        crate::overlay::threads::submitter_is(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    }
+
     fn send_lists(
         &self,
         submitted: &mut [u64; 2],
@@ -11901,6 +11908,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            self.prepare_execute_flush();
             presentq::title_send(self, queue);
             crate::cardzones::sending(self, queue);
             self.execute_split(submitted, queue, lists)?;
@@ -11919,8 +11927,9 @@ impl Host {
     }
 
     /// Executes `lists` on host queue `queue`. Under `LARP_COMPUTE_QUEUE=compute`,
-    /// splits mixed compute + layer-direct runs across `COMPUTE` and `GRAPHICS`
-    /// with cross-queue fence waits preserving exact execution order.
+    /// fast-paths homogeneous `COMPUTE` slices directly into `ExecuteCommandLists`
+    /// with zero `Vec` allocation or COM `AddRef`/`Release`, and splits mixed
+    /// compute + layer-direct runs across `COMPUTE` and `GRAPHICS` preserving order.
     fn execute_split(
         &self,
         submitted: &mut [u64; 2],
@@ -11928,10 +11937,6 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<()> {
         use crate::queues::{COMPUTE, GRAPHICS};
-        crate::heapfeed::flush_wc();
-        crate::shadow::flush_direct_bufobj_wc();
-        // SAFETY: plain query of the current thread ID for the F9 overlay thread tracker.
-        crate::overlay::threads::submitter_is(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
         if queue != COMPUTE || !crate::queues::compute_queue() {
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
@@ -11941,6 +11946,12 @@ impl Host {
         let is_compute = |l: &Option<ID3D12CommandList>| {
             l.as_ref().is_some_and(|l| unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE)
         };
+        // Fast path (~99% of COMPUTE calls): homogeneous `COMPUTE` slice with no `None`s.
+        if lists.iter().all(is_compute) {
+            // SAFETY: every entry is `Some` with `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+            unsafe { self.queues[COMPUTE].ExecuteCommandLists(lists) };
+            return Ok(());
+        }
         let behind = |submitted: &mut [u64; 2], to: usize, from: usize, fresh: bool| -> windows::core::Result<()> {
             let value = if fresh { self.signal(submitted, from)? } else { self.signalled[from].load(Ordering::Acquire) };
             // SAFETY: our queue and already-signalled fence value on `from`.
@@ -11961,20 +11972,16 @@ impl Host {
                 None if to == GRAPHICS => behind(submitted, GRAPHICS, COMPUTE, false)?,
                 _ => {}
             }
-            let run: Vec<Option<ID3D12CommandList>> = lists[start..end]
-                .iter()
-                .filter(|l| {
-                    let fits = l.is_none() || is_compute(l) == (to == COMPUTE);
-                    if !fits {
-                        crate::queues::guard(crate::queues::WRONG_TYPE);
-                    }
-                    fits && l.is_some()
-                })
-                .cloned()
-                .collect();
-            if !run.is_empty() {
+            let slice = &lists[start..end];
+            if slice.iter().all(Option::is_some) {
                 // SAFETY: closed lists matching `to`'s D3D12 command list type.
-                unsafe { self.queues[to].ExecuteCommandLists(&run) };
+                unsafe { self.queues[to].ExecuteCommandLists(slice) };
+            } else {
+                let run: Vec<Option<ID3D12CommandList>> = slice.iter().filter(|l| l.is_some()).cloned().collect();
+                if !run.is_empty() {
+                    // SAFETY: closed lists matching `to`'s D3D12 command list type.
+                    unsafe { self.queues[to].ExecuteCommandLists(&run) };
+                }
             }
             last = Some(to);
             start = end;
@@ -11985,14 +11992,6 @@ impl Host {
         Ok(())
     }
 
-    /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
-    /// in `lists`, rising, each below its length) go to the queue with the
-    /// fence signalled behind them, then the rest as `send_lists` sends
-    /// them. The fence values behind the groups that `ends` closes, in
-    /// order, and the value behind the last. A group's signal is reached
-    /// once the card has run everything sent to the queue up to it: the
-    /// mark from which a bottom-of-pipe write at the end of its last list
-    /// counts ([`late_met`]).
     fn send_groups(
         &self,
         submitted: &mut [u64; 2],
@@ -12000,6 +11999,9 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        if !lists.is_empty() {
+            self.prepare_execute_flush();
+        }
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -12010,7 +12012,22 @@ impl Host {
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let rest = &lists[start..];
+        if !rest.is_empty() {
+            presentq::title_send(self, queue);
+            crate::cardzones::sending(self, queue);
+            self.execute_split(submitted, queue, rest)?;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let other = crate::queues::other(queue);
+            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+            let done = unsafe { self.fences[other].GetCompletedValue() };
+            crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        crate::queues::sent(queue, false);
+        let last = self.signal(submitted, queue)?;
         Ok((marks, last))
     }
 
@@ -12023,6 +12040,9 @@ impl Host {
         ends: &[usize],
         rt: &[(usize, crate::rt::buildq::Boundary)],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        if !lists.is_empty() {
+            self.prepare_execute_flush();
+        }
         let mut marks = Vec::with_capacity(ends.len());
         let (mut start, mut e, mut r) = (0, 0, 0);
         loop {
@@ -12060,7 +12080,22 @@ impl Host {
                 r += 1;
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let rest = &lists[start..];
+        if !rest.is_empty() {
+            presentq::title_send(self, queue);
+            crate::cardzones::sending(self, queue);
+            self.execute_split(submitted, queue, rest)?;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let other = crate::queues::other(queue);
+            let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+            let done = unsafe { self.fences[other].GetCompletedValue() };
+            crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        crate::queues::sent(queue, false);
+        let last = self.signal(submitted, queue)?;
         Ok((marks, last))
     }
 
@@ -15092,6 +15127,36 @@ impl HostList {
     pub(crate) fn mark_gpu_work(&self) {
         self.clear_last_global_barrier();
         self.note_gpu_commands(|| false);
+    }
+
+    /// Fused `mark_gpu_work()` + `note_compute_stage()` clearing `last_global_valid`
+    /// once instead of 3x per dispatch.
+    #[inline(always)]
+    pub(crate) fn note_compute_work(&self) {
+        self.clear_last_global_barrier();
+        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
+            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+        let cur = self.stage_state.load(Ordering::Relaxed);
+        let next = crate::barriers::stage_state_after_compute(cur);
+        if next != cur {
+            self.stage_state.store(next, Ordering::Relaxed);
+        }
+    }
+
+    /// Fused `mark_gpu_work()` + `note_gfx_stage(writes_uav)` clearing `last_global_valid`
+    /// once instead of 3x per draw / indirect draw.
+    #[inline(always)]
+    pub(crate) fn note_draw_work(&self, writes_uav: bool) {
+        self.clear_last_global_barrier();
+        if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
+            self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+        let cur = self.stage_state.load(Ordering::Relaxed);
+        let next = crate::barriers::stage_state_after_gfx(cur, writes_uav);
+        if next != cur {
+            self.stage_state.store(next, Ordering::Relaxed);
+        }
     }
 
     #[inline(always)]

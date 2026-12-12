@@ -1817,54 +1817,78 @@ fn record(
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
-    // `LARP_COMPUTE_QUEUE=compute`: narrow graphics-stage sync/access bits and
-    // drop direct-only layouts on compute command lists.
-    // SAFETY: plain query on an open command list.
-    if crate::queues::compute_queue() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        let globals: Vec<Global> = globals
-            .iter()
-            .filter_map(|g| {
-                let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
-                let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
-                if s0 == SYNC_NONE && s1 == SYNC_NONE {
-                    None
-                } else {
-                    Some(Global { sync: [s0, s1], access: [a0, a1] })
-                }
-            })
-            .collect();
-        let buffers: Vec<Buffer> = buffers
-            .iter()
-            .filter_map(|b| {
-                let (s0, a0) = compute_global_side(b.sync[0], b.access[0]);
-                let (s1, a1) = compute_global_side(b.sync[1], b.access[1]);
-                if s0 == SYNC_NONE && s1 == SYNC_NONE {
-                    None
-                } else {
-                    Some(Buffer { sync: [s0, s1], access: [a0, a1], ..*b })
-                }
-            })
-            .collect();
-        let mut kept = Vec::with_capacity(textures.len());
-        for t in textures {
-            let (Some((s0, a0, l0)), Some((s1, a1, l1))) = (
-                compute_texture_side(t.sync[0], t.access[0], t.layout[0]),
-                compute_texture_side(t.sync[1], t.access[1], t.layout[1]),
-            ) else {
-                crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
-                continue;
-            };
-            kept.push(Texture {
-                sync: [s0, s1],
-                access: [a0, a1],
-                layout: [l0, l1],
-                ..*t
-            });
-        }
-        if !globals.is_empty() || !buffers.is_empty() || !kept.is_empty() {
-            record_plain(list7, &globals, &buffers, &kept);
+    // SAFETY: plain query on an open command list (only reached by callers without
+    // a pre-known `alloc_kind`; hot `title_groups` calls `record_in_place` directly).
+    let is_compute = crate::queues::compute_queue()
+        && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if is_compute {
+        let mut g = globals.to_vec();
+        let mut b = buffers.to_vec();
+        let mut t = textures.to_vec();
+        sanitize_compute_barriers(&mut g, &mut b, &mut t);
+        if !g.is_empty() || !b.is_empty() || !t.is_empty() {
+            record_plain(list7, &g, &b, &t);
         }
         return;
+    }
+    record_plain(list7, globals, buffers, textures);
+}
+
+/// Sanitizes global/buffer/texture barriers in-place for a `COMPUTE` command list
+/// without allocating temporary `Vec`s (`LARP_COMPUTE_QUEUE=compute`).
+fn sanitize_compute_barriers(globals: &mut Vec<Global>, buffers: &mut Vec<Buffer>, textures: &mut Vec<Texture>) {
+    globals.retain_mut(|g| {
+        let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
+        let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
+        if s0 == SYNC_NONE && s1 == SYNC_NONE {
+            false
+        } else {
+            g.sync = [s0, s1];
+            g.access = [a0, a1];
+            true
+        }
+    });
+    buffers.retain_mut(|b| {
+        let (s0, a0) = compute_global_side(b.sync[0], b.access[0]);
+        let (s1, a1) = compute_global_side(b.sync[1], b.access[1]);
+        if s0 == SYNC_NONE && s1 == SYNC_NONE {
+            false
+        } else {
+            b.sync = [s0, s1];
+            b.access = [a0, a1];
+            true
+        }
+    });
+    textures.retain_mut(|t| {
+        let (Some((s0, a0, l0)), Some((s1, a1, l1))) = (
+            compute_texture_side(t.sync[0], t.access[0], t.layout[0]),
+            compute_texture_side(t.sync[1], t.access[1], t.layout[1]),
+        ) else {
+            crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
+            return false;
+        };
+        t.sync = [s0, s1];
+        t.access = [a0, a1];
+        t.layout = [l0, l1];
+        true
+    });
+}
+
+/// Hot-path variant of [`record`] for `title_groups`: avoids virtual COM `list7.GetType()`
+/// (`~667+/f`) via `is_compute` (`list.alloc_kind() == COMPUTE`) and sanitizes the caller's
+/// reusable TLS scratch `Vec`s in-place with zero heap allocations.
+fn record_in_place(
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute: bool,
+    globals: &mut Vec<Global>,
+    buffers: &mut Vec<Buffer>,
+    textures: &mut Vec<Texture>,
+) {
+    if is_compute && crate::queues::compute_queue() {
+        sanitize_compute_barriers(globals, buffers, textures);
+        if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+            return;
+        }
     }
     record_plain(list7, globals, buffers, textures);
 }
@@ -2141,7 +2165,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        let do_clears = !read.aliased_clears.is_empty() && list.alloc_kind() == crate::allocators::DIRECT;
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let do_clears = !read.aliased_clears.is_empty() && !is_compute;
         {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
             if read.twins.is_empty() && !do_clears && read.textures.len() == read.copies.len() {
@@ -2207,7 +2232,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             {
                 let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
-                record(&list.list7, &read.kept, &read.buffers, &read.textures);
+                record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
             }
             if pure_global && read.kept.len() == 1 {
                 list.set_last_global_barrier(read.kept[0]);
@@ -2223,7 +2248,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 clear_aliased_rt(list, &read.copies[at].texture, sub);
             }
             if !read.post_clear_barriers.is_empty() {
-                record(&list.list7, &[], &[], &read.post_clear_barriers);
+                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
             }
         }
         if !read.twin_aliases.is_empty() {
