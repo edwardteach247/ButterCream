@@ -192,6 +192,8 @@ static LAYER_CONSTANTS: RwLock<Option<crate::host::FastSet<ReplacementHash>>> = 
 
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+/// Content hash of the replacement folder captured at [`open`] for the warm manifest.
+static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -285,6 +287,57 @@ pub(crate) fn positions_read() -> bool {
     })
 }
 
+/// Whether the host device runs shader model 6.10 triangle position fetch.
+pub(crate) fn triangle_positions_supported() -> bool {
+    TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
+}
+
+/// Content identity of the replacement shader folder for `pipeline::manifest`.
+pub(crate) fn identity() -> [u8; 32] {
+    if let Some(id) = READ_IDENTITY.get() {
+        return *id;
+    }
+    if switched_off() {
+        return *blake3::hash(b"shader-replace:off").as_bytes();
+    }
+    folder()
+        .map(|dir| folder_identity(&dir))
+        .unwrap_or_else(|_| *blake3::hash(b"shader-replace:missing").as_bytes())
+}
+
+fn folder_identity(dir: &Path) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"shader-replace-v1");
+    for sub in ["", AT_6_10, "heap-2097152", "heap-2097152/6_10"] {
+        let sub_dir = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        hash.update(&(sub.len() as u64).to_le_bytes());
+        hash.update(sub.as_bytes());
+        let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(&sub_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                p.is_file().then(|| (e.file_name().to_string_lossy().into_owned(), p))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        hash.update(&(entries.len() as u64).to_le_bytes());
+        for (name, path) in entries {
+            hash.update(&(name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            if let Ok(bytes) = std::fs::read(&path) {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
+            } else {
+                hash.update(&0u64.to_le_bytes());
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
@@ -292,12 +345,16 @@ pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
+                let _ = READ_IDENTITY.set(*blake3::hash(b"shader-replace:off").as_bytes());
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| read(&dir))
+            folder().and_then(|dir| {
+                let _ = READ_IDENTITY.set(folder_identity(&dir));
+                read(&dir)
+            })
         })
         .as_ref()
         .map(|_| ())

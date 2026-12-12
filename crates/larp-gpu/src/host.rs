@@ -1973,11 +1973,28 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
+/// Bytes of zeros in [`Host::zeros`] (`#5119`), used to zero the unzeroed
+/// 64 KiB-rounded tail of placed uploaded buffer copies without allocating extra
+/// upload staging memory.
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// Splits a tail of `tail` bytes starting at `len` into `(dest_offset, bytes)`
+/// pieces of at most [`ZEROS_LEN`] bytes each.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
-fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+/// A profile capture running takes the second's figures, with the
+/// submissions' milliseconds a frame (`submission`: preparing, waiting).
+fn card_clock_line(frames: f64, ms: f64, submission: [f64; 2]) -> f64 {
+    let clock = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    crate::profile::second(frames, ms, submission, clock);
+    let [idle, behind, stood, both, graphics, compute] = clock;
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -8458,16 +8475,32 @@ impl Host {
         if total > 0 {
             if stream_copy_queue_on() {
                 if non_pieces > 0 {
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8504,16 +8537,32 @@ impl Host {
                     && non_pieces > 0
                     && (crate::sparse::has_pending() || self.tiles_would_wait());
                 if split_for_tiles {
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8540,6 +8589,7 @@ impl Host {
                         crate::sparse::send(self);
                         self.copies_behind_tiles();
                     }
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
                     for c in &pieces {
                         copies.push(CopyRef {
@@ -8552,14 +8602,29 @@ impl Host {
                         });
                     }
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8639,16 +8704,32 @@ impl Host {
         if total > 0 {
             if stream_copy_queue_on() {
                 if non_pieces > 0 {
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8688,16 +8769,32 @@ impl Host {
                 // so PCIe DMA is never stalled behind graphics `UpdateTileMappings`.
                 let split_for_tiles = !pieces.is_empty() && non_pieces > 0 && self.tiles_would_wait();
                 if split_for_tiles {
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8724,6 +8821,7 @@ impl Host {
                         crate::sparse::send(self);
                         self.copies_behind_tiles();
                     }
+                    let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
                     for c in &pieces {
                         copies.push(CopyRef {
@@ -8736,14 +8834,29 @@ impl Host {
                         });
                     }
                     for send in &up {
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            class,
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
                             at: send.copy.base(),
                             len: send.len,
                         });
+                        if send.tail > 0
+                            && let Some(z) = zeros
+                        {
+                            for (at, len) in zero_pieces(send.len, send.tail) {
+                                copies.push(CopyRef {
+                                    class,
+                                    to: &send.copy.buffer,
+                                    from: z,
+                                    offset: 0,
+                                    at: send.copy.base() + at,
+                                    len,
+                                });
+                            }
+                        }
                     }
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
@@ -8820,6 +8933,13 @@ impl Host {
                     send.offset,
                     send.len,
                 );
+                if send.tail > 0
+                    && let Some(z) = self.zeros()
+                {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + at, z, 0, len);
+                    }
+                }
                 if seen_dsts.insert(send.copy.buffer.as_raw() as usize) {
                     back_barriers.push(transition(
                         &send.copy.buffer,
@@ -8885,17 +9005,33 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some() || send.copy.is_slab());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: send.copy.base(),
                     len: send.len,
-                })
-                .collect();
+                });
+                if send.tail > 0
+                    && let Some(z) = zeros
+                {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        copies.push(CopyUp {
+                            class,
+                            to: send.copy.buffer.clone(),
+                            from: z.clone(),
+                            offset: 0,
+                            at: send.copy.base() + at,
+                            len,
+                        });
+                    }
+                }
+            }
             self.copy_send(number, &copies);
             if up.iter().any(|s| s.copy.has_direct()) {
                 let copy_fence_val = self.signal_copies();
@@ -8931,6 +9067,13 @@ impl Host {
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
+                    if send.tail > 0
+                        && let Some(z) = self.zeros()
+                    {
+                        for (at, len) in zero_pieces(send.len, send.tail) {
+                            cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + at, z, 0, len);
+                        }
+                    }
                 }
                 crate::cardzones::layer_close(&cmd.list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -15227,7 +15370,6 @@ impl HostList {
     pub(crate) fn heap_pass_refresh(
         &self,
         spans: &std::sync::Arc<HeapPassSpans>,
-        whole: &mut FastMap<usize, u64>,
         frame: u64,
     ) {
         use crate::askwhy::{Ask, Who};
@@ -15248,14 +15390,8 @@ impl HostList {
             }
             for (shadow, from, to) in &spans.refresh {
                 let asked = to - from;
-                if shadow.unwatched() {
-                    let key = shadow.id() as usize;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + 1 => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
                 }
                 let (start, total_len) = shadow.span();
                 let len = asked.min(start + total_len - *from) as usize;
@@ -15643,7 +15779,7 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let buffer = host()?.placed_uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -17531,6 +17667,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::profile::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -17639,8 +17776,10 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::line(frames);
         }
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
+        crate::overlay::perf::second(card_clock_line(frames, ms, [cpu, gpu]), copy_mb, cpu);
         crate::drivercache::second();
+        crate::pipeline::pressure_pass();
+        crate::rt::second();
         if debug_on {
             crate::hostmem::second();
             crate::heapfeed::line(frames);
@@ -18671,6 +18810,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
+    crate::profile::presented();
     if result.0 == 0 {
         return;
     }
@@ -18759,6 +18899,11 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The host DXGI adapter, when known.
+    pub(crate) fn adapter(&self) -> Option<&IDXGIAdapter3> {
+        self.adapter.as_ref()
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -18981,10 +19126,10 @@ impl Host {
 
     /// ReBAR `GPU_UPLOAD` UAV buffer placed in `crate::heaps::Kind::CardUpload`
     /// when `<= 32 MiB` (falling back to committed `GPU_UPLOAD`), persistently
-    /// CPU-mapped for direct `bufobj` writes. Returns `None` when ReBAR is
-    /// unavailable or `LARP_BUFOBJ_DIRECT=0`.
+    /// CPU-mapped for direct `bufobj` writes. Returns `(resource, ptr, zeroed)`
+    /// where `zeroed` is `true` only for committed allocations.
     #[track_caller]
-    pub(crate) fn placed_uav_buffer_direct(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    pub(crate) fn placed_uav_buffer_direct_tracked(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
         if !Self::bufobj_direct_enabled() || !self.gpu_upload_supported() {
             return None;
         }
@@ -19005,10 +19150,10 @@ impl Host {
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 note_buffer("unordered access placed (GPU_UPLOAD)", &buffer, size);
-                return Some((buffer, data.cast()));
+                return Some((buffer, data.cast(), false));
             }
         }
-        self.uav_buffer_direct(pool, size)
+        self.uav_buffer_direct(pool, size).map(|(b, p)| (b, p, true))
     }
 
     /// Committed `D3D12_HEAP_TYPE_GPU_UPLOAD` UAV buffer, persistently mapped
@@ -19070,8 +19215,11 @@ impl Host {
     /// `<= 32 MiB` (for callers that upload the buffer's contents before first
     /// shader read, e.g. `Shadow::uploaded_copy`), falling back to
     /// [`Host::uav_buffer`] for larger sizes.
+    /// Like [`Host::placed_uav_buffer`], also returning whether the resource
+    /// is guaranteed zero-initialized (`true` for committed fallback, `false`
+    /// for recycled card-heap placement).
     #[track_caller]
-    pub(crate) fn placed_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn placed_uav_buffer_tracked(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, bool)> {
         if Self::placed_shadows_enabled()
             && let Some(buffer) = crate::heaps::buffer(
                 &self.device,
@@ -19086,9 +19234,28 @@ impl Host {
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
             note_buffer("unordered access placed", &buffer, size);
-            return Some(buffer);
+            return Some((buffer, false));
         }
-        self.uav_buffer(pool, size)
+        self.uav_buffer(pool, size).map(|b| (b, true))
+    }
+
+    #[track_caller]
+    pub(crate) fn placed_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.placed_uav_buffer_tracked(pool, size).map(|(b, _)| b)
+    }
+
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to take
+    /// zeros from (`crate::shadow::OwnedSend::tail`, `#5119`): a committed
+    /// buffer as the system made it, which nothing writes.
+    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        ZEROS
+            .get_or_init(|| {
+                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+                name(&zeros, || "zeros for copies' tails".to_owned());
+                Some(zeros)
+            })
+            .as_ref()
     }
 
     /// A buffer in system memory the CPU maps and shaders read and write,
@@ -20437,5 +20604,15 @@ mod blackwell_and_waterfall_tests {
         assert!(!ps_keep_waterfall_default_for(true, true, true));
         assert!(!ps_keep_waterfall_default_for(true, false, false));
         assert!(ps_keep_waterfall_default_for(true, false, true));
+    }
+
+    #[test]
+    fn zero_pieces_splits_tail_into_64kib_chunks() {
+        assert_eq!(zero_pieces(100, 0).collect::<Vec<_>>(), Vec::<(u64, u64)>::new());
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
     }
 }

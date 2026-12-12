@@ -1010,19 +1010,38 @@ fn shape_hash(shape: &Shape) -> u64 {
     h ^ (h >> 29)
 }
 
+/// Bits of a [`SHAPE_INDEX`] entry holding `index + 1` (`1..=SHAPES` fits in 23 bits);
+/// top 9 bits store a hash tag so probe collisions reject in 1 cycle without touching
+/// [`SHAPE_PAGES`] (VODKA `8d16ed3`).
+const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
+const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
+
+#[inline(always)]
+fn shape_tag(h: u64) -> u32 {
+    ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
+}
+
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
-        match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
-            0 => return Err(at),
-            n if shape_at(n as usize - 1).is_some_and(|s| *s == *shape) => {
-                return Ok(n - 1);
-            }
-            _ => at = (at + 1) % (SHAPES * 2),
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
         }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize).is_some_and(|s| *s == *shape) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
     }
 }
 
@@ -1424,7 +1443,7 @@ impl Views {
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         bound::shapes_reached(self.shapes);
         Some(at as u32)
     }
@@ -2092,12 +2111,13 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
+#[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
-    use std::sync::atomic::{Ordering, fence};
+    use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     let mut spins_left = 256u32;
     let mut yields_left = 16u32;
@@ -2105,10 +2125,15 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & (STRIPE_DONE - 1) == 0 {
             let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again.
-            fence(Ordering::Acquire);
+            // The words are read before the stripe is read again. On x86-64 TSO,
+            // loads are hardware-ordered so a compiler fence suffices; other
+            // architectures emit an Acquire fence.
+            #[cfg(target_arch = "x86_64")]
+            std::sync::atomic::compiler_fence(Ordering::Acquire);
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
                 if again {
@@ -2138,9 +2163,24 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
+#[inline]
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
-    if handle.is_multiple_of(16) {
+    if handle & 15 == 0 {
+        if N == 8 {
+            // Fast path for full 32-byte view records: two aligned 16-byte volatile
+            // loads without zero-init or chunk loop (VODKA `8d16ed3`).
+            let p = handle as *const core::arch::x86_64::__m128i;
+            // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
+            // each 16-byte half is loaded whole.
+            let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
+            let mut out = [0u32; N];
+            // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping((&raw const pair).cast::<u32>(), out.as_mut_ptr(), 8);
+            }
+            return out;
+        }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
             // SAFETY: inside the slot (16 bytes at least, 32 for a view's

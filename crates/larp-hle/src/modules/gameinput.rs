@@ -941,11 +941,13 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// - **F9 + R**: resets 1% / 0.1% low history.
 /// - **F2**: toggles Live Bottleneck Advisor.
 /// - **F12**: saves non-blocking SDR `.png` / HDR `.jxr` screenshot.
+/// - **Shift + F11** (or plain **F11** when no Z-ROX/trainer menu is active): starts/stops a 10 s in-game profile capture.
 /// - **Shift + 2**: copies non-blocking screenshot (`CF_DIB`) to clipboard.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     use std::sync::atomic::AtomicBool;
     const F2: u8 = 0x71;
     const F9: u8 = 0x78;
+    const F11: u8 = 0x7A;
     const F12: u8 = 0x7B;
     const SHIFT: u8 = 0x10;
     const LSHIFT: u8 = 0xA0;
@@ -966,6 +968,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static CORNER_R: AtomicBool = AtomicBool::new(false);
     static CORNER_B: AtomicBool = AtomicBool::new(false);
     static F2_HELD: AtomicBool = AtomicBool::new(false);
+    static F11_HELD: AtomicBool = AtomicBool::new(false);
     static F12_HELD: AtomicBool = AtomicBool::new(false);
     static CLIP_HELD: AtomicBool = AtomicBool::new(false);
     static CHORD_EDGE: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
@@ -989,6 +992,12 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let clip = shift && has(KEY_2);
     if CLIP_HELD.swap(clip, Ordering::Relaxed) != clip && clip {
         larp_gpu::screenshot::ask_clipboard();
+    }
+
+    // Shift+F11 (always) or plain F11 (when trainer/Z-ROX is inactive): in-game profile capture
+    let profile_take = has(F11) && (shift || !super::trainer());
+    if F11_HELD.swap(profile_take, Ordering::Relaxed) != profile_take && profile_take {
+        crate::profile::key();
     }
 
     // F9 overlay cycle + F9 chords
@@ -1040,7 +1049,11 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         }
     }
 
-    keys.retain(|k| !matches!(k.virtual_key, F2 | F9 | F12) && !(clip && k.virtual_key == KEY_2));
+    keys.retain(|k| {
+        !matches!(k.virtual_key, F2 | F9 | F12)
+            && !(clip && k.virtual_key == KEY_2)
+            && !(profile_take && k.virtual_key == F11)
+    });
     keys
 }
 

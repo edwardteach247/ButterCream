@@ -898,7 +898,12 @@ fn shadow_pipeline(
     };
     let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
     let pso = match entry.as_ref() {
-        Some(pso) => pso.clone(),
+        Some(pso) => {
+            // Record the blob name on `SHADOWS` cache hit so the warm manifest
+            // still captures dynamic-depth-bias shadow pipelines (Extra-5C-3).
+            super::blobs::note_last_name(name);
+            pso.clone()
+        }
         None => {
             let pso = create()?;
             *entry = Some(pso.clone());

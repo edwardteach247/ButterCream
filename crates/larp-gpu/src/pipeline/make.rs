@@ -30,7 +30,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -341,14 +341,67 @@ impl std::fmt::Display for InlineKey {
     }
 }
 
+/// Lock-free host pipeline slot (1-instruction `Acquire` load on the
+/// [`ready`] hot path, matching `OnceLock`), supporting safe deferred release
+/// under memory pressure (`LARP_PIPELINES_RELEASE`) via [`GRAVE`] + `host::retire`.
+struct Made(AtomicPtr<Option<HostPipeline>>);
+
+impl Made {
+    const fn new() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    #[inline]
+    fn get(&self) -> Option<&Option<HostPipeline>> {
+        let p = self.0.load(Ordering::Acquire);
+        // SAFETY: set from a leaked `Box` and freed only after `GRAVE_FRAMES` + GPU retire.
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    fn set(&self, v: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
+        let b = Box::into_raw(Box::new(v));
+        if self
+            .0
+            .compare_exchange(std::ptr::null_mut(), b, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            // SAFETY: `b` was never published.
+            Err(*unsafe { Box::from_raw(b) })
+        }
+    }
+
+    fn take(&self) -> Option<Box<Option<HostPipeline>>> {
+        let p = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: leaked by `set` and claimed exclusively by `swap`.
+        (!p.is_null()).then(|| unsafe { Box::from_raw(p) })
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let p = *self.0.get_mut();
+        if !p.is_null() {
+            // SAFETY: exclusive `&mut self` drop.
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Box<[Arc<Shader>]>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Made,
     /// What identifies it across runs (shader containers and state).
     key: InlineKey,
+    /// Last frame a draw or dispatch bound this pipeline (`u64::MAX` = never used).
+    last_used: AtomicU64,
+    /// Released under memory pressure (`LARP_PIPELINES_RELEASE`): next draw waits
+    /// synchronously for the fast disk-blob reload instead of skipping the draw.
+    pressed: AtomicBool,
     /// Last time the cache saw a use outside its own reference (`LARP_MEMORY_EXPERIMENT`).
     cache_used_ms: AtomicU64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -467,8 +520,10 @@ impl Pending {
             shaders: shaders.into_boxed_slice(),
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made: Made::new(),
             key,
+            last_used: AtomicU64::new(u64::MAX),
+            pressed: AtomicBool::new(false),
             cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -501,8 +556,10 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made: Made::new(),
             key,
+            last_used: AtomicU64::new(u64::MAX),
+            pressed: AtomicBool::new(false),
             cache_used_ms: AtomicU64::new(0),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -569,16 +626,43 @@ impl Pending {
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`).
+        // already (`super::blobs::unless_on_disk` / `super::manifest`).
         OUT_OF_MEMORY.set(false);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let resident = !offline && self.keep_resident.load(Ordering::Relaxed);
         let lazy = self.lazy.load(Ordering::Relaxed);
         let warming = (!self.computes() || lazy) && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let defer = warming && !offline && defer_warmup();
-        let (mut made, passed) = if defer { (None, true) } else { super::blobs::unless_on_disk(warming, host) };
-        if passed || (warming && made.is_none() && DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed)) {
-            let released = {
+        let expected = if warming && !defer { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming && !defer,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::has_blob_on_disk),
+        );
+        let manifest_skip = decision == super::manifest::Warm::Skip;
+        let skip = defer || manifest_skip;
+        let warmed = warm_or_make(
+            skip,
+            || {
+                forget_described();
+                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let name = super::blobs::take_last_name();
+                let checked = match (decision, expected.as_deref()) {
+                    (super::manifest::Warm::Verify, Some(expected)) => {
+                        super::manifest::verified(&self.key, expected, name.as_deref())
+                    }
+                    _ => true,
+                };
+                if made.is_some() || passed {
+                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                } else if !checked {
+                    super::manifest::forget(&self.key);
+                }
+                let passed = passed || (warming && made.is_none() && DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed));
+                (made, passed)
+            },
+            || {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
                 if !asked {
@@ -586,13 +670,28 @@ impl Pending {
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                 }
                 !asked
-            };
-            if released {
-                notify_done();
-                return;
+            },
+            || {
+                forget_described();
+                let made = host();
+                if made.is_some() {
+                    let name = super::blobs::take_last_name();
+                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                }
+                made
+            },
+        );
+        if warmed.is_none() {
+            if !defer {
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
             }
-            made = host();
+            if manifest_skip {
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            notify_done();
+            return;
         }
+        let made = warmed.unwrap();
         if made.is_none() && OUT_OF_MEMORY.take() && self.out_of_memory.load(Ordering::Relaxed) < MOST_RETRIES {
             let tries = self.out_of_memory.fetch_add(1, Ordering::Relaxed) + 1;
             let wait = retry_frames(tries);
@@ -664,14 +763,17 @@ impl Pending {
         matches!(&*self.shaders, [only] if only.stage == "compute")
     }
 
-    /// Identity keys of this pipeline's shader stages (for `#4434` cold-start compile dedup).
+    /// Identity keys of this pipeline's shader stages (for `#4434` cold-start
+    /// compile dedup): shared shader pointer, plus bit 0 for a quad-mask
+    /// variant's pixel stage (`larpcity/larp` `#4434` parity).
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
         self.base
             .as_deref()
             .unwrap_or(self)
             .shaders
             .iter()
-            .map(|s| Arc::as_ptr(s) as usize)
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -713,6 +815,31 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// The host pipeline [`Pending::make`] ends with for a pipeline, or `None` if
+/// it was passed over for its blob and released.
+fn warm_or_make<T>(
+    skip: bool,
+    describe: impl FnOnce() -> (Option<T>, bool),
+    release: impl FnOnce() -> bool,
+    host: impl FnOnce() -> Option<T>,
+) -> Option<Option<T>> {
+    let (made, passed) = if skip { (None, true) } else { describe() };
+    if !passed {
+        return Some(made);
+    }
+    if release() {
+        return None;
+    }
+    Some(host())
+}
+
+/// Clears this thread's last pipeline blob name and run-own sampler flag before
+/// describing a new pipeline for the warm manifest.
+fn forget_described() {
+    let _ = super::blobs::take_last_name();
+    let _ = super::samplers::take_run_own();
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -861,6 +988,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) != u64::MAX
         && let Some(made) = p.made.get()
     {
+        let frame = crate::frame::current();
+        if p.last_used.load(Ordering::Relaxed) != frame {
+            p.last_used.store(frame, Ordering::Relaxed);
+        }
         return made.as_ref();
     }
     ready_slow(p)
@@ -869,10 +1000,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 #[cold]
 fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    if p.last_used.load(Ordering::Relaxed) != frame {
+        p.last_used.store(frame, Ordering::Relaxed);
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
         warm::note_ask(p);
+        if !p.computes() && !p.lasting() && p.base.is_none() {
+            ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(p));
+        }
         if !p.computes() && !p.keep_resident.load(Ordering::Relaxed) {
             super::created::note_used(&p.key);
         }
@@ -887,7 +1024,16 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
-        if !cull
+        let pressed = p.pressed.load(Ordering::Acquire);
+        if pressed {
+            let began = Instant::now();
+            wait_for(p, frame);
+            let made = matches!(p.made.get(), Some(Some(_)));
+            if made {
+                p.pressed.store(false, Ordering::Release);
+            }
+            note_pressure_reload(began.elapsed(), made, p.key());
+        } else if !cull
             && !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
@@ -1548,6 +1694,314 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     p.clone()
 }
 
+/// `LARP_PIPELINES_RELEASE` (default: on under memory pressure; `0`/`off` disables;
+/// `always` releases idle pipelines unconditionally for testing): releases idle graphics
+/// pipelines unused for 5+ minutes (`IDLE_SECS`) when system commit >= 85% or process
+/// private bytes >= 70% of physical RAM (5% hysteresis off), freeing hundreds of MiB of
+/// driver PSO memory on 16-32 GB machines without hurting gameplay or dropping draws
+/// (ported from `05-larp-dilih` `chunks/pressure.rs` + `make/chunked.rs`, native without
+/// position hooks).
+const PRESSURE_IDLE_SECS: f64 = 300.0;
+const PRESSURE_BATCH: usize = 256;
+const PRESSURE_EVERY_SECS: u64 = 30;
+const PRESSURE_COMMIT_ON_PCT: u64 = 85;
+const PRESSURE_PRIVATE_ON_PCT: u64 = 70;
+const PRESSURE_OFF_BELOW: u64 = 5;
+const PRESSURE_EST_KB: u64 = 134;
+const PRESSURE_LOGGED_ASKS: u64 = 20;
+const GRAVE_FRAMES: u64 = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PressureMode {
+    Off,
+    Pressure,
+    Always,
+}
+
+fn parse_pressure_mode(v: Option<&str>) -> PressureMode {
+    match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => PressureMode::Off,
+        Some("always") => PressureMode::Always,
+        _ => PressureMode::Pressure,
+    }
+}
+
+fn pressure_mode() -> PressureMode {
+    static MODE: OnceLock<PressureMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = parse_pressure_mode(std::env::var("LARP_PIPELINES_RELEASE").ok().as_deref());
+        tracing::info!(
+            mode = ?m,
+            idle_s = PRESSURE_IDLE_SECS,
+            commit_pct = PRESSURE_COMMIT_ON_PCT,
+            private_of_ram_pct = PRESSURE_PRIVATE_ON_PCT,
+            "pipelines release: idle graphics PSOs unused 5+ minutes are released under memory pressure \
+             (LARP_PIPELINES_RELEASE: 0 off, always for testing)"
+        );
+        m
+    })
+}
+
+fn short_of_memory(was: bool, private: u64, commit: u64, limit: u64, ram: u64) -> Option<&'static str> {
+    let pct = |part: u64, whole: u64| part.saturating_mul(100).checked_div(whole).unwrap_or(0);
+    let less = if was { PRESSURE_OFF_BELOW } else { 0 };
+    if limit > 0 && pct(commit, limit) >= PRESSURE_COMMIT_ON_PCT - less {
+        Some("commit")
+    } else if ram > 0 && pct(private, ram) >= PRESSURE_PRIVATE_ON_PCT - less {
+        Some("private bytes")
+    } else {
+        None
+    }
+}
+
+fn frame_before(samples: &VecDeque<(f64, u64)>, now_s: f64, idle_s: f64) -> Option<u64> {
+    samples.iter().rev().find(|(t, _)| *t <= now_s - idle_s).map(|(_, f)| *f)
+}
+
+fn pick_oldest(cands: &[u64], cutoff: u64, max: usize) -> Vec<usize> {
+    let mut picked: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i] != u64::MAX && cands[i] <= cutoff)
+        .collect();
+    picked.sort_by_key(|&i| cands[i]);
+    picked.truncate(max);
+    picked
+}
+
+fn process_memory_figures() -> Option<(u64, u64, u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: current process and sized structure.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return None;
+    }
+    // SAFETY: plain data filled by `GlobalMemoryStatusEx`.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let private = c.PagefileUsage as u64;
+    let limit = m.ullTotalPageFile;
+    let commit = limit.saturating_sub(m.ullAvailPageFile);
+    let ram = m.ullTotalPhys;
+    Some((private, commit, limit, ram))
+}
+
+struct Graved(#[allow(dead_code)] Box<Option<HostPipeline>>);
+// SAFETY: D3D12 objects inside `HostPipeline` are free-threaded (same as `Pending`).
+unsafe impl Send for Graved {}
+
+static ASKED_GRAPHICS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+static GRAVE: Mutex<VecDeque<(u64, Graved)>> = Mutex::new(VecDeque::new());
+static GRAVE_LEN: AtomicUsize = AtomicUsize::new(0);
+static PRESSURE_SHORT: AtomicBool = AtomicBool::new(false);
+static PRESSURE_RELEASED: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_RELOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRESSURE_WAIT_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+struct PressureState {
+    t0: Instant,
+    samples: VecDeque<(f64, u64)>,
+    last_sample: Option<Instant>,
+    last_pass: Option<Instant>,
+}
+
+static PRESSURE_STATE: Mutex<Option<PressureState>> = Mutex::new(None);
+
+fn bury_graved(now_frame: u64) {
+    if GRAVE_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+    while grave
+        .front()
+        .is_some_and(|(at, _)| now_frame.saturating_sub(*at) >= GRAVE_FRAMES)
+    {
+        if let Some((_, g)) = grave.pop_front() {
+            GRAVE_LEN.fetch_sub(1, Ordering::Relaxed);
+            crate::host::retire(g);
+        }
+    }
+}
+
+fn take_back_for_pressure(p: &Pending, frame: u64, cutoff: u64) -> bool {
+    let taken = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.queue_state.load(Ordering::Relaxed) != MAKING
+            || p.maker_tid.load(Ordering::Acquire) != 0
+            || !matches!(p.made.get(), Some(Some(_)))
+        {
+            return false;
+        }
+        let last = p.last_used.load(Ordering::Relaxed);
+        if last == u64::MAX || last > cutoff {
+            return false;
+        }
+        p.pressed.store(true, Ordering::Release);
+        let taken = p.made.take();
+        if taken.is_none() {
+            p.pressed.store(false, Ordering::Release);
+            return false;
+        }
+        p.queue_state.store(NOT_QUEUED, Ordering::Release);
+        p.warmed.store(true, Ordering::Relaxed);
+        taken
+    };
+    let Some(taken) = taken else {
+        return false;
+    };
+    KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
+    GRAVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((frame, Graved(taken)));
+    GRAVE_LEN.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn note_pressure_reload(waited: Duration, made: bool, key: &str) {
+    let idx = usize::from(!made);
+    let n = PRESSURE_RELOADED[idx].fetch_add(1, Ordering::Relaxed) + 1;
+    let us = waited.as_micros() as u64;
+    PRESSURE_WAIT_US[0].fetch_add(us, Ordering::Relaxed);
+    PRESSURE_WAIT_US[1].fetch_max(us, Ordering::Relaxed);
+    let total = PRESSURE_RELOADED[0].load(Ordering::Relaxed) + PRESSURE_RELOADED[1].load(Ordering::Relaxed);
+    if total <= PRESSURE_LOGGED_ASKS || !made {
+        tracing::info!(
+            made,
+            waited_ms = format_args!("{:.2}", us as f64 / 1e3),
+            asked_again = n,
+            key,
+            "pipelines release: asked again after pressure release (reloaded from blob; {})",
+            if made { "draw waited, not skipped" } else { "still not made: draw dropped" }
+        );
+    }
+}
+
+/// Periodic 1-second hook called from `host.rs`. Samples frame timestamps every 5 s,
+/// drains [`GRAVE`] once `>= GRAVE_FRAMES` have elapsed, and every 30 s under memory
+/// pressure releases up to [`PRESSURE_BATCH`] oldest graphics PSOs unused `>= 300 s`
+/// whose blobs exist on disk.
+pub(crate) fn pressure_pass() {
+    let mode = pressure_mode();
+    if mode == PressureMode::Off {
+        return;
+    }
+    let frame = crate::frame::current();
+    bury_graved(frame);
+    if !gameplay_live() {
+        return;
+    }
+    let now = Instant::now();
+    let cutoff = {
+        let mut guard = PRESSURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(|| PressureState {
+            t0: now,
+            samples: VecDeque::new(),
+            last_sample: None,
+            last_pass: None,
+        });
+        let now_s = now.duration_since(st.t0).as_secs_f64();
+        if st
+            .last_sample
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
+        {
+            st.last_sample = Some(now);
+            st.samples.push_back((now_s, frame));
+            while st
+                .samples
+                .front()
+                .is_some_and(|(t, _)| *t < now_s - PRESSURE_IDLE_SECS - 120.0)
+            {
+                st.samples.pop_front();
+            }
+        }
+        if st
+            .last_pass
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(PRESSURE_EVERY_SECS))
+        {
+            return;
+        }
+        st.last_pass = Some(now);
+        frame_before(&st.samples, now_s, PRESSURE_IDLE_SECS)
+    };
+    let why = match mode {
+        PressureMode::Always => Some("always (LARP_PIPELINES_RELEASE=always)"),
+        PressureMode::Pressure => {
+            let Some((private, commit, limit, ram)) = process_memory_figures() else {
+                return;
+            };
+            let was = PRESSURE_SHORT.load(Ordering::Relaxed);
+            let why = short_of_memory(was, private, commit, limit, ram);
+            if why.is_some() != was {
+                PRESSURE_SHORT.store(why.is_some(), Ordering::Relaxed);
+                tracing::info!(
+                    short = why.is_some(),
+                    why = why.unwrap_or("-"),
+                    private_mb = private >> 20,
+                    commit_mb = commit >> 20,
+                    limit_mb = limit >> 20,
+                    ram_mb = ram >> 20,
+                    "pipelines release: memory pressure {}",
+                    if why.is_some() {
+                        "began: idle graphics pipelines will be released"
+                    } else {
+                        "over"
+                    }
+                );
+            }
+            why
+        }
+        PressureMode::Off => None,
+    };
+    let (Some(why), Some(cutoff)) = (why, cutoff) else {
+        return;
+    };
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let asked: Vec<Arc<Pending>> = ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let idle: Vec<&Arc<Pending>> = asked
+        .iter()
+        .filter(|p| {
+            let last = p.last_used.load(Ordering::Relaxed);
+            last != u64::MAX
+                && last <= cutoff
+                && matches!(p.made.get(), Some(Some(_)))
+                && !p.computes()
+                && !p.lasting()
+                && p.base.is_none()
+                && has_blob(p)
+        })
+        .collect();
+    if idle.is_empty() {
+        return;
+    }
+    let cands: Vec<u64> = idle.iter().map(|p| p.last_used.load(Ordering::Relaxed)).collect();
+    let mut released = 0u64;
+    for i in pick_oldest(&cands, cutoff, PRESSURE_BATCH) {
+        if take_back_for_pressure(idle[i], frame, cutoff) {
+            released += 1;
+        }
+    }
+    if released > 0 {
+        let total = PRESSURE_RELEASED.fetch_add(released, Ordering::Relaxed) + released;
+        tracing::info!(
+            released,
+            est_mb_freed = released * PRESSURE_EST_KB / 1024,
+            released_total = total,
+            est_mb_freed_total = total * PRESSURE_EST_KB / 1024,
+            why,
+            "pipelines release: released idle graphics PSOs unused 5+ minutes (reloaded from blob on next draw)"
+        );
+    }
+}
+
 /// Opt-in `LARP_MEMORY_EXPERIMENT`: removes cache-only pipelines unused >= 120 s.
 pub(crate) fn trim_unused() {
     let now = crate::host::now_ms();
@@ -1649,8 +2103,9 @@ fn listed() {
             LISTED_QUEUED.store(true, Ordering::Release);
             return;
         }
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        super::manifest::load();
+        let catalog = super::created::container_catalog();
+        let mut stored = super::created::ListedShaders::new(catalog.bytes());
         let with_variant = super::created::quads();
         let used_exact = used_at_start();
         let cap = keep_used_cap();
@@ -1763,10 +2218,11 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     if !workers() {
         return Err("could not start the pipeline workers");
     }
+    super::manifest::load();
     let used = super::created::used();
     let variants = super::created::quads();
-    let bytes = super::created::container_bytes();
-    let mut stored = super::created::ListedShaders::new(&bytes);
+    let catalog = super::created::container_catalog();
+    let mut stored = super::created::ListedShaders::new(catalog.bytes());
     let mut tasks = Vec::new();
     super::created::visit_list(|record| {
         let Some(shaders) = record
@@ -2736,7 +3192,8 @@ static URGENT_BLOB: Condvar = Condvar::new();
 /// slow uncached compiles.
 fn has_blob(p: &Pending) -> bool {
     super::blobs::dir().is_some()
-        && (p.warmed.load(Ordering::Relaxed) || super::blobs::has_blob_on_disk(&p.key))
+        && (p.warmed.load(Ordering::Relaxed)
+            || super::manifest::expected(p.key()).is_some_and(|name| super::blobs::has_blob_on_disk(&name)))
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -2933,14 +3390,20 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         }
         let mut boot_prio = true;
+        let mut parked = false;
         loop {
             let holding = holding_input()
                 || AT_PHASES.load(Ordering::Relaxed)
                 || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
             if !fp.enabled && pool_idx >= in_play && !holding {
+                if !parked {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+                    parked = true;
+                }
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
+            parked = false;
             if holding != boot_prio {
                 boot_prio = holding;
                 // SAFETY: a plain call on our own thread.
@@ -3057,6 +3520,7 @@ fn say_drained() {
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
@@ -3813,5 +4277,52 @@ mod tests {
             }),
             4 * GIB
         );
+    }
+
+    #[test]
+    fn pressure_release_mode_hysteresis_and_oldest_selection() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(parse_pressure_mode(None), PressureMode::Pressure);
+        assert_eq!(parse_pressure_mode(Some("1")), PressureMode::Pressure);
+        assert_eq!(parse_pressure_mode(Some(" 0 ")), PressureMode::Off);
+        assert_eq!(parse_pressure_mode(Some("off")), PressureMode::Off);
+        assert_eq!(parse_pressure_mode(Some("ALWAYS")), PressureMode::Always);
+
+        // 64 GB host at 25 GB private / 45 of 63 GB commit -> calm; 32 GB host -> private pressure.
+        assert_eq!(short_of_memory(false, 25 * GB, 45 * GB, 63 * GB, 63 * GB), None);
+        assert_eq!(short_of_memory(false, 25 * GB, 40 * GB, 64 * GB, 32 * GB), Some("private bytes"));
+        assert_eq!(short_of_memory(false, 10 * GB, 55 * GB, 64 * GB, 64 * GB), Some("commit"));
+        // 5% hysteresis on commit and private bytes.
+        assert_eq!(short_of_memory(false, 0, 82, 100, 0), None);
+        assert_eq!(short_of_memory(true, 0, 82, 100, 0), Some("commit"));
+        assert_eq!(short_of_memory(true, 0, 79, 100, 0), None);
+        assert_eq!(short_of_memory(false, 67, 0, 0, 100), None);
+        assert_eq!(short_of_memory(true, 67, 0, 0, 100), Some("private bytes"));
+        assert_eq!(short_of_memory(true, 64, 0, 0, 100), None);
+
+        let samples: VecDeque<(f64, u64)> = [(0.0, 100), (100.0, 6100), (200.0, 12100), (305.0, 18400)].into();
+        assert_eq!(frame_before(&samples, 250.0, 300.0), None);
+        assert_eq!(frame_before(&samples, 300.0, 300.0), Some(100));
+        assert_eq!(frame_before(&samples, 450.0, 300.0), Some(6100));
+        assert_eq!(frame_before(&samples, 600.0, 300.0), Some(12100));
+
+        assert_eq!(pick_oldest(&[500, 100, u64::MAX, 300, 200], 300, 2), vec![1, 4]);
+    }
+
+    #[test]
+    fn made_atomic_get_set_take_works() {
+        let m = Made::new();
+        assert!(m.get().is_none());
+        assert!(m.set(None).is_ok());
+        assert!(matches!(m.get(), Some(None)));
+        // Second set fails while occupied.
+        assert!(m.set(None).is_err());
+        let taken = m.take();
+        assert!(taken.is_some());
+        assert!(m.get().is_none());
+        assert!(m.take().is_none());
+        // Can be set again after take (reloaded after pressure release).
+        assert!(m.set(None).is_ok());
+        assert!(matches!(m.get(), Some(None)));
     }
 }

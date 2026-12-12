@@ -37,6 +37,8 @@ pub struct FloatKernels {
     pub scale: Scale,
     /// Whether these are the vector kernels (so a caller can skip work only they need).
     pub vector: bool,
+    /// Whether fused multiply-add is enabled for these kernels.
+    pub fma: bool,
 }
 
 /// The kernels `LARP_SIMD`, `LARP_SIMD_AUDIO` and `LARP_SIMD_FMA` choose.
@@ -52,6 +54,7 @@ pub fn float_kernels() -> FloatKernels {
             let mut kernels = AVX;
             if config.fma {
                 kernels.complex_mac = avx::complex_mac_fma;
+                kernels.fma = true;
             }
             if config.verify {
                 kernels = verified(config.fma);
@@ -64,11 +67,22 @@ pub fn float_kernels() -> FloatKernels {
 }
 
 /// The references.
-pub const SCALAR: FloatKernels =
-    FloatKernels { complex_mac: scalar::complex_mac, butterflies: scalar::butterflies, scale: scalar::scale, vector: false };
+pub const SCALAR: FloatKernels = FloatKernels {
+    complex_mac: scalar::complex_mac,
+    butterflies: scalar::butterflies,
+    scale: scalar::scale,
+    vector: false,
+    fma: false,
+};
 
 #[cfg(target_arch = "x86_64")]
-const AVX: FloatKernels = FloatKernels { complex_mac: avx::complex_mac, butterflies: avx::butterflies, scale: avx::scale, vector: true };
+const AVX: FloatKernels = FloatKernels {
+    complex_mac: avx::complex_mac,
+    butterflies: avx::butterflies,
+    scale: avx::scale,
+    vector: true,
+    fma: false,
+};
 
 /// The vector kernels where this processor has them (`fma` with the fused
 /// multiply-accumulate where it has FMA too), for differential tests.
@@ -81,6 +95,7 @@ pub fn vector_kernels(fma: bool) -> Option<FloatKernels> {
             let mut kernels = AVX;
             if fma {
                 kernels.complex_mac = avx::complex_mac_fma;
+                kernels.fma = true;
             }
             return Some(kernels);
         }
@@ -125,6 +140,7 @@ fn verified(fma: bool) -> FloatKernels {
             differs("scale", !same_bits(out, &want));
         },
         vector: true,
+        fma,
     }
 }
 

@@ -94,7 +94,7 @@ fn now() -> u64 {
 
 /// `what` happens now.
 pub(crate) fn happened(what: Then) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::sums() {
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
@@ -122,7 +122,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !crate::cardzones::sums() || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -147,7 +147,7 @@ impl Drop for Timed {
 
 /// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
+    if us > 0 && crate::cardzones::sums() {
         SLEPT[0].fetch_add(1, Relaxed);
         SLEPT[1].fetch_add(us, Relaxed);
     }
@@ -171,7 +171,7 @@ const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
 pub(crate) fn signalled(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::sums() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -184,7 +184,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
 pub(crate) fn reached(fence: usize, value: u64) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::sums() {
         return;
     }
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,7 +248,7 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::sums() {
         return sleep();
     }
     let key = at + 1;
@@ -364,4 +364,94 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+/// A call's time over a profile capture ([`take`]): calls, their
+/// milliseconds, the longest one's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallTime {
+    pub calls: u64,
+    pub ms: f64,
+    pub longest_ms: f64,
+}
+
+/// The title's `Sleep` calls from one place over a profile capture: the
+/// place (as [`sleeps`] names it), calls, milliseconds asleep,
+/// milliseconds between the calls of a loop, and the most milliseconds
+/// asked for.
+#[derive(Debug, Clone, Default)]
+pub struct TitleSleep {
+    pub place: String,
+    pub calls: u64,
+    pub asleep_ms: f64,
+    pub between_ms: f64,
+    pub most_asked_ms: u64,
+}
+
+/// The title's frame in the layer over a profile capture ([`take`]).
+#[derive(Debug, Clone, Default)]
+pub struct Waits {
+    /// Each kind of the title's calls counted here, by its name.
+    pub calls: Vec<(&'static str, CallTime)>,
+    /// The title's present.
+    pub present: CallTime,
+    /// Its blocking waits for a frame event: the flip event before each
+    /// present, which the frame clock paces.
+    pub frame_event_waits: CallTime,
+    /// Of those, the waits that slept, and their milliseconds asleep.
+    pub slept: u64,
+    pub slept_ms: f64,
+    /// From the title's signal of a fence to the fence's value, all fences.
+    pub fence_signals: CallTime,
+    /// The title's `Sleep` calls by place, the heaviest first.
+    pub sleeps: Vec<TitleSleep>,
+}
+
+/// A profile capture begins: the counts here start from nothing.
+pub(crate) fn begin() {
+    let counts = AFTER_PRESENT.iter().flatten().chain(IN.iter().flatten()).chain(&SLEPT);
+    counts.chain(SLEEPS.iter().flat_map(|place| &place.sums)).for_each(|c| c.store(0, Relaxed));
+    let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    fences.pending.clear();
+    fences.sums.clear();
+}
+
+/// The capture ends: the counts since [`begin`], which start from nothing
+/// again.
+pub(crate) fn take() -> Waits {
+    let mut waits = Waits::default();
+    for (i, (sum, name)) in IN.iter().zip(NAMES).enumerate() {
+        let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
+        let call = CallTime { calls: n, ms: us as f64 / 1e3, longest_ms: longest as f64 / 1e3 };
+        if i == Call::Present as usize {
+            waits.present = call;
+        }
+        if i == Call::EventWait as usize {
+            waits.frame_event_waits = call;
+        }
+        waits.calls.push((name, call));
+    }
+    let [slept, slept_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
+    (waits.slept, waits.slept_ms) = (slept, slept_us as f64 / 1e3);
+    AFTER_PRESENT.iter().flatten().for_each(|c| c.store(0, Relaxed));
+    let sums = std::mem::take(&mut FENCES.lock().unwrap_or_else(|e| e.into_inner()).sums);
+    for (_, [n, us, longest]) in sums {
+        let f = &mut waits.fence_signals;
+        (f.calls, f.ms, f.longest_ms) = (f.calls + n, f.ms + us as f64 / 1e3, f.longest_ms.max(longest as f64 / 1e3));
+    }
+    for p in &SLEEPS {
+        let [calls, asleep, between, most] = p.sums.each_ref().map(|c| c.swap(0, Relaxed));
+        if calls == 0 {
+            continue;
+        }
+        let place = match p.at.load(Relaxed) {
+            0 => "further places".to_owned(),
+            1 => "below the title's image".to_owned(),
+            at => format!("title+{:#x}", at - 1),
+        };
+        let (asleep_ms, between_ms) = (asleep as f64 / 1e6, between as f64 / 1e6);
+        waits.sleeps.push(TitleSleep { place, calls, asleep_ms, between_ms, most_asked_ms: most });
+    }
+    waits.sleeps.sort_by(|a, b| (b.asleep_ms + b.between_ms).total_cmp(&(a.asleep_ms + a.between_ms)));
+    waits
 }

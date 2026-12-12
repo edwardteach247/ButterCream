@@ -249,71 +249,129 @@ pub(crate) fn trim_now() -> u64 {
     before.saturating_sub(after)
 }
 
-/// The views of the driver's shader cache in the process: base and length.
-fn find() -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut views = Vec::new();
-    let mut at = 0usize;
-    let mut name = [0u16; 1024];
-    loop {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+}
+
+/// Finds the end of a contiguous `AllocationBase` starting from `from` in O(log N)
+/// `VirtualQuery` calls (galloping + 4 KiB binary search, VODKA `abd2817`), with
+/// a 1-call fast exit when `from` is already outside `alloc_base`.
+fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    const PAGE: usize = 4096;
+    let Some(first) = query(from) else {
+        return from;
+    };
+    if first.AllocationBase as usize != alloc_base {
+        return from;
+    }
+    let mut lo = (first.BaseAddress as usize).saturating_add(first.RegionSize);
+    let mut step = 64usize << 10;
+    let mut hi: Option<usize> = None;
+    while let Some(probe) = lo.checked_add(step) {
+        if let Some(m) = query(probe)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            step = step.saturating_mul(2).min(1usize << 30);
+        } else {
+            hi = Some(probe);
             break;
         }
+    }
+    let Some(mut hi) = hi else {
+        return lo;
+    };
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        let aligned = mid & !(PAGE - 1);
+        if aligned <= lo {
+            if let Some(m) = query(lo)
+                && m.AllocationBase as usize == alloc_base
+            {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            }
+            break;
+        }
+        if let Some(m) = query(aligned)
+            && m.AllocationBase as usize == alloc_base
+        {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        } else {
+            hi = aligned;
+        }
+    }
+    lo
+}
+
+/// The views of the driver's shader cache in the process: base and length.
+fn find() -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const MIN_CACHE_REGION: usize = 4 << 20;
+    let mut views = Vec::new();
+    let mut at = 0usize;
+    let mut steps = 0u32;
+    let mut name = [0u16; 1024];
+    while let Some(m) = query(at) {
         let base = m.BaseAddress as usize;
-        // One entry per view: its first region (a view's regions share its allocation base).
-        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
-            // SAFETY: our own process; `name` holds that many characters.
-            let n = unsafe {
-                K32GetMappedFileNameW(
-                    GetCurrentProcess(),
-                    base as *const _,
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                )
-            };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+        let region_end = base.checked_add(m.RegionSize);
+        let mut next = region_end;
+        let alloc = m.AllocationBase as usize;
+        if m.Type == MEM_MAPPED {
+            if alloc == base {
+                let end = region_end.map_or(base, |re| skip_allocation(base, re));
+                let len = end.saturating_sub(base);
+                if len >= MIN_CACHE_REGION {
+                    // SAFETY: our own process; `name` holds that many characters.
+                    let n = unsafe {
+                        K32GetMappedFileNameW(
+                            GetCurrentProcess(),
+                            base as *const _,
+                            name.as_mut_ptr(),
+                            name.len() as u32,
+                        )
+                    };
+                    if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
+                        views.push((base, len));
+                    }
+                }
+                if end > base {
+                    next = Some(end);
+                }
+            } else if alloc != 0 {
+                let end = region_end.map_or(base, |re| skip_allocation(alloc, re));
+                if end > base {
+                    next = Some(end);
+                }
+            }
+        } else if alloc != 0 {
+            // Skip entire MEM_PRIVATE / MEM_IMAGE reservations in O(log N).
+            let end = region_end.map_or(base, |re| skip_allocation(alloc, re));
+            if end > base {
+                next = Some(end);
             }
         }
-        match base.checked_add(m.RegionSize) {
-            Some(next) if next > at => at = next,
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(128) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match next {
+            Some(n) if n > at => at = n,
             _ => break,
         }
     }
     views
 }
 
-/// The length of the view at `base`: its regions while they share it as
-/// their allocation base.
-fn view_len(base: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let mut at = base;
-    loop {
-        // SAFETY: plain data filled in by the query.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0
-            || m.AllocationBase as usize != base
-        {
-            return at - base;
-        }
-        at = m.BaseAddress as usize + m.RegionSize;
-    }
-}
-
 /// Whether `at` still lies in a mapped view whose allocation base is `base`.
 fn still_view(base: usize, at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    // SAFETY: plain data filled in by the query.
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let ok = unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0;
-    ok && m.Type == MEM_MAPPED && m.AllocationBase as usize == base
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    query(at).is_some_and(|m| m.Type == MEM_MAPPED && m.AllocationBase as usize == base)
 }
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
@@ -322,9 +380,10 @@ fn still_view(base: usize, at: usize) -> bool {
 fn take_out(base: usize, len: usize, pause: Duration) {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = base;
-    while at < base + len {
-        let n = PIECE.min(base + len - at);
-        if !still_view(base, at) {
+    let end = base.saturating_add(len);
+    while at < end {
+        let n = PIECE.min(end - at);
+        if !still_view(base, at) || !still_view(base, at + n - 1) {
             break;
         }
         // SAFETY: a view of the process's own, verified just above; on memory
@@ -442,7 +501,7 @@ mod tests {
             }
             let base = view as usize;
             assert_eq!(resident(base), LEN / 4096);
-            assert_eq!(view_len(base), LEN);
+            assert_eq!(skip_allocation(base, base).saturating_sub(base), LEN);
             take_out(base, LEN, Duration::ZERO);
             assert!(
                 resident(base) < LEN / 4096 / 8,

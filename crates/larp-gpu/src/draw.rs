@@ -2923,10 +2923,7 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
 }
 
 fn apply_heap_pass_refresh(list: &HostList, spans: &std::sync::Arc<crate::host::HeapPassSpans>, frame: u64) {
-    static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let whole = whole.get_or_insert_with(Default::default);
-    list.heap_pass_refresh(spans, whole, frame);
+    list.heap_pass_refresh(spans, frame);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5845,7 +5842,10 @@ impl State {
         // What stands: its copies' use noted.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands {
+            // `input_vertex`/`input_index` keys include `at.2 = frame::current()`, so the
+            // draw that recorded them already stamped `used_again()` this frame; only
+            // copies backed by an uploaded buffer object need per-draw open-lock checks.
+            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
@@ -5991,7 +5991,7 @@ impl State {
             crate::host::PASS_STATE_KEEP_HEAPS => self.set_again_after_plane_pass(),
             _ => {}
         }
-        if crate::cardzones::times() {
+        if crate::cardzones::active() {
             if compute || crate::cardzones::draws_by_pipeline() {
                 crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
             } else {

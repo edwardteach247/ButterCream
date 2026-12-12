@@ -158,8 +158,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
     put(out, file)
 }
 
@@ -298,11 +299,14 @@ struct File {
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        // Keep per-worker reopened handles enabled on SSDs and unknown volumes,
+        // and only serialize through the shared handle on spinning HDDs (`Some(true)`).
+        let hdd = seeks == Some(true);
         Self {
             file,
             readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
+            no_readers: AtomicBool::new(hdd),
             id,
         }
     }
@@ -329,6 +333,84 @@ impl File {
         // SAFETY: freshly opened handle owned exclusively by this `File`.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// Whether the drive under `file` incurs a seek penalty (spinning HDD), where
+/// concurrent reopened handles could thrash seeks instead of scaling IOPS.
+/// Returns `None` if the host cannot determine it (`larpcity/larp`).
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` UTF-16 code units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => {
+                path.truncate(n);
+                break;
+            }
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: NUL-terminated volume path; access=0 opens only for metadata queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    // SAFETY: freshly opened volume handle owned exclusively here; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: synchronous query with accurately sized input/output structs.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 impl Drop for File {
@@ -404,9 +486,10 @@ struct Scheduler {
     finished: Condvar,
 }
 
-/// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// Priority weights per class (low=-1, normal=0, high=1, real-time=2), as the
+/// console's: 10x per level, counted against request sizes (`VODKA` 4-class).
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 #[cfg_attr(not(test), allow(dead_code))]
 const STAGING: u64 = 32 << 20;
@@ -486,9 +569,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
     /// Whether within-class scheduling serves the oldest batch first.
     oldest: bool,
 }
@@ -549,9 +632,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(128 << 20),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                     oldest: order_oldest(),
                 }),
                 work: Condvar::new(),
@@ -772,7 +855,9 @@ impl Lanes {
         let oldest = self.oldest;
         let key = |l: &Lane, seq: u64| {
             let within = if oldest { seq } else { l.clock };
-            (clock[l.class], l.class, within, seq)
+            // On virtual-clock ties (boot/idle wake), higher priority class wins
+            // (Realtime=3 > High=2 > Normal=1 > Low=0).
+            (clock[l.class], std::cmp::Reverse(l.class), within, seq)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
         let eligible = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
@@ -914,7 +999,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1959,5 +2044,53 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn four_priority_classes_prefer_realtime_over_high_normal_low_on_ties_and_weights() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 4,
+            next_seq: 0,
+            staged: 0,
+            staging: STAGING,
+            starved: false,
+            blocked: None,
+            clock: [0; PRIORITY_CLASSES],
+            now: 0,
+            lane_now: [0; PRIORITY_CLASSES],
+            oldest: true,
+        };
+        for (id, prio) in [(0u64, -1i8), (1, 0), (2, 1), (3, 2)] {
+            lanes.lanes.insert(id, Lane::new(prio, 16));
+        }
+        assert_eq!(lanes.lanes[&0].class, 0);
+        assert_eq!(lanes.lanes[&1].class, 1);
+        assert_eq!(lanes.lanes[&2].class, 2);
+        assert_eq!(lanes.lanes[&3].class, 3);
+        let mut dst = [0u8; 64];
+        let src = [0u8; 64];
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 64,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        for id in 0..4u64 {
+            lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(req), None));
+            lanes.submit(id);
+        }
+        // On equal initial virtual clocks (0), Realtime (3) > High (2) > Normal (1) > Low (0).
+        let order: Vec<u64> = (0..4).map(|_| lanes.start(false).unwrap().lane).collect();
+        assert_eq!(order, vec![3, 2, 1, 0]);
+        // Virtual-clock advance reflects 10x per priority tier ([1000, 100, 10, 1]).
+        assert_eq!(lanes.clock, [64 * 1000, 64 * 100, 64 * 10, 64]);
     }
 }

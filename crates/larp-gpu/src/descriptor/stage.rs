@@ -2152,6 +2152,10 @@ pub(crate) fn read_staged<R>(
             ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
         PLACED => {
+            // Check `ENTRY` (~72% of placed views) before `carried(r)` (VODKA `abd2817`).
+            if r.carried[3] == ENTRY {
+                return read_staged_placed_entry(r, word, is_ready);
+            }
             if let Some(c) = carried(r) {
                 if c.index != word {
                     return ReadStaged::Miss;
@@ -2325,7 +2329,9 @@ pub(crate) fn quick_or_take<R>(
             QuickOrTake::Taken(take_kept(r.i, r.generation))
         }
         PLACED => {
-            let got = if let Some(c) = carried(r) {
+            let got = if r.carried[3] == ENTRY {
+                take_entry_with_quick(r, on_quick)
+            } else if let Some(c) = carried(r) {
                 let q = Quick { index: c.index, texture: false, carried: true };
                 if let Some(res) = on_quick(q) {
                     return QuickOrTake::Quick(q, res);

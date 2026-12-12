@@ -41,7 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::PCSTR;
 
 use super::Shader;
+use super::catalog::Catalog;
 use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
@@ -306,16 +307,12 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let catalog = Catalog::open(&dir.join(FILE), list_whole)?;
         let mut keys = crate::host::FastSet::default();
-        let whole = visit_listed(&bytes, |record| {
+        let whole = visit_listed(catalog.bytes(), |record| {
             keys.insert(CompactKey16::Hex(record.key_bytes()));
         });
-        drop(bytes);
+        drop(catalog);
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
             keys,
@@ -330,7 +327,12 @@ impl Disk {
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
     let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
+    // Truncate a torn tail, but not a file that already ends at `whole`: a
+    // clean catalog may be mapped while its append runs, and Windows
+    // refuses to truncate a mapped file. A clean file is only extended.
+    if file.metadata()?.len() != whole {
+        file.set_len(whole)?;
+    }
     file.seek(SeekFrom::Start(whole))?;
     Ok(file)
 }
@@ -495,49 +497,32 @@ fn save_to(
     Some(Ok((count, disk.keys.len())))
 }
 
-fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
-    match input.read_exact(bytes) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
+/// The shader file's valid length: its tag and every whole container.
+/// Allocation-free so [`Catalog`] can detect a torn tail before reading.
+fn shader_whole(bytes: &[u8]) -> u64 {
+    if !bytes.starts_with(SHADERS_TAG) {
+        return 0;
     }
+    let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
+    let mut whole = SHADERS_TAG.len();
+    while let Some(len) = at.u32() {
+        if at.bytes(len as usize).is_none() {
+            break;
+        }
+        whole += 4 + len as usize;
+    }
+    whole as u64
 }
 
-/// Hash the saved containers in place in the read buffer. Only complete
+/// Hash the saved containers in place in the mapped catalog. Only complete
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(crate::host::FastSet<CompactKey8>, u64)> {
+    let catalog = Catalog::open(path, shader_whole)?;
     let mut shaders = crate::host::FastSet::default();
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
-        Err(error) => return Err(error),
-    };
-    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
-    let mut tag = [0; SHADERS_TAG.len()];
-    if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((shaders, 0));
-    }
-    let mut whole = SHADERS_TAG.len() as u64;
-    let mut length = [0; 4];
-    while read_complete(&mut reader, &mut length)? {
-        let len = u32::from_le_bytes(length);
-        let mut left = len as usize;
-        let mut hash = blake3::Hasher::new();
-        while left > 0 {
-            let bytes = reader.fill_buf()?;
-            let count = left.min(bytes.len());
-            if count == 0 {
-                return Ok((shaders, whole));
-            }
-            hash.update(&bytes[..count]);
-            reader.consume(count);
-            left -= count;
-        }
-        let h = hash.finalize();
+    let whole = visit_shaders_with_offsets(catalog.bytes(), |h, _, _| {
         let prefix = u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap());
         shaders.insert(CompactKey8::Hex(prefix));
-        whole += 4 + u64::from(len);
-    }
+    });
     Ok((shaders, whole))
 }
 
@@ -563,8 +548,10 @@ fn visit_shaders_with_offsets<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3:
     whole as u64
 }
 
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+pub(crate) fn container_catalog() -> Catalog {
+    super::blobs::dir()
+        .and_then(|dir| Catalog::open(&dir.join(SHADERS_FILE), shader_whole).ok())
+        .unwrap_or_else(Catalog::empty)
 }
 
 pub(crate) fn shaders_file_path() -> Option<std::sync::Arc<Path>> {
@@ -769,10 +756,55 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole)
 }
 
+/// Allocation-free prefix validator for `created-pipelines.bin` so [`Catalog`]
+/// drops the Windows mapping before truncating a torn tail.
+fn list_whole(bytes: &[u8]) -> u64 {
+    if !bytes.starts_with(TAG) {
+        return 0;
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some(len) = at.u32() {
+        let Some(body) = at.bytes(len as usize) else { break };
+        if !valid_listed(body) {
+            break;
+        }
+        whole += 4 + len as usize;
+    }
+    whole as u64
+}
+
+fn valid_listed(body: &[u8]) -> bool {
+    let mut at = Reader(body);
+    let Some(count) = at.u8() else { return false };
+    for _ in 0..count {
+        let Some(stage) = at.u8() else { return false };
+        if usize::from(stage) >= STAGES.len() || at.u64().is_none() {
+            return false;
+        }
+    }
+    match at.u8() {
+        None => false,
+        Some(0) => true,
+        Some(_) => {
+            while !at.0.is_empty() {
+                if at.u32().is_none() {
+                    return false;
+                }
+                let Some(len) = at.u32() else { return false };
+                if at.bytes(len as usize).is_none() {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
 /// Visits every saved creation, or nothing without a catalog file.
 pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
-    if let Some(bytes) = super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()) {
-        visit_listed(&bytes, visit);
+    if let Some(catalog) = super::blobs::dir().and_then(|dir| Catalog::open(&dir.join(FILE), list_whole).ok()) {
+        visit_listed(catalog.bytes(), visit);
     }
 }
 

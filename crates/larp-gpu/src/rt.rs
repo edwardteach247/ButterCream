@@ -101,6 +101,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod buildq;
 mod cache;
+mod slim;
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -1162,6 +1163,19 @@ impl Structure {
         }
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is;
         // the card writes it whole.
+        unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
+    }
+
+    /// Non-blocking variant of [`qword`]: returns `0` if `slot` belongs to an in-flight
+    /// async-compute build that has not yet signaled completion on the GPU, avoiding any
+    /// blocking wait while holding `MAP.read()`.
+    fn qword_nowait(slot: &(Arc<PostBuild>, u32)) -> u64 {
+        if let Some(p) = &slot.0.pending
+            && !buildq::is_pending_done(p)
+        {
+            return 0;
+        }
+        // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is.
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
     }
 
@@ -3088,6 +3102,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if slim::compact_at_build(slim::slim().compact, job.top, job.flags) {
+                job.flags |= ALLOW_COMPACTION;
+            }
             job.rehydrate_fp = fp;
             size_job(ready, &mut job);
             let result_bytes = job.info.ResultDataMaxSizeInBytes;
@@ -3254,7 +3271,7 @@ fn record_copy(
         C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
         C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
     }
-    let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+    let (from_resource, from_span, from_lease) = (from.resource.clone(), from.span.clone(), from.lease.clone());
     let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
     let decoded = from.decoded.clone();
     let l4 = &l.list7;
@@ -3326,6 +3343,9 @@ fn record_copy(
     l.keep(&resource);
     keep_span(l, &from_span);
     keep_span(l, &span);
+    if let Some(lease) = from_lease {
+        l.hold(Box::new(lease));
+    }
     let _old = put(
         m,
         dest,
@@ -4300,6 +4320,9 @@ fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
+    if slim::slim().compact {
+        slim::compact_waiting(l, defer_list, compute_pending);
+    }
     l.mark_gpu_work();
     let mut passes = false;
     // Persistent decoded-index cache for updatable (`ALLOW_UPDATE`) BLASes on both the
@@ -4641,7 +4664,10 @@ fn record_jobs(
     // `Span`/`Lease`/`Range` drops never nest `POOL`/`SPARSE`/`SLABS` locks inside `MAP`.
     let mut dropped_structures: Vec<Structure> = Vec::new();
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
-    let prealloc_ranges: Vec<Option<Arc<Range>>> = if crate::shader_replace::positions_read() && !crate::posfetch::skip_copies() {
+    let prealloc_ranges: Vec<Option<Arc<Range>>> = if crate::shader_replace::positions_read()
+        && !crate::posfetch::skip_copies()
+        && !slim::skip_positions()
+    {
         let existing: Vec<Option<Arc<Range>>> = {
             let mr = map_read();
             jobs.iter()
@@ -4857,8 +4883,15 @@ fn record_jobs(
                     .filter(|r| r.len >= len);
                 let range = if triangles == 0 {
                     None
-                } else if !crate::shader_replace::positions_read() || crate::posfetch::skip_copies() {
-                    crate::posfetch::skipped(len, triangles);
+                } else if !crate::shader_replace::positions_read()
+                    || crate::posfetch::skip_copies()
+                    || slim::skip_positions()
+                {
+                    if slim::skip_positions() {
+                        slim::positions_skipped(len);
+                    } else {
+                        crate::posfetch::skipped(len, triangles);
+                    }
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -4895,6 +4928,14 @@ fn record_jobs(
             let decoded = job_decoded[k].clone().or_else(|| {
                 if updating { m.get(&job.dest).and_then(|s| s.decoded.clone()) } else { None }
             });
+            let slim_wait = if rehydrate && slim::slim().compact {
+                lease
+                    .as_ref()
+                    .zip(compacted.as_ref())
+                    .map(|(l, s)| (Arc::clone(l), (Arc::clone(&s.0), s.1)))
+            } else {
+                None
+            };
             if let Some(old) = put(
                 m,
                 job.dest,
@@ -4919,6 +4960,9 @@ fn record_jobs(
                 },
             ) {
                 dropped_structures.push(old);
+            }
+            if let Some((ref lease_w, ref slot_w)) = slim_wait {
+                slim::wait(job.dest, lease_w, slot_w);
             }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -6661,6 +6705,11 @@ static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// The title's failed allocations of structure memory at the last report.
 #[cfg(feature = "diagnostics")]
 static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Periodic 1-second hook called from `host.rs` (zero overhead when optional RT features are off).
+pub(crate) fn second() {
+    slim::second();
+}
 
 /// The report's lines (diagnostics): what the hooks built, refused and bound, and the counts
 /// of the sites with a candidate body.

@@ -43,6 +43,8 @@ const GENERATION: u32 = 1;
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    /// Number of [`TITLE`] samplers placed in exact order during [`prime`].
+    placed: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -51,6 +53,30 @@ unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+
+thread_local! {
+    /// Set whenever [`places`] emits a run-specific unlisted sampler tag on this
+    /// thread so [`super::manifest::note`] excludes it from `warm-manifest-v1.bin`.
+    static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Takes and clears whether the last pipeline described on this thread used an
+/// unlisted run-specific static sampler slot (`larpcity` warm manifest).
+pub(crate) fn take_run_own() -> bool {
+    RUN_OWN.replace(false)
+}
+
+/// Identity tag for [`super::manifest`] capturing static sampler placement state.
+pub(crate) fn identity() -> Vec<u8> {
+    let Some(made) = MADE.get() else {
+        return b"unordered".to_vec();
+    };
+    let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed as u32;
+    let mut out = b"title places".to_vec();
+    out.extend_from_slice(&GENERATION.to_le_bytes());
+    out.extend_from_slice(&placed.to_le_bytes());
+    out
+}
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -64,13 +90,13 @@ pub(crate) fn prime(device: &ID3D12Device) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), placed: 0, _roots: roots }));
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), placed: TITLE.len(), _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -83,23 +109,38 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
-    places_in(
+    let Made { samplers: list, _roots: roots, .. } = &mut *made;
+    let mut unlisted_hit = false;
+    let bytes = places_in(
         list,
         samplers,
-        run,
+        || {
+            unlisted_hit = true;
+            run()
+        },
         |w| match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
         },
-    )
+    );
+    if unlisted_hit {
+        RUN_OWN.set(true);
+    }
+    bytes
 }
 
 /// Sampler-places tag for a unified global root signature carrying all 27
 /// canonical [`TITLE`] samplers (`s0..s26, space2`) in exact `prime()` order.
 pub(crate) fn canonical_places() -> Vec<u8> {
-    if MADE.get().is_none() {
+    let Some(made) = MADE.get() else {
         return Vec::new();
+    };
+    let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed;
+    if placed < TITLE.len() {
+        RUN_OWN.set(true);
+        let run_id = run();
+        let places: Vec<(u32, Option<u128>)> = (0..TITLE.len() as u32).map(|i| (i, Some(run_id))).collect();
+        return encode(&places);
     }
     let places: Vec<(u32, Option<u128>)> = (0..TITLE.len() as u32).map(|i| (i, None)).collect();
     encode(&places)
@@ -108,7 +149,7 @@ pub(crate) fn canonical_places() -> Vec<u8> {
 fn places_in(
     made: &mut Vec<Words>,
     samplers: &[StaticSampler],
-    run: impl Fn() -> u128,
+    mut run: impl FnMut() -> u128,
     mut unlisted: impl FnMut(&Words),
 ) -> Vec<u8> {
     let mut places = Vec::with_capacity(samplers.len());
@@ -120,7 +161,8 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        let run_id = (TITLE.get(place) != Some(&w)).then(&mut run);
+        places.push((place as u32, run_id));
     }
     encode(&places)
 }

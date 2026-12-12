@@ -1,4 +1,6 @@
 // GIMZZY - modified build, 2026-12-05 (unified 512/1024 AVX2 + Arc<IrSpectrum>, WP-BC12)
+// Wave 5C: mixed radix-4/2 AVX2+FMA FFT, sparse-partition skipping, and 2-pair tiled
+// AVX2+FMA complex MAC adapted from victory-xmem (`08-victory-xmem`, GPL-3.0).
 //! The DSP's convolution, computed on the CPU for both 512- and 1024-sample blocks.
 //!
 //! The title hands over each impulse response already in the coprocessor's
@@ -9,10 +11,10 @@
 //! A last block starting with `0xFFFFACE1` holds the hardware's reduction
 //! schedule and is not response data.
 //!
-//! Both 512- and 1024-sample paths share `larp-simd`'s AVX2/FMA float kernels
-//! (`complex_mac`, `butterflies`, `scale`), since both 512 and 1024 are exact
-//! multiples of 8 lanes. Immutable IR spectra (`IrSpectrum`) are wrapped in
-//! `Arc` so mono-IR stereo streams share one spectrum across L and R channels.
+//! Both 512- and 1024-sample paths run a half-size mixed radix-4/2 complex FFT
+//! (`512` = 1 radix-2 + 4 radix-4 stages, `1024` = 5 radix-4 stages), sparse
+//! non-zero partition skipping, and 2-pair tiled AVX2/FMA complex MAC respecting
+//! `larp-simd`'s `FloatKernels` switches (`LARP_SIMD`, `LARP_SIMD_AUDIO`, `LARP_SIMD_FMA`).
 
 use std::sync::{Arc, OnceLock};
 
@@ -21,18 +23,24 @@ use larp_simd::float::FloatKernels;
 const MAX_HALF_FFT: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
-/// The fewest butterflies in a group that go to the vector kernel: one vector's.
-const WIDE_STAGE: usize = 8;
+struct StageTwiddles {
+    stride: usize,
+    w1_re: Vec<f32>,
+    w1_im: [Vec<f32>; 2],
+    w2_re: Vec<f32>,
+    w2_im: [Vec<f32>; 2],
+    w3_re: Vec<f32>,
+    w3_im: [Vec<f32>; 2],
+}
 
-/// A half-size complex radix-2 FFT plan (`block` points: `512` for 512-block / 1024-pt RFFT,
-/// `1024` for 1024-block / 2048-pt RFFT) paired with real-FFT pack/unpack twiddles.
+/// A half-size mixed radix-4/2 complex FFT plan (`block` points: `512` for
+/// 512-block / 1024-pt RFFT, `1024` for 1024-block / 2048-pt RFFT) paired with
+/// real-FFT pack/unpack twiddles.
 struct Plan {
     fft_size: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-    rev: Vec<u16>,
-    stage_cos: Vec<f32>,
-    stage_sin: [Vec<f32>; 2],
+    first_radix2: bool,
+    perm: Vec<u16>,
+    stages: Vec<StageTwiddles>,
     /// Length-`fft_size` twiddles `exp(-i * 2*pi*k / (2*fft_size))` for real-FFT unpack/pack.
     rfft_cos: Vec<f32>,
     rfft_sin: Vec<f32>,
@@ -40,16 +48,66 @@ struct Plan {
 
 impl Plan {
     fn build(fft_size: usize) -> Self {
-        let bits = fft_size.trailing_zeros();
-        let rev = (0..fft_size)
-            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
-            .collect();
-        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..fft_size / 2)
-            .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / fft_size as f64;
-                (a.cos() as f32, a.sin() as f32)
-            })
-            .unzip();
+        assert!(fft_size.is_power_of_two() && fft_size >= 8);
+        let log2 = fft_size.trailing_zeros() as usize;
+        let first_radix2 = (log2 & 1) == 1;
+        let mut radices = Vec::new();
+        if first_radix2 {
+            radices.push(2usize);
+        }
+        radices.extend(std::iter::repeat_n(4usize, log2 / 2));
+
+        let mut perm = vec![0u16; fft_size];
+        for (dst, slot) in perm.iter_mut().enumerate() {
+            let mut idx = dst;
+            let mut src = 0usize;
+            for &r in &radices {
+                src = src * r + (idx % r);
+                idx /= r;
+            }
+            *slot = src as u16;
+        }
+
+        let mut stages = Vec::new();
+        let mut stride = if first_radix2 { 2 } else { 1 };
+        while stride * 4 <= fft_size {
+            let m = stride * 4;
+            let mut w1_re = Vec::with_capacity(stride);
+            let mut w1_im_fwd = Vec::with_capacity(stride);
+            let mut w1_im_inv = Vec::with_capacity(stride);
+            let mut w2_re = Vec::with_capacity(stride);
+            let mut w2_im_fwd = Vec::with_capacity(stride);
+            let mut w2_im_inv = Vec::with_capacity(stride);
+            let mut w3_re = Vec::with_capacity(stride);
+            let mut w3_im_fwd = Vec::with_capacity(stride);
+            let mut w3_im_inv = Vec::with_capacity(stride);
+            for k in 0..stride {
+                let a1 = -2.0 * std::f64::consts::PI * k as f64 / m as f64;
+                let a2 = 2.0 * a1;
+                let a3 = 3.0 * a1;
+                let (s1, s2, s3) = (a1.sin() as f32, a2.sin() as f32, a3.sin() as f32);
+                w1_re.push(a1.cos() as f32);
+                w1_im_fwd.push(s1);
+                w1_im_inv.push(-s1);
+                w2_re.push(a2.cos() as f32);
+                w2_im_fwd.push(s2);
+                w2_im_inv.push(-s2);
+                w3_re.push(a3.cos() as f32);
+                w3_im_fwd.push(s3);
+                w3_im_inv.push(-s3);
+            }
+            stages.push(StageTwiddles {
+                stride,
+                w1_re,
+                w1_im: [w1_im_fwd, w1_im_inv],
+                w2_re,
+                w2_im: [w2_im_fwd, w2_im_inv],
+                w3_re,
+                w3_im: [w3_im_fwd, w3_im_inv],
+            });
+            stride *= 4;
+        }
+
         let full_n = 2 * fft_size;
         let (rfft_cos, rfft_sin): (Vec<f32>, Vec<f32>) = (0..fft_size)
             .map(|k| {
@@ -57,19 +115,15 @@ impl Plan {
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        let mut stage_cos = vec![0f32; fft_size - 1];
-        let mut stage_sin = [vec![0f32; fft_size - 1], vec![0f32; fft_size - 1]];
-        let mut half = 1;
-        while half < fft_size {
-            let step = fft_size / (2 * half);
-            for k in 0..half {
-                stage_cos[half - 1 + k] = cos[k * step];
-                stage_sin[0][half - 1 + k] = sin[k * step];
-                stage_sin[1][half - 1 + k] = -sin[k * step];
-            }
-            half *= 2;
+
+        Self {
+            fft_size,
+            first_radix2,
+            perm,
+            stages,
+            rfft_cos,
+            rfft_sin,
         }
-        Self { fft_size, cos, sin, rev, stage_cos, stage_sin, rfft_cos, rfft_sin }
     }
 
     #[cfg(test)]
@@ -77,49 +131,108 @@ impl Plan {
         self.run_with(re, im, inverse, larp_simd::float::float_kernels());
     }
 
+    #[cfg(test)]
     fn run_with(&self, re: &mut [f32], im: &mut [f32], inverse: bool, kernels: FloatKernels) {
         let n = self.fft_size;
         debug_assert_eq!(re.len(), n);
         debug_assert_eq!(im.len(), n);
-        for i in 0..n {
-            let j = self.rev[i] as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
+        let mut tmp_re = [0f32; MAX_HALF_FFT];
+        let mut tmp_im = [0f32; MAX_HALF_FFT];
+        for (dst, &src) in self.perm.iter().enumerate() {
+            let s = usize::from(src);
+            tmp_re[dst] = re[s];
+            tmp_im[dst] = im[s];
+        }
+        re.copy_from_slice(&tmp_re[..n]);
+        im.copy_from_slice(&tmp_im[..n]);
+        self.run_permuted(re, im, inverse, kernels);
+    }
+
+    /// Runs butterflies in place assuming `(re, im)` is already in `perm` order.
+    fn run_permuted(&self, re: &mut [f32], im: &mut [f32], inverse: bool, kernels: FloatKernels) {
+        let n = self.fft_size;
+        debug_assert_eq!(re.len(), n);
+        debug_assert_eq!(im.len(), n);
+
+        if self.first_radix2 {
+            let mut i = 0;
+            while i < n {
+                let (ar, ai) = (re[i], im[i]);
+                let (br, bi) = (re[i + 1], im[i + 1]);
+                re[i] = ar + br;
+                im[i] = ai + bi;
+                re[i + 1] = ar - br;
+                im[i + 1] = ai - bi;
+                i += 2;
             }
         }
-        let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= n {
-            let half = len / 2;
-            let step = n / len;
-            if kernels.vector && half >= WIDE_STAGE {
-                let (wr, wi) = (
-                    &self.stage_cos[half - 1..len - 1],
-                    &self.stage_sin[usize::from(inverse)][half - 1..len - 1],
-                );
-                for start in (0..n).step_by(len) {
-                    let (ar, br) = re[start..start + len].split_at_mut(half);
-                    let (ai, bi) = im[start..start + len].split_at_mut(half);
-                    (kernels.butterflies)(ar, ai, br, bi, wr, wi);
+
+        for stage in &self.stages {
+            let stride = stage.stride;
+            if stride == 1 {
+                if inverse {
+                    let mut i = 0;
+                    while i < n {
+                        let (r0, i0) = (re[i], im[i]);
+                        let (r1, i1) = (re[i + 1], im[i + 1]);
+                        let (r2, i2) = (re[i + 2], im[i + 2]);
+                        let (r3, i3) = (re[i + 3], im[i + 3]);
+                        let (u0r, u0i) = (r0 + r2, i0 + i2);
+                        let (u1r, u1i) = (r0 - r2, i0 - i2);
+                        let (u2r, u2i) = (r1 + r3, i1 + i3);
+                        let (u3r, u3i) = (r1 - r3, i1 - i3);
+                        re[i] = u0r + u2r;
+                        im[i] = u0i + u2i;
+                        re[i + 2] = u0r - u2r;
+                        im[i + 2] = u0i - u2i;
+                        re[i + 1] = u1r - u3i;
+                        im[i + 1] = u1i + u3r;
+                        re[i + 3] = u1r + u3i;
+                        im[i + 3] = u1i - u3r;
+                        i += 4;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i < n {
+                        let (r0, i0) = (re[i], im[i]);
+                        let (r1, i1) = (re[i + 1], im[i + 1]);
+                        let (r2, i2) = (re[i + 2], im[i + 2]);
+                        let (r3, i3) = (re[i + 3], im[i + 3]);
+                        let (u0r, u0i) = (r0 + r2, i0 + i2);
+                        let (u1r, u1i) = (r0 - r2, i0 - i2);
+                        let (u2r, u2i) = (r1 + r3, i1 + i3);
+                        let (u3r, u3i) = (r1 - r3, i1 - i3);
+                        re[i] = u0r + u2r;
+                        im[i] = u0i + u2i;
+                        re[i + 2] = u0r - u2r;
+                        im[i + 2] = u0i - u2i;
+                        re[i + 1] = u1r + u3i;
+                        im[i + 1] = u1i - u3r;
+                        re[i + 3] = u1r - u3i;
+                        im[i + 3] = u1i + u3r;
+                        i += 4;
+                    }
                 }
-                len *= 2;
                 continue;
             }
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
+
+            #[cfg(target_arch = "x86_64")]
+            if kernels.vector && stride >= 8 {
+                if kernels.fma {
+                    // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `stride` is a power of 2 >= 8.
+                    unsafe { radix4_stage_avx_fma(re, im, stage, inverse) };
+                } else {
+                    // SAFETY: `kernels.vector` verified AVX; `stride` is a power of 2 >= 8.
+                    unsafe { radix4_stage_avx(re, im, stage, inverse) };
                 }
+                continue;
             }
-            len *= 2;
+            let _ = kernels;
+
+            radix4_stage_scalar(re, im, stage, inverse);
         }
     }
+
     /// Unpacks a size-`B` forward complex DFT of even/odd packed real samples into
     /// bins `0..B` of the size-`2B` real DFT (bin 0 imaginary is 0; Nyquist omitted).
     #[inline]
@@ -145,12 +258,15 @@ impl Plan {
 
     /// Packs bins `0..B` of a conjugate-symmetric size-`2B` real spectrum (with
     /// `Im(Y[0]) = 0` and Nyquist `Y[B] = 0`) into a size-`B` complex spectrum `2U`
-    /// whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`.
+    /// whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`,
+    /// writing directly into `perm` order so `run_permuted` avoids an extra copy.
     #[inline]
-    fn pack_irfft(&self, y_re: &[f32], y_im: &[f32], u_re: &mut [f32], u_im: &mut [f32]) {
+    fn pack_irfft_permuted(&self, y_re: &[f32], y_im: &[f32], u_re: &mut [f32], u_im: &mut [f32]) {
         let b = self.fft_size;
-        u_re[0] = y_re[0];
-        u_im[0] = y_re[0];
+        let mut raw_re = [0f32; MAX_HALF_FFT];
+        let mut raw_im = [0f32; MAX_HALF_FFT];
+        raw_re[0] = y_re[0];
+        raw_im[0] = y_re[0];
         let wr_tab = &self.rfft_cos;
         let wi_tab = &self.rfft_sin;
         for k in 1..b {
@@ -162,9 +278,616 @@ impl Plan {
             let dr = ar - br;
             let di = ai + bi;
             let (wr, wi) = (wr_tab[k], wi_tab[k]);
-            u_re[k] = sr + (wi * dr - wr * di);
-            u_im[k] = si + (wr * dr + wi * di);
+            raw_re[k] = sr + (wi * dr - wr * di);
+            raw_im[k] = si + (wr * dr + wi * di);
         }
+        for (dst, &src) in self.perm.iter().enumerate() {
+            let s = usize::from(src);
+            u_re[dst] = raw_re[s];
+            u_im[dst] = raw_im[s];
+        }
+    }
+}
+
+#[inline]
+fn radix4_stage_scalar(re: &mut [f32], im: &mut [f32], stage: &StageTwiddles, inverse: bool) {
+    let n = re.len();
+    let s = stage.stride;
+    let m = 4 * s;
+    let inv = usize::from(inverse);
+    let (w1i_tab, w2i_tab, w3i_tab) = (&stage.w1_im[inv], &stage.w2_im[inv], &stage.w3_im[inv]);
+    let mut start = 0;
+    while start < n {
+        for k in 0..s {
+            let (i0, i1, i2, i3) = (start + k, start + k + s, start + k + 2 * s, start + k + 3 * s);
+            let (t0r, t0i) = (re[i0], im[i0]);
+
+            let (w1r, w1i) = (stage.w1_re[k], w1i_tab[k]);
+            let (a1r, a1i) = (re[i1], im[i1]);
+            let t1r = a1r * w1r - a1i * w1i;
+            let t1i = a1r * w1i + a1i * w1r;
+
+            let (w2r, w2i) = (stage.w2_re[k], w2i_tab[k]);
+            let (a2r, a2i) = (re[i2], im[i2]);
+            let t2r = a2r * w2r - a2i * w2i;
+            let t2i = a2r * w2i + a2i * w2r;
+
+            let (w3r, w3i) = (stage.w3_re[k], w3i_tab[k]);
+            let (a3r, a3i) = (re[i3], im[i3]);
+            let t3r = a3r * w3r - a3i * w3i;
+            let t3i = a3r * w3i + a3i * w3r;
+
+            let (u0r, u0i) = (t0r + t2r, t0i + t2i);
+            let (u1r, u1i) = (t0r - t2r, t0i - t2i);
+            let (u2r, u2i) = (t1r + t3r, t1i + t3i);
+            let (u3r, u3i) = (t1r - t3r, t1i - t3i);
+
+            re[i0] = u0r + u2r;
+            im[i0] = u0i + u2i;
+            re[i2] = u0r - u2r;
+            im[i2] = u0i - u2i;
+            if inverse {
+                re[i1] = u1r - u3i;
+                im[i1] = u1i + u3r;
+                re[i3] = u1r + u3i;
+                im[i3] = u1i - u3r;
+            } else {
+                re[i1] = u1r + u3i;
+                im[i1] = u1i - u3r;
+                re[i3] = u1r - u3i;
+                im[i3] = u1i + u3r;
+            }
+        }
+        start += m;
+    }
+}
+
+/// Non-FMA AVX radix-4 stage matching `radix4_stage_scalar` bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn radix4_stage_avx(re: &mut [f32], im: &mut [f32], stage: &StageTwiddles, inverse: bool) {
+    use std::arch::x86_64::*;
+
+    let n = re.len();
+    let s = stage.stride;
+    let m = 4 * s;
+    let inv = usize::from(inverse);
+    let re_ptr = re.as_mut_ptr();
+    let im_ptr = im.as_mut_ptr();
+    let w1r_ptr = stage.w1_re.as_ptr();
+    let w1i_ptr = stage.w1_im[inv].as_ptr();
+    let w2r_ptr = stage.w2_re.as_ptr();
+    let w2i_ptr = stage.w2_im[inv].as_ptr();
+    let w3r_ptr = stage.w3_re.as_ptr();
+    let w3i_ptr = stage.w3_im[inv].as_ptr();
+
+    let mut start = 0;
+    while start < n {
+        let mut k = 0;
+        while k < s {
+            let p0 = start + k;
+            let p1 = p0 + s;
+            let p2 = p1 + s;
+            let p3 = p2 + s;
+            unsafe {
+                let t0r = _mm256_loadu_ps(re_ptr.add(p0));
+                let t0i = _mm256_loadu_ps(im_ptr.add(p0));
+
+                let a1r = _mm256_loadu_ps(re_ptr.add(p1));
+                let a1i = _mm256_loadu_ps(im_ptr.add(p1));
+                let w1r = _mm256_loadu_ps(w1r_ptr.add(k));
+                let w1i = _mm256_loadu_ps(w1i_ptr.add(k));
+                let t1r = _mm256_sub_ps(_mm256_mul_ps(a1r, w1r), _mm256_mul_ps(a1i, w1i));
+                let t1i = _mm256_add_ps(_mm256_mul_ps(a1r, w1i), _mm256_mul_ps(a1i, w1r));
+
+                let a2r = _mm256_loadu_ps(re_ptr.add(p2));
+                let a2i = _mm256_loadu_ps(im_ptr.add(p2));
+                let w2r = _mm256_loadu_ps(w2r_ptr.add(k));
+                let w2i = _mm256_loadu_ps(w2i_ptr.add(k));
+                let t2r = _mm256_sub_ps(_mm256_mul_ps(a2r, w2r), _mm256_mul_ps(a2i, w2i));
+                let t2i = _mm256_add_ps(_mm256_mul_ps(a2r, w2i), _mm256_mul_ps(a2i, w2r));
+
+                let a3r = _mm256_loadu_ps(re_ptr.add(p3));
+                let a3i = _mm256_loadu_ps(im_ptr.add(p3));
+                let w3r = _mm256_loadu_ps(w3r_ptr.add(k));
+                let w3i = _mm256_loadu_ps(w3i_ptr.add(k));
+                let t3r = _mm256_sub_ps(_mm256_mul_ps(a3r, w3r), _mm256_mul_ps(a3i, w3i));
+                let t3i = _mm256_add_ps(_mm256_mul_ps(a3r, w3i), _mm256_mul_ps(a3i, w3r));
+
+                let u0r = _mm256_add_ps(t0r, t2r);
+                let u0i = _mm256_add_ps(t0i, t2i);
+                let u1r = _mm256_sub_ps(t0r, t2r);
+                let u1i = _mm256_sub_ps(t0i, t2i);
+                let u2r = _mm256_add_ps(t1r, t3r);
+                let u2i = _mm256_add_ps(t1i, t3i);
+                let u3r = _mm256_sub_ps(t1r, t3r);
+                let u3i = _mm256_sub_ps(t1i, t3i);
+
+                _mm256_storeu_ps(re_ptr.add(p0), _mm256_add_ps(u0r, u2r));
+                _mm256_storeu_ps(im_ptr.add(p0), _mm256_add_ps(u0i, u2i));
+                _mm256_storeu_ps(re_ptr.add(p2), _mm256_sub_ps(u0r, u2r));
+                _mm256_storeu_ps(im_ptr.add(p2), _mm256_sub_ps(u0i, u2i));
+                if inverse {
+                    _mm256_storeu_ps(re_ptr.add(p1), _mm256_sub_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p1), _mm256_add_ps(u1i, u3r));
+                    _mm256_storeu_ps(re_ptr.add(p3), _mm256_add_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p3), _mm256_sub_ps(u1i, u3r));
+                } else {
+                    _mm256_storeu_ps(re_ptr.add(p1), _mm256_add_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p1), _mm256_sub_ps(u1i, u3r));
+                    _mm256_storeu_ps(re_ptr.add(p3), _mm256_sub_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p3), _mm256_add_ps(u1i, u3r));
+                }
+            }
+            k += 8;
+        }
+        start += m;
+    }
+}
+
+/// Fused AVX+FMA radix-4 stage (default on FMA-capable x86-64 CPUs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn radix4_stage_avx_fma(re: &mut [f32], im: &mut [f32], stage: &StageTwiddles, inverse: bool) {
+    use std::arch::x86_64::*;
+
+    let n = re.len();
+    let s = stage.stride;
+    let m = 4 * s;
+    let re_ptr = re.as_mut_ptr();
+    let im_ptr = im.as_mut_ptr();
+    let w1r_ptr = stage.w1_re.as_ptr();
+    let w1i_ptr = stage.w1_im[0].as_ptr();
+    let w2r_ptr = stage.w2_re.as_ptr();
+    let w2i_ptr = stage.w2_im[0].as_ptr();
+    let w3r_ptr = stage.w3_re.as_ptr();
+    let w3i_ptr = stage.w3_im[0].as_ptr();
+
+    let mut start = 0;
+    if inverse {
+        while start < n {
+            let mut k = 0;
+            while k < s {
+                let p0 = start + k;
+                let p1 = p0 + s;
+                let p2 = p1 + s;
+                let p3 = p2 + s;
+                unsafe {
+                    let t0r = _mm256_loadu_ps(re_ptr.add(p0));
+                    let t0i = _mm256_loadu_ps(im_ptr.add(p0));
+
+                    let a1r = _mm256_loadu_ps(re_ptr.add(p1));
+                    let a1i = _mm256_loadu_ps(im_ptr.add(p1));
+                    let w1r = _mm256_loadu_ps(w1r_ptr.add(k));
+                    let w1i = _mm256_loadu_ps(w1i_ptr.add(k));
+                    let t1r = _mm256_fmadd_ps(a1r, w1r, _mm256_mul_ps(a1i, w1i));
+                    let t1i = _mm256_fmsub_ps(a1i, w1r, _mm256_mul_ps(a1r, w1i));
+
+                    let a2r = _mm256_loadu_ps(re_ptr.add(p2));
+                    let a2i = _mm256_loadu_ps(im_ptr.add(p2));
+                    let w2r = _mm256_loadu_ps(w2r_ptr.add(k));
+                    let w2i = _mm256_loadu_ps(w2i_ptr.add(k));
+                    let t2r = _mm256_fmadd_ps(a2r, w2r, _mm256_mul_ps(a2i, w2i));
+                    let t2i = _mm256_fmsub_ps(a2i, w2r, _mm256_mul_ps(a2r, w2i));
+
+                    let a3r = _mm256_loadu_ps(re_ptr.add(p3));
+                    let a3i = _mm256_loadu_ps(im_ptr.add(p3));
+                    let w3r = _mm256_loadu_ps(w3r_ptr.add(k));
+                    let w3i = _mm256_loadu_ps(w3i_ptr.add(k));
+                    let t3r = _mm256_fmadd_ps(a3r, w3r, _mm256_mul_ps(a3i, w3i));
+                    let t3i = _mm256_fmsub_ps(a3i, w3r, _mm256_mul_ps(a3r, w3i));
+
+                    let u0r = _mm256_add_ps(t0r, t2r);
+                    let u0i = _mm256_add_ps(t0i, t2i);
+                    let u1r = _mm256_sub_ps(t0r, t2r);
+                    let u1i = _mm256_sub_ps(t0i, t2i);
+                    let u2r = _mm256_add_ps(t1r, t3r);
+                    let u2i = _mm256_add_ps(t1i, t3i);
+                    let u3r = _mm256_sub_ps(t1r, t3r);
+                    let u3i = _mm256_sub_ps(t1i, t3i);
+
+                    _mm256_storeu_ps(re_ptr.add(p0), _mm256_add_ps(u0r, u2r));
+                    _mm256_storeu_ps(im_ptr.add(p0), _mm256_add_ps(u0i, u2i));
+                    _mm256_storeu_ps(re_ptr.add(p2), _mm256_sub_ps(u0r, u2r));
+                    _mm256_storeu_ps(im_ptr.add(p2), _mm256_sub_ps(u0i, u2i));
+                    _mm256_storeu_ps(re_ptr.add(p1), _mm256_sub_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p1), _mm256_add_ps(u1i, u3r));
+                    _mm256_storeu_ps(re_ptr.add(p3), _mm256_add_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p3), _mm256_sub_ps(u1i, u3r));
+                }
+                k += 8;
+            }
+            start += m;
+        }
+    } else {
+        while start < n {
+            let mut k = 0;
+            while k < s {
+                let p0 = start + k;
+                let p1 = p0 + s;
+                let p2 = p1 + s;
+                let p3 = p2 + s;
+                unsafe {
+                    let t0r = _mm256_loadu_ps(re_ptr.add(p0));
+                    let t0i = _mm256_loadu_ps(im_ptr.add(p0));
+
+                    let a1r = _mm256_loadu_ps(re_ptr.add(p1));
+                    let a1i = _mm256_loadu_ps(im_ptr.add(p1));
+                    let w1r = _mm256_loadu_ps(w1r_ptr.add(k));
+                    let w1i = _mm256_loadu_ps(w1i_ptr.add(k));
+                    let t1r = _mm256_fmsub_ps(a1r, w1r, _mm256_mul_ps(a1i, w1i));
+                    let t1i = _mm256_fmadd_ps(a1r, w1i, _mm256_mul_ps(a1i, w1r));
+
+                    let a2r = _mm256_loadu_ps(re_ptr.add(p2));
+                    let a2i = _mm256_loadu_ps(im_ptr.add(p2));
+                    let w2r = _mm256_loadu_ps(w2r_ptr.add(k));
+                    let w2i = _mm256_loadu_ps(w2i_ptr.add(k));
+                    let t2r = _mm256_fmsub_ps(a2r, w2r, _mm256_mul_ps(a2i, w2i));
+                    let t2i = _mm256_fmadd_ps(a2r, w2i, _mm256_mul_ps(a2i, w2r));
+
+                    let a3r = _mm256_loadu_ps(re_ptr.add(p3));
+                    let a3i = _mm256_loadu_ps(im_ptr.add(p3));
+                    let w3r = _mm256_loadu_ps(w3r_ptr.add(k));
+                    let w3i = _mm256_loadu_ps(w3i_ptr.add(k));
+                    let t3r = _mm256_fmsub_ps(a3r, w3r, _mm256_mul_ps(a3i, w3i));
+                    let t3i = _mm256_fmadd_ps(a3r, w3i, _mm256_mul_ps(a3i, w3r));
+
+                    let u0r = _mm256_add_ps(t0r, t2r);
+                    let u0i = _mm256_add_ps(t0i, t2i);
+                    let u1r = _mm256_sub_ps(t0r, t2r);
+                    let u1i = _mm256_sub_ps(t0i, t2i);
+                    let u2r = _mm256_add_ps(t1r, t3r);
+                    let u2i = _mm256_add_ps(t1i, t3i);
+                    let u3r = _mm256_sub_ps(t1r, t3r);
+                    let u3i = _mm256_sub_ps(t1i, t3i);
+
+                    _mm256_storeu_ps(re_ptr.add(p0), _mm256_add_ps(u0r, u2r));
+                    _mm256_storeu_ps(im_ptr.add(p0), _mm256_add_ps(u0i, u2i));
+                    _mm256_storeu_ps(re_ptr.add(p2), _mm256_sub_ps(u0r, u2r));
+                    _mm256_storeu_ps(im_ptr.add(p2), _mm256_sub_ps(u0i, u2i));
+                    _mm256_storeu_ps(re_ptr.add(p1), _mm256_add_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p1), _mm256_sub_ps(u1i, u3r));
+                    _mm256_storeu_ps(re_ptr.add(p3), _mm256_sub_ps(u1r, u3i));
+                    _mm256_storeu_ps(im_ptr.add(p3), _mm256_add_ps(u1i, u3r));
+                }
+                k += 8;
+            }
+            start += m;
+        }
+    }
+}
+
+#[inline]
+fn is_all_zero(samples: &[f32], vector: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if vector && samples.len() >= 32 && larp_simd::cpu().avx2 {
+        // SAFETY: `larp_simd::cpu().avx2` verified AVX2 at runtime.
+        return unsafe { is_all_zero_avx2(samples) };
+    }
+    let _ = vector;
+    samples.iter().all(|&s| s == 0.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_all_zero_avx2(samples: &[f32]) -> bool {
+    use std::arch::x86_64::*;
+    let mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let ptr = samples.as_ptr().cast::<__m256i>();
+    let n = samples.len();
+    let mut i = 0;
+    while i + 16 <= n {
+        unsafe {
+            let v0 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8)), mask);
+            let v1 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8 + 1)), mask);
+            acc0 = _mm256_or_si256(acc0, v0);
+            acc1 = _mm256_or_si256(acc1, v1);
+        }
+        i += 16;
+    }
+    let acc = _mm256_or_si256(acc0, acc1);
+    if _mm256_testz_si256(acc, acc) == 0 {
+        return false;
+    }
+    samples[i..].iter().all(|&s| s == 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mac_scalar(
+    h_re: &[f32],
+    h_im: &[f32],
+    x_re: &[f32],
+    x_im: &[f32],
+    pairs: &[(usize, usize)],
+    yr: &mut [f32],
+    yi: &mut [f32],
+    b: usize,
+) {
+    yr.fill(0.0);
+    yi.fill(0.0);
+    for &(h_off, x_off) in pairs {
+        let (hr, hi) = (&h_re[h_off..h_off + b], &h_im[h_off..h_off + b]);
+        let (xr, xi) = (&x_re[x_off..x_off + b], &x_im[x_off..x_off + b]);
+        for bin in 0..b {
+            yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+            yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+        }
+    }
+}
+
+/// 2-pair tiled non-FMA AVX complex MAC matching `mac_scalar` bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mac_tiled_avx(
+    h_re: &[f32],
+    h_im: &[f32],
+    x_re: &[f32],
+    x_im: &[f32],
+    pairs: &[(usize, usize)],
+    yr: &mut [f32],
+    yi: &mut [f32],
+    b: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let hr_base = h_re.as_ptr();
+    let hi_base = h_im.as_ptr();
+    let xr_base = x_re.as_ptr();
+    let xi_base = x_im.as_ptr();
+    let sr = yr.as_mut_ptr();
+    let si = yi.as_mut_ptr();
+
+    let mut p_idx = 0;
+    if pairs.len() >= 2 {
+        let (h0, x0) = pairs[0];
+        let (h1, x1) = pairs[1];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                // Add into +0.0 first to preserve exact IEEE-754 sign of -0.0 like `mac_scalar`.
+                let zero = _mm256_setzero_ps();
+                let mut ar = _mm256_add_ps(
+                    zero,
+                    _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)),
+                );
+                let mut ai = _mm256_add_ps(
+                    zero,
+                    _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)),
+                );
+
+                let (hr1, hi1, xr1, xi1) = (
+                    _mm256_loadu_ps(hr_base.add(h1 + k)),
+                    _mm256_loadu_ps(hi_base.add(h1 + k)),
+                    _mm256_loadu_ps(xr_base.add(x1 + k)),
+                    _mm256_loadu_ps(xi_base.add(x1 + k)),
+                );
+                ar = _mm256_add_ps(
+                    ar,
+                    _mm256_sub_ps(_mm256_mul_ps(xr1, hr1), _mm256_mul_ps(xi1, hi1)),
+                );
+                ai = _mm256_add_ps(
+                    ai,
+                    _mm256_add_ps(_mm256_mul_ps(xr1, hi1), _mm256_mul_ps(xi1, hr1)),
+                );
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx = 2;
+    } else {
+        yr.fill(0.0);
+        yi.fill(0.0);
+    }
+
+    while p_idx + 2 <= pairs.len() {
+        let (h0, x0) = pairs[p_idx];
+        let (h1, x1) = pairs[p_idx + 1];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let mut ar = _mm256_loadu_ps(sr.add(k));
+                let mut ai = _mm256_loadu_ps(si.add(k));
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                ar = _mm256_add_ps(
+                    ar,
+                    _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)),
+                );
+                ai = _mm256_add_ps(
+                    ai,
+                    _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)),
+                );
+                let (hr1, hi1, xr1, xi1) = (
+                    _mm256_loadu_ps(hr_base.add(h1 + k)),
+                    _mm256_loadu_ps(hi_base.add(h1 + k)),
+                    _mm256_loadu_ps(xr_base.add(x1 + k)),
+                    _mm256_loadu_ps(xi_base.add(x1 + k)),
+                );
+                ar = _mm256_add_ps(
+                    ar,
+                    _mm256_sub_ps(_mm256_mul_ps(xr1, hr1), _mm256_mul_ps(xi1, hi1)),
+                );
+                ai = _mm256_add_ps(
+                    ai,
+                    _mm256_add_ps(_mm256_mul_ps(xr1, hi1), _mm256_mul_ps(xi1, hr1)),
+                );
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx += 2;
+    }
+
+    while p_idx < pairs.len() {
+        let (h0, x0) = pairs[p_idx];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let mut ar = _mm256_loadu_ps(sr.add(k));
+                let mut ai = _mm256_loadu_ps(si.add(k));
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                ar = _mm256_add_ps(
+                    ar,
+                    _mm256_sub_ps(_mm256_mul_ps(xr0, hr0), _mm256_mul_ps(xi0, hi0)),
+                );
+                ai = _mm256_add_ps(
+                    ai,
+                    _mm256_add_ps(_mm256_mul_ps(xr0, hi0), _mm256_mul_ps(xi0, hr0)),
+                );
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx += 1;
+    }
+}
+
+/// 2-pair tiled fused AVX+FMA complex MAC (halves `yr/yi` L1 load/store traffic).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mac_tiled_avx_fma(
+    h_re: &[f32],
+    h_im: &[f32],
+    x_re: &[f32],
+    x_im: &[f32],
+    pairs: &[(usize, usize)],
+    yr: &mut [f32],
+    yi: &mut [f32],
+    b: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let hr_base = h_re.as_ptr();
+    let hi_base = h_im.as_ptr();
+    let xr_base = x_re.as_ptr();
+    let xi_base = x_im.as_ptr();
+    let sr = yr.as_mut_ptr();
+    let si = yi.as_mut_ptr();
+
+    let mut p_idx = 0;
+    if pairs.len() >= 2 {
+        let (h0, x0) = pairs[0];
+        let (h1, x1) = pairs[1];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                let mut ar = _mm256_mul_ps(xr0, hr0);
+                let mut ai = _mm256_mul_ps(xr0, hi0);
+                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
+                ai = _mm256_fmadd_ps(xi0, hr0, ai);
+
+                let (hr1, hi1, xr1, xi1) = (
+                    _mm256_loadu_ps(hr_base.add(h1 + k)),
+                    _mm256_loadu_ps(hi_base.add(h1 + k)),
+                    _mm256_loadu_ps(xr_base.add(x1 + k)),
+                    _mm256_loadu_ps(xi_base.add(x1 + k)),
+                );
+                ar = _mm256_fmadd_ps(xr1, hr1, ar);
+                ai = _mm256_fmadd_ps(xr1, hi1, ai);
+                ar = _mm256_fnmadd_ps(xi1, hi1, ar);
+                ai = _mm256_fmadd_ps(xi1, hr1, ai);
+
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx = 2;
+    } else {
+        yr.fill(0.0);
+        yi.fill(0.0);
+    }
+
+    while p_idx + 2 <= pairs.len() {
+        let (h0, x0) = pairs[p_idx];
+        let (h1, x1) = pairs[p_idx + 1];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let mut ar = _mm256_loadu_ps(sr.add(k));
+                let mut ai = _mm256_loadu_ps(si.add(k));
+
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                ar = _mm256_fmadd_ps(xr0, hr0, ar);
+                ai = _mm256_fmadd_ps(xr0, hi0, ai);
+                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
+                ai = _mm256_fmadd_ps(xi0, hr0, ai);
+
+                let (hr1, hi1, xr1, xi1) = (
+                    _mm256_loadu_ps(hr_base.add(h1 + k)),
+                    _mm256_loadu_ps(hi_base.add(h1 + k)),
+                    _mm256_loadu_ps(xr_base.add(x1 + k)),
+                    _mm256_loadu_ps(xi_base.add(x1 + k)),
+                );
+                ar = _mm256_fmadd_ps(xr1, hr1, ar);
+                ai = _mm256_fmadd_ps(xr1, hi1, ai);
+                ar = _mm256_fnmadd_ps(xi1, hi1, ar);
+                ai = _mm256_fmadd_ps(xi1, hr1, ai);
+
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx += 2;
+    }
+
+    while p_idx < pairs.len() {
+        let (h0, x0) = pairs[p_idx];
+        let mut k = 0;
+        while k < b {
+            unsafe {
+                let mut ar = _mm256_loadu_ps(sr.add(k));
+                let mut ai = _mm256_loadu_ps(si.add(k));
+                let (hr0, hi0, xr0, xi0) = (
+                    _mm256_loadu_ps(hr_base.add(h0 + k)),
+                    _mm256_loadu_ps(hi_base.add(h0 + k)),
+                    _mm256_loadu_ps(xr_base.add(x0 + k)),
+                    _mm256_loadu_ps(xi_base.add(x0 + k)),
+                );
+                ar = _mm256_fmadd_ps(xr0, hr0, ar);
+                ai = _mm256_fmadd_ps(xr0, hi0, ai);
+                ar = _mm256_fnmadd_ps(xi0, hi0, ar);
+                ai = _mm256_fmadd_ps(xi0, hr0, ai);
+                _mm256_storeu_ps(sr.add(k), ar);
+                _mm256_storeu_ps(si.add(k), ai);
+            }
+            k += 8;
+        }
+        p_idx += 1;
     }
 }
 
@@ -178,7 +901,8 @@ fn plan(block: usize) -> &'static Plan {
     }
 }
 
-/// Immutable partitioned frequency-domain impulse response shared across channels.
+/// Immutable partitioned frequency-domain impulse response shared across channels
+/// and cached across repeated stream activations.
 pub(super) struct IrSpectrum {
     pub(super) block: usize,
     pub(super) parts: usize,
@@ -186,6 +910,7 @@ pub(super) struct IrSpectrum {
     pub(super) valid_blocks: usize,
     h_re: Vec<f32>,
     h_im: Vec<f32>,
+    nonzero: Vec<bool>,
 }
 
 impl IrSpectrum {
@@ -217,13 +942,19 @@ impl IrSpectrum {
         let parts = blocks.max(1);
         let mut h_re = vec![0f32; parts * block];
         let mut h_im = vec![0f32; parts * block];
+        let mut nonzero = vec![false; parts];
         for k in 0..blocks {
             let win = &ir[k * fft_size..(k + 1) * fft_size];
+            let mut any = false;
             for bin in 0..block {
                 let (r, i) = (win[2 * bin], win[2 * bin + 1]);
-                h_re[k * block + bin] = if r.is_finite() { r } else { 0.0 };
-                h_im[k * block + bin] = if i.is_finite() { i } else { 0.0 };
+                let fr = if r.is_finite() { r } else { 0.0 };
+                let fi = if i.is_finite() { i } else { 0.0 };
+                h_re[k * block + bin] = fr;
+                h_im[k * block + bin] = fi;
+                any |= fr != 0.0 || fi != 0.0;
             }
+            nonzero[k] = any;
         }
         Some(Arc::new(Self {
             block,
@@ -232,6 +963,7 @@ impl IrSpectrum {
             valid_blocks,
             h_re,
             h_im,
+            nonzero,
         }))
     }
 }
@@ -242,21 +974,30 @@ pub(super) struct Convolver {
     /// The last `parts` input spectra, a ring; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    inputs_nonzero: Vec<bool>,
+    active_inputs: usize,
+    active_pairs: Vec<(usize, usize)>,
     head: usize,
-    /// Consecutive silent input blocks; skips FFT/IFFT once the ring is silent.
-    quiet: usize,
 }
 
 impl Convolver {
     pub(super) fn from_spectrum(ir: Arc<IrSpectrum>) -> Self {
-        let len = ir.parts * ir.block;
+        let parts = ir.parts;
+        let len = parts * ir.block;
         Self {
             ir,
             x_re: vec![0f32; len],
             x_im: vec![0f32; len],
+            inputs_nonzero: vec![false; parts],
+            active_inputs: 0,
+            active_pairs: Vec::with_capacity(parts),
             head: 0,
-            quiet: usize::MAX,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spectrum_ptr(&self) -> *const IrSpectrum {
+        Arc::as_ptr(&self.ir)
     }
 
     #[cfg(test)]
@@ -281,61 +1022,139 @@ impl Convolver {
         let parts = self.ir.parts;
         let fft = plan(b);
 
-        let silent = input.iter().take(b).all(|&v| v == 0.0 || !v.is_finite());
-        self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
+        let in_len = input.len().min(b);
+        let silent = is_all_zero(&input[..in_len], kernels.vector);
         self.head = (self.head + 1) % parts;
+        if self.inputs_nonzero[self.head] {
+            self.active_inputs -= 1;
+            self.inputs_nonzero[self.head] = false;
+        }
         let slot = self.head * b;
-        if silent {
-            self.x_re[slot..slot + b].fill(0.0);
-            self.x_im[slot..slot + b].fill(0.0);
-            if self.quiet >= parts {
-                let out_len = output.len().min(b);
-                output[..out_len].fill(0.0);
-                return;
-            }
-        } else {
+        if !silent {
             // Pack real input `x[0..b]` (with zero-padded second half `x[b..2b] = 0`)
             // into a size-`b` complex array `z[m] = x[2m] + i*x[2m+1]` for `m < b/2`.
-            let mut re = [0f32; MAX_HALF_FFT];
-            let mut im = [0f32; MAX_HALF_FFT];
-            let in_len = input.len().min(b);
+            let mut raw_re = [0f32; MAX_HALF_FFT];
+            let mut raw_im = [0f32; MAX_HALF_FFT];
             let pairs = in_len / 2;
+            let mut any_nonzero = false;
             for m in 0..pairs {
                 let a = input[2 * m];
                 let c = input[2 * m + 1];
-                re[m] = if a.is_finite() { a } else { 0.0 };
-                im[m] = if c.is_finite() { c } else { 0.0 };
+                let fa = if a.is_finite() { a } else { 0.0 };
+                let fc = if c.is_finite() { c } else { 0.0 };
+                raw_re[m] = fa;
+                raw_im[m] = fc;
+                any_nonzero |= fa != 0.0 || fc != 0.0;
             }
             if in_len % 2 == 1 {
                 let a = input[in_len - 1];
-                re[pairs] = if a.is_finite() { a } else { 0.0 };
+                let fa = if a.is_finite() { a } else { 0.0 };
+                raw_re[pairs] = fa;
+                any_nonzero |= fa != 0.0;
             }
-            fft.run_with(&mut re[..b], &mut im[..b], false, kernels);
-            fft.unpack_rfft(
-                &re[..b],
-                &im[..b],
-                &mut self.x_re[slot..slot + b],
-                &mut self.x_im[slot..slot + b],
-            );
+            if any_nonzero {
+                let mut re = [0f32; MAX_HALF_FFT];
+                let mut im = [0f32; MAX_HALF_FFT];
+                for (dst, &src) in fft.perm.iter().enumerate() {
+                    let s = usize::from(src);
+                    re[dst] = raw_re[s];
+                    im[dst] = raw_im[s];
+                }
+                fft.run_permuted(&mut re[..b], &mut im[..b], false, kernels);
+                fft.unpack_rfft(
+                    &re[..b],
+                    &im[..b],
+                    &mut self.x_re[slot..slot + b],
+                    &mut self.x_im[slot..slot + b],
+                );
+                self.inputs_nonzero[self.head] = true;
+                self.active_inputs += 1;
+            }
         }
-        // Sum over k of X[t-k] * H[k]
+
+        let out_n = output.len().min(b);
+        if self.active_inputs == 0 {
+            output[..out_n].fill(0.0);
+            return;
+        }
+
+        // Gather only `(H[k], X[t-k])` pairs where both partitions are non-zero.
+        self.active_pairs.clear();
+        for k in 0..parts {
+            if !self.ir.nonzero[k] {
+                continue;
+            }
+            let x_slot = (self.head + parts - k) % parts;
+            if !self.inputs_nonzero[x_slot] {
+                continue;
+            }
+            self.active_pairs.push((k * b, x_slot * b));
+        }
+
+        if self.active_pairs.is_empty() {
+            output[..out_n].fill(0.0);
+            return;
+        }
+
         let mut yr = [0f32; MAX_HALF_FFT];
         let mut yi = [0f32; MAX_HALF_FFT];
-        for k in 0..parts {
-            let x = ((self.head + parts - k) % parts) * b;
-            let h = k * b;
-            let (xr, xi) = (&self.x_re[x..x + b], &self.x_im[x..x + b]);
-            let (hr, hi) = (&self.ir.h_re[h..h + b], &self.ir.h_im[h..h + b]);
-            (kernels.complex_mac)(&mut yr[..b], &mut yi[..b], xr, xi, hr, hi);
+        #[cfg(target_arch = "x86_64")]
+        let used_vector = if kernels.vector && b >= 8 {
+            if kernels.fma {
+                // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `b` is 512 or 1024.
+                unsafe {
+                    mac_tiled_avx_fma(
+                        &self.ir.h_re,
+                        &self.ir.h_im,
+                        &self.x_re,
+                        &self.x_im,
+                        &self.active_pairs,
+                        &mut yr[..b],
+                        &mut yi[..b],
+                        b,
+                    );
+                }
+            } else {
+                // SAFETY: `kernels.vector` verified AVX; `b` is 512 or 1024.
+                unsafe {
+                    mac_tiled_avx(
+                        &self.ir.h_re,
+                        &self.ir.h_im,
+                        &self.x_re,
+                        &self.x_im,
+                        &self.active_pairs,
+                        &mut yr[..b],
+                        &mut yi[..b],
+                        b,
+                    );
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let used_vector = false;
+        if !used_vector {
+            mac_scalar(
+                &self.ir.h_re,
+                &self.ir.h_im,
+                &self.x_re,
+                &self.x_im,
+                &self.active_pairs,
+                &mut yr[..b],
+                &mut yi[..b],
+                b,
+            );
         }
+
         // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = 0).
         yi[0] = 0.0;
         let mut ur = [0f32; MAX_HALF_FFT];
         let mut ui = [0f32; MAX_HALF_FFT];
-        fft.pack_irfft(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b]);
-        fft.run_with(&mut ur[..b], &mut ui[..b], true, kernels);
+        fft.pack_irfft_permuted(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b]);
+        fft.run_permuted(&mut ur[..b], &mut ui[..b], true, kernels);
         let scale = gain / n as f32;
-        let out_n = output.len().min(b);
         let out_pairs = out_n / 2;
         for j in 0..out_pairs {
             output[2 * j] = ur[half_b + j] * scale;
@@ -444,6 +1263,39 @@ mod tests {
                 a.process_with(&input, &mut out_a, 0.75, scalar);
                 b.process_with(&input, &mut out_b, 0.75, vector);
                 assert!(out_a.iter().zip(&out_b).all(|(x, y)| x.to_bits() == y.to_bits()), "block {block} blk {blk}");
+            }
+        }
+    }
+
+    #[test]
+    fn fma_kernels_match_scalar_within_rounding() {
+        let Some(fma) = larp_simd::float::vector_kernels(true) else { return };
+        let scalar = larp_simd::float::SCALAR;
+        for block in [512usize, 1024] {
+            // Include sparse zero partitions inside the IR so sparse skipping + 2-pair tiling both run.
+            let mut ir = vec![0f32; block * 5];
+            for i in 0..block {
+                ir[i] = ((i * 19 % 53) as f32 - 26.0) / 250.0;
+                ir[3 * block + i] = ((i * 23 % 47) as f32 - 23.0) / 300.0;
+            }
+            let laid = layout_for(&ir, block);
+            let (mut a, mut b) = (
+                Convolver::new_with_block(&laid, block).unwrap(),
+                Convolver::new_with_block(&laid, block).unwrap(),
+            );
+            for blk in 0..8 {
+                let input: Vec<f32> = (0..block)
+                    .map(|i| if blk % 3 == 1 { 0.0 } else { ((i * 17 + blk * 11) % 59) as f32 / 30.0 - 1.0 })
+                    .collect();
+                let (mut out_a, mut out_b) = (vec![0f32; block], vec![0f32; block]);
+                a.process_with(&input, &mut out_a, 1.0, scalar);
+                b.process_with(&input, &mut out_b, 1.0, fma);
+                for (n, (&sa, &sb)) in out_a.iter().zip(&out_b).enumerate() {
+                    assert!(
+                        (sa - sb).abs() < 1e-4,
+                        "block {block} blk {blk} sample {n}: scalar={sa} fma={sb}"
+                    );
+                }
             }
         }
     }

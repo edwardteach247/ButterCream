@@ -16,6 +16,8 @@ use std::fmt;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod bc7_fast;
 mod fast;
 pub mod old;
 #[cfg(target_arch = "x86_64")]
@@ -62,13 +64,14 @@ pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
 /// sources. It writes what [`decode`] writes, but a store filled by one is
 /// not taken as the other's, so that turning the fast path off also stops
 /// serving what it decoded.
-pub const FAST_IDENTITY: [&[u8]; 6] = [
+pub const FAST_IDENTITY: [&[u8]; 7] = [
     include_bytes!("bcpack.rs"),
     BUILTIN,
     include_bytes!("bcpack/fast.rs"),
     include_bytes!("bcpack/wide.rs"),
     include_bytes!("bcpack/avx2.rs"),
     include_bytes!("bcpack/simd_pack.rs"),
+    include_bytes!("bcpack/bc7_fast.rs"),
 ];
 
 /// Bytes of the table file (see [`Tables::parse`]).
@@ -139,6 +142,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    #[cfg(target_arch = "x86_64")]
+    packed_bc7: std::sync::OnceLock<(std::sync::Arc<Vec<bc7_fast::Control>>, Vec<bc7_fast::History>)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -294,6 +299,8 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            #[cfg(target_arch = "x86_64")]
+            packed_bc7: std::sync::OnceLock::new(),
         })
     }
 }

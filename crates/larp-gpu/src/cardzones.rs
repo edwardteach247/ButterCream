@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -122,14 +122,44 @@ fn init_times(slot: &AtomicU8) -> bool {
     on
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Whether D3D12 `BeginEvent`/`EndEvent` markers are emitted around zones
+/// (`LARP_PIX_MARKERS` set and not `0`). Cached in an `AtomicU8` for single-byte
+/// hot-path reads.
 #[inline(always)]
-fn on() -> bool {
-    larp_tracy::ON || times()
+pub(crate) fn pix_markers() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_pix_markers(&ON),
+    }
+}
+
+#[cold]
+fn init_pix_markers(slot: &AtomicU8) -> bool {
+    let on = std::env::var("LARP_PIX_MARKERS").is_ok_and(|value| !value.is_empty() && value != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+/// Whether a profile capture (`crate::profile`, Shift+F11 / F11) is collecting
+/// sums right now.
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sums run now (`LARP_CARD_TIMES` or an active profile capture).
+#[inline(always)]
+pub(crate) fn sums() -> bool {
+    times() || CAPTURING.load(Ordering::Relaxed)
+}
+
+/// Whether lists take timestamps or PIX markers at all right now.
+#[inline(always)]
+pub fn on() -> bool {
+    larp_tracy::ON || sums() || pix_markers()
 }
 
 /// Public check so submit-time optimizations never skip lists that carry
-/// `cardzones` / Tracy timestamp readbacks.
+/// `cardzones` / Tracy / PIX timestamp or event markers.
 #[inline(always)]
 pub(crate) fn active() -> bool {
     on()
@@ -138,13 +168,13 @@ pub(crate) fn active() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    sums() || pix_markers()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if sums() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -158,7 +188,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if sums() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -195,6 +225,22 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
+const PIX_EVENT_ANSI_VERSION: u32 = 1;
+
+fn pix_begin(list: &ID3D12GraphicsCommandList, name: &str) {
+    let mut buf = [0u8; 128];
+    let n = name.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    buf[n] = 0;
+    // SAFETY: `list` is an open command list and `buf` holds a NUL-terminated ANSI string.
+    unsafe { list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(buf.as_ptr().cast()), (n + 1) as u32) };
+}
+
+fn pix_end(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: closes the matching `pix_begin` event on an open command list.
+    unsafe { list.EndEvent() };
+}
+
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
@@ -203,6 +249,8 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    /// Whether a PIX event opened on this list is still active.
+    pix_open: bool,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
@@ -229,13 +277,13 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !on() && self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.pix_open, m.closed, m.probed) = (false, false, 0, false);
     }
 }
 
@@ -306,8 +354,15 @@ fn marked(
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    if pix_markers() {
+        if m.pix_open {
+            pix_end(list);
+        }
+        pix_begin(list, &name);
+        m.pix_open = true;
+    }
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = sums() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -316,7 +371,8 @@ fn marked(
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    let cap = m.stamps.as_ref().map_or(0, |s| (s.count as usize).saturating_sub(2)).min(limit());
+    if m.marks.len() >= cap {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -331,7 +387,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if !on() && list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -340,6 +396,10 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
+    if m.pix_open {
+        pix_end(list);
+        m.pix_open = false;
+    }
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
@@ -350,7 +410,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = sums() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -423,19 +483,21 @@ pub(crate) fn layer_at(list: &ID3D12GraphicsCommandList, at: usize, name: &'stat
 }
 
 fn layer_inner(list: &ID3D12GraphicsCommandList, ahead: bool, at: Option<usize>, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(sums() || larp_tracy::connected() || pix_markers()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
-                return;
-            };
             let zones = OnList::default();
-            zones.marks().stamps = Some(stamps);
+            if sums() || larp_tracy::connected() {
+                // One mark, the close's, and a measured read-back's.
+                let Some(stamps) = stamps(3) else {
+                    return;
+                };
+                zones.marks().stamps = Some(stamps);
+            }
             Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
         }
     };
@@ -449,7 +511,7 @@ fn layer_inner(list: &ID3D12GraphicsCommandList, ahead: bool, at: Option<usize>,
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if !on() {
+    if !on() && LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     let at = list.as_raw() as usize;
@@ -458,7 +520,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && sums()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -482,7 +544,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if sums() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -532,7 +594,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !sums() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -554,7 +616,7 @@ pub(crate) fn sent_at() -> Sending {
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.
 pub(crate) fn layers_before(run: usize, queue: usize) {
-    if !on() {
+    if !on() && LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     LAYERS.with(|layers| {
@@ -570,7 +632,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
-    if !on() {
+    if !on() && LAYERS.with(|l| l.borrow().is_empty()) {
         return Vec::new();
     }
     layers_before(runs, queue);
@@ -583,7 +645,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
 /// lists of the layer's own it recorded are not read, as its title lists
 /// are not.
 pub(crate) fn layers_unread() {
-    if !on() {
+    if !on() && LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     SENT.take();
@@ -645,10 +707,18 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if !on() && list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     landed_on(queue, &list.zones, sent);
+}
+
+/// Whether `a` and `b` are under the same render phase. Compared by the
+/// name's text, not its address: `&'static str` promises neither that equal
+/// names share an address nor that distinct ones do not.
+#[inline(always)]
+fn same_scope(a: Option<&str>, b: Option<&str>) -> bool {
+    a == b
 }
 
 /// [`landed`] for a list whose marks are `zones`.
@@ -660,7 +730,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if sums() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -683,11 +753,10 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let Some(row) = row(queue) else {
         return;
     };
-    let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
     while i < m.marks.len() {
         let scope = m.marks[i].scope;
-        let end = (i + 1..m.marks.len()).find(|&j| !same(m.marks[j].scope, scope)).unwrap_or(m.marks.len());
+        let end = (i + 1..m.marks.len()).find(|&j| !same_scope(m.marks[j].scope, scope)).unwrap_or(m.marks.len());
         if let Some(scope) = scope {
             row.begin(scope, t[i] as i64);
         }
@@ -711,23 +780,61 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// Per-mark and per-render-phase [`Sum`]s collected together for one host queue
+/// since the last report, kept under one lock so updates and report snapshots
+/// always cover the same completed lists (`#3000`).
+#[derive(Default)]
+struct QueueSums {
+    marks: std::collections::HashMap<String, Sum>,
+    phases: std::collections::HashMap<&'static str, Sum>,
+}
 
-/// Adds a landed list's stretches to the sums of `queue`.
+/// [`QueueSums`] per host queue.
+static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
+
+pub const OUTSIDE_PHASES: &str = "outside render phases";
+
+fn accumulate_phase_spans(
+    phase_sums: &mut std::collections::HashMap<&'static str, Sum>,
+    marks: &[Mark],
+    t: &[u64],
+) {
+    let mut i = 0;
+    while i < marks.len() {
+        let scope = marks[i].scope;
+        let end = (i + 1..marks.len())
+            .find(|&j| !same_scope(marks[j].scope, scope))
+            .unwrap_or(marks.len());
+        let ticks = t[end].saturating_sub(t[i]);
+        let key = scope.unwrap_or(OUTSIDE_PHASES);
+        let s = phase_sums.entry(key).or_default();
+        s.stretches += 1;
+        s.ticks += ticks;
+        s.longest = s.longest.max(ticks);
+        i = end;
+    }
+}
+
+/// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
+        let s = match entry.marks.get_mut(mark.name.as_ref()) {
             Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            None => entry.marks.entry(mark.name.as_ref().to_owned()).or_default(),
         };
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
     }
+    accumulate_phase_spans(&mut entry.phases, marks, t);
+}
+
+/// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
+fn take_sums(queue: usize) -> Option<QueueSums> {
+    SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -781,6 +888,9 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// The landed lists' first and last timestamps, in the order of their
+    /// first: what a capture measures the queue's busy time by.
+    lists: Vec<(u64, u64)>,
 }
 
 impl Sum {
@@ -809,7 +919,7 @@ fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
-    let mut gaps = Gaps::default();
+    let mut gaps = Gaps { lists: landed.iter().map(|s| (s.start, s.end)).collect(), ..Default::default() };
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
@@ -859,7 +969,8 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
+    // A capture keeps the sums of its window ([`capture_end`]).
+    if !times() || CAPTURING.load(Ordering::Relaxed) {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
@@ -870,10 +981,11 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut phases_all: Vec<(f64, f64, f64, String)> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
@@ -882,6 +994,11 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        phases_all.extend(
+            phase_sums
+                .into_iter()
+                .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
+        );
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -953,6 +1070,18 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if !phases_all.is_empty() {
+        phases_all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let by_phase: Vec<String> = phases_all
+            .iter()
+            .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+            .collect();
+        tracing::info!(
+            "the card's time by render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms a frame \
+             (stretches a frame, the longest stretch in ms): {}",
+            by_phase.join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -963,6 +1092,185 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// One kind of work's time over a profile capture ([`capture_end`]).
+#[derive(Debug, Clone, Default)]
+pub struct Stretches {
+    /// What ran: a mark's name, a program, or a title's render phase.
+    pub name: String,
+    /// The host queue it ran on (`crate::queues`: 0 graphics, 1 compute).
+    pub queue: usize,
+    /// Its milliseconds in all, its stretches, and the longest one's
+    /// milliseconds.
+    pub ms: f64,
+    pub stretches: u64,
+    pub longest_ms: f64,
+}
+
+/// A host queue's time over a profile capture.
+#[derive(Debug, Clone, Default)]
+pub struct QueueTime {
+    /// Lists that landed with timestamps.
+    pub lists: usize,
+    /// The milliseconds of all their stretches.
+    pub ms: f64,
+    /// From the first list's start to the last list's end, and of that the
+    /// milliseconds no list covered; and of those, the time before a
+    /// submission was sent (the queue had nothing of ours to run).
+    pub span_ms: f64,
+    pub idle_ms: f64,
+    pub unsent_ms: f64,
+    /// That idle time by how the next list came to the queue
+    /// ([`between`]), as names and milliseconds; and what the lists'
+    /// read-backs of their timestamps took, by those measured.
+    pub idle: Vec<(String, f64)>,
+}
+
+/// The card's time over a profile capture ([`capture_end`]).
+#[derive(Debug, Clone, Default)]
+pub struct CardWindow {
+    /// Frames presented while the sums were on.
+    pub frames: u64,
+    /// Per host queue: graphics, compute.
+    pub queues: [QueueTime; 2],
+    /// By the kind of work, both queues, heaviest first.
+    pub kinds: Vec<Stretches>,
+    /// By program, heaviest first: draws by their last stage's program
+    /// (the pixel program where there is one), dispatches by theirs.
+    pub programs: Vec<Stretches>,
+    /// By the title's render phase, heaviest first.
+    pub phases: Vec<Stretches>,
+    /// Marks full lists did not take: their work is in the list's last
+    /// stretch.
+    pub full: u64,
+    /// Both queues on one clock: the milliseconds in which either ran a
+    /// list with timestamps, and those from the first list's start to the
+    /// last one's end. `None` when the queues' clocks could not be put side
+    /// by side, or nothing landed.
+    pub either: Option<(f64, f64)>,
+}
+
+/// Of `lists` (first and last timestamps), the ticks some list covers and
+/// those from the first start to the last end.
+fn covered(lists: &mut [(u64, u64)]) -> (u64, u64) {
+    lists.sort_unstable();
+    let (mut covered, mut first, mut reach) = (0, None, 0u64);
+    for &(start, end) in lists.iter() {
+        let end = end.max(start);
+        first.get_or_insert(start);
+        if end > reach {
+            covered += end - start.max(reach);
+            reach = end;
+        }
+    }
+    (covered, first.map_or(0, |first| reach - first))
+}
+
+/// A profile capture begins (`crate::profile`): with `LARP_CARD_TIMES`,
+/// what was summed since the last report goes to the log first. The sums
+/// are on from here, from nothing, until [`capture_end`].
+pub(crate) fn capture_begin() {
+    report();
+    CAPTURING.store(true, Ordering::Relaxed);
+    for queue in 0..2 {
+        let _ = take_sums(queue);
+        *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum::default();
+        let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        spans.spans.clear();
+        (spans.reach, spans.last, spans.submission) = (0, Cow::Borrowed(""), 0);
+    }
+    FULL.store(0, Ordering::Relaxed);
+    FRAMES.store(0, Ordering::Relaxed);
+}
+
+/// The capture ends: the sums go off (unless `LARP_CARD_TIMES` keeps them
+/// on, for the log's next report, from nothing) and what they hold of the
+/// lists that landed since [`capture_begin`] is the capture's. Lists still
+/// in the air are not read, and empty-list elision resumes immediately.
+pub(crate) fn capture_end() -> CardWindow {
+    CAPTURING.store(false, Ordering::Relaxed);
+    let frames = FRAMES.swap(0, Ordering::Relaxed);
+    let mut window = CardWindow { frames, full: FULL.swap(0, Ordering::Relaxed), ..Default::default() };
+    let host = crate::host::host();
+    let clocks = [0, 1].map(|queue| host.and_then(|h| h.queue_clock(queue)).filter(|&(_, hz)| hz != 0));
+    let mut lists: [Vec<(u64, u64)>; 2] = Default::default();
+    for queue in 0..2 {
+        let QueueSums { marks: sums, phases } = take_sums(queue).unwrap_or_default();
+        let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+        let Some((_, hz)) = clocks[queue] else {
+            between(queue, 0);
+            continue;
+        };
+        let gaps = between(queue, hz * SENT_LATE_MS / 1000);
+        let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        let stretches = |name: String, s: &Sum| Stretches {
+            name,
+            queue,
+            ms: ms(s.ticks),
+            stretches: s.stretches,
+            longest_ms: ms(s.longest),
+        };
+        let mut programs: std::collections::HashMap<&str, Sum> = Default::default();
+        for (name, s) in &sums {
+            let layer = name == START || name.starts_with("layer: ");
+            let program = match name.strip_prefix(DRAWS) {
+                Some(programs) => programs.rsplit(" + ").next(),
+                None if layer || name == "dispatches" || name.starts_with("draws") => None,
+                None => Some(name.as_str()),
+            };
+            if let Some(program) = program {
+                let p = programs.entry(program).or_default();
+                (p.stretches, p.ticks, p.longest) = (p.stretches + s.stretches, p.ticks + s.ticks, p.longest.max(s.longest));
+            }
+        }
+        window.programs.extend(programs.iter().map(|(name, s)| stretches((*name).to_owned(), s)));
+        window.kinds.extend(sums.iter().map(|(name, s)| stretches(name.clone(), s)));
+        window.phases.extend(phases.iter().map(|(phase, s)| stretches((*phase).to_owned(), s)));
+        let mut extents = gaps.lists.clone();
+        let (busy, span) = covered(&mut extents);
+        (read.ticks, read.stretches) = (read.ticks * PROBE_EVERY, read.stretches * PROBE_EVERY);
+        let mut idle = vec![
+            ("between two lists of one submission".to_owned(), ms(gaps.inside.ticks)),
+            ("before a submission was sent: the queue had nothing of ours to run".to_owned(), ms(gaps.unsent.ticks)),
+        ];
+        for (behind, s) in gaps.sent_behind.iter().enumerate() {
+            if s.ticks > 0 {
+                idle.push((format!("a submission sent and not begun, {}", behind_name(behind as u8)), ms(s.ticks)));
+            }
+        }
+        idle.push(("before a submission whose send was not timed".to_owned(), ms(gaps.unknown.ticks)));
+        let read_name = format!("of the time lists ran: their read-backs of their timestamps, one in {PROBE_EVERY} measured");
+        idle.push((read_name, ms(read.ticks)));
+        window.queues[queue] = QueueTime {
+            lists: gaps.lists.len(),
+            ms: sums.values().map(|s| ms(s.ticks)).sum(),
+            span_ms: ms(span),
+            idle_ms: ms(span - busy),
+            unsent_ms: ms(gaps.unsent.ticks),
+            idle,
+        };
+        lists[queue] = gaps.lists;
+    }
+    if let [Some((g, hz)), Some((c, compute_hz))] = clocks
+        && hz == compute_hz
+        && g.abs_diff(c) < hz / 1000
+    {
+        let mut both = [std::mem::take(&mut lists[0]), std::mem::take(&mut lists[1])].concat();
+        let (busy, span) = covered(&mut both);
+        if span > 0 {
+            window.either = Some((busy as f64 * 1e3 / hz as f64, span as f64 * 1e3 / hz as f64));
+        }
+    }
+    for list in [&mut window.kinds, &mut window.programs, &mut window.phases] {
+        list.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    }
+    if times() {
+        let frames = frames.max(1) as f64;
+        crate::tablefill::report(frames);
+        crate::descriptor::stage::ways::report(frames);
+    }
+    window
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1002,8 +1310,124 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if sums() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, covered, sum, take_sums};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn covered_merges_overlaps_and_counts_gaps() {
+        let mut lists = vec![(30, 40), (0, 10), (5, 20), (6, 8)];
+        assert_eq!(covered(&mut lists), (30, 40));
+        assert_eq!(covered(&mut [(7, 9)]), (2, 2));
+        assert_eq!(covered(&mut []), (0, 0));
+        assert_eq!(covered(&mut [(10, 5), (12, 14)]), (2, 4));
+    }
+
+    #[test]
+    fn phase_spans_coalesce_contiguous_marks_and_bucket_unscoped() {
+        const P21: &str = "phase 21: paraboloid shadows";
+        const P35: &str = "phase 35: gbuffer";
+        let marks = vec![
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+            Mark { scope: None, name: Cow::Borrowed("barriers") },
+            Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+        ];
+        let t = [100u64, 140, 210, 230, 530, 590];
+        let mut sums = HashMap::new();
+        accumulate_phase_spans(&mut sums, &marks, &t);
+
+        let s21 = sums.get(P21).copied().expect("phase 21 present");
+        assert_eq!(s21.stretches, 2);
+        assert_eq!(s21.ticks, (210 - 100) + (590 - 530));
+        assert_eq!(s21.longest, 110);
+
+        let s35 = sums.get(P35).copied().expect("phase 35 present");
+        assert_eq!(s35.stretches, 1);
+        assert_eq!(s35.ticks, 300);
+
+        let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
+        assert_eq!(out.stretches, 1);
+        assert_eq!(out.ticks, 20);
+    }
+
+    #[test]
+    fn equal_scopes_at_distinct_addresses_stay_one_phase() {
+        let a: &'static str = Box::leak("phase 21: paraboloid shadows".to_string().into_boxed_str());
+        let b: &'static str = Box::leak("phase 21: paraboloid shadows".to_string().into_boxed_str());
+        assert_eq!(a, b);
+        assert_ne!(a.as_ptr(), b.as_ptr());
+
+        let marks = vec![
+            Mark { scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d") },
+        ];
+        let t = [100u64, 140, 210];
+        let mut sums = HashMap::new();
+        accumulate_phase_spans(&mut sums, &marks, &t);
+
+        let s = sums.get("phase 21: paraboloid shadows").copied().expect("one phase");
+        assert_eq!(s.stretches, 1);
+        assert_eq!(s.ticks, 110);
+        assert_eq!(s.longest, 110);
+    }
+
+    #[test]
+    fn report_snapshot_matches_mark_and_phase_totals_under_concurrent_updates() {
+        const P21: &str = "phase 21: paraboloid shadows";
+        const P35: &str = "phase 35: gbuffer";
+        const ITERS: u64 = 2_048;
+        const EVERY: u64 = 256;
+        let queue = crate::queues::COMPUTE;
+        let _ = take_sums(queue);
+
+        let step = Arc::new(std::sync::Barrier::new(2));
+        let writer_step = Arc::clone(&step);
+        let writer = std::thread::spawn(move || {
+            let marks = [
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+                Mark { scope: None, name: Cow::Borrowed("barriers") },
+                Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+            ];
+            let t = [100u64, 140, 210, 230, 530];
+            for i in 0..ITERS {
+                sum(queue, &marks, &t);
+                if i % EVERY == EVERY - 1 {
+                    writer_step.wait();
+                }
+            }
+        });
+
+        let mut total_mark_ticks = 0u64;
+        let mut total_phase_ticks = 0u64;
+        let mut drain_once = || {
+            if let Some(snapshot) = take_sums(queue) {
+                let mark_ticks: u64 = snapshot.marks.values().map(|s| s.ticks).sum();
+                let phase_ticks: u64 = snapshot.phases.values().map(|s| s.ticks).sum();
+                assert_eq!(mark_ticks, phase_ticks);
+                total_mark_ticks += mark_ticks;
+                total_phase_ticks += phase_ticks;
+            }
+        };
+
+        for _ in 0..ITERS / EVERY {
+            step.wait();
+            drain_once();
+        }
+        writer.join().unwrap();
+        drain_once();
+        assert_eq!(total_mark_ticks, ITERS * (530 - 100));
+        assert_eq!(total_phase_ticks, ITERS * (530 - 100));
     }
 }

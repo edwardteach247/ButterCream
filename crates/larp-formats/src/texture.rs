@@ -740,11 +740,16 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
         let need = (depth as usize - 1)
             .checked_mul(depth_pitch)
-            .zip((m.height as usize - 1).checked_mul(row_pitch))
-            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
-            .and_then(|offset| offset.checked_add(bytes))
+            .and_then(|offset| offset.checked_add(slice_bytes))
             .ok_or(Error::TooSmall)?;
         let (tiled_len, linear_len) = if DETILE {
             (src.len(), dst.len())
@@ -753,6 +758,11 @@ impl Layout {
         };
         if tiled_len < self.bytes_from(mip) as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
+        }
+        if detile_avx2_enabled()
+            && try_walk_64kb_tiles::<DETILE>(self, src, dst, m, first, depth, row_pitch, depth_pitch)
+        {
+            return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         let mr = if linear { None } else { Some(&self.mip_runs[mip as usize]) };
@@ -836,6 +846,754 @@ impl Layout {
             }
         }
         Ok(())
+    }
+}
+
+/// 64 KiB 2-row AVX2 detile/tile fast path (`VIctory-xmem` `detile_2rows_in_tile_64kb_avx2`,
+/// default ON; disable via `LARP_DETILE_AVX2=0`).
+pub fn detile_avx2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DETILE_AVX2")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false")
+        )
+    })
+}
+
+/// Zero-allocation stack plan for 64 KiB non-XOR tiled textures (`SW_64KB_S`,
+/// `SW_64KB_D`) with 4B/8B/16B elements (BC1..BC7, RGBA8, etc.).
+///
+/// Processes consecutive row pairs `(y, y+1)` across tile columns so both halves
+/// of every 64-byte micro-tile cache line are consumed in one visit while keeping
+/// destination writes 100% sequential across 2 write-combining streams.
+/// Hoists AVX2 feature detection outside the inner tile loops and uses
+/// `layout.split(first + z)` for thick-3D correctness.
+#[allow(clippy::too_many_arguments)]
+fn try_walk_64kb_tiles<const DETILE: bool>(
+    layout: &Layout,
+    src: &[u8],
+    dst: &mut [u8],
+    m: &Mip,
+    first: u32,
+    depth: u32,
+    row_pitch: usize,
+    depth_pitch: usize,
+) -> bool {
+    const TILE_BYTES: usize = 65536;
+    const MAX_RUNS: usize = 128;
+    const MAX_BH: usize = 128;
+
+    if layout.alignment as usize != TILE_BYTES
+        || m.tail.is_some()
+        || layout.desc.swizzle == Swizzle::LINEAR
+        || layout.pattern[0].is_empty()
+    {
+        return false;
+    }
+    let n = layout.desc.element_bytes as usize;
+    let [bw, bh, _] = layout.block;
+    if !matches!(n, 4 | 8 | 16)
+        || (bw as usize) > layout.pattern[0].len()
+        || (bh as usize) > MAX_BH
+        || (bh as usize) > layout.pattern[1].len()
+        || (bw as usize) * n > 1024
+    {
+        return false;
+    }
+
+    // Build full-tile intra-block column offsets on the stack from `layout.pattern[0]`.
+    let px = &layout.pattern[0];
+    let mut full_cols = [0u16; MAX_RUNS];
+    let mut full_len = 0usize;
+    let mut chunk = 0usize;
+    let mut col_or = 0u16;
+    {
+        let mut first_lin = 0usize;
+        let mut first_tiled = px[0] as usize;
+        for x in 1..bw as usize {
+            let off = px[x] as usize;
+            let at = x * n;
+            if off != first_tiled + (at - first_lin) {
+                let run_len = at - first_lin;
+                if chunk == 0 {
+                    if !matches!(run_len, 8 | 16 | 32 | 64) {
+                        return false;
+                    }
+                    chunk = run_len;
+                } else if run_len != chunk {
+                    return false;
+                }
+                if first_tiled >= TILE_BYTES || (first_tiled & (chunk - 1)) != 0 || full_len >= MAX_RUNS {
+                    return false;
+                }
+                full_cols[full_len] = first_tiled as u16;
+                col_or |= first_tiled as u16;
+                full_len += 1;
+                first_tiled = off;
+                first_lin = at;
+            }
+        }
+        let tile_row_bytes = bw as usize * n;
+        let last_len = tile_row_bytes - first_lin;
+        if chunk == 0 {
+            if !matches!(last_len, 8 | 16 | 32 | 64) {
+                return false;
+            }
+            chunk = last_len;
+        } else if last_len != chunk {
+            return false;
+        }
+        if first_tiled >= TILE_BYTES || (first_tiled & (chunk - 1)) != 0 || full_len >= MAX_RUNS {
+            return false;
+        }
+        full_cols[full_len] = first_tiled as u16;
+        col_or |= first_tiled as u16;
+        full_len += 1;
+    }
+
+    // Copy intra-tile row offsets to stack and verify alignment & disjointness from `col_or`.
+    let py = &layout.pattern[1];
+    let mut y_local = [0u16; MAX_BH];
+    let mut y_or = 0u32;
+    for y in 0..bh as usize {
+        let off = py[y];
+        if off >= TILE_BYTES as u32 {
+            return false;
+        }
+        y_local[y] = off as u16;
+        y_or |= off;
+    }
+    if (y_or & (chunk as u32 - 1)) != 0 || (y_or & u32::from(col_or)) != 0 {
+        return false;
+    }
+
+    let bw_shift = bw.trailing_zeros();
+    let tiled_len = if DETILE { src.len() } else { dst.len() };
+    let pitch_blocks = (m.pitch >> bw_shift) as usize;
+    let full_tiles_x = (m.width >> bw_shift) as usize;
+    let rem_x = (m.width & (bw - 1)) as usize;
+    let num_tiles_x = full_tiles_x + usize::from(rem_x != 0);
+    let num_tiles_y = (m.height as usize).div_ceil(bh as usize);
+    if num_tiles_x == 0 || num_tiles_y == 0 || num_tiles_x > pitch_blocks {
+        return false;
+    }
+
+    let rem_bytes = rem_x * n;
+    let partial_full_chunks = rem_bytes / chunk;
+    let partial_tail_len = rem_bytes % chunk;
+    let partial_tail_lin = partial_full_chunks * chunk;
+    let partial_tail_off = if partial_tail_len > 0 {
+        if partial_full_chunks >= full_len {
+            return false;
+        }
+        full_cols[partial_full_chunks] as usize
+    } else {
+        0
+    };
+    if partial_tail_len > 0 {
+        let la = partial_tail_len.next_power_of_two();
+        if la > TILE_BYTES
+            || (y_or & (la as u32 - 1)) != 0
+            || (partial_tail_off & (la - 1)) + partial_tail_len > la
+        {
+            return false;
+        }
+    }
+
+    let tiles_span_bytes = match (num_tiles_y - 1)
+        .checked_mul(pitch_blocks)
+        .and_then(|v| v.checked_add(num_tiles_x))
+        .and_then(|v| v.checked_shl(16))
+    {
+        Some(v) => v,
+        None => return false,
+    };
+    for z in 0..depth {
+        let (s, inner) = layout.split(first + z);
+        let base = (u64::from(s) * layout.slice_size + m.offset) as usize;
+        if base.checked_add(tiles_span_bytes).is_none_or(|end| end > tiled_len) {
+            return false;
+        }
+        let z_off = *layout.pattern[2].get(inner as usize).unwrap_or(&0);
+        if z_off >= TILE_BYTES as u32
+            || (z_off & (chunk as u32 - 1)) != 0
+            || (z_off & u32::from(col_or)) != 0
+            || (z_off & y_or) != 0
+        {
+            return false;
+        }
+        if partial_tail_len > 0 {
+            let la = partial_tail_len.next_power_of_two();
+            if (z_off & (la as u32 - 1)) != 0 {
+                return false;
+            }
+        }
+    }
+
+    let full_cols_slice = &full_cols[..full_len];
+    let partial_cols_slice = &full_cols[..partial_full_chunks];
+    let tile_row_bytes = bw as usize * n;
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+
+    for z in 0..depth {
+        let (s, inner) = layout.split(first + z);
+        let base = (u64::from(s) * layout.slice_size + m.offset) as usize;
+        let z_off = layout.pattern[2][inner as usize] as usize;
+        let z_lin = z as usize * depth_pitch;
+
+        for by in 0..num_tiles_y {
+            let y_start = by * bh as usize;
+            let y_count = (m.height as usize - y_start).min(bh as usize);
+            let row_tile_base = base + ((by * pitch_blocks) << 16);
+
+            let mut yl = 0usize;
+            while yl + 2 <= y_count {
+                let x0 = (y_local[yl] as usize) | z_off;
+                let x1 = (y_local[yl + 1] as usize) | z_off;
+                let lr0 = z_lin + (y_start + yl) * row_pitch;
+                let lr1 = lr0 + row_pitch;
+
+                for bx in 0..full_tiles_x {
+                    let tile_base = row_tile_base + (bx << 16);
+                    let lx = bx * tile_row_bytes;
+                    // SAFETY: upfront bounds, alignment & disjoint-bit proof guarantees all accesses are in-bounds.
+                    unsafe {
+                        if DETILE {
+                            detile_2rows_in_tile_64kb(
+                                src.as_ptr().add(tile_base),
+                                dst.as_mut_ptr().add(lr0 + lx),
+                                dst.as_mut_ptr().add(lr1 + lx),
+                                full_cols_slice,
+                                col_or,
+                                x0,
+                                x1,
+                                chunk,
+                                has_avx2,
+                            );
+                        } else {
+                            tile_2rows_in_tile_64kb(
+                                src.as_ptr().add(lr0 + lx),
+                                src.as_ptr().add(lr1 + lx),
+                                dst.as_mut_ptr().add(tile_base),
+                                full_cols_slice,
+                                col_or,
+                                x0,
+                                x1,
+                                chunk,
+                                has_avx2,
+                            );
+                        }
+                    }
+                }
+
+                if rem_x != 0 {
+                    let bx = full_tiles_x;
+                    let tile_base = row_tile_base + (bx << 16);
+                    let lx = bx * tile_row_bytes;
+                    // SAFETY: upfront proof guarantees partial tile chunks and tail are in-bounds.
+                    unsafe {
+                        if DETILE {
+                            if !partial_cols_slice.is_empty() {
+                                detile_2rows_in_tile_64kb(
+                                    src.as_ptr().add(tile_base),
+                                    dst.as_mut_ptr().add(lr0 + lx),
+                                    dst.as_mut_ptr().add(lr1 + lx),
+                                    partial_cols_slice,
+                                    col_or,
+                                    x0,
+                                    x1,
+                                    chunk,
+                                    has_avx2,
+                                );
+                            }
+                            if partial_tail_len > 0 {
+                                let tp = src.as_ptr().add(tile_base);
+                                std::ptr::copy_nonoverlapping(
+                                    tp.add(partial_tail_off | x0),
+                                    dst.as_mut_ptr().add(lr0 + lx + partial_tail_lin),
+                                    partial_tail_len,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    tp.add(partial_tail_off | x1),
+                                    dst.as_mut_ptr().add(lr1 + lx + partial_tail_lin),
+                                    partial_tail_len,
+                                );
+                            }
+                        } else {
+                            if !partial_cols_slice.is_empty() {
+                                tile_2rows_in_tile_64kb(
+                                    src.as_ptr().add(lr0 + lx),
+                                    src.as_ptr().add(lr1 + lx),
+                                    dst.as_mut_ptr().add(tile_base),
+                                    partial_cols_slice,
+                                    col_or,
+                                    x0,
+                                    x1,
+                                    chunk,
+                                    has_avx2,
+                                );
+                            }
+                            if partial_tail_len > 0 {
+                                let tp = dst.as_mut_ptr().add(tile_base);
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add(lr0 + lx + partial_tail_lin),
+                                    tp.add(partial_tail_off | x0),
+                                    partial_tail_len,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add(lr1 + lx + partial_tail_lin),
+                                    tp.add(partial_tail_off | x1),
+                                    partial_tail_len,
+                                );
+                            }
+                        }
+                    }
+                }
+                yl += 2;
+            }
+
+            while yl < y_count {
+                let x0 = (y_local[yl] as usize) | z_off;
+                let lr0 = z_lin + (y_start + yl) * row_pitch;
+                for bx in 0..full_tiles_x {
+                    let tile_base = row_tile_base + (bx << 16);
+                    let lx = bx * tile_row_bytes;
+                    // SAFETY: upfront bounds proof guarantees all accesses are in-bounds.
+                    unsafe {
+                        if DETILE {
+                            detile_1row_in_tile_64kb(
+                                src.as_ptr().add(tile_base),
+                                dst.as_mut_ptr().add(lr0 + lx),
+                                full_cols_slice,
+                                x0,
+                                chunk,
+                            );
+                        } else {
+                            tile_1row_in_tile_64kb(
+                                src.as_ptr().add(lr0 + lx),
+                                dst.as_mut_ptr().add(tile_base),
+                                full_cols_slice,
+                                x0,
+                                chunk,
+                            );
+                        }
+                    }
+                }
+                if rem_x != 0 {
+                    let bx = full_tiles_x;
+                    let tile_base = row_tile_base + (bx << 16);
+                    let lx = bx * tile_row_bytes;
+                    // SAFETY: upfront bounds proof guarantees partial tile accesses are in-bounds.
+                    unsafe {
+                        if DETILE {
+                            if !partial_cols_slice.is_empty() {
+                                detile_1row_in_tile_64kb(
+                                    src.as_ptr().add(tile_base),
+                                    dst.as_mut_ptr().add(lr0 + lx),
+                                    partial_cols_slice,
+                                    x0,
+                                    chunk,
+                                );
+                            }
+                            if partial_tail_len > 0 {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add(tile_base + (partial_tail_off | x0)),
+                                    dst.as_mut_ptr().add(lr0 + lx + partial_tail_lin),
+                                    partial_tail_len,
+                                );
+                            }
+                        } else {
+                            if !partial_cols_slice.is_empty() {
+                                tile_1row_in_tile_64kb(
+                                    src.as_ptr().add(lr0 + lx),
+                                    dst.as_mut_ptr().add(tile_base),
+                                    partial_cols_slice,
+                                    x0,
+                                    chunk,
+                                );
+                            }
+                            if partial_tail_len > 0 {
+                                std::ptr::copy_nonoverlapping(
+                                    src.as_ptr().add(lr0 + lx + partial_tail_lin),
+                                    dst.as_mut_ptr().add(tile_base + (partial_tail_off | x0)),
+                                    partial_tail_len,
+                                );
+                            }
+                        }
+                    }
+                }
+                yl += 1;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn detile_2rows_in_tile_64kb(
+    tile_ptr: *const u8,
+    d0: *mut u8,
+    d1: *mut u8,
+    col_offsets: &[u16],
+    col_or: u16,
+    x0: usize,
+    x1: usize,
+    chunk: usize,
+    has_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 {
+        // SAFETY: caller verified AVX2 and upfront bounds proof.
+        unsafe {
+            detile_2rows_in_tile_64kb_avx2(tile_ptr, d0, d1, col_offsets, col_or, x0, x1, chunk);
+        }
+        return;
+    }
+    let _ = (col_or, has_avx2);
+    let (mut d0, mut d1) = (d0, d1);
+    // SAFETY: upfront bounds proof guarantees all accesses are in-bounds.
+    unsafe {
+        for &off in col_offsets {
+            let o = off as usize;
+            std::ptr::copy_nonoverlapping(tile_ptr.add(o | x0), d0, chunk);
+            std::ptr::copy_nonoverlapping(tile_ptr.add(o | x1), d1, chunk);
+            d0 = d0.add(chunk);
+            d1 = d1.add(chunk);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn detile_2rows_in_tile_64kb_avx2(
+    tile_ptr: *const u8,
+    mut d0: *mut u8,
+    mut d1: *mut u8,
+    col_offsets: &[u16],
+    col_or: u16,
+    x0: usize,
+    x1: usize,
+    chunk: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller verified AVX2 and upfront bounds proof.
+    unsafe {
+        let len = col_offsets.len();
+        match chunk {
+            32 => {
+                if (col_or & 0x20) == 0 && (x0 & 0x20) == 0 && x1 == (x0 | 0x20) {
+                    for &off in col_offsets {
+                        let s = tile_ptr.add((off as usize) | x0);
+                        let v0 = _mm256_loadu_si256(s.cast());
+                        let v1 = _mm256_loadu_si256(s.add(32).cast());
+                        _mm256_storeu_si256(d0.cast(), v0);
+                        _mm256_storeu_si256(d1.cast(), v1);
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                    }
+                } else {
+                    for &off in col_offsets {
+                        let o = off as usize;
+                        let v0 = _mm256_loadu_si256(tile_ptr.add(o | x0).cast());
+                        let v1 = _mm256_loadu_si256(tile_ptr.add(o | x1).cast());
+                        _mm256_storeu_si256(d0.cast(), v0);
+                        _mm256_storeu_si256(d1.cast(), v1);
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                    }
+                }
+            }
+            16 => {
+                let mut i = 0usize;
+                if (col_or & 0x10) == 0 && (x0 & 0x10) == 0 && x1 == (x0 | 0x10) {
+                    while i + 2 <= len {
+                        let o0 = *col_offsets.get_unchecked(i) as usize;
+                        let o1 = *col_offsets.get_unchecked(i + 1) as usize;
+                        let v0 = _mm256_loadu_si256(tile_ptr.add(o0 | x0).cast());
+                        let v1 = _mm256_loadu_si256(tile_ptr.add(o1 | x0).cast());
+                        let r0 = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                        let r1 = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                        _mm256_storeu_si256(d0.cast(), r0);
+                        _mm256_storeu_si256(d1.cast(), r1);
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                        i += 2;
+                    }
+                    if i < len {
+                        let o = *col_offsets.get_unchecked(i) as usize;
+                        let v = _mm256_loadu_si256(tile_ptr.add(o | x0).cast());
+                        _mm_storeu_si128(d0.cast(), _mm256_castsi256_si128(v));
+                        _mm_storeu_si128(d1.cast(), _mm256_extracti128_si256::<1>(v));
+                    }
+                } else {
+                    while i + 2 <= len {
+                        let o0 = *col_offsets.get_unchecked(i) as usize;
+                        let o1 = *col_offsets.get_unchecked(i + 1) as usize;
+                        let a0 = _mm_loadu_si128(tile_ptr.add(o0 | x0).cast());
+                        let a1 = _mm_loadu_si128(tile_ptr.add(o1 | x0).cast());
+                        let b0 = _mm_loadu_si128(tile_ptr.add(o0 | x1).cast());
+                        let b1 = _mm_loadu_si128(tile_ptr.add(o1 | x1).cast());
+                        _mm256_storeu_si256(d0.cast(), _mm256_set_m128i(a1, a0));
+                        _mm256_storeu_si256(d1.cast(), _mm256_set_m128i(b1, b0));
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                        i += 2;
+                    }
+                    if i < len {
+                        let o = *col_offsets.get_unchecked(i) as usize;
+                        _mm_storeu_si128(d0.cast(), _mm_loadu_si128(tile_ptr.add(o | x0).cast()));
+                        _mm_storeu_si128(d1.cast(), _mm_loadu_si128(tile_ptr.add(o | x1).cast()));
+                    }
+                }
+            }
+            64 => {
+                for &off in col_offsets {
+                    let o = off as usize;
+                    let s0 = tile_ptr.add(o | x0);
+                    let s1 = tile_ptr.add(o | x1);
+                    let a0 = _mm256_loadu_si256(s0.cast());
+                    let a1 = _mm256_loadu_si256(s0.add(32).cast());
+                    let b0 = _mm256_loadu_si256(s1.cast());
+                    let b1 = _mm256_loadu_si256(s1.add(32).cast());
+                    _mm256_storeu_si256(d0.cast(), a0);
+                    _mm256_storeu_si256(d0.add(32).cast(), a1);
+                    _mm256_storeu_si256(d1.cast(), b0);
+                    _mm256_storeu_si256(d1.add(32).cast(), b1);
+                    d0 = d0.add(64);
+                    d1 = d1.add(64);
+                }
+            }
+            8 => {
+                let mut i = 0usize;
+                if (col_or & 0x08) == 0 && (x0 & 0x08) == 0 && x1 == (x0 | 0x08) {
+                    while i + 4 <= len {
+                        let o0 = *col_offsets.get_unchecked(i) as usize;
+                        let o1 = *col_offsets.get_unchecked(i + 1) as usize;
+                        let o2 = *col_offsets.get_unchecked(i + 2) as usize;
+                        let o3 = *col_offsets.get_unchecked(i + 3) as usize;
+                        let p0 = _mm_loadu_si128(tile_ptr.add(o0 | x0).cast());
+                        let p1 = _mm_loadu_si128(tile_ptr.add(o1 | x0).cast());
+                        let p2 = _mm_loadu_si128(tile_ptr.add(o2 | x0).cast());
+                        let p3 = _mm_loadu_si128(tile_ptr.add(o3 | x0).cast());
+                        let r0_lo = _mm_unpacklo_epi64(p0, p1);
+                        let r1_lo = _mm_unpackhi_epi64(p0, p1);
+                        let r0_hi = _mm_unpacklo_epi64(p2, p3);
+                        let r1_hi = _mm_unpackhi_epi64(p2, p3);
+                        _mm256_storeu_si256(d0.cast(), _mm256_set_m128i(r0_hi, r0_lo));
+                        _mm256_storeu_si256(d1.cast(), _mm256_set_m128i(r1_hi, r1_lo));
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                        i += 4;
+                    }
+                } else {
+                    while i + 4 <= len {
+                        let o0 = *col_offsets.get_unchecked(i) as usize;
+                        let o1 = *col_offsets.get_unchecked(i + 1) as usize;
+                        let o2 = *col_offsets.get_unchecked(i + 2) as usize;
+                        let o3 = *col_offsets.get_unchecked(i + 3) as usize;
+                        let a0 = tile_ptr.add(o0 | x0).cast::<i64>().read_unaligned();
+                        let a1 = tile_ptr.add(o1 | x0).cast::<i64>().read_unaligned();
+                        let a2 = tile_ptr.add(o2 | x0).cast::<i64>().read_unaligned();
+                        let a3 = tile_ptr.add(o3 | x0).cast::<i64>().read_unaligned();
+                        let b0 = tile_ptr.add(o0 | x1).cast::<i64>().read_unaligned();
+                        let b1 = tile_ptr.add(o1 | x1).cast::<i64>().read_unaligned();
+                        let b2 = tile_ptr.add(o2 | x1).cast::<i64>().read_unaligned();
+                        let b3 = tile_ptr.add(o3 | x1).cast::<i64>().read_unaligned();
+                        _mm256_storeu_si256(d0.cast(), _mm256_set_epi64x(a3, a2, a1, a0));
+                        _mm256_storeu_si256(d1.cast(), _mm256_set_epi64x(b3, b2, b1, b0));
+                        d0 = d0.add(32);
+                        d1 = d1.add(32);
+                        i += 4;
+                    }
+                }
+                while i < len {
+                    let o = *col_offsets.get_unchecked(i) as usize;
+                    d0.cast::<u64>()
+                        .write_unaligned(tile_ptr.add(o | x0).cast::<u64>().read_unaligned());
+                    d1.cast::<u64>()
+                        .write_unaligned(tile_ptr.add(o | x1).cast::<u64>().read_unaligned());
+                    d0 = d0.add(8);
+                    d1 = d1.add(8);
+                    i += 1;
+                }
+            }
+            _ => {
+                for &off in col_offsets {
+                    let o = off as usize;
+                    std::ptr::copy_nonoverlapping(tile_ptr.add(o | x0), d0, chunk);
+                    std::ptr::copy_nonoverlapping(tile_ptr.add(o | x1), d1, chunk);
+                    d0 = d0.add(chunk);
+                    d1 = d1.add(chunk);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn detile_1row_in_tile_64kb(
+    tile_ptr: *const u8,
+    mut d0: *mut u8,
+    col_offsets: &[u16],
+    x0: usize,
+    chunk: usize,
+) {
+    // SAFETY: upfront bounds proof guarantees all accesses are in-bounds.
+    unsafe {
+        for &off in col_offsets {
+            std::ptr::copy_nonoverlapping(tile_ptr.add((off as usize) | x0), d0, chunk);
+            d0 = d0.add(chunk);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn tile_2rows_in_tile_64kb(
+    s0: *const u8,
+    s1: *const u8,
+    tile_ptr: *mut u8,
+    col_offsets: &[u16],
+    col_or: u16,
+    x0: usize,
+    x1: usize,
+    chunk: usize,
+    has_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 {
+        // SAFETY: caller verified AVX2 and upfront bounds proof.
+        unsafe {
+            tile_2rows_in_tile_64kb_avx2(s0, s1, tile_ptr, col_offsets, col_or, x0, x1, chunk);
+        }
+        return;
+    }
+    let _ = (col_or, has_avx2);
+    let (mut s0, mut s1) = (s0, s1);
+    // SAFETY: upfront bounds proof guarantees all accesses are in-bounds.
+    unsafe {
+        for &off in col_offsets {
+            let o = off as usize;
+            std::ptr::copy_nonoverlapping(s0, tile_ptr.add(o | x0), chunk);
+            std::ptr::copy_nonoverlapping(s1, tile_ptr.add(o | x1), chunk);
+            s0 = s0.add(chunk);
+            s1 = s1.add(chunk);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn tile_2rows_in_tile_64kb_avx2(
+    mut s0: *const u8,
+    mut s1: *const u8,
+    tile_ptr: *mut u8,
+    col_offsets: &[u16],
+    col_or: u16,
+    x0: usize,
+    x1: usize,
+    chunk: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: caller verified AVX2 and upfront bounds proof.
+    unsafe {
+        let len = col_offsets.len();
+        match chunk {
+            32 => {
+                if (col_or & 0x20) == 0 && (x0 & 0x20) == 0 && x1 == (x0 | 0x20) {
+                    for &off in col_offsets {
+                        let d = tile_ptr.add((off as usize) | x0);
+                        let v0 = _mm256_loadu_si256(s0.cast());
+                        let v1 = _mm256_loadu_si256(s1.cast());
+                        _mm256_storeu_si256(d.cast(), v0);
+                        _mm256_storeu_si256(d.add(32).cast(), v1);
+                        s0 = s0.add(32);
+                        s1 = s1.add(32);
+                    }
+                } else {
+                    for &off in col_offsets {
+                        let o = off as usize;
+                        let v0 = _mm256_loadu_si256(s0.cast());
+                        let v1 = _mm256_loadu_si256(s1.cast());
+                        _mm256_storeu_si256(tile_ptr.add(o | x0).cast(), v0);
+                        _mm256_storeu_si256(tile_ptr.add(o | x1).cast(), v1);
+                        s0 = s0.add(32);
+                        s1 = s1.add(32);
+                    }
+                }
+            }
+            16 => {
+                let mut i = 0usize;
+                if (col_or & 0x10) == 0 && (x0 & 0x10) == 0 && x1 == (x0 | 0x10) {
+                    while i + 2 <= len {
+                        let o0 = *col_offsets.get_unchecked(i) as usize;
+                        let o1 = *col_offsets.get_unchecked(i + 1) as usize;
+                        let r0 = _mm256_loadu_si256(s0.cast());
+                        let r1 = _mm256_loadu_si256(s1.cast());
+                        let v0 = _mm256_permute2x128_si256::<0x20>(r0, r1);
+                        let v1 = _mm256_permute2x128_si256::<0x31>(r0, r1);
+                        _mm256_storeu_si256(tile_ptr.add(o0 | x0).cast(), v0);
+                        _mm256_storeu_si256(tile_ptr.add(o1 | x0).cast(), v1);
+                        s0 = s0.add(32);
+                        s1 = s1.add(32);
+                        i += 2;
+                    }
+                    if i < len {
+                        let o = *col_offsets.get_unchecked(i) as usize;
+                        let a = _mm_loadu_si128(s0.cast());
+                        let b = _mm_loadu_si128(s1.cast());
+                        _mm256_storeu_si256(tile_ptr.add(o | x0).cast(), _mm256_set_m128i(b, a));
+                    }
+                } else {
+                    for &off in col_offsets {
+                        let o = off as usize;
+                        let a = _mm_loadu_si128(s0.cast());
+                        let b = _mm_loadu_si128(s1.cast());
+                        _mm_storeu_si128(tile_ptr.add(o | x0).cast(), a);
+                        _mm_storeu_si128(tile_ptr.add(o | x1).cast(), b);
+                        s0 = s0.add(16);
+                        s1 = s1.add(16);
+                    }
+                }
+            }
+            _ => {
+                for &off in col_offsets {
+                    let o = off as usize;
+                    std::ptr::copy_nonoverlapping(s0, tile_ptr.add(o | x0), chunk);
+                    std::ptr::copy_nonoverlapping(s1, tile_ptr.add(o | x1), chunk);
+                    s0 = s0.add(chunk);
+                    s1 = s1.add(chunk);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn tile_1row_in_tile_64kb(
+    mut s0: *const u8,
+    tile_ptr: *mut u8,
+    col_offsets: &[u16],
+    x0: usize,
+    chunk: usize,
+) {
+    // SAFETY: upfront bounds proof guarantees all accesses are in-bounds.
+    unsafe {
+        for &off in col_offsets {
+            std::ptr::copy_nonoverlapping(s0, tile_ptr.add((off as usize) | x0), chunk);
+            s0 = s0.add(chunk);
+        }
     }
 }
 
@@ -1153,12 +1911,17 @@ mod tests {
             Desc { dimension: Dimension::Tex2d, width: 193, height: 71, depth: 1, mips: 5, element_bytes: 1, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_D },
             // BC1/BC7 (8B / 16B elements, 4x4 blocks, full mip chain with mip tail)
             Desc { dimension: Dimension::Tex2d, width: 256, height: 128, depth: 2, mips: 9, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 516, height: 260, depth: 1, mips: 4, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            Desc { dimension: Dimension::Tex2d, width: 520, height: 268, depth: 2, mips: 4, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D },
+            Desc { dimension: Dimension::Tex2d, width: 260, height: 132, depth: 1, mips: 3, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D },
+            Desc { dimension: Dimension::Tex2d, width: 320, height: 181, depth: 1, mips: 2, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S },
             Desc { dimension: Dimension::Tex2d, width: 132, height: 68, depth: 1, mips: 6, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_4KB_S },
             // 2B / 4B / 16B display & 256B micro-tiled
             Desc { dimension: Dimension::Tex2d, width: 67, height: 39, depth: 1, mips: 4, element_bytes: 2, block: 1, samples: 1, swizzle: Swizzle::SW_256B_S },
             Desc { dimension: Dimension::Tex2d, width: 73, height: 45, depth: 1, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_256B_D },
-            // 3D thick texture with mip chain
+            // 3D thick texture with mip chain (both 4B and 16B)
             Desc { dimension: Dimension::Tex3d, width: 32, height: 24, depth: 16, mips: 4, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S },
+            Desc { dimension: Dimension::Tex3d, width: 128, height: 128, depth: 8, mips: 2, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_S },
             // Linear
             Desc { dimension: Dimension::Tex2d, width: 113, height: 29, depth: 2, mips: 3, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR },
         ];
