@@ -606,6 +606,19 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     list.queries().open.store(false, Ordering::Relaxed);
 }
 
+/// Lock-free reset for a uniquely owned `HostList` (`HostList::release_owned`).
+pub(crate) fn reset_owned(queries: &mut OnList) {
+    if !std::mem::replace(queries.active.get_mut(), false) {
+        return;
+    }
+    let q = queries.state.get_mut().unwrap_or_else(|e| e.into_inner());
+    q.used = 0;
+    q.segment = None;
+    q.open.clear();
+    q.held.clear();
+    *queries.open.get_mut() = false;
+}
+
 // The counters (diagnostics builds).
 const C_BEGINS: usize = 0;
 const C_ENDS: usize = 5;

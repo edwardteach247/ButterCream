@@ -688,6 +688,11 @@ impl Key {
         (a ^ b.rotate_left(17)) as usize
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_seed(v: u8) -> Key {
+        Key([v; KEY])
+    }
+
     pub(crate) fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);

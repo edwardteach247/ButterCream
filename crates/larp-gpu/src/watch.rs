@@ -1600,7 +1600,64 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
     g
 }
 
-fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
+/// Fast lock-free summary of whether `GUARDS` has any entries in `protected`
+/// or `alias` (updated under `GuardsMut::drop` before releasing `GUARDS`), and
+/// whether any thread is arming `PAGE_READONLY` off-lock in
+/// [`arm_stripes_off_lock`]. When both are empty/zero, `write_begins` and
+/// `views_mapped` can skip `lock_block_stripes` and `GUARDS.write()`.
+static GUARDS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static GUARDS_ARMING: AtomicUsize = AtomicUsize::new(0);
+
+struct GuardsMut(std::sync::RwLockWriteGuard<'static, Guards>);
+
+impl std::ops::Deref for GuardsMut {
+    type Target = Guards;
+    #[inline]
+    fn deref(&self) -> &Guards {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GuardsMut {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.0
+    }
+}
+
+impl Drop for GuardsMut {
+    #[inline]
+    fn drop(&mut self) {
+        GUARDS_NONEMPTY.store(
+            !self.0.protected.is_empty() || !self.0.alias.is_empty(),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+struct ArmingGuard;
+
+impl ArmingGuard {
+    #[inline]
+    fn enter() -> Self {
+        GUARDS_ARMING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ArmingGuard {
+    #[inline]
+    fn drop(&mut self) {
+        GUARDS_ARMING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[inline]
+fn guards_may_exist() -> bool {
+    GUARDS_NONEMPTY.load(Ordering::SeqCst) || GUARDS_ARMING.load(Ordering::SeqCst) != 0
+}
+
+fn guards_mut() -> GuardsMut {
     let g = match GUARDS.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1617,7 +1674,7 @@ fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
         }
     };
     crate::stall::took(0);
-    g
+    GuardsMut(g)
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
@@ -1807,7 +1864,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
 }
 
 fn arm_blocks(
-    mut g: std::sync::RwLockWriteGuard<'static, Guards>,
+    mut g: GuardsMut,
     to_arm: Vec<usize>,
     written: &mut Vec<usize>,
 ) {
@@ -1859,6 +1916,9 @@ fn arm_stripes_off_lock(
         let _stripe = BLOCK_LOCKS[stripe_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Mark arming BEFORE `VirtualProtect(..., PAGE_READONLY)` and hold
+        // until AFTER `guards_mut()` updates `GUARDS_NONEMPTY` on drop.
+        let _arming = ArmingGuard::enter();
         let mut protected_blocks = Vec::new();
         let mut absent_blocks = Vec::new();
         let mut failed_blocks = Vec::new();
@@ -2119,6 +2179,9 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
 /// noting those not committed (unmapped) absent.
 fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
+    // Mark non-empty before `VirtualProtect` so concurrent `write_begins` /
+    // `views_mapped` cannot bypass `guards_mut()` while protection is armed.
+    GUARDS_NONEMPTY.store(true, Ordering::SeqCst);
     wait_off_lock_open_range(from, to);
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
@@ -2170,7 +2233,10 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    VIEW_EPOCH.fetch_add(1, Ordering::Release);
+    VIEW_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if !guards_may_exist() {
+        return;
+    }
     // The guards' lock, then the views' (the order `protect_aliases`
     // takes them in). With no block noted clean there is none to note
     // written: a frame reset maps some 28,000 views, of 5 to 33 or more
@@ -2512,9 +2578,11 @@ fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
-    let _stripes = lock_block_stripes(at, end);
-    let mut g = guards_mut();
-    open(&mut g, at, end);
+    if guards_may_exist() {
+        let _stripes = lock_block_stripes(at, end);
+        let mut g = guards_mut();
+        open(&mut g, at, end);
+    }
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
 }
@@ -3025,7 +3093,7 @@ static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Opens a single unaliased guarded `block`, releasing `GUARDS` before calling
 /// `VirtualProtect` while caller holds `BLOCK_LOCKS[stripe_idx]`.
 fn open_unaliased_block(
-    mut g: std::sync::RwLockWriteGuard<'static, Guards>,
+    mut g: GuardsMut,
     block: usize,
     stripe_idx: usize,
 ) {

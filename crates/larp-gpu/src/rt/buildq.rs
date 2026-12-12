@@ -384,6 +384,7 @@ unsafe impl Send for IdleList {}
 static IDLE: Mutex<Vec<IdleList>> = Mutex::new(Vec::new());
 const IDLE_MOST: usize = 32;
 static RUNNING: Mutex<VecDeque<(u64, IdleList)>> = Mutex::new(VecDeque::new());
+static RUNNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn take_list() -> Option<HostList> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -515,22 +516,32 @@ fn launch(q: &Queue, p: &Pending, fences: &[ID3D12Fence; 2], wait_vals: [u64; 2]
     q.signaled.store(*value, Ordering::Release);
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((*value, IdleList(list)));
+    RUNNING_COUNT.fetch_add(1, Ordering::Release);
 }
 
 /// Retires any completed async-compute RT lists (running their deferred post-build
 /// CPU writes and recycling their command lists). Safe to call from `larp-land`.
 pub(crate) fn retire_completed() {
+    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
         retire(q);
     }
 }
 
 fn retire(q: &Queue) {
+    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     // SAFETY: plain fence query.
     let done = unsafe { q.fence.GetCompletedValue() };
     let ran: Vec<(u64, IdleList)> = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let n = running.iter().take_while(|r| r.0 <= done).count();
+        if n > 0 {
+            RUNNING_COUNT.fetch_sub(n, Ordering::Release);
+        }
         running.drain(..n).collect()
     };
     if ran.is_empty() {

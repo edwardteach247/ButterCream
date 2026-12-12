@@ -452,6 +452,22 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// the gate's wait. With the store after the last look, no frame followed
 /// (five runs, the first frame of the world at a cap of
 /// 60).
+/// How long [`watch_values`] briefly spin-yields after a queue enters a
+/// memory-value wait before falling back to `sleep(VALUE_WATCH)` (Windows'
+/// timer resolution rounds 100 us sleeps to 0.5-1.0 ms; short spin-yield wakes
+/// CPU-written gates in ~10 us without sustained CPU burn).
+const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(120);
+
+fn check_value_waits_met() -> bool {
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
+
 fn watch_values() {
     crate::host::frame_thread();
     loop {
@@ -462,15 +478,25 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        let mut met = check_value_waits_met();
+        if !met {
+            let deadline = std::time::Instant::now() + VALUE_WATCH_SPIN;
+            while std::time::Instant::now() < deadline {
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                std::thread::yield_now();
+                if check_value_waits_met() {
+                    met = true;
+                    break;
+                }
+            }
+        }
+        if !met {
+            std::thread::sleep(VALUE_WATCH);
+            // Without a wait for a lock a looker holds: it looks itself.
+            met = check_value_waits_met();
+        }
         if met {
             notify_value_wake();
             static SEEN: AtomicU64 = AtomicU64::new(0);

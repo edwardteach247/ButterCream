@@ -108,12 +108,22 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
 }
 
 fn effective_spare_target() -> usize {
-    let base = adaptive_spare_target(
-        spare_target_env(),
-        crate::cardmem::used_target_percent(),
-        crate::host::available_physical_ram(),
-    );
-    if spare_target_env().is_none() && crate::cardmem::settling() {
+    let env = spare_target_env();
+    let used_pct = crate::cardmem::used_target_percent();
+    let avail_ram = crate::host::available_physical_ram();
+    let mut base = adaptive_spare_target(env, used_pct, avail_ram);
+    // Keep initial world-entry streaming runway warm (>= 10 spares) during the
+    // first 30 world frames while VRAM < 80% and physical RAM >= 1 GiB so the
+    // first world-entry texture burst never stalls on a synchronous 50 ms CreateHeap.
+    if env.is_none()
+        && !crate::cardmem::settling()
+        && crate::hitch::world_frames_drawn() < 30
+        && used_pct.is_none_or(|pct| pct < 80)
+        && avail_ram.is_none_or(|avail| avail >= 1024 * 1024 * 1024)
+    {
+        base = base.max(10);
+    }
+    if env.is_none() && crate::cardmem::settling() {
         base.min(2)
     } else {
         base

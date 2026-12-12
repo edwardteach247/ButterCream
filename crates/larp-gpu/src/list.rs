@@ -203,6 +203,11 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// True after a deferred [`end_at_write`] cut left `host = None` with no
+    /// open queries: if another GPU command records into this list before
+    /// `Close()`, `materialize_host_mut` replays `state` onto the newly opened
+    /// host list.
+    needs_replay: bool,
 }
 
 impl Drop for List {
@@ -272,8 +277,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.borrow_mut();
     if crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
-        && !list.rt_waits_before()
         && guard.traces_structures()
+        && !list.rt_waits_before()
     {
         if crate::rt::buildq::has_any_work() {
             drop(guard);
@@ -383,7 +388,7 @@ fn ours(this: This) -> bool {
 }
 
 fn split_here(list: &mut List) -> bool {
-    let Some(current) = ensure_host_slot(&mut list.host, list.kind) else {
+    let Some(current) = ensure_host_mut(list) else {
         return false;
     };
     if current.untouched() {
@@ -469,21 +474,22 @@ fn defer_list_open() -> bool {
 fn materialize_host_mut(list: &mut List) {
     if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(list.kind)) {
         crate::cardzones::own(&fresh, crate::cardzones::START);
+        if list.needs_replay {
+            list.needs_replay = false;
+            list.state.borrow_mut().replay(&fresh);
+        }
         list.host = Some(fresh);
     }
 }
 
-/// Ensures `list.host` is materialized (if a host GPU exists), returning `&HostList`
-/// while only borrowing `list.host` immutably after initialization.
+/// Ensures `list.host` is materialized (honoring any deferred `needs_replay`
+/// after `end_at_write`), returning `&HostList`.
 #[inline]
-fn ensure_host_slot(host: &mut Option<crate::host::HostList>, kind: u32) -> Option<&crate::host::HostList> {
-    if host.is_none()
-        && let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(kind))
-    {
-        crate::cardzones::own(&fresh, crate::cardzones::START);
-        *host = Some(fresh);
+fn ensure_host_mut(list: &mut List) -> Option<&crate::host::HostList> {
+    if list.host.is_none() {
+        materialize_host_mut(list);
     }
-    host.as_ref()
+    list.host.as_ref()
 }
 
 /// Returns the host list behind `this`, lazily materializing an open `HostList`
@@ -534,7 +540,10 @@ pub(crate) fn with_recording<R>(
     }
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let host = ensure_host_slot(&mut list.host, list.kind)?;
+    if list.host.is_none() {
+        materialize_host_mut(list);
+    }
+    let host = list.host.as_ref()?;
     let mut state = list.state.borrow_mut();
     Some(f(host, &mut state))
 }
@@ -629,18 +638,21 @@ fn spare_state() -> crate::draw::State {
         .unwrap_or_default()
 }
 
-/// Keep only reasonably sized states under a single mutex acquisition. Offload
-/// rejected states to `larp-reaper` so deallocations never stall `larp-lander`.
+/// Keep only reasonably sized states under a single mutex acquisition, computing
+/// `retained_bytes()` outside `SPARE_STATES` lock. Offload rejected states to
+/// `larp-reaper` so deallocations never stall `larp-lander`.
 fn keep_spare_states(states: Vec<crate::draw::State>) {
+    let sized: Vec<(crate::draw::State, usize)> = states
+        .into_iter()
+        .map(|state| {
+            let bytes = state.retained_bytes();
+            (state, bytes)
+        })
+        .collect();
     let mut rejected = Vec::new();
     {
         let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        for state in states {
-            if spare.states.len() >= IDLE_MOST.0 {
-                rejected.push(state);
-                continue;
-            }
-            let bytes = state.retained_bytes();
+        for (state, bytes) in sized {
             if let Err(state) = spare.keep(state, bytes) {
                 rejected.push(state);
             }
@@ -653,14 +665,10 @@ fn keep_spare_states(states: Vec<crate::draw::State>) {
 
 /// Keep only a reasonably sized state. Offload rejected state drops to `larp-reaper`.
 fn keep_spare_state(state: crate::draw::State) {
+    let bytes = state.retained_bytes();
     let rejected = {
         let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.states.len() >= IDLE_MOST.0 {
-            Some(state)
-        } else {
-            let bytes = state.retained_bytes();
-            spare.keep(state, bytes).err()
-        }
+        spare.keep(state, bytes).err()
     };
     if let Some(state) = rejected {
         crate::host::reap_now(0, state);
@@ -696,46 +704,49 @@ fn spare_list(kind: usize) -> Option<crate::host::HostList> {
     idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok()))
 }
 
-/// The host sides of lists whose submission has run (submissions are
-/// waited for; `ran` names the ones it ran, by their place in `lists`):
-/// what they held is let go, as before, and the host lists are given back
-/// (their allocators with them) and kept for [`fresh_list`] and
-/// [`spare_list`].
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if crate::perf_flags::opt_list_reuse() {
+/// Recycles many landed flights' detached host lists in a single batched pass
+/// (`larp-lander` wakeup): one `DeferredReap`, one `SHADER_HEAPS` read lock,
+/// one `stage::ORDER` lock, one `SPARE_STATES` lock, one `IDLE` return lock,
+/// and one `reap_now` handoff for the entire wakeup instead of per-flight locks.
+pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
+    if batch.is_empty() {
+        return;
+    }
+    if !crate::perf_flags::opt_list_reuse() {
+        for (lists, ran) in batch {
+            recycle(lists, &ran);
+        }
+        return;
+    }
+    let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
+    let mut states = Vec::with_capacity(total_lists);
+    let mut to_idle = Vec::with_capacity(total_lists);
+    let mut dropped_hosts: Vec<Idle> = Vec::new();
+    let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
+    let mut reap = crate::host::DeferredReap::default();
+    let mut projected: [usize; 3] = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
+    };
+    let mut ran_vec: Vec<bool> = Vec::new();
+    for (lists, ran) in batch {
         let n_lists = lists.len();
         let mut ran_bits = 0u64;
-        let mut ran_vec: Vec<bool> = Vec::new();
         if n_lists <= 64 {
-            for &idx in ran {
+            for &idx in &ran {
                 if idx < 64 {
                     ran_bits |= 1u64 << idx;
                 }
             }
         } else {
+            ran_vec.clear();
             ran_vec.resize(n_lists, false);
-            for &idx in ran {
+            for &idx in &ran {
                 if let Some(slot) = ran_vec.get_mut(idx) {
                     *slot = true;
                 }
             }
         }
-        let was_ran = |i: usize| -> bool {
-            if n_lists <= 64 {
-                (ran_bits & (1u64 << i)) != 0
-            } else {
-                ran_vec.get(i).copied().unwrap_or(false)
-            }
-        };
-        let mut states = Vec::with_capacity(n_lists);
-        let mut to_idle = Vec::with_capacity(n_lists);
-        let mut dropped_hosts: Vec<Idle> = Vec::new();
-        let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
-        let mut reap = crate::host::DeferredReap::default();
-        let mut projected: [usize; 3] = {
-            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
-        };
         for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear_into(&mut reap);
@@ -744,7 +755,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !_uploads.is_empty() {
                 dropped_uploads.extend(_uploads);
             }
-            if !was_ran(i) {
+            let was_ran = if n_lists <= 64 {
+                (ran_bits & (1u64 << i)) != 0
+            } else {
+                ran_vec.get(i).copied().unwrap_or(false)
+            };
+            if !was_ran {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 dropped_hosts.push(Idle(host, 0));
@@ -762,29 +778,40 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             to_idle.push((kind, host, bytes));
             projected[kind] += 1;
         }
-        reap.flush_recycled();
-        if !states.is_empty() {
-            keep_spare_states(states);
-        }
-        if !to_idle.is_empty() {
-            // Collect rejected HostLists and offload COM Release outside the `IDLE` lock.
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (kind, host, bytes) in to_idle {
-                let slot = &mut idle[kind];
-                if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
-                    slot.0.push(Idle(host, bytes));
-                    slot.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                    dropped_hosts.push(Idle(host, 0));
-                }
+    }
+    reap.flush_recycled();
+    if !states.is_empty() {
+        keep_spare_states(states);
+    }
+    if !to_idle.is_empty() {
+        // Collect rejected HostLists and offload COM Release outside the `IDLE` lock.
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, host, bytes) in to_idle {
+            let slot = &mut idle[kind];
+            if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
+                slot.0.push(Idle(host, bytes));
+                slot.1 += bytes;
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                dropped_hosts.push(Idle(host, 0));
             }
         }
-        if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
-            let upload_bytes = reap.upload_bytes();
-            crate::host::reap_now(upload_bytes, (reap, dropped_hosts, dropped_uploads));
-        }
+    }
+    if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
+        let upload_bytes = reap.upload_bytes();
+        crate::host::reap_now(upload_bytes, (reap, dropped_hosts, dropped_uploads));
+    }
+}
+
+/// The host sides of lists whose submission has run (submissions are
+/// waited for; `ran` names the ones it ran, by their place in `lists`):
+/// what they held is let go, as before, and the host lists are given back
+/// (their allocators with them) and kept for [`fresh_list`] and
+/// [`spare_list`].
+pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    if crate::perf_flags::opt_list_reuse() {
+        recycle_batch(vec![(lists, ran.to_vec())]);
         return;
     }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
@@ -853,7 +880,10 @@ fn cut(this: This, wait: ValueWait) {
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     waited_at(&wait, list.kind);
-    let Some(current) = ensure_host_slot(&mut list.host, list.kind) else {
+    // A wait before any GPU command in this part (lazy host open or deferred
+    // `end_at_write`) needs no host list: attach directly to `list.gate`.
+    let Some(current) = list.host.as_ref() else {
+        list.gate.push(wait);
         return;
     };
     if current.untouched() {
@@ -968,11 +998,10 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = ensure_host_slot(&mut list.host, list.kind) else {
-        return;
-    };
+    // Join consecutive bottom-of-pipe writes onto the preceding `ends_at_write`
+    // part without materializing an empty intermediate HostList.
     if list.gate.is_empty()
-        && current.untouched()
+        && list.host.as_ref().is_none_or(|h| h.untouched())
         && let Some(last) = list.earlier.last()
         && last.host.ends_at_write()
     {
@@ -980,7 +1009,35 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_JOINED);
         return;
     }
+    let Some(current) = ensure_host_mut(list) else {
+        return;
+    };
     defer_write_on(current, address, what, bytes);
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    // When `defer_list_open` is active and no queries are open across the cut,
+    // close `current` into `list.earlier` and leave `list.host = None` with
+    // `needs_replay = true` so trailing `WriteValue` + `Close()` avoids opening,
+    // replaying, closing, and recycling an empty HostList (~28-39/frame).
+    if defer_list_open() && open.is_empty() {
+        current.end_at_write();
+        current.close();
+        static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::debug!(
+                parts = list.earlier.len() + 1,
+                address = format_args!("{address:#x}"),
+                "command lists: a host list ends at a bottom-of-pipe write (deferred next part)"
+            );
+        }
+        if let Some(done) = list.host.take() {
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: done });
+        }
+        list.needs_replay = true;
+        write(WRITE_ENDED);
+        return;
+    }
     let Some(fresh) = fresh_list(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -992,8 +1049,6 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_NO_LIST);
         return;
     };
-    // The title's queries open here go on in the next part.
-    let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1078,21 +1133,35 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if list.host.is_none() && list.earlier.is_empty() {
             continue;
         }
-        let host = if !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
-                continue;
-            };
-            let Some(host) = list.host.replace(fresh) else {
-                continue;
-            };
-            host
+        list.needs_replay = false;
+        let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let host: Option<crate::host::HostList> = if list.host.is_some() {
+            if need_spare {
+                let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
+                    continue;
+                };
+                list.host.replace(fresh)
+            } else {
+                list.host.take()
+            }
         } else {
-            let Some(host) = list.host.take() else {
-                continue;
-            };
-            host
+            if need_spare
+                && let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind))
+            {
+                list.host = Some(fresh);
+            }
+            // Rare edge case: a trailing `ValueWait` recorded after a deferred `end_at_write`
+            // with no commands after it still needs a host placeholder to carry `list.gate`.
+            if !list.gate.is_empty() {
+                spare_list(crate::queues::title_allocator_kind(list.kind))
+            } else {
+                None
+            }
         };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+        let Some(first_host) = list.earlier.first().map(|part| &part.host).or(host.as_ref()) else {
+            continue;
+        };
+        taking(list, first_host);
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -1116,14 +1185,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 )
             })
             .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
+        if let Some(host) = host {
+            pieces.push((
+                gate,
+                Detached {
+                    host,
+                    _uploads: uploads,
+                    _state: Some(state),
+                },
+            ));
+        } else if let Some((_, last)) = pieces.last_mut() {
+            last._uploads = uploads;
+            last._state = Some(state);
+        }
         let mut places = Vec::new();
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -1188,21 +1262,29 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         if list.host.is_none() && list.earlier.is_empty() {
             continue;
         }
-        let host = if !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
-                continue;
-            };
-            let Some(host) = list.host.replace(fresh) else {
-                continue;
-            };
-            host
+        list.needs_replay = false;
+        let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let host: Option<crate::host::HostList> = if list.host.is_some() {
+            if need_spare {
+                let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
+                    continue;
+                };
+                list.host.replace(fresh)
+            } else {
+                list.host.take()
+            }
         } else {
-            let Some(host) = list.host.take() else {
-                continue;
-            };
-            host
+            if need_spare
+                && let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind))
+            {
+                list.host = Some(fresh);
+            }
+            None
         };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+        let Some(first_host) = list.earlier.first().map(|part| &part.host).or(host.as_ref()) else {
+            continue;
+        };
+        taking(list, first_host);
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
             std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1219,11 +1301,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 _state: None,
             });
         }
-        taken.push(Detached {
-            host,
-            _uploads: uploads,
-            _state: Some(state),
-        });
+        if let Some(host) = host {
+            taken.push(Detached {
+                host,
+                _uploads: uploads,
+                _state: Some(state),
+            });
+        } else if let Some(last) = taken.last_mut() {
+            last._uploads = uploads;
+            last._state = Some(state);
+        }
         let places = start..taken.len();
         order.extend(places.clone());
         seen.insert(this, places);
@@ -1326,6 +1413,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        needs_replay: false,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1386,6 +1474,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.needs_replay = false;
         if defer_list_open() {
             // Release any previously attached closed host list back to `IDLE`
             // without opening a native D3D12 command list; `ensure_host` opens
@@ -2702,7 +2791,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // Moving the vector keeps its heap block where it is.
     list.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     list.has_uploads.store(true, std::sync::atomic::Ordering::Relaxed);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    with_state_only(this, |s| s.upload_block(at as u64, size));
     at
 }
 

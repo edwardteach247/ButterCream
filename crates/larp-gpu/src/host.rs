@@ -231,6 +231,7 @@ type SmallList = (
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
 static SMALL_LISTS: Mutex<std::collections::VecDeque<SmallList>> = Mutex::new(std::collections::VecDeque::new());
+static SMALL_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_SMALL_LISTS: Mutex<Vec<SmallCmd>> = Mutex::new(Vec::new());
 
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
@@ -239,6 +240,7 @@ static READY_SMALL_LISTS: Mutex<Vec<SmallCmd>> = Mutex::new(Vec::new());
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
 type CopyList = (u64, crate::allocators::Lease, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<std::collections::VecDeque<CopyList>> = Mutex::new(std::collections::VecDeque::new());
+static COPY_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_COPY_LISTS: Mutex<Vec<ID3D12GraphicsCommandList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
@@ -252,6 +254,7 @@ fn keep_small(number: u64, (lease, cmd): Small, held: Vec<std::sync::Arc<crate::
     } else {
         pool.push_back((number, lease, cmd, held));
     }
+    SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
@@ -265,6 +268,7 @@ fn keep_copy(number: u64, (lease, list): CopySmall) {
     } else {
         pool.push_back((number, lease, list));
     }
+    COPY_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
 /// Harvests finished `SMALL_LISTS` and `COPY_LISTS` entries (submission `<= finished`)
@@ -272,10 +276,15 @@ fn keep_copy(number: u64, (lease, list): CopySmall) {
 /// and offloading shadow drops off `larp-submit` (called on `larp-land`, and lazily
 /// on miss).
 fn reap_finished_small_and_copy_lists(finished: u64) {
+    let check_small = SMALL_LISTS_COUNT.load(Ordering::Acquire) > 0;
+    let check_copy = COPY_LISTS_COUNT.load(Ordering::Acquire) > 0;
+    if !check_small && !check_copy {
+        return;
+    }
     let mut leases: Vec<crate::allocators::Lease> = Vec::new();
     let mut ready_small: Vec<SmallCmd> = Vec::new();
     let mut held_shadows: Vec<Vec<std::sync::Arc<crate::shadow::Shadow>>> = Vec::new();
-    {
+    if check_small {
         let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         while pool.front().is_some_and(|e| e.0 <= finished) {
             if let Some((_, lease, cmd, held)) = pool.pop_front() {
@@ -286,6 +295,7 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
                 }
             }
         }
+        SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
     }
     if !ready_small.is_empty() {
         READY_SMALL_LISTS
@@ -294,7 +304,7 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
             .extend(ready_small);
     }
     let mut ready_copy: Vec<ID3D12GraphicsCommandList> = Vec::new();
-    {
+    if check_copy {
         let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         while pool.front().is_some_and(|e| e.0 <= finished) {
             if let Some((_, lease, list)) = pool.pop_front() {
@@ -302,6 +312,7 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
                 ready_copy.push(list);
             }
         }
+        COPY_LISTS_COUNT.store(pool.len(), Ordering::Release);
     }
     if !ready_copy.is_empty() {
         READY_COPY_LISTS
@@ -1462,11 +1473,13 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.push((started, Retired(Box::new(object))));
+    RETIRED_COUNT.store(retired.len(), Ordering::Release);
 }
+
+static RETIRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RETIRED_RELEASE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
@@ -1486,10 +1499,9 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    retired.push((started, bytes, Box::new(object)));
+    RETIRED_RELEASE_COUNT.store(retired.len(), Ordering::Release);
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1526,29 +1538,37 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+    if RETIRED_COUNT.load(Ordering::Acquire) > 0 {
+        let mut done: Vec<(u64, Retired)> = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < retired.len() {
+                if retired[i].0 <= finished {
+                    done.push(retired.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            RETIRED_COUNT.store(retired.len(), Ordering::Release);
         }
-    };
-    drop(done);
-    let release_done: Vec<ReleaseEntry> = {
+        drop(done);
+    }
+    if RETIRED_RELEASE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut release_done: Vec<ReleaseEntry> = Vec::new();
+    {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
+        let mut i = 0;
+        while i < retired.len() {
+            if retired[i].0 <= finished {
+                release_done.push(retired.swap_remove(i));
+            } else {
+                i += 1;
+            }
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        RETIRED_RELEASE_COUNT.store(retired.len(), Ordering::Release);
     };
     if release_done.is_empty() {
         return;
@@ -1959,6 +1979,7 @@ struct PresentsAhead {
 }
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
+static PRESENTS_FLYING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
@@ -1974,10 +1995,14 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
     p.flying.push_back((flown, std::time::Instant::now()));
+    PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
+    if PRESENTS_FLYING.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
     while let Some(&(flown, since)) = p.flying.front() {
@@ -1988,6 +2013,7 @@ fn presents_landed(last: u64) {
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
     }
+    PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
 /// For the frame-rate line: [`PresentsAhead`].
@@ -2313,10 +2339,24 @@ pub(crate) fn host() -> Option<&'static Host> {
             }
         })
         .as_ref();
-    if res.is_some() {
+    if let Some(host) = res {
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
             crate::heaps::prewarm_boot();
+            // Prewarm 4 closed COPY command lists so burst copy submissions never
+            // stall mid-frame creating fresh copy lists on `larp-submit`.
+            let mut pre = Vec::with_capacity(4);
+            for _ in 0..4 {
+                if let Some(list) = host.closed_list(crate::allocators::COPY) {
+                    pre.push(list);
+                }
+            }
+            if !pre.is_empty() {
+                READY_COPY_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(pre);
+            }
         }
     }
     res
@@ -3004,6 +3044,12 @@ pub(crate) struct HostList {
     alloc_kind: usize,
     /// `LARP_RT_BUILD_QUEUE=compute`: BLAS build launches and/or wait attached before this list.
     rt_boundary: Mutex<crate::rt::buildq::Boundary>,
+    /// Lock-free mirror of `rt_boundary.wait`: lets `list::with_state` check
+    /// `rt_waits_before()` without acquiring `rt_boundary`'s `SRWLOCK` on every draw.
+    has_rt_wait: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `!rt_boundary.is_empty()`: lets submit/reset skip
+    /// `rt_boundary.lock()` on the >99% of lists that have no RT boundary.
+    has_rt_boundary: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -4914,6 +4960,8 @@ pub(crate) struct DeferredReap {
     textures: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     leases: Vec<crate::allocators::Lease>,
     chunks: Vec<(Chunk, u64)>,
+    dynamic: Vec<(usize, u32, u32)>,
+    live_serials: Vec<u64>,
 }
 
 impl DeferredReap {
@@ -4926,17 +4974,49 @@ impl DeferredReap {
             && self.textures.is_empty()
     }
 
+    #[inline]
     pub(crate) fn push_resource(&mut self, res: ID3D12Resource) {
         self.uploads.push(res);
+    }
+
+    #[inline]
+    pub(crate) fn push_shadow(&mut self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        self.shadows.push(shadow);
+    }
+
+    #[inline]
+    pub(crate) fn push_texture(&mut self, texture: std::sync::Arc<crate::resource::HostTexture>) {
+        self.textures.push(texture);
+    }
+
+    #[inline]
+    pub(crate) fn extend_dynamic(&mut self, iter: impl IntoIterator<Item = (usize, u32, u32)>) {
+        self.dynamic.extend(iter);
+    }
+
+    #[inline]
+    pub(crate) fn push_live_serial(&mut self, serial: u64) {
+        if serial != 0 {
+            self.live_serials.push(serial);
+        }
     }
 
     pub(crate) fn upload_bytes(&self) -> usize {
         self.upload_bytes
     }
 
-    /// Returns batched allocator leases and scratch chunks immediately on the
-    /// calling thread (single lock each) before offloading heavy COM/Arc drops.
+    /// Returns batched dynamic slots, live serials, scratch chunks, and allocator
+    /// leases immediately on the calling thread (one lock each, preserving
+    /// `dynamic` -> `live` -> resource drop order) before offloading heavy COM/Arc drops.
     pub(crate) fn flush_recycled(&mut self) {
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_batch(&mut self.dynamic);
+            self.dynamic.clear();
+        }
+        if !self.live_serials.is_empty() {
+            crate::descriptor::stage::end_live_batch(&self.live_serials);
+            self.live_serials.clear();
+        }
         if !self.chunks.is_empty() {
             give_chunks(std::mem::take(&mut self.chunks));
         }
@@ -6236,6 +6316,13 @@ static IN_AIR_BY_COPY_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomi
 
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+    if written.is_empty()
+        && by_copy.is_empty()
+        && !IN_AIR_WRITTEN_NONEMPTY.load(Ordering::Relaxed)
+        && !IN_AIR_BY_COPY_NONEMPTY.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
     now.0.clear();
     now.0.extend_from_slice(written);
@@ -6932,18 +7019,62 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
+/// Coalesces `ranges` in place where intervals overlap or touch (zero allocation).
+fn coalesce_ranges_in_place(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        if ranges.len() == 1 && ranges[0].0 >= ranges[0].1 {
+            ranges.clear();
+        }
+        return;
+    }
+    ranges.retain(|r| r.0 < r.1);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut out = 0usize;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+}
+
+/// Coalesces `(owner, from, to)` ranges per `owner` in place (zero allocation).
+fn coalesce_copy_ranges_in_place(ranges: &mut Vec<(usize, usize, usize)>) {
+    if ranges.len() <= 1 {
+        if ranges.len() == 1 && ranges[0].1 >= ranges[0].2 {
+            ranges.clear();
+        }
+        return;
+    }
+    ranges.retain(|r| r.1 < r.2);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut out = 0usize;
+    for i in 1..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if ranges[out].0 == owner && from <= ranges[out].2 {
+            ranges[out].2 = ranges[out].2.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (owner, from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    *ranges = out;
+    coalesce_ranges_in_place(ranges);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6952,15 +7083,7 @@ fn join_copy_ranges(
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
-        }
-    }
-    *ranges = out;
+    coalesce_copy_ranges_in_place(ranges);
 }
 
 /// Whether anything is in the air.
@@ -7393,8 +7516,10 @@ fn lander() {
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
-            crate::list::recycle(lists, &order);
+        let earliest = landed.iter().map(|(at, _, _)| *at).min();
+        let batch: Vec<_> = landed.into_iter().map(|(_, lists, order)| (lists, order)).collect();
+        crate::list::recycle_batch(batch);
+        if let Some(at) = earliest {
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         reap_finished_small_and_copy_lists(FINISHED.load(Ordering::Acquire));
@@ -7958,15 +8083,21 @@ fn read_backs(list: &HostList) {
     if !list.has_backs.load(Ordering::Relaxed) {
         return;
     }
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    let (texture_backs, readback_backs, backs) = {
+        let mut d = list.deferred();
+        (
+            std::mem::take(&mut d.texture_backs),
+            std::mem::take(&mut d.readback_backs),
+            std::mem::take(&mut d.backs),
+        )
+    };
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
-    let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, at, [row, rows, pitch]) in &backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -8241,6 +8372,8 @@ impl Host {
                 list9,
                 alloc_kind: kind,
                 rt_boundary: Mutex::default(),
+                has_rt_wait: std::sync::atomic::AtomicBool::new(false),
+                has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
@@ -8760,6 +8893,8 @@ impl Host {
         mut pre: Option<&mut PreBatch<'_>>,
     ) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let hitch_on = crate::hitch::enabled();
+        let t_start = hitch_on.then(std::time::Instant::now);
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
@@ -8778,8 +8913,45 @@ impl Host {
         } else {
             None
         };
-        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, ..)| q.len());
-        let total = pieces.len() + non_pieces;
+        let n_pieces = pieces.len();
+        let n_up = up.len();
+        let n_heap = heap.as_ref().map_or(0, |(q, ..)| q.len());
+        let n_owned = owned.len();
+        struct SmallSendLog {
+            start: Option<std::time::Instant>,
+            pieces: usize,
+            up: usize,
+            heap: usize,
+            owned: usize,
+        }
+        impl Drop for SmallSendLog {
+            fn drop(&mut self) {
+                if let Some(t0) = self.start {
+                    let us = t0.elapsed().as_micros();
+                    if us >= 5_000 {
+                        tracing::warn!(
+                            target: "larp_gpu::hitch",
+                            frame = crate::frame::current(),
+                            total_ms = format_args!("{:.1}", us as f64 / 1000.0),
+                            pieces = self.pieces,
+                            up = self.up,
+                            heap = self.heap,
+                            owned = self.owned,
+                            "small_send_detail"
+                        );
+                    }
+                }
+            }
+        }
+        let _small_log = SmallSendLog {
+            start: t_start,
+            pieces: n_pieces,
+            up: n_up,
+            heap: n_heap,
+            owned: n_owned,
+        };
+        let non_pieces = n_up + n_heap;
+        let total = n_pieces + non_pieces;
         if total > 0 {
             if stream_copy_queue_on() {
                 if non_pieces > 0 {
@@ -10040,6 +10212,65 @@ impl Host {
         let mut buffers = Vec::new();
         let mut seen_buffers = FastSet::default();
         let mut created: u32 = 0;
+        // World-entry bursts can arrive with hundreds/thousands of unmade `Hosted`
+        // textures in a single `mips_send`: pre-create them in parallel across up to
+        // 4 threads so serial `CreatePlacedResource` doesn't spike `TextureSend`.
+        if ops.len() > 32 {
+            let mut unmade: Vec<&std::sync::Arc<Hosted>> = Vec::new();
+            let mut unmade_keys: FastSet<usize> = FastSet::default();
+            let mut collect = |h: &'static ()| { let _ = h; };
+            let _ = &mut collect;
+            for op in &ops {
+                match op {
+                    Op::Upload { into, .. } | Op::GpuDetile { into, .. } => {
+                        if into.made().is_none()
+                            && unmade_keys.insert(std::sync::Arc::as_ptr(into) as usize)
+                        {
+                            unmade.push(into);
+                        }
+                    }
+                    Op::Copy { from, into, .. } => {
+                        if from.made().is_none()
+                            && unmade_keys.insert(std::sync::Arc::as_ptr(from) as usize)
+                        {
+                            unmade.push(from);
+                        }
+                        if into.made().is_none()
+                            && unmade_keys.insert(std::sync::Arc::as_ptr(into) as usize)
+                        {
+                            unmade.push(into);
+                        }
+                    }
+                    Op::Shows { hosted, .. } => {
+                        if hosted.made().is_none()
+                            && unmade_keys.insert(std::sync::Arc::as_ptr(hosted) as usize)
+                        {
+                            unmade.push(hosted);
+                        }
+                    }
+                }
+            }
+            if unmade.len() > 32 {
+                let workers = 4usize.min((unmade.len() + 31) / 32);
+                let chunk_len = unmade.len().div_ceil(workers);
+                let made_now = std::sync::atomic::AtomicU32::new(0);
+                std::thread::scope(|s| {
+                    for chunk in unmade.chunks(chunk_len) {
+                        let counter = &made_now;
+                        s.spawn(move || {
+                            let mut local = 0u32;
+                            for h in chunk {
+                                if h.texture(crate::texevents::Maker::Drain).is_some() {
+                                    local += 1;
+                                }
+                            }
+                            counter.fetch_add(local, Ordering::Relaxed);
+                        });
+                    }
+                });
+                created += made_now.load(Ordering::Relaxed);
+            }
+        }
         let mut waves: u32 = 0;
         let mut barrier_calls: u32 = 0;
         let ops_len = ops.len();
@@ -11586,7 +11817,9 @@ impl Host {
                     ));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                if !plans.is_empty() {
+                    self.relay_card_back(&plans, fetch);
+                }
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -11602,11 +11835,15 @@ impl Host {
                         }
                     }
                 }
-                relay_hand_back(&back);
+                if !back.is_empty() {
+                    relay_hand_back(&back);
+                }
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
-                    release(flight);
+                    if !flight.back.is_empty() || !flight.closed.is_empty() {
+                        release(flight);
+                    }
                 }
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -11666,30 +11903,28 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
-            // What is still in the air, from the flights that are.
+            // What is still in the air, from the flights that are (coalesced in place, 0 allocs).
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        written.extend(r.iter().copied());
+                        by_copy.extend(r.iter().map(|&(a, b)| (owner, a, b)));
                     }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                    written.extend(flight.backs.iter().copied());
+                    by_copy.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
                     for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+                        written.push((a, b));
+                        by_copy.push((owner, a, b));
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            coalesce_ranges_in_place(written);
+            coalesce_copy_ranges_in_place(by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -13992,35 +14227,72 @@ impl HostList {
         *self.id.get_mut() = fresh_id();
         {
             let deferred = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
-            let had_copies = !deferred.copies_held.is_empty();
-            let had_kept = !deferred.kept_ids.is_empty();
+            let n_copies = deferred.copies_held.len();
+            if n_copies > 0 {
+                if n_copies <= 16 {
+                    for &k in deferred.copies_held.keys() {
+                        let p = lately_slot(k) & !1;
+                        *self.held_lately[p].get_mut() = 0;
+                        *self.held_lately[p + 1].get_mut() = 0;
+                    }
+                } else {
+                    for held in &mut self.held_lately {
+                        *held.get_mut() = 0;
+                    }
+                }
+            }
+            let n_kept = deferred.kept_ids.len();
+            if n_kept > 0 {
+                if n_kept <= 16 {
+                    for &k in &deferred.kept_ids {
+                        let p = lately_slot(k) & !1;
+                        *self.kept_lately[p].get_mut() = 0;
+                        *self.kept_lately[p + 1].get_mut() = 0;
+                    }
+                } else {
+                    for kept in &mut self.kept_lately {
+                        *kept.get_mut() = 0;
+                    }
+                }
+            }
             deferred.clear(reap);
-            if had_copies {
-                for held in &mut self.held_lately {
-                    *held.get_mut() = 0;
-                }
-            }
-            if had_kept {
-                for kept in &mut self.kept_lately {
-                    *kept.get_mut() = 0;
-                }
-            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
-        crate::query::reset(self);
-        self.zones.reset();
+        crate::query::reset_owned(&mut self.queries);
+        self.zones.reset_owned();
         if std::mem::replace(self.has_named.get_mut(), false) {
-            self.named.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-            for read in &mut self.uses_read_lately {
-                *read.get_mut() = 0;
+            let named = self.named.get_mut().unwrap_or_else(|e| e.into_inner());
+            if named.len() <= 16 {
+                for &k in named.keys() {
+                    let p = lately_slot_for::<USES_LATELY>(k) & !1;
+                    *self.uses_read_lately[p].get_mut() = 0;
+                    *self.uses_read_lately[p + 1].get_mut() = 0;
+                }
+            } else {
+                for read in &mut self.uses_read_lately {
+                    *read.get_mut() = 0;
+                }
+            }
+            for (_, entry) in named.drain() {
+                if std::sync::Arc::strong_count(&entry._copy) == 1 {
+                    reap.push_texture(entry._copy);
+                }
             }
         }
         if std::mem::replace(self.has_entries.get_mut(), false) {
-            self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            for (tex, _, _) in self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                if std::sync::Arc::strong_count(&tex) == 1 {
+                    reap.push_texture(tex);
+                }
+            }
         }
         if std::mem::replace(self.has_away.get_mut(), false) {
-            self.away.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            for (tex, _) in self.away.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                if std::sync::Arc::strong_count(&tex) == 1 {
+                    reap.push_texture(tex);
+                }
+            }
         }
         *self.dirty.get_mut() = false;
         *self.gpu_work.get_mut() = GPU_EMPTY;
@@ -14050,7 +14322,8 @@ impl HostList {
         *self.rt_write.get_mut() = false;
         *self.repeat.get_mut() = 0;
         *self.hudless.get_mut() = 0;
-        if crate::rt::buildq::mode() != crate::rt::buildq::OFF {
+        *self.has_rt_wait.get_mut() = false;
+        if std::mem::replace(self.has_rt_boundary.get_mut(), false) {
             self.rt_boundary.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if std::mem::replace(self.has_card_constants.get_mut(), false)
@@ -14062,13 +14335,29 @@ impl HostList {
             self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if std::mem::replace(self.has_card_declared.get_mut(), false) {
-            self.card_declared.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            for (shadow, _, _) in self.card_declared.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                if std::sync::Arc::strong_count(&shadow) == 1 {
+                    reap.push_shadow(shadow);
+                }
+            }
         }
         if std::mem::replace(self.has_card_closed.get_mut(), false) {
-            self.card_closed.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            for (s0, _, _, s1) in self.card_closed.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                if std::sync::Arc::strong_count(&s0) == 1 {
+                    reap.push_shadow(s0);
+                }
+                if std::sync::Arc::strong_count(&s1) == 1 {
+                    reap.push_shadow(s1);
+                }
+            }
         }
         if std::mem::replace(self.has_card_fills.get_mut(), false) {
-            self.card_fills.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            for (res, _, shadow, _, _) in self.card_fills.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                reap.push_resource(res);
+                if std::sync::Arc::strong_count(&shadow) == 1 {
+                    reap.push_shadow(shadow);
+                }
+            }
         }
         *self.has_open_uses.get_mut() = false;
         *self.has_writes.get_mut() = false;
@@ -14111,29 +14400,41 @@ impl HostList {
     }
 
     pub(crate) fn rt_last_launch(&self) -> Option<std::sync::Arc<crate::rt::buildq::Pending>> {
+        if !self.has_rt_boundary.load(Ordering::Relaxed) {
+            return None;
+        }
         self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).launches.last().cloned()
     }
 
     pub(crate) fn rt_launch_before(&self, p: std::sync::Arc<crate::rt::buildq::Pending>) {
         self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).launches.push(p);
+        self.has_rt_boundary.store(true, Ordering::Release);
     }
 
     pub(crate) fn rt_launches(&self) -> Vec<std::sync::Arc<crate::rt::buildq::Pending>> {
+        if !self.has_rt_boundary.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).launches.clone()
     }
 
+    #[inline(always)]
     pub(crate) fn rt_waits_before(&self) -> bool {
-        self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).wait
+        self.has_rt_wait.load(Ordering::Relaxed)
     }
 
     pub(crate) fn rt_wait_before(&self, own: Vec<std::sync::Arc<crate::rt::buildq::Pending>>) {
         let mut b = self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner());
         b.wait = true;
         b.own = own;
+        self.has_rt_wait.store(true, Ordering::Relaxed);
+        self.has_rt_boundary.store(true, Ordering::Release);
     }
 
     fn rt_boundary_now(&self) -> Option<crate::rt::buildq::Boundary> {
-        if crate::rt::buildq::mode() == crate::rt::buildq::OFF {
+        if crate::rt::buildq::mode() == crate::rt::buildq::OFF
+            || !self.has_rt_boundary.load(Ordering::Acquire)
+        {
             return None;
         }
         let b = self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner());
@@ -14238,7 +14539,8 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if crate::rt::buildq::mode() != crate::rt::buildq::OFF {
+        self.has_rt_wait.store(false, Ordering::Relaxed);
+        if self.has_rt_boundary.swap(false, Ordering::Relaxed) {
             self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if self.has_card_constants.swap(false, Ordering::Relaxed)
@@ -15240,10 +15542,12 @@ impl HostList {
 
     /// Bumps the list's indirect-argument invalidation epoch when a GPU
     /// command (barrier, dispatch, copy, clear, or foreign pass) may alter
-    /// indirect argument buffers.
+    /// indirect argument buffers. Command-list recording is single-threaded, so
+    /// load+store avoids `LOCK XADD` bus traffic.
     #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
-        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+        let next = self.indirect_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.indirect_epoch.store(next, Ordering::Relaxed);
     }
 
     /// Current indirect-argument invalidation epoch for this recording.

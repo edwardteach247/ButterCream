@@ -447,6 +447,13 @@ fn pool_needs_warm(pool: &Pool, kind: Kind, hs: u64, target_spares: usize) -> bo
     max_active_free < warm_threshold(kind)
 }
 
+#[inline]
+fn card_transient_has_headroom(hs: u64) -> bool {
+    const HEADROOM: u64 = 256 << 20;
+    crate::cardmem::cached_figures()
+        .is_some_and(|f| f.used.saturating_add(hs).saturating_add(HEADROOM) <= f.budget)
+}
+
 fn start_warmer() {
     static STARTED: Once = Once::new();
     if !prewarm_enabled() {
@@ -495,8 +502,12 @@ fn start_warmer() {
                     // Don't compete with a foreground CreateHeap of the same kind.
                     let Ok(_creating) = CREATING[idx].try_lock() else { continue };
                     loop {
-                        let card_pressure =
-                            kind.is_card() && (crate::cardmem::low_vram() || crate::cardmem::over_target());
+                        let card_pressure = if kind == Kind::CardTransient {
+                            crate::cardmem::low_vram()
+                                || (crate::cardmem::over_target() && !card_transient_has_headroom(hs))
+                        } else {
+                            kind.is_card() && (crate::cardmem::low_vram() || crate::cardmem::over_target())
+                        };
                         let tight = tight_card_vram(idx);
                         let target_spares = spare_cap_for(idx, card_pressure, tight);
                         if target_spares == 0 {
@@ -577,13 +588,22 @@ fn request_warm(kind: Kind) {
     if !prewarm_enabled() {
         return;
     }
-    if kind.is_card()
-        && (crate::cardmem::low_vram()
-            || crate::cardmem::over_target()
-            || crate::cardmem::settling()
-            || !crate::cardmem::may_grow(heap_size(kind)))
-    {
-        return;
+    if kind.is_card() {
+        let hs = heap_size(kind);
+        let blocked = if kind == Kind::CardTransient {
+            crate::cardmem::low_vram()
+                || crate::cardmem::settling()
+                || (crate::cardmem::over_target() && !card_transient_has_headroom(hs))
+                || !crate::cardmem::may_grow(hs)
+        } else {
+            crate::cardmem::low_vram()
+                || crate::cardmem::over_target()
+                || crate::cardmem::settling()
+                || !crate::cardmem::may_grow(hs)
+        };
+        if blocked {
+            return;
+        }
     }
     start_warmer();
     let bit = 1u16 << (kind as u16);
