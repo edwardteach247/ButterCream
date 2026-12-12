@@ -160,15 +160,29 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+const SHADER_HEAPS_INLINE: usize = 8;
+
+/// Cache-line-aligned immutable snapshot of live shader-visible descriptor heaps
+/// stored as `(start, span, heap_ptr)` where `span = end.saturating_sub(start)`.
+/// The first 2 heaps sit alongside `count` inside the first 64-byte cache line
+/// so [`shader_slot`] resolves shader-heap hits inline without a cold call or
+/// `Vec` indirection.
+#[repr(align(64))]
+struct ShaderHeapSnap {
+    count: usize,
+    entries: [(u64, u64, usize); SHADER_HEAPS_INLINE],
+    overflow: Vec<(u64, u64, usize)>,
+}
+
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
 /// recording thread asks at every descriptor the title writes, and a lock's
 /// count, even one only read, is a line of memory they pass between them. A
-/// list is published whole and stays for the run (a reader may be in it):
+/// snapshot is published whole and stays for the run (a reader may be in it):
 /// one for each heap made or dropped, a few a run. A reader in an older
-/// list may find a heap dropped since, where the lock had the drop wait for
+/// snapshot may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<ShaderHeapSnap> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Conservative address envelope `[SHADER_HEAPS_MIN, SHADER_HEAPS_MIN + SHADER_HEAPS_LEN)`
@@ -183,14 +197,26 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
     let (mut lo, mut hi) = (u64::MAX, 0u64);
-    for &(s, e, _) in heaps.iter() {
+    let mut entries = [(0u64, 0u64, 0usize); SHADER_HEAPS_INLINE];
+    let mut overflow = Vec::new();
+    for (i, &(s, e, h)) in heaps.iter().enumerate() {
         lo = lo.min(s);
         hi = hi.max(e);
+        let item = (s, e.saturating_sub(s), h);
+        if i < SHADER_HEAPS_INLINE {
+            entries[i] = item;
+        } else {
+            overflow.push(item);
+        }
     }
-    let read = Box::leak(Box::new(heaps.clone()));
+    let read = Box::leak(Box::new(ShaderHeapSnap {
+        count: heaps.len(),
+        entries,
+        overflow,
+    }));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
-    SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Relaxed);
-    SHADER_HEAPS_LEN.store(hi.saturating_sub(lo), std::sync::atomic::Ordering::Relaxed);
+    SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
+    SHADER_HEAPS_LEN.store(hi.saturating_sub(lo), std::sync::atomic::Ordering::Release);
 }
 
 /// Whether any shader-visible descriptor heap overlaps `[start, start + len)`.
@@ -204,11 +230,23 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     if span == 0 || start >= min.saturating_add(span) || end <= min {
         return false;
     }
-    // SAFETY: null, or a list published for the run.
-    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+    // SAFETY: null, or a snapshot published for the run.
+    let Some(snap) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
         return false;
     };
-    heaps.iter().any(|&(hs, he, _)| start < he && hs < end)
+    let n = snap.count.min(SHADER_HEAPS_INLINE);
+    for &(hs, hspan, _) in &snap.entries[..n] {
+        if hspan > 0 && start < hs.saturating_add(hspan) && hs < end {
+            return true;
+        }
+    }
+    if snap.count > SHADER_HEAPS_INLINE {
+        return snap
+            .overflow
+            .iter()
+            .any(|&(hs, hspan, _)| hspan > 0 && start < hs.saturating_add(hspan) && hs < end);
+    }
+    false
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
@@ -219,18 +257,31 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     if handle.wrapping_sub(min) >= span {
         return None;
     }
-    shader_slot_slow(handle)
+    // SAFETY: null, or a snapshot published for the run.
+    let snap = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+    let n = snap.count.min(SHADER_HEAPS_INLINE);
+    for &(start, hspan, at) in &snap.entries[..n] {
+        if handle.wrapping_sub(start) < hspan {
+            // SAFETY: a heap is in the snapshot until it is dropped, and the title
+            // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+            let heap = unsafe { &*(at as *const Heap) };
+            return Some((heap, heap.index(handle)?));
+        }
+    }
+    if snap.count > SHADER_HEAPS_INLINE {
+        return shader_slot_overflow(snap, handle);
+    }
+    None
 }
 
 #[cold]
 #[inline(never)]
-fn shader_slot_slow<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
+fn shader_slot_overflow<'a>(snap: &ShaderHeapSnap, handle: u64) -> Option<(&'a Heap, u32)> {
+    let &(_, _, at) = snap
+        .overflow
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: a heap is in the list until it is dropped, and the title
+        .find(|&&(start, hspan, _)| handle.wrapping_sub(start) < hspan)?;
+    // SAFETY: a heap is in the snapshot until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))

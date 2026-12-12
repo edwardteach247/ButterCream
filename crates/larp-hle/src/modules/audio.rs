@@ -1635,10 +1635,24 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// Priority for the CPU-bound `larp XMA decoder` thread when `LARP_XMA_PRIORITY`
+/// is unset: stays at `NORMAL` under default `AboveNormal`/`Normal` audio tuning
+/// (50 ms XMA ring buffer provides ample headroom without preempting title render
+/// threads on 8C/16T), while honoring explicit `LARP_AUDIO_PRIORITY=critical`.
+fn xma_decoder_priority(audio_priority: AudioPriority) -> AudioPriority {
+    match audio_priority {
+        AudioPriority::Critical => AudioPriority::Critical,
+        AudioPriority::AboveNormal | AudioPriority::Normal => AudioPriority::Normal,
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from. Runs at MMCSS "Pro Audio" +
-/// `TIME_CRITICAL` (`LARP_AUDIO_PRIORITY`, default on) unless an explicit
-/// `LARP_XMA_PRIORITY=<-2..2>` is provided.
+/// rings now: a voice just enabled or read from. Runs at `NORMAL` priority by
+/// default (keeping CPU-bound XMA decode from preempting title render threads,
+/// while real-time WASAPI audio output stays at `LARP_AUDIO_PRIORITY`),
+/// promotes to MMCSS "Pro Audio" + `TIME_CRITICAL` when
+/// `LARP_AUDIO_PRIORITY=critical`, or honors an explicit
+/// `LARP_XMA_PRIORITY=<-2..2>`.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
@@ -1662,8 +1676,13 @@ fn wake_decoder() {
                             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         }
                     } else {
-                        let priority = raise_for_audio(tuning().priority);
-                        tracing::info!(priority, "XMA decoder thread started");
+                        let audio_priority = tuning().priority;
+                        let priority = raise_for_audio(xma_decoder_priority(audio_priority));
+                        tracing::info!(
+                            priority,
+                            audio_priority = ?audio_priority,
+                            "XMA decoder thread started"
+                        );
                     }
                     let mut busy = Vec::new();
                     loop {
@@ -2663,6 +2682,13 @@ mod tests {
         assert_eq!(parse_ms(Some("0"), 60, 500), 0);
         assert_eq!(parse_ms(Some("9000"), 60, 500), 500);
         assert_eq!(parse_ms(Some("lots"), 60, 500), 60);
+    }
+
+    #[test]
+    fn xma_decoder_defaults_to_normal_unless_audio_priority_is_critical() {
+        assert_eq!(xma_decoder_priority(AudioPriority::AboveNormal), AudioPriority::Normal);
+        assert_eq!(xma_decoder_priority(AudioPriority::Normal), AudioPriority::Normal);
+        assert_eq!(xma_decoder_priority(AudioPriority::Critical), AudioPriority::Critical);
     }
 
     fn test_voice(samples: usize) -> Voice {

@@ -4414,11 +4414,12 @@ impl<'a> HoldingEntry<'a> {
     }
 }
 
-/// Lock-free 16-entry ring of recent pure-insert / shadow-fill `OPENED` deltas
+/// Lock-free 64-entry ring of recent pure-insert / shadow-fill `OPENED` deltas
 /// (seqlock-guarded by `seq`) paired with `OPENED_REMOVED` so
-/// `BARRIER_COPY_CACHE` selectively validates cached slots on non-overlapping
-/// buffer registrations instead of wiping all 2,048 entries on every `OPENED` bump.
-const OPENED_DELTA_CAP: usize = 16;
+/// `BARRIER_COPY_CACHE` and `KEPT_ANSWERS` selectively validate cached slots on
+/// non-overlapping buffer registrations instead of wiping all entries on every
+/// `OPENED` bump.
+const OPENED_DELTA_CAP: usize = 64;
 
 struct OpenedDelta {
     seq: AtomicU64,
@@ -4630,6 +4631,11 @@ impl BuffersTable {
             None
         };
         let old = self.map.insert(key, entry);
+        if let Some(ref prev) = old
+            && let Some(obj) = &prev.object
+        {
+            obj.invalidate_cached_shadow();
+        }
         let old_unaligned = old.as_ref().is_some_and(|prev| prev.end.saturating_sub(key.0) & 15 != 0);
         if new_unaligned && !old_unaligned {
             self.note_unaligned_add(key.0);
@@ -4659,6 +4665,9 @@ impl BuffersTable {
 
     fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
         let old = self.map.remove(key)?;
+        if let Some(obj) = &old.object {
+            obj.invalidate_cached_shadow();
+        }
         if old.end.saturating_sub(key.0) & 15 != 0 {
             self.note_unaligned_sub(key.0);
         }
@@ -4729,15 +4738,18 @@ struct Kept {
 /// Per-thread answer cache for [`found`] and [`find_bounded`].
 /// `fed` is guarded by its own `FED_OPENED` generation so non-fed buffer traffic
 /// never evicts it; `other` stores compact `(from, until, end)` spans in a
-/// contiguous 384-byte SoA array (`6` cache lines) with MRU promotion on hits,
-/// accessed via `UnsafeCell` (zero `RefCell` borrow-flag overhead).
+/// contiguous SoA array with MRU promotion on hits and selective `OPENED_RING`
+/// validation across pure-insert `OPENED` bumps, accessed via `UnsafeCell`
+/// (zero `RefCell` borrow-flag overhead).
 struct KeptCache {
     fed_opened: u64,
     fed: Option<Kept>,
     opened: u64,
+    opened_removed: u64,
     len: usize,
     next: usize,
     spans: [(u64, u64, u64); KEPT],
+    verified_opened: [u64; KEPT],
     other: [Option<Kept>; KEPT],
 }
 
@@ -4747,27 +4759,49 @@ impl KeptCache {
             fed_opened: u64::MAX,
             fed: None,
             opened: u64::MAX,
+            opened_removed: u64::MAX,
             len: 0,
             next: 0,
             spans: [(0, 0, 0); KEPT],
+            verified_opened: [0; KEPT],
             other: [const { None }; KEPT],
         }
     }
 
     #[inline]
-    fn reset_other(&mut self, opened: u64) {
+    fn reset_other(&mut self, opened: u64, opened_removed: u64) {
         for slot in &mut self.other[..self.len] {
             *slot = None;
         }
         self.len = 0;
         self.next = 0;
         self.opened = opened;
+        self.opened_removed = opened_removed;
+    }
+
+    /// Synchronizes `other` against `opened` without wiping entries when only
+    /// `<= OPENED_DELTA_CAP` pure inserts/shadow-fills occurred (`OPENED_REMOVED`
+    /// unchanged); individual matching slots are then validated against
+    /// `OPENED_RING` via `verified_opened[i]`.
+    #[inline]
+    fn sync_other(&mut self, opened: u64) -> bool {
+        if self.opened == opened {
+            return true;
+        }
+        let removed = OPENED_REMOVED.load(Ordering::Acquire);
+        if removed != self.opened_removed || opened.wrapping_sub(self.opened) > OPENED_DELTA_CAP as u64 {
+            self.reset_other(opened, removed);
+            return false;
+        }
+        self.opened = opened;
+        true
     }
 
     #[inline]
     fn swap_to_front(&mut self, i: usize) {
         if i > 0 {
             self.spans.swap(0, i);
+            self.verified_opened.swap(0, i);
             self.other.swap(0, i);
         }
     }
@@ -4777,6 +4811,7 @@ impl KeptCache {
         let last = self.len - 1;
         if i != last {
             self.spans[i] = self.spans[last];
+            self.verified_opened[i] = self.verified_opened[last];
             self.other[i] = self.other[last].take();
         } else {
             self.other[i] = None;
@@ -4821,7 +4856,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 16;
+const KEPT: usize = 32;
 
 thread_local! {
     /// The thread's kept answers (dedicated fed-heap slot + SoA MRU non-fed slots).
@@ -4911,14 +4946,21 @@ fn kept_single_copy_with(address: u64, end: u64, on_copy: &mut impl FnMut(&Arc<S
             cache.fed_opened = fed_o;
         }
         let opened = OPENED.load(Ordering::Acquire);
-        if cache.opened != opened {
-            cache.reset_other(opened);
+        if !cache.sync_other(opened) {
             return None;
         }
-        let len = cache.len;
-        for i in 0..len {
+        let mut i = 0;
+        while i < cache.len {
             let (from, until, kend) = cache.spans[i];
             if from <= address && end <= until && end <= kend {
+                if cache.verified_opened[i] != opened {
+                    if opened_deltas_disjoint(cache.verified_opened[i], opened, from, until.max(kend)) {
+                        cache.verified_opened[i] = opened;
+                    } else {
+                        cache.remove_at(i);
+                        continue;
+                    }
+                }
                 let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
@@ -4930,6 +4972,7 @@ fn kept_single_copy_with(address: u64, end: u64, on_copy: &mut impl FnMut(&Arc<S
                 cache.remove_at(i);
                 return None;
             }
+            i += 1;
         }
         None
     });
@@ -4975,14 +5018,21 @@ fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
             cache.fed_opened = fed_o;
         }
         let opened = OPENED.load(Ordering::Acquire);
-        if cache.opened != opened {
-            cache.reset_other(opened);
+        if !cache.sync_other(opened) {
             return None;
         }
-        let len = cache.len;
-        for i in 0..len {
+        let mut i = 0;
+        while i < cache.len {
             let (from, until, kend) = cache.spans[i];
             if from <= address && address < until && end <= kend {
+                if cache.verified_opened[i] != opened {
+                    if opened_deltas_disjoint(cache.verified_opened[i], opened, from, until.max(kend)) {
+                        cache.verified_opened[i] = opened;
+                    } else {
+                        cache.remove_at(i);
+                        continue;
+                    }
+                }
                 let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
@@ -5002,6 +5052,7 @@ fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
                 cache.remove_at(i);
                 return None;
             }
+            i += 1;
         }
         None
     })
@@ -5028,14 +5079,21 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
             cache.fed_opened = fed_o;
         }
         let opened = OPENED.load(Ordering::Acquire);
-        if cache.opened != opened {
-            cache.reset_other(opened);
+        if !cache.sync_other(opened) {
             return None;
         }
-        let len = cache.len;
-        for i in 0..len {
+        let mut i = 0;
+        while i < cache.len {
             let (from, until, kend) = cache.spans[i];
             if from <= address && address < until && end <= kend {
+                if cache.verified_opened[i] != opened {
+                    if opened_deltas_disjoint(cache.verified_opened[i], opened, from, until.max(kend)) {
+                        cache.verified_opened[i] = opened;
+                    } else {
+                        cache.remove_at(i);
+                        continue;
+                    }
+                }
                 let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
@@ -5047,6 +5105,7 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
                 cache.remove_at(i);
                 return None;
             }
+            i += 1;
         }
         None
     });
@@ -5056,7 +5115,7 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
 /// The calling thread keeps `answer`, and lets go the answers the table's
 /// change has ended, with their copies; the fed heap has its own slot guarded
 /// by `FED_OPENED`, and non-fed misses preserve slot 0 (MRU).
-fn keep(opened: u64, fed_opened: u64, fed: bool, mut answer: Kept) {
+fn keep(opened: u64, opened_removed: u64, fed_opened: u64, fed: bool, mut answer: Kept) {
     KEPT_ANSWERS.with(|cell| {
         // SAFETY: leaf TLS access, no re-entrant calls.
         let cache = unsafe { &mut *cell.get() };
@@ -5068,12 +5127,15 @@ fn keep(opened: u64, fed_opened: u64, fed: bool, mut answer: Kept) {
             cache.fed = Some(answer);
             return;
         }
-        if cache.opened != opened {
-            cache.reset_other(opened);
+        if cache.opened_removed != opened_removed || opened.wrapping_sub(cache.opened) > OPENED_DELTA_CAP as u64 {
+            cache.reset_other(opened, opened_removed);
+        } else if cache.opened != opened {
+            cache.opened = opened;
         }
         let span = (answer.from, answer.until, answer.end);
         for i in 0..cache.len {
             if cache.spans[i] == span {
+                cache.verified_opened[i] = opened;
                 cache.other[i] = Some(answer);
                 return;
             }
@@ -5081,11 +5143,13 @@ fn keep(opened: u64, fed_opened: u64, fed: bool, mut answer: Kept) {
         if cache.len < KEPT {
             let idx = cache.len;
             cache.spans[idx] = span;
+            cache.verified_opened[idx] = opened;
             cache.other[idx] = Some(answer);
             cache.len = idx + 1;
         } else {
             let slot = 1 + (cache.next % (KEPT - 1));
             cache.spans[slot] = span;
+            cache.verified_opened[slot] = opened;
             cache.other[slot] = Some(answer);
             cache.next = cache.next.wrapping_add(1);
         }
@@ -5215,6 +5279,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
 /// with their copies, which the lists and uploads that hold them keep
 /// alive.
 pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
+    object.invalidate_cached_shadow();
     let start = object.start as u64;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_write();
@@ -5241,6 +5306,16 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    if object.in_class() {
+        match object.cached_shadow_fast() {
+            crate::bufobj::CachedShadow::BeforeUse => return crate::bufobj::Closed::BeforeUse,
+            crate::bufobj::CachedShadow::Hit(shadow) => {
+                owned_upload(&shadow, Upload::Written);
+                return crate::bufobj::Closed::Sent;
+            }
+            crate::bufobj::CachedShadow::Lookup => {}
+        }
+    }
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -5266,6 +5341,17 @@ pub(crate) fn object_written_at_submit(
     object: &Arc<crate::bufobj::Object>,
     this_submission: u64,
 ) -> crate::bufobj::Closed {
+    if object.in_class() {
+        match object.cached_shadow_fast() {
+            crate::bufobj::CachedShadow::BeforeUse => return crate::bufobj::Closed::BeforeUse,
+            crate::bufobj::CachedShadow::Hit(shadow) => {
+                owned_upload(&shadow, Upload::Written);
+                shadow.note_submitted(this_submission);
+                return crate::bufobj::Closed::Sent;
+            }
+            crate::bufobj::CachedShadow::Lookup => {}
+        }
+    }
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -6087,7 +6173,7 @@ impl BarrierCopyCache {
                 }
             }
         } else if self.opened != opened {
-            // Pure-insert / shadow-fill deltas <= 16: preserve cached slots and
+            // Pure-insert / shadow-fill deltas <= OPENED_DELTA_CAP: preserve cached slots and
             // selectively validate each accessed slot against `OPENED_RING`.
             self.opened = opened;
         }
@@ -7216,11 +7302,13 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                             });
                         }
                         let o = OPENED.load(Ordering::Acquire);
+                        let rem = OPENED_REMOVED.load(Ordering::Acquire);
                         let fo = FED_OPENED.load(Ordering::Acquire);
                         let entry_end = entry.end();
                         let bounded_obj = if NEED_BOUNDED { Some(object.clone()) } else { None };
                         keep(
                             o,
+                            rem,
                             fo,
                             false,
                             Kept {
@@ -7263,10 +7351,12 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                             KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                         }
                         let o = OPENED.load(Ordering::Acquire);
+                        let rem = OPENED_REMOVED.load(Ordering::Acquire);
                         let fo = FED_OPENED.load(Ordering::Acquire);
                         let entry_end = entry.end();
                         keep(
                             o,
+                            rem,
                             fo,
                             is_fed,
                             Kept {
@@ -7447,6 +7537,9 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                     crate::descriptor::stage::changed(key.0, entry_end);
                 }
                 entry.shadow = Some(copy.clone());
+                if let Some(object) = &copy.uploaded {
+                    object.set_cached_shadow(Arc::downgrade(&copy));
+                }
                 map.wide_set_shadow(key, entry_end, Some(copy.clone()));
                 map.mark_opened_range(key.0, entry_end, old.is_some());
                 drop(map);
@@ -7847,6 +7940,9 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
             return false;
         };
         let end = entry.end;
+        if let Some(object) = &entry.object {
+            object.invalidate_cached_shadow();
+        }
         let old = entry.shadow.take();
         map.wide_set_shadow(key, end, None);
         map.mark_opened_range(start, end, true);

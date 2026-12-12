@@ -3219,6 +3219,19 @@ fn compute_card_check_enabled() -> bool {
     })
 }
 
+/// Default ON (`LARP_FAST_PRESENT_SUBMIT=0` disables): submit the back-buffer
+/// present copy list directly on `GRAPHICS` via [`Host::execute_present_copy`]
+/// instead of running full `Host::submit` preparation.
+#[inline]
+fn fast_present_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FAST_PRESENT_SUBMIT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+        })
+    })
+}
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -13286,6 +13299,52 @@ impl Host {
         number
     }
 
+    /// Lightweight submission path for the present back-buffer copy list
+    /// (`LARP_FAST_PRESENT_SUBMIT`, default ON): executes and signals only
+    /// `list` on `GRAPHICS` ordered behind any active async compute work,
+    /// bypassing full `Host::submit` preparation (write-watch, descriptor/slot
+    /// drains, `PreBatch`, `Touch::of`, and buffer-copy scans).
+    fn execute_present_copy(&self, list: &HostList) -> u64 {
+        crate::queue::drain_submit_lane();
+        late_threads();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let compute_sent = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        if compute_sent > 0 {
+            self.order(crate::queues::GRAPHICS, compute_sent, crate::queues::WHY_SHARED);
+        }
+        let lists = [Some(list.list.clone().into())];
+        let (_, fence) = match self.send_groups(&mut submitted, crate::queues::GRAPHICS, &lists, &[]) {
+            Ok(sent) => sent,
+            Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+        };
+        self.card_sent(crate::queues::GRAPHICS);
+        {
+            let mut line = line();
+            line.lists += 1;
+            line.line.push(Late::Run(Flight {
+                number: this_submission,
+                queue: crate::queues::GRAPHICS,
+                fence,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: crate::cardzones::layers_sent(1, crate::queues::GRAPHICS),
+                sent_at: crate::cardzones::sent_at(),
+                effects: false,
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        this_submission
+    }
+
     /// Waits until the thread that lands flights ([`relay_worker`]) has
     /// landed everything in the air ([`late`]) and nothing is being landed.
     /// Every point that settled the flights comes here, so each still sees
@@ -15721,6 +15780,13 @@ impl HostList {
     #[inline]
     pub(crate) fn set_bound_view_heap(&self, heap: usize) {
         self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    /// Peeks the pending plane-pass state on this list without clearing it.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn peek_pass_state(&self) -> u8 {
+        self.pass_state.load(Ordering::Relaxed)
     }
 
     /// Before a draw or dispatch sets anything on the list: returns what state
@@ -19547,7 +19613,11 @@ impl Host {
             } else {
                 match slot {
                     Some(i) => {
-                        let flown = self.execute_own(copy);
+                        let flown = if fast_present_submit() {
+                            self.execute_present_copy(copy)
+                        } else {
+                            self.execute_own(copy)
+                        };
                         p.ahead[i].1 = flown;
                         flown
                     }
@@ -21837,5 +21907,22 @@ mod blackwell_and_waterfall_tests {
         shown.store(new.0 as usize, Ordering::Release);
         clear_if_shown(&shown, old);
         assert!(matches_title_window(new, &shown, || None));
+    }
+
+    #[test]
+    fn landable_respects_queue_order() {
+        assert_eq!(landable(&[], [0, 0]), 0);
+        let line = [
+            Some((0, 1)),
+            None,
+            Some((1, 2)),
+            None,
+            Some((0, 2)),
+        ];
+        assert_eq!(landable(&line, [0, 2]), 0);
+        assert_eq!(landable(&line, [1, 1]), 2);
+        assert_eq!(landable(&line, [2, 1]), 2);
+        assert_eq!(landable(&line, [1, 2]), 4);
+        assert_eq!(landable(&line, [2, 2]), 5);
     }
 }
