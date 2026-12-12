@@ -70,6 +70,9 @@ struct AllocInfoCached {
 };
 
 static const size_t ALLOC_INFO_CACHE_CAP = 16384;
+static const size_t TLS_INFO_SLOTS = 128;
+
+typedef int (*LarpMayGrowFn)(UINT64 block_bytes);
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
@@ -79,6 +82,14 @@ struct Heaps {
     SRWLOCK info_lock;
     std::unordered_map<AllocInfoKey, AllocInfoCached, AllocInfoKeyHash> info_cache;
 };
+
+struct AllocInfoTlsEntry {
+    const Heaps* heaps;
+    AllocInfoKey key;
+    AllocInfoCached value;
+};
+
+static thread_local AllocInfoTlsEntry tls_info_cache[TLS_INFO_SLOTS] = {};
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
@@ -181,11 +192,23 @@ static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RE
         static_cast<UINT32>(asked->Layout),
         static_cast<UINT32>(asked->Flags),
     };
+    // Lock-free per-thread L1 direct-mapped cache in front of `info_lock`
+    // (`LARP_TEXHEAP_FAST=cache` / LarpCeption f23fa82, NoxVI / REA): eliminates
+    // cross-thread SRWLOCK atomic traffic across streaming/detile workers.
+    const size_t tls_idx = AllocInfoKeyHash{}(key) & (TLS_INFO_SLOTS - 1);
+    AllocInfoTlsEntry& tls_slot = tls_info_cache[tls_idx];
+    if (tls_slot.heaps == heaps && tls_slot.key == key) {
+        *out = tls_slot.value;
+        return out->whole.SizeInBytes != UINT64_MAX;
+    }
     AcquireSRWLockShared(&heaps->info_lock);
     auto it = heaps->info_cache.find(key);
     if (it != heaps->info_cache.end()) {
         *out = it->second;
         ReleaseSRWLockShared(&heaps->info_lock);
+        tls_slot.heaps = heaps;
+        tls_slot.key = key;
+        tls_slot.value = *out;
         return out->whole.SizeInBytes != UINT64_MAX;
     }
     ReleaseSRWLockShared(&heaps->info_lock);
@@ -202,16 +225,21 @@ static bool cached_alloc_info(Heaps* heaps, ID3D12Device* device, const D3D12_RE
         heaps->info_cache.emplace(key, computed);
     }
     ReleaseSRWLockExclusive(&heaps->info_lock);
+    tls_slot.heaps = heaps;
+    tls_slot.key = key;
+    tls_slot.value = computed;
     *out = computed;
     return true;
 }
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
-// `larp_d3d12ma_texture`'s, without the 4.
+// `larp_d3d12ma_texture`'s, without the 4. When `late_grow` is non-null, existing heaps are tried
+// first with `ALLOCATION_FLAG_NEVER_ALLOCATE` and `late_grow(block)` is queried only if a new heap
+// block is actually needed (eliminating per-texture `cardmem::may_grow` lock traffic).
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     LarpMayGrowFn late_grow, ID3D12Resource** texture, UINT32* how) {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -230,12 +258,25 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
         // `STRATEGY_MIN_MEMORY` (which linearly walks `prevListIndex` under the
         // exclusive pool mutex, causing 35-51 ms `create_tex` lock-convoy hitches).
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+        if (late_grow != nullptr) {
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            *how = 1;
+            if (FAILED(hr)) {
+                const int may = late_grow(heaps->block);
+                in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+                if (!may) {
+                    *how = 1;
+                }
+            }
+        } else {
+            in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            if (FAILED(hr) && !grow) {
+                in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;
@@ -250,15 +291,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     return hr;
 }
 
-// A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
-// `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
-// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
-// larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
-// 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
-// device said it places on 4 KiB and then does not is placed at the default alignment.
-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                            D3D12_RESOURCE_STATES state, BOOL grow, LarpMayGrowFn late_grow,
+                            ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -268,7 +303,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     if (info_set.has_small) {
         desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         *bytes = info_set.small_4k.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info_set.small_4k, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info_set.small_4k, true, state, grow, late_grow, texture, how))) {
             *how += 4;
             *saved = info_set.whole.SizeInBytes - info_set.small_4k.SizeInBytes;
             return S_OK;
@@ -276,18 +311,33 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = info_set.whole.SizeInBytes;
-    return place(heaps, device, &desc, &info_set.whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &info_set.whole, false, state, grow, late_grow, texture, how);
 }
 
-// Allocates a D3D12MA piece for a texture of `asked` without calling `CreatePlacedResource`,
-// so the Rust caller can call `ID3D12Device10::CreatePlacedResource2` (with enhanced barrier
-// initial layout, clear value, and castable formats) and then attach the piece via
-// `larp_d3d12ma_attach_piece` (or release it via `larp_d3d12ma_release_piece` on failure).
-// Returns E_OUTOFMEMORY for textures larger than `heaps->block` so the caller commits them.
-extern "C" HRESULT larp_d3d12ma_alloc(
-    Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, BOOL grow, BOOL allow_4k,
-    ID3D12Heap** out_heap, UINT64* out_offset, void** out_piece, UINT64* out_bytes, UINT64* out_alignment,
-    UINT32* out_how, UINT64* out_saved) {
+// A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
+// `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
+// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
+// larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
+// 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
+// device said it places on 4 KiB and then does not is placed at the default alignment.
+extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+    return texture_with(heaps, device, asked, state, grow, nullptr, texture, bytes, how, saved);
+}
+
+// `larp_d3d12ma_texture` with late budget query: tries existing heaps first and queries `late_grow`
+// only when a pool needs a new block.
+extern "C" HRESULT larp_d3d12ma_texture_late(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                                D3D12_RESOURCE_STATES state, LarpMayGrowFn late_grow,
+                                                ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved) {
+    return texture_with(heaps, device, asked, state, TRUE, late_grow, texture, bytes, how, saved);
+}
+
+static HRESULT alloc_with(
+    Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, BOOL grow, LarpMayGrowFn late_grow,
+    BOOL allow_4k, ID3D12Heap** out_heap, UINT64* out_offset, void** out_piece, UINT64* out_bytes,
+    UINT64* out_alignment, UINT32* out_how, UINT64* out_saved) {
     *out_heap = nullptr;
     *out_offset = 0;
     *out_piece = nullptr;
@@ -314,14 +364,28 @@ extern "C" HRESULT larp_d3d12ma_alloc(
     in.CustomPool = heaps->pools[on_small ? 2 : target];
     // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
     // `STRATEGY_MIN_MEMORY` to eliminate exclusive pool-mutex streaming hitches.
-    in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* piece = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    HRESULT hr;
     UINT32 how = 0;
-    if (FAILED(hr) && !grow) {
-        in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+    if (late_grow != nullptr) {
+        in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
-        how = 1;
+        if (FAILED(hr)) {
+            const int may = late_grow(heaps->block);
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+            if (!may) {
+                how = 1;
+            }
+        }
+    } else {
+        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+        if (FAILED(hr) && !grow) {
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+            how = 1;
+        }
     }
     if (FAILED(hr) || !piece) return FAILED(hr) ? hr : E_OUTOFMEMORY;
     *out_heap = piece->GetHeap();
@@ -335,6 +399,27 @@ extern "C" HRESULT larp_d3d12ma_alloc(
     }
     *out_how = how;
     return S_OK;
+}
+
+// Allocates a D3D12MA piece for a texture of `asked` without calling `CreatePlacedResource`,
+// so the Rust caller can call `ID3D12Device10::CreatePlacedResource2` (with enhanced barrier
+// initial layout, clear value, and castable formats) and then attach the piece via
+// `larp_d3d12ma_attach_piece` (or release it via `larp_d3d12ma_release_piece` on failure).
+// Returns E_OUTOFMEMORY for textures larger than `heaps->block` so the caller commits them.
+extern "C" HRESULT larp_d3d12ma_alloc(
+    Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, BOOL grow, BOOL allow_4k,
+    ID3D12Heap** out_heap, UINT64* out_offset, void** out_piece, UINT64* out_bytes, UINT64* out_alignment,
+    UINT32* out_how, UINT64* out_saved) {
+    return alloc_with(heaps, device, asked, grow, nullptr, allow_4k, out_heap, out_offset, out_piece, out_bytes,
+                      out_alignment, out_how, out_saved);
+}
+
+extern "C" HRESULT larp_d3d12ma_alloc_late(
+    Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked, LarpMayGrowFn late_grow, BOOL allow_4k,
+    ID3D12Heap** out_heap, UINT64* out_offset, void** out_piece, UINT64* out_bytes, UINT64* out_alignment,
+    UINT32* out_how, UINT64* out_saved) {
+    return alloc_with(heaps, device, asked, TRUE, late_grow, allow_4k, out_heap, out_offset, out_piece, out_bytes,
+                      out_alignment, out_how, out_saved);
 }
 
 // Attaches `piece` to `texture`'s private data and drops the caller's temporary ref on `piece`.

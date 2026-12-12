@@ -466,6 +466,9 @@ pub(crate) struct Hosted {
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
+    /// Undrained early-prewarm bytes accounted in `EARLY_UNDRAINED_BYTES` (0 when not
+    /// prewarmed early or once drained/dropped).
+    early_counted: AtomicU64,
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
 }
@@ -499,6 +502,19 @@ static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
+/// Undrained off-thread early-prewarmed textures (`make_early`) bounded to prevent
+/// unbounded streaming bursts from spiking VRAM ahead of drains (`larpcity/larp` #3092).
+const EARLY_MAX_COUNT: u64 = 256;
+const EARLY_MAX_BYTES: u64 = 64 << 20;
+static EARLY_UNDRAINED_COUNT: AtomicU64 = AtomicU64::new(0);
+static EARLY_UNDRAINED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn early_budget_allows() -> bool {
+    EARLY_UNDRAINED_COUNT.load(Relaxed) < EARLY_MAX_COUNT
+        && EARLY_UNDRAINED_BYTES.load(Relaxed) < EARLY_MAX_BYTES
+}
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
@@ -530,6 +546,7 @@ impl Hosted {
             rest: SHADER_READ,
             first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
             urgent: AtomicBool::new(false),
+            early_counted: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -592,9 +609,66 @@ impl Hosted {
         }
     }
 
+    /// Called by `larp-textures-*` / `LARP_TEX_MAKE=ahead` to pre-create the host
+    /// texture off-thread WITHOUT poisoning `self.made` on transient failure (so the
+    /// drain thread can still retry cleanly) and bounded by [`EARLY_MAX_COUNT`] /
+    /// [`EARLY_MAX_BYTES`] (`larpcity/larp` #3092).
+    pub(crate) fn make_early(&self) {
+        if self.made.get().is_some() || !early_budget_allows() {
+            return;
+        }
+        let _zone = larp_tracy::zone!("texture events: early host texture prewarm");
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (texture, bytes, recycled_state) = match crate::texheap::make::take(self.make_kind(), &self.desc) {
+            Some((texture, bytes, state)) => (texture, bytes, Some(state)),
+            None => {
+                let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
+                    // Do NOT write `Some(None)` into `self.made`: allow drain to retry later.
+                    return;
+                };
+                (texture, bytes, None)
+            }
+        };
+        if let Some(state) = recycled_state {
+            self.first_state.store(state.0 as u32, Relaxed);
+        }
+        match self.made.set(Some((texture, bytes))) {
+            Ok(()) => {
+                ALIVE[0].fetch_add(1, Relaxed);
+                ALIVE[1].fetch_add(bytes, Relaxed);
+                let sized = &ALIVE_BY[size_class(bytes)];
+                sized[0].fetch_add(1, Relaxed);
+                sized[1].fetch_add(bytes, Relaxed);
+                MADE[self.kind].fetch_add(1, Relaxed);
+                MADE_BY[Maker::Thread as usize].fetch_add(1, Relaxed);
+                let accounted = bytes.max(1);
+                if self.early_counted.compare_exchange(0, accounted, Relaxed, Relaxed).is_ok() {
+                    EARLY_UNDRAINED_COUNT.fetch_add(1, Relaxed);
+                    EARLY_UNDRAINED_BYTES.fetch_add(accounted, Relaxed);
+                }
+            }
+            Err(Some((dup, _))) => {
+                // Another thread won the race; drop our duplicate safely off-thread.
+                crate::host::retire_release(0, dup);
+            }
+            Err(None) => {}
+        }
+    }
+
+    #[inline]
+    fn clear_early_counted(&self) {
+        let prev = self.early_counted.swap(0, Relaxed);
+        if prev != 0 {
+            EARLY_UNDRAINED_COUNT.fetch_sub(1, Relaxed);
+            EARLY_UNDRAINED_BYTES.fetch_sub(prev, Relaxed);
+        }
+    }
+
     /// Called by the `LARP_TEX_MAKE=ahead` worker to pre-create the host texture off-thread.
     pub(crate) fn make_ahead(&self) {
-        let _ = self.texture(Maker::Thread);
+        self.make_early();
     }
 
     /// True if neither created nor failed yet.
@@ -613,6 +687,7 @@ impl Hosted {
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
         self.ready.store(true, Relaxed);
+        self.clear_early_counted();
     }
 
     /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
@@ -715,6 +790,7 @@ impl Hosted {
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
         self.ready.store(true, Relaxed);
+        self.clear_early_counted();
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
@@ -729,6 +805,7 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        self.clear_early_counted();
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
@@ -1193,7 +1270,7 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
                     match task {
                         TexTask::Detile(late) => read_late(&late, false),
                         TexTask::Precreate(hosted) => {
-                            let _ = hosted.texture(Maker::Thread);
+                            hosted.make_early();
                         }
                         TexTask::WarmArena => warm_arena_worker(),
                     }
@@ -1229,14 +1306,16 @@ fn send_late(late: &Arc<Late>) {
 /// in FIFO priority order ahead of detiling so `Host::mips_send` and
 /// `texture_drain` never stall waiting on synchronous `CreatePlacedResource`.
 pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade() {
+    if hosted.made().is_some() || hosted.unmade() || !early_budget_allows() {
         return;
     }
     if let Some(pool) = tex_pool() {
         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.precreate.push_back(hosted);
-        drop(q);
-        pool.1.notify_one();
+        if q.precreate.len() < EARLY_MAX_COUNT as usize {
+            q.precreate.push_back(hosted);
+            drop(q);
+            pool.1.notify_one();
+        }
     }
 }
 
@@ -1244,7 +1323,7 @@ pub(crate) fn prewarm_texture(hosted: Arc<Hosted>) {
 /// the worker queue mutex once, preserves FIFO arrival order, and wakes all
 /// workers when multiple textures arrive together.
 pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
-    if batch.is_empty() {
+    if batch.is_empty() || !early_budget_allows() {
         return;
     }
     if let Some(pool) = tex_pool() {
@@ -1252,6 +1331,9 @@ pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
         {
             let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
             for hosted in batch {
+                if q.precreate.len() >= EARLY_MAX_COUNT as usize {
+                    break;
+                }
                 if hosted.made().is_none() && !hosted.unmade() {
                     q.precreate.push_back(hosted);
                     added += 1;

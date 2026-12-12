@@ -1105,8 +1105,11 @@ impl RehydrateFingerprint {
             let g = h.descs + i * 56;
             let raw = read::<[u64; 7]>(g)?;
             let desc = describe(g, 0).ok()?;
-            for w in raw {
-                hh = fnv_word(hh, w);
+            for (idx, w) in raw.into_iter().enumerate() {
+                // `raw[1]` is `desc.transform` — a transient ring-buffer GPU VA whose
+                // address changes between rehydrates even when the 3x4 matrix contents
+                // are identical (hashed verbatim below). Hash presence only (`10-revictory` `88e5e597`).
+                hh = fnv_word(hh, if idx == 1 { u64::from(desc.transform != 0) } else { w });
             }
             if desc.transform != 0 {
                 let t = read::<[u64; 6]>(desc.transform)?;

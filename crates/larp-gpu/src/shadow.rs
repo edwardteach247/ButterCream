@@ -888,19 +888,38 @@ fn pooled(n: usize) -> Vec<u8> {
 }
 
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// of those up to `KEPT` bytes in all. Evicted buffers are dropped *outside*
+/// `POOL.lock()` so `VirtualFree` never blocks sibling streaming/submit threads
+/// (adapted from `DelusionFix 1.4.0` / `larp-dilih` `c39a5354`).
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 128 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    if v.capacity() > KEPT {
+        drop(v);
+        return;
+    }
+    let mut dropped: Vec<Vec<u8>> = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        if pool.len() > 8 {
+            dropped.extend(pool.drain(8..));
+        }
+        let mut total = 0usize;
+        let mut keep_n = 0usize;
+        for buf in pool.iter() {
+            let next = total.saturating_add(buf.capacity());
+            if next > KEPT {
+                break;
+            }
+            total = next;
+            keep_n += 1;
+        }
+        if keep_n < pool.len() {
+            dropped.extend(pool.drain(keep_n..));
+        }
+    }
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;

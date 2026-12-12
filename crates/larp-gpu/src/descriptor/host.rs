@@ -19,6 +19,20 @@ use crate::host::host;
 const MADE_STRIPES: usize = 1024;
 const KEPT_STRIPES: usize = 256;
 
+/// Fibonacci multiplicative hash (`0x9e37_79b1`) to spread power-of-two strided
+/// descriptor indices evenly across stripe mutexes (`Darner` `710852a` / `ReVIctory` `74ff043`).
+#[inline]
+const fn kept_stripe(idx: usize) -> usize {
+    debug_assert!(KEPT_STRIPES == 256);
+    ((idx as u32).wrapping_mul(0x9e37_79b1) >> 24) as usize
+}
+
+#[inline]
+const fn made_stripe(index: u32) -> usize {
+    debug_assert!(MADE_STRIPES == 1024);
+    (index.wrapping_mul(0x9e37_79b1) >> 22) as usize
+}
+
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
@@ -70,7 +84,7 @@ impl KeptSlots {
         if resource.is_none() && !self.present_bit(idx) {
             return None;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -99,7 +113,7 @@ impl KeptSlots {
         if idx >= self.slots.len() {
             return None;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -139,7 +153,7 @@ impl KeptSlots {
                 mask &= mask - 1;
                 let idx = (w << 6) | bit;
                 let old = {
-                    let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+                    let _guard = self.locks[kept_stripe(idx)]
                         .0
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -161,7 +175,7 @@ impl KeptSlots {
         if idx >= self.slots.len() || !self.present_bit(idx) {
             return false;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -175,7 +189,7 @@ impl KeptSlots {
         if idx >= self.slots.len() || !self.present_bit(idx) {
             return false;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -190,7 +204,7 @@ impl KeptSlots {
         if idx >= self.slots.len() || !self.present_bit(idx) {
             return None;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -204,7 +218,7 @@ impl KeptSlots {
         if idx >= self.slots.len() || !self.present_bit(idx) {
             return None;
         }
-        let _guard = self.locks[idx & (KEPT_STRIPES - 1)]
+        let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1628,7 +1642,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[made_stripe(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1659,7 +1673,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = &self.made_locks[made_stripe(index)].0;
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2376,7 +2390,7 @@ impl HostHeap {
         } else {
             None
         };
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[made_stripe(index)].0;
         let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let reg_word = (index as usize) >> 6;
@@ -2474,7 +2488,7 @@ impl HostHeap {
         if self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, false) {
             return;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[made_stripe(index)].0;
         let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let reg_word = (index as usize) >> 6;
@@ -2672,7 +2686,7 @@ impl HostHeap {
         } else {
             None
         };
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = &self.made_locks[made_stripe(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -3041,7 +3055,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+        let _stripe = self.made_locks[made_stripe(index)]
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3082,7 +3096,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[made_stripe(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -3129,7 +3143,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[made_stripe(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());

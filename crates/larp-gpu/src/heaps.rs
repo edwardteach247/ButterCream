@@ -580,6 +580,7 @@ fn request_warm(kind: Kind) {
     if kind.is_card()
         && (crate::cardmem::low_vram()
             || crate::cardmem::over_target()
+            || crate::cardmem::settling()
             || !crate::cardmem::may_grow(heap_size(kind)))
     {
         return;
@@ -744,6 +745,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if recovered {
         tracing::info!(kind = kind as usize, "heap creation for placed buffers recovered after out of memory");
     }
+    if kind.is_card() && crate::cardmem::over_target() {
+        crate::cardmem::ask_room(hs);
+    }
     if should_warm {
         request_warm(kind);
     }
@@ -815,6 +819,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let card_pressure = is_card_idx(kind)
             && (crate::cardmem::low_vram()
                 || crate::cardmem::over_target()
+                || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
         let spare_cap = spare_cap_for(kind, card_pressure, tight);
@@ -843,6 +848,7 @@ pub(crate) fn trim_idle(now: u64) {
         let card_pressure = is_card_idx(kind)
             && (crate::cardmem::low_vram()
                 || crate::cardmem::over_target()
+                || crate::cardmem::settling()
                 || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 92));
         let tight = tight_card_vram(kind);
         let spare_cap = trim_idle_cap_for(kind, card_pressure, tight);

@@ -408,7 +408,10 @@ impl Sparse {
         if at >= self.width {
             return None;
         }
-        let end = (at + len.max(1)).min(self.width);
+        let end = at.saturating_add(len.max(1)).min(self.width);
+        if end <= at {
+            return None;
+        }
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let mut r = registry();
         let entry = r.buffers.get_mut(&self.id)?;
@@ -434,7 +437,10 @@ impl Sparse {
         if at >= self.width {
             return None;
         }
-        let end = (at + len.max(1)).min(self.width);
+        let end = at.saturating_add(len.max(1)).min(self.width);
+        if end <= at {
+            return None;
+        }
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
         let heap_kind = match self.class {
