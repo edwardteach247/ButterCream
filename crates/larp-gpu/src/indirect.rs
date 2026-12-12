@@ -792,6 +792,50 @@ pub(crate) fn q3_split() -> bool {
     Q3_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Precomputed static classification of a shader hash for [`bounded`], stored on
+/// immutable `HostPipeline` so `State::execute_indirect` never runs `&str` binary
+/// searches across `OVER`/`OVER_Q3`/`BOUNDED` (~25M/run).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundClass {
+    AlwaysOver,
+    OverIfQ3(Option<Bound>),
+    Bounded(Bound),
+    Unread,
+}
+
+impl BoundClass {
+    pub(crate) fn classify(hash: &str) -> Self {
+        if OVER.binary_search(&hash).is_ok() {
+            return Self::AlwaysOver;
+        }
+        let bounded = BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).ok().map(|i| BOUNDED[i].1);
+        if OVER_Q3.binary_search(&hash).is_ok() {
+            return Self::OverIfQ3(bounded);
+        }
+        match bounded {
+            Some(b) => Self::Bounded(b),
+            None => Self::Unread,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve(self) -> Option<Bound> {
+        match self {
+            Self::AlwaysOver => None,
+            Self::OverIfQ3(fallback) => {
+                if q3_split() {
+                    None
+                } else {
+                    fallback.or_else(|| (!big_render()).then_some(Bound::Unread))
+                }
+            }
+            Self::Bounded(b) => Some(b),
+            Self::Unread => (!big_render()).then_some(Bound::Unread),
+        }
+    }
+}
+
+#[cfg(test)]
 fn bounded_at(hash: &str, q3: bool, big: bool) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() || (q3 && OVER_Q3.binary_search(&hash).is_ok()) {
         return None;
@@ -806,8 +850,9 @@ fn bounded_at(hash: &str, q3: bool, big: bool) -> Option<Bound> {
 /// made it, and why: every program but those of [`OVER`] (and [`OVER_Q3`]
 /// when GI Ultra full-res SR is active), plus unread programs when rendering
 /// above [`BIG_RENDER`] effective pixels (`big_render()`).
+#[allow(dead_code)]
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    bounded_at(hash, q3_split(), big_render())
+    BoundClass::classify(hash).resolve()
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a

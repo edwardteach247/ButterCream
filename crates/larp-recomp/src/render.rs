@@ -42,6 +42,8 @@ pub const INDIRECT_DRAW_OFFSET_RVA: usize = 0x555_e800;
 const HEAP_BASE_PTR_RVA: usize = 0x75d_f140;
 const INDIRECT_ARG_BUF_RVA: usize = 0x75d_f108;
 const RING_BASE_PTR_RVA: usize = 0x75d_f1b8;
+const RING_RECORDS_PTR_RVA: usize = 0x75d_f1c0;
+const RING_PAGE_SIZE_RVA: usize = 0x75d_f1cc;
 const DESC_STRIDE_RVA: usize = 0x75e_7000;
 const DESC_GPU_OFFSET_RVA: usize = 0x75e_73b0;
 const INDIRECT_CMD_SIG_RVA: usize = 0x75e_75f8;
@@ -54,7 +56,6 @@ const CLEAR_SRV_TRACKED_RVA: usize = 0x000_4430;
 const CLEAR_CBV_TRACKED_RVA: usize = 0x000_6b10;
 const FLUSH_STATE_FULL_RVA: usize = 0x003_2520;
 const CLEAR_SLOTS_PRE_RVA: usize = 0x4e8_aa10;
-const RELEASE_BOUND_SLOT_RVA: usize = 0x4da_9f50;
 
 const GFX_TABLE_FILL_RVA: usize = 0x4d9_efd0;
 const CMP_TABLE_FILL_RVA: usize = 0x4ee_c8e0;
@@ -379,6 +380,7 @@ pub extern "win64" fn recomp_bind_shader_material_params(
 // 2. `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`) with AVX2 zero-skipping.
 
 type ClearPreFn = unsafe extern "win64" fn(*mut u8);
+#[cfg(test)]
 type ReleaseSlotFn = unsafe extern "win64" fn(*mut u8, usize);
 
 const CLEAR_SLOTS_START: usize = 0xdb40;
@@ -389,11 +391,35 @@ const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(8));
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
-unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {
-    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_test_epi64_mask};
+unsafe fn clear_slots_avx512_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut release: F) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_or_si512, _mm512_test_epi64_mask};
 
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
+    while i + 32 <= CLEAR_SLOTS_COUNT {
+        let p = unsafe { base_ptr.add(i) };
+        let v0 = unsafe { _mm512_loadu_si512(p as *const __m512i) };
+        let v1 = unsafe { _mm512_loadu_si512(p.add(8) as *const __m512i) };
+        let v2 = unsafe { _mm512_loadu_si512(p.add(16) as *const __m512i) };
+        let v3 = unsafe { _mm512_loadu_si512(p.add(24) as *const __m512i) };
+        let any = _mm512_or_si512(_mm512_or_si512(v0, v1), _mm512_or_si512(v2, v3));
+        if _mm512_test_epi64_mask(any, any) != 0 {
+            for (off, v) in [(0usize, v0), (8, v1), (16, v2), (24, v3)] {
+                let mut mask = _mm512_test_epi64_mask(v, v);
+                while mask != 0 {
+                    let k = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let slot_ptr = unsafe { p.add(off + k) };
+                    let val = unsafe { slot_ptr.read() };
+                    if val != 0 {
+                        release(ctx, val);
+                        unsafe { slot_ptr.write(0) };
+                    }
+                }
+            }
+        }
+        i += 32;
+    }
     while i < CLEAR_SLOTS_COUNT {
         let p = unsafe { base_ptr.add(i) };
         let v = unsafe { _mm512_loadu_si512(p as *const __m512i) };
@@ -404,23 +430,51 @@ unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {
             let slot_ptr = unsafe { p.add(k) };
             let val = unsafe { slot_ptr.read() };
             if val != 0 {
-                unsafe {
-                    release(ctx, val);
-                    slot_ptr.write(0);
-                }
+                release(ctx, val);
+                unsafe { slot_ptr.write(0) };
             }
         }
         i += 8;
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn clear_slots_avx512(ctx: *mut u8, release: ReleaseSlotFn) {
+    unsafe { clear_slots_avx512_with(ctx, |c, v| release(c, v)) };
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_testz_si256};
+unsafe fn clear_slots_avx2_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut release: F) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256};
 
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
+    while i + 16 <= CLEAR_SLOTS_COUNT {
+        let p = unsafe { base_ptr.add(i) };
+        let v0 = unsafe { _mm256_loadu_si256(p as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(p.add(4) as *const __m256i) };
+        let v2 = unsafe { _mm256_loadu_si256(p.add(8) as *const __m256i) };
+        let v3 = unsafe { _mm256_loadu_si256(p.add(12) as *const __m256i) };
+        let any = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        if _mm256_testz_si256(any, any) == 0 {
+            for (off, v) in [(0usize, v0), (4, v1), (8, v2), (12, v3)] {
+                if _mm256_testz_si256(v, v) == 0 {
+                    for k in 0..4 {
+                        let slot_ptr = unsafe { p.add(off + k) };
+                        let val = unsafe { slot_ptr.read() };
+                        if val != 0 {
+                            release(ctx, val);
+                            unsafe { slot_ptr.write(0) };
+                        }
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
     while i < CLEAR_SLOTS_COUNT {
         let p = unsafe { base_ptr.add(i) };
         let v = unsafe { _mm256_loadu_si256(p as *const __m256i) };
@@ -429,10 +483,8 @@ unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
                 let slot_ptr = unsafe { p.add(k) };
                 let val = unsafe { slot_ptr.read() };
                 if val != 0 {
-                    unsafe {
-                        release(ctx, val);
-                        slot_ptr.write(0);
-                    }
+                    release(ctx, val);
+                    unsafe { slot_ptr.write(0) };
                 }
             }
         }
@@ -440,39 +492,60 @@ unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
     }
 }
 
-unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn clear_slots_avx2(ctx: *mut u8, release: ReleaseSlotFn) {
+    unsafe { clear_slots_avx2_with(ctx, |c, v| release(c, v)) };
+}
+
+unsafe fn clear_slots_scalar_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut release: F) {
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     for i in 0..CLEAR_SLOTS_COUNT {
         let slot_ptr = unsafe { base_ptr.add(i) };
         let val = unsafe { slot_ptr.read() };
         if val != 0 {
-            unsafe {
-                release(ctx, val);
-                slot_ptr.write(0);
-            }
+            release(ctx, val);
+            unsafe { slot_ptr.write(0) };
         }
     }
 }
 
+#[cfg(test)]
+unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
+    unsafe { clear_slots_scalar_with(ctx, |c, v| release(c, v)) };
+}
+
 pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: matches `+0x4da9ec0` exactly.
+    // SAFETY: matches `+0x4da9ec0` exactly; inlines `+0x4da9f50` (`MEM_ReleaseConstantRingPageForPtr`)
+    // with hoisted ring globals to avoid indirect detour + per-slot global reloads.
     unsafe {
         let pre: ClearPreFn = std::mem::transmute(base + CLEAR_SLOTS_PRE_RVA);
         pre(ctx);
-        let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
+        let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
+        let page_size = *((base + RING_PAGE_SIZE_RVA) as *const u32);
+        let records_base = *((base + RING_RECORDS_PTR_RVA) as *const usize);
+        let release = |c: *mut u8, val: usize| {
+            let _ = super::ring::release_page_users_inner(
+                c,
+                val as *mut u8,
+                ring_base,
+                page_size,
+                records_base,
+            );
+        };
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
-                clear_slots_avx512(ctx, release);
+                clear_slots_avx512_with(ctx, release);
                 return;
             }
             if std::arch::is_x86_feature_detected!("avx2") {
-                clear_slots_avx2(ctx, release);
+                clear_slots_avx2_with(ctx, release);
                 return;
             }
         }
-        clear_slots_scalar(ctx, release);
+        clear_slots_scalar_with(ctx, release);
     }
 }
 
@@ -1076,8 +1149,16 @@ unsafe fn bind_root_cbv0_inline(ctx: *mut u8, mut vptr: u64, size: u32, base: us
         let prev = *(ctx.add(0x47a00) as *const usize);
         (ctx.add(0x47a00) as *mut usize).write(0);
         if prev != 0 {
-            let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
-            release(ctx, prev);
+            let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
+            let page_size = *((base + RING_PAGE_SIZE_RVA) as *const u32);
+            let records_base = *((base + RING_RECORDS_PTR_RVA) as *const usize);
+            let _ = super::ring::release_page_users_inner(
+                ctx,
+                prev as *mut u8,
+                ring_base,
+                page_size,
+                records_base,
+            );
         }
         let learned_ptr = ROOTSIZE_LEARNED.load(Relaxed);
         if learned_ptr != 0 {

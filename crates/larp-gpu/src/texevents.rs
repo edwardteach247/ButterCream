@@ -445,6 +445,9 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Serializes `make_early()` vs `texture()` only while `made` is still unset,
+    /// preventing duplicate concurrent `CreatePlacedResource` calls for the same texture.
+    make_lock: Mutex<()>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -549,6 +552,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            make_lock: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -626,7 +630,15 @@ impl Hosted {
     /// drain thread can still retry cleanly) and bounded by [`EARLY_MAX_COUNT`] /
     /// [`EARLY_MAX_BYTES`] (`larpcity/larp` #3092).
     pub(crate) fn make_early(&self) {
-        if self.made.get().is_some() || !early_budget_allows() {
+        if self.made.get().is_some() || self.left.load(Relaxed) || !early_budget_allows() {
+            return;
+        }
+        // Non-blocking: if another thread (e.g., render thread's `texture()`) is
+        // already creating this texture, bail immediately instead of racing it.
+        let Ok(_guard) = self.make_lock.try_lock() else {
+            return;
+        };
+        if self.made.get().is_some() || self.left.load(Relaxed) || !early_budget_allows() {
             return;
         }
         let _zone = larp_tracy::zone!("texture events: early host texture prewarm");
@@ -715,6 +727,10 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if let Some(existing) = self.made.get() {
+            return existing.as_ref().map(|(texture, _)| texture);
+        }
+        let _guard = self.make_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -1307,9 +1323,13 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
             std::sync::Condvar::new(),
         )));
         let mut spawned = 0usize;
+        // Cap concurrent background `Precreate` calls at 2 so `larp-textures-*`
+        // never forms a 4-way NVIDIA `CreatePlacedResource` lock convoy against
+        // foreground render/submit threads while still detiling across all 4 cores.
+        static PRECREATE_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         for i in 0..count {
             let work = move || {
-                crate::host::frame_thread();
+                crate::host::bulk_thread("textures");
                 loop {
                     let task = {
                         let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1323,7 +1343,11 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
                     match task {
                         TexTask::Detile(late) => read_late(&late, false),
                         TexTask::Precreate(hosted) => {
-                            hosted.make_early();
+                            let prev = PRECREATE_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            if prev < 2 {
+                                hosted.make_early();
+                            }
+                            PRECREATE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
                         }
                         TexTask::WarmArena => warm_arena_worker(),
                     }

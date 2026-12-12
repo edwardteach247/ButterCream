@@ -14,7 +14,7 @@
 //! inlined Rust function, falling back to the title's page-acquisition slow
 //! path (`+0x4d9f450` / `+0x4e32460`) only when a 256 KiB page runs out.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Relaxed, Release}};
 
 use super::{FunctionTarget, RecompStatus};
 
@@ -91,53 +91,6 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static MIN_ALIGN: AtomicU32 = AtomicU32::new(1);
 
 // ---------------------------------------------------------------------------
-// Zero-TLS cache-line-padded sharded telemetry.
-
-#[repr(align(64))]
-struct RingShard {
-    fast: AtomicU64,
-    slow: AtomicU64,
-    incs: AtomicU64,
-}
-
-impl RingShard {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const ZERO: Self = Self {
-        fast: AtomicU64::new(0),
-        slow: AtomicU64::new(0),
-        incs: AtomicU64::new(0),
-    };
-}
-
-static SHARDS: [RingShard; 16] = [RingShard::ZERO; 16];
-
-#[inline(always)]
-fn count_ring(fast: u64, slow: u64, incs: u64) {
-    let stack_probe = 0u8;
-    let s = &SHARDS[((&stack_probe as *const u8 as usize) >> 16) & 15];
-    if fast != 0 {
-        s.fast.fetch_add(fast, Relaxed);
-    }
-    if slow != 0 {
-        s.slow.fetch_add(slow, Relaxed);
-    }
-    if incs != 0 {
-        s.incs.fetch_add(incs, Relaxed);
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn ring_stats() -> (u64, u64, u64) {
-    let (mut fast, mut slow, mut incs) = (0, 0, 0);
-    for s in &SHARDS {
-        fast += s.fast.load(Relaxed);
-        slow += s.slow.load(Relaxed);
-        incs += s.incs.load(Relaxed);
-    }
-    (fast, slow, incs)
-}
-
-// ---------------------------------------------------------------------------
 // Pure inlined core operations (exact bit-for-bit semantics of the title).
 
 /// Top-down aligned bump allocation inside a context's current ring page
@@ -176,7 +129,9 @@ pub(crate) unsafe fn bump_alloc_fast_inner(ctx_ring: *mut u8, size: u32, align: 
 #[inline(always)]
 pub(crate) unsafe fn inc_page_users_inner(ptr: *mut u8, ring_base: u64, page_size: u32, records_base: usize) {
     let offset = (ptr as u64).wrapping_sub(ring_base);
-    let page_idx = if page_size.is_power_of_two() {
+    let page_idx = if page_size == 0x40000 {
+        (offset >> 18) as u32 as usize
+    } else if page_size.is_power_of_two() {
         (offset >> page_size.trailing_zeros()) as u32 as usize
     } else {
         (offset / u64::from(page_size)) as u32 as usize
@@ -200,19 +155,15 @@ unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset:
         let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
         let ctx_ring = base_ctx.wrapping_add(ctx_offset);
         let mut ptr = bump_alloc_fast_inner(ctx_ring, size, eff_align, ring_base);
-        let slow_hit = if ptr.is_null() {
+        if ptr.is_null() {
             let slow: SlowAllocFn = std::mem::transmute(base + slow_rva);
             ptr = slow(ctx_ring, size, eff_align);
-            1u64
-        } else {
-            0u64
-        };
+        }
         if !ptr.is_null() {
             let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
             let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
             inc_page_users_inner(ptr, ring_base, page_size, records_base);
         }
-        count_ring(1 - slow_hit, slow_hit, 1);
         ptr
     }
 }
@@ -239,7 +190,6 @@ unsafe extern "win64" fn recomp_ring_inc_users(ptr: *mut u8) {
         let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
         let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
         inc_page_users_inner(ptr, ring_base, page_size, records_base);
-        count_ring(0, 0, 1);
     }
 }
 
@@ -266,7 +216,9 @@ pub(crate) unsafe fn release_page_users_inner(
     records_base: usize,
 ) -> u8 {
     let offset = (ptr as u64).wrapping_sub(ring_base);
-    let page_idx = if page_size.is_power_of_two() {
+    let page_idx = if page_size == 0x40000 {
+        (offset >> 18) as u32 as usize
+    } else if page_size.is_power_of_two() {
         (offset >> page_size.trailing_zeros()) as u32 as usize
     } else {
         (offset / u64::from(page_size)) as u32 as usize

@@ -21,12 +21,20 @@ const GRANULE: usize = 64 << 10;
 /// bit 2: keep big blocks (`LARP_BIG_KEEP`); bit 3: `mimalloc` (`LARP_MIMALLOC`).
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+#[inline(always)]
 fn state() -> u8 {
     use std::sync::atomic::Ordering::Relaxed;
     let state = ON.load(Relaxed);
     if state & 1 != 0 {
         return state;
     }
+    init_state()
+}
+
+#[cold]
+#[inline(never)]
+fn init_state() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut decided = 1;
     if !switched_off("LARP_BIG_DIRECT") {
         decided |= 2;
@@ -41,15 +49,18 @@ fn state() -> u8 {
     ON.load(Relaxed)
 }
 
+#[inline(always)]
 fn on() -> bool {
     state() & 2 != 0
 }
 
 #[cfg(all(windows, feature = "mimalloc"))]
+#[inline(always)]
 fn use_mimalloc() -> bool {
     state() & 8 != 0
 }
 
+#[inline(always)]
 fn keeping() -> bool {
     state() & 4 != 0
 }

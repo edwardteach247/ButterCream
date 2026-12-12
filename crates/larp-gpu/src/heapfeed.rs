@@ -120,6 +120,7 @@ pub fn hooked() {
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
+#[inline]
 pub fn on() -> bool {
     HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
@@ -330,7 +331,20 @@ static COPY_GEN: AtomicU64 = AtomicU64::new(0);
 /// Active direct ReBAR writes in progress; Dekker-paired (`SeqCst`) with
 /// `LAST_COPY_FENCE = u64::MAX` so no direct write can overlap or finish after
 /// a queued copy-queue upload starts.
-static DIRECT_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+/// 64 cache-line-padded per-stripe in-flight direct-write counters so concurrent
+/// title threads writing to disjoint stripes never ping-pong a single global
+/// `SeqCst` cache line. The rare fallback drain (`written` copy-queue path)
+/// checks all 64 counters after storing `LAST_COPY_FENCE = u64::MAX`.
+#[repr(align(64))]
+struct PaddedAtomicU32(AtomicU32);
+
+static DIRECT_IN_FLIGHT: [PaddedAtomicU32; DIRECT_STRIPES] =
+    [const { PaddedAtomicU32(AtomicU32::new(0)) }; DIRECT_STRIPES];
+
+#[inline]
+fn any_direct_in_flight() -> bool {
+    DIRECT_IN_FLIGHT.iter().any(|c| c.0.load(Ordering::SeqCst) != 0)
+}
 
 #[inline]
 fn copy_dma_idle() -> bool {
@@ -409,9 +423,26 @@ fn lock_direct_stripes(from: usize, to: usize) -> DirectStripeGuard {
 const CARDS_OWN_INLINE_CAP: usize = 8;
 static CARDS_OWN_SEQ: AtomicU64 = AtomicU64::new(0);
 static CARDS_OWN_LEN: AtomicUsize = AtomicUsize::new(0);
+static CARDS_OWN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CARDS_OWN_MAX: AtomicUsize = AtomicUsize::new(0);
 static CARDS_OWN_SLOTS: [[AtomicUsize; 2]; CARDS_OWN_INLINE_CAP] =
     [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; CARDS_OWN_INLINE_CAP];
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Lock-free envelope check: returns `true` when `[from, to)` lies strictly
+/// outside every GPU-owned frame-heap range (skipping the 16-load seqlock + scan).
+#[inline]
+fn outside_cards_own_envelope(from: usize, to: usize) -> bool {
+    let s1 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    if s1 & 1 != 0 {
+        return false;
+    }
+    let min = CARDS_OWN_MIN.load(Ordering::Relaxed);
+    let max = CARDS_OWN_MAX.load(Ordering::Relaxed);
+    let outside = to <= min || from >= max;
+    std::sync::atomic::fence(Ordering::Acquire);
+    outside && CARDS_OWN_SEQ.load(Ordering::Relaxed) == s1
+}
 
 /// Reads the inline `cards_own` snapshot without any atomic RMW. Returns `None`
 /// only when there are more than `CARDS_OWN_INLINE_CAP` ranges or a frame-flip
@@ -795,14 +826,15 @@ pub fn written(address: usize, len: usize, event: Event) {
         && !crate::queue::ahead::is_outstanding()
         && copy_dma_idle()
     {
-        DIRECT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let from = address.max(start);
+        let to = end.min(stop);
+        let stripe_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+        DIRECT_IN_FLIGHT[stripe_idx].0.fetch_add(1, Ordering::SeqCst);
         let fence_target = LAST_COPY_FENCE.load(Ordering::SeqCst);
         let can_direct = !crate::queue::ahead::is_outstanding()
             && (fence_target == 0
                 || (fence_target != u64::MAX && crate::host::copy_completed_at_least(fence_target)));
         if can_direct {
-            let from = address.max(start);
-            let to = end.min(stop);
             if from < to {
                 let _stripe = lock_direct_stripes(from, to);
                 let direct_write = |own: &[(usize, usize)]| {
@@ -838,17 +870,19 @@ pub fn written(address: usize, len: usize, event: Event) {
                         }
                     }
                 };
-                if let Some((len, buf)) = try_read_cards_own_inline() {
+                if outside_cards_own_envelope(from, to) {
+                    direct_write(&[]);
+                } else if let Some((len, buf)) = try_read_cards_own_inline() {
                     direct_write(&buf[..len]);
                 } else {
                     let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
                     direct_write(&own);
                 }
             }
-            DIRECT_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+            DIRECT_IN_FLIGHT[stripe_idx].0.fetch_sub(1, Ordering::Release);
             return;
         }
-        DIRECT_IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        DIRECT_IN_FLIGHT[stripe_idx].0.fetch_sub(1, Ordering::Release);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -877,7 +911,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 // queueing copy-queue DMA.
                 COPY_GEN.fetch_add(1, Ordering::Relaxed);
                 LAST_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
-                while DIRECT_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+                while any_direct_in_flight() {
                     std::hint::spin_loop();
                 }
             }
@@ -973,9 +1007,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     {
         let mut guard = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
+        let env_min = joined.first().map_or(usize::MAX, |r| r.0);
+        let env_max = joined.last().map_or(0, |r| r.1);
         let seq = CARDS_OWN_SEQ.load(Ordering::Relaxed);
         CARDS_OWN_SEQ.store(seq.wrapping_add(1), Ordering::Release);
         std::sync::atomic::fence(Ordering::Release);
+        CARDS_OWN_MIN.store(env_min, Ordering::Relaxed);
+        CARDS_OWN_MAX.store(env_max, Ordering::Relaxed);
         if joined.len() <= CARDS_OWN_INLINE_CAP {
             for (slot, &(a, b)) in CARDS_OWN_SLOTS.iter().zip(joined.iter()) {
                 slot[0].store(a, Ordering::Relaxed);

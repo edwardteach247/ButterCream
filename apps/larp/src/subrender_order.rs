@@ -184,17 +184,139 @@ fn learn(key: u64, micros: u32) {
 /// The order the ring's tasks are taken in: the longest first among those
 /// numbered fewer than `reach` above the lowest one left. `ring`: how long
 /// each takes, the task, its number among the row's tasks, in the ring's
-/// order.
-fn in_reach(ring: &[(u32, u64, usize)], reach: usize) -> Vec<(u32, u64, usize)> {
-    let mut left: Vec<(u32, u64, usize)> = ring.to_vec();
-    let mut order = Vec::with_capacity(left.len());
-    while !left.is_empty() {
-        let lowest = left.iter().map(|t| t.2).min().unwrap_or(0);
-        // (The first of those that take longest: equals keep their order.)
-        let next = (0..left.len()).rev().filter(|&i| left[i].2 < lowest + reach).max_by_key(|&i| left[i].0).unwrap_or(0);
-        order.push(left.remove(next));
+/// order. Writes the ordered tasks into `out[..ring.len()]` with zero heap
+/// allocations (`ring.len() <= RING_LEN`) and returns whether the task order
+/// changed from `ring`.
+fn in_reach_into(ring: &[(u32, u64, usize)], reach: usize, out: &mut [(u32, u64, usize)]) -> bool {
+    let n = ring.len();
+    if n <= 1 {
+        if n == 1 {
+            out[0] = ring[0];
+        }
+        return false;
     }
-    order
+    debug_assert!(n <= RING_LEN);
+
+    let mut min_num = usize::MAX;
+    let mut max_num = 0usize;
+    let mut non_increasing = true;
+    let mut prev_took = u32::MAX;
+    for &(t, _, num) in ring {
+        if num < min_num {
+            min_num = num;
+        }
+        if num > max_num {
+            max_num = num;
+        }
+        if t > prev_took {
+            non_increasing = false;
+        }
+        prev_took = t;
+    }
+
+    // Fast path: every task is within `reach` of the minimum — exact stable sort by took descending.
+    if max_num.saturating_sub(min_num) < reach {
+        if non_increasing {
+            return false;
+        }
+        // Stable insertion sort on stack slice (nearly-sorted in the common 1-new-task case).
+        out[..n].copy_from_slice(ring);
+        for i in 1..n {
+            let cur = out[i];
+            let mut j = i;
+            while j > 0 && out[j - 1].0 < cur.0 {
+                out[j] = out[j - 1];
+                j -= 1;
+            }
+            out[j] = cur;
+        }
+        return (0..n).any(|i| out[i].1 != ring[i].1);
+    }
+
+    // General O(N log N) zero-allocation path for `n <= RING_LEN (128)`:
+    // Maintain indices sorted by `number` ascending so `lowest` and newly-in-reach
+    // candidates advance monotonically, and pick max `(took, Reverse(orig_idx))`
+    // via a stack-allocated binary max-heap.
+    let mut by_num = [0u8; RING_LEN];
+    for (i, slot) in by_num.iter_mut().enumerate().take(n) {
+        *slot = i as u8;
+    }
+    by_num[..n].sort_unstable_by_key(|&idx| (ring[idx as usize].2, idx));
+
+    let mut alive: u128 = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
+    let mut low_pos = 0usize;
+    let mut hi_pos = 0usize;
+
+    // Max-heap keys pack `(took << 32) | (u32::MAX - orig_idx)` so equal `took`
+    // breaks ties toward the smallest `orig_idx` (identical to `.rev().max_by_key()`).
+    let mut heap = [0u64; RING_LEN];
+    let mut heap_len = 0usize;
+
+    let mut changed = false;
+    for step in 0..n {
+        while low_pos < n && (alive & (1u128 << by_num[low_pos])) == 0 {
+            low_pos += 1;
+        }
+        let limit = ring[by_num[low_pos] as usize].2.saturating_add(reach);
+        while hi_pos < n {
+            let idx = by_num[hi_pos] as usize;
+            if ring[idx].2 >= limit {
+                break;
+            }
+            hi_pos += 1;
+            let key = (u64::from(ring[idx].0) << 32) | u64::from(u32::MAX - idx as u32);
+            let mut cur = heap_len;
+            heap[cur] = key;
+            heap_len += 1;
+            while cur > 0 {
+                let parent = (cur - 1) >> 1;
+                if heap[parent] >= heap[cur] {
+                    break;
+                }
+                heap.swap(parent, cur);
+                cur = parent;
+            }
+        }
+        debug_assert!(heap_len > 0);
+        let top = heap[0];
+        heap_len -= 1;
+        if heap_len > 0 {
+            heap[0] = heap[heap_len];
+            let mut cur = 0usize;
+            loop {
+                let left = (cur << 1) + 1;
+                if left >= heap_len {
+                    break;
+                }
+                let right = left + 1;
+                let best = if right < heap_len && heap[right] > heap[left] { right } else { left };
+                if heap[cur] >= heap[best] {
+                    break;
+                }
+                heap.swap(cur, best);
+                cur = best;
+            }
+        }
+        let orig_idx = (u32::MAX - top as u32) as usize;
+        alive &= !(1u128 << orig_idx);
+        let chosen = ring[orig_idx];
+        out[step] = chosen;
+        if chosen.1 != ring[step].1 {
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+fn in_reach(ring: &[(u32, u64, usize)], reach: usize) -> Vec<(u32, u64, usize)> {
+    let mut out = [(0u32, 0u64, 0usize); RING_LEN];
+    let changed = in_reach_into(ring, reach, &mut out);
+    if !changed {
+        ring.to_vec()
+    } else {
+        out[..ring.len()].to_vec()
+    }
 }
 
 /// # Safety
@@ -227,6 +349,12 @@ unsafe fn key_of(base: usize, task: u64) -> u64 {
 /// On the render thread, in its row, holding no lock of the ring.
 unsafe fn order() {
     let base = BASE.load(Relaxed);
+    // Lock-free early exit: only the render thread pushes to the ring while
+    // workers pop from it, so `count <= 1` can never rise to >= 2 concurrently.
+    // SAFETY: `base + COUNT` is the title's ring counter word.
+    if unsafe { read::<u32>(base + COUNT) } <= 1 {
+        return;
+    }
     type Locking = unsafe extern "system" fn(usize) -> u64;
     // SAFETY: the title's lock and unlock, as its own code calls them with
     // the ring's lock.
@@ -236,24 +364,30 @@ unsafe fn order() {
     // SAFETY: the ring's words and entries, under its lock; every task in it
     // lives until the render thread has waited for it.
     unsafe {
-        let ring = (base + RING) as *mut u64;
-        let taken = read::<u32>(base + TAKEN) as usize;
         let count = (read::<u32>(base + COUNT) as usize).min(RING_LEN);
-        let mut places = Vec::with_capacity(count);
-        let mut tasks = Vec::with_capacity(count);
-        for k in 1..=count {
-            let at = (taken + k) % RING_LEN;
-            let task = ring.add(at).read();
-            if task != 0 {
-                places.push(at);
-                let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
-                tasks.push((took(key_of(base, task)), task, number));
+        if count > 1 {
+            let ring = (base + RING) as *mut u64;
+            let taken = read::<u32>(base + TAKEN) as usize;
+            let mut places = [0usize; RING_LEN];
+            let mut tasks = [(0u32, 0u64, 0usize); RING_LEN];
+            let mut n = 0usize;
+            for k in 1..=count {
+                let at = (taken + k) & (RING_LEN - 1);
+                let task = ring.add(at).read();
+                if task != 0 {
+                    places[n] = at;
+                    let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
+                    tasks[n] = (took(key_of(base, task)), task, number);
+                    n += 1;
+                }
             }
-        }
-        let order = in_reach(&tasks, REACH);
-        if order.iter().zip(&tasks).any(|(a, b)| a.1 != b.1) {
-            for (&at, &(_, task, _)) in places.iter().zip(&order) {
-                ring.add(at).write(task);
+            if n > 1 {
+                let mut ordered = [(0u32, 0u64, 0usize); RING_LEN];
+                if in_reach_into(&tasks[..n], REACH, &mut ordered) {
+                    for i in 0..n {
+                        ring.add(places[i]).write(ordered[i].1);
+                    }
+                }
             }
         }
     }

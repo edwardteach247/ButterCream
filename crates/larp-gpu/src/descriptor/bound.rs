@@ -249,7 +249,7 @@ pub(crate) fn tick() {
 pub(super) fn log_summary(when: &str) {
     let t = |c: C| TOTAL[c as usize].load(Relaxed);
     let (shapes, list_len, placed_live, grave_len, pinned_len, kept_good) = {
-        let Ok(v) = super::VIEWS.try_lock() else {
+        let Ok(v) = super::VIEWS.try_read() else {
             return;
         };
         (

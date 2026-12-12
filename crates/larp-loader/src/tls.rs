@@ -55,6 +55,7 @@ static DIRECT_PTR_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 /// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
 /// reads once its loads are redirected. `None` before the image is mapped,
 /// or if it has no static TLS.
+#[inline(always)]
 pub fn title_tls_index() -> Option<u32> {
     let index = TITLE_INDEX.load(Ordering::Relaxed);
     (index != u32::MAX).then_some(index)

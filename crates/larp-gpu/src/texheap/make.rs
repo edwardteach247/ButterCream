@@ -34,13 +34,23 @@ fn parse_mode(text: &str) -> Option<u8> {
     }
 }
 
-/// Auto-enable `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB, e.g.
-/// RTX 4080/4090/5080/5090) where 256 MiB texture recycling prevents D3D12MA
-/// `CreatePlacedResource` contention without VRAM budget pressure; stay OFF (`0`)
-/// by default on <= 12 GiB GPUs so parked textures never pin 32 MiB blocks.
+/// Small-texture-only recycler mode (`3`) for 10–13.5 GiB GPUs (e.g. 12 GB RTX 3080 Ti):
+/// parks only <= 128 KiB 4K-pool textures (strictly capped at 32 MiB) so 32 MiB large
+/// blocks in `pools[0]` are never pinned while high-churn small mip creates bypass D3D12MA.
+const SMALL_ONLY_MAX_BYTES: u64 = 128 << 10;
+const SMALL_ONLY_CAP_BYTES: u64 = 32 << 20;
+
+/// Auto-enable full `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB)
+/// and small-only 4K-pool `recycle` (`3`, <= 128 KiB, 32 MiB cap) on 10–13.5 GiB GPUs;
+/// stay OFF (`0`) on <= 8 GiB GPUs.
 fn default_mode_for_target(target: Option<u64>) -> u8 {
     const HIGH_VRAM_AUTO_RECYCLE: u64 = (13 << 30) + (512 << 20);
-    if target.is_some_and(|t| t >= HIGH_VRAM_AUTO_RECYCLE) { 1 } else { 0 }
+    const MID_VRAM_SMALL_RECYCLE: u64 = 9 << 30;
+    match target {
+        Some(t) if t >= HIGH_VRAM_AUTO_RECYCLE => 1,
+        Some(t) if t >= MID_VRAM_SMALL_RECYCLE => 3,
+        _ => 0,
+    }
 }
 
 fn mode() -> u8 {
@@ -64,6 +74,12 @@ fn mode() -> u8 {
                 cap_mb = recycle_cap() >> 20,
                 "LARP_TEX_MAKE=ahead: shape-keyed texture park + off-thread pre-creation enabled"
             );
+        } else if m == 3 {
+            tracing::info!(
+                cap_mb = SMALL_ONLY_CAP_BYTES >> 20,
+                max_kb = SMALL_ONLY_MAX_BYTES >> 10,
+                "LARP_TEX_MAKE=auto(small-4k): bounded small-texture recycler active"
+            );
         }
         m
     })
@@ -76,7 +92,7 @@ pub(crate) fn recycle_on() -> bool {
 
 #[inline]
 pub(crate) fn ahead_on() -> bool {
-    mode() >= 2
+    mode() == 2
 }
 
 #[inline]
@@ -226,11 +242,17 @@ pub(crate) fn park(
     state: D3D12_RESOURCE_STATES,
     queued: u32,
 ) -> Option<ID3D12Resource> {
-    if !recycle_on() || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) || queued > 0 {
+    let m = mode();
+    if m == 0 || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) || queued > 0 {
         return Some(texture);
     }
-    let cap = recycle_cap();
-    if bytes == 0 || bytes > cap {
+    let (cap, max_item) = if m == 3 {
+        (recycle_cap_override().unwrap_or(SMALL_ONLY_CAP_BYTES), SMALL_ONLY_MAX_BYTES)
+    } else {
+        let c = recycle_cap();
+        (c, c)
+    };
+    if bytes == 0 || bytes > max_item || bytes > cap {
         return Some(texture);
     }
     let k = key(desc);

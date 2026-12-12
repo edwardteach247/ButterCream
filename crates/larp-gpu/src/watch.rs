@@ -2511,29 +2511,92 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
     opened
 }
 
+/// Opens the guarded blocks of `[start, end)` in `write_begins`, releasing
+/// `GUARDS` before `VirtualProtect` when no aliases exist (caller holds all
+/// overlapping `BLOCK_LOCKS` stripes).
+fn open_off_lock(mut g: GuardsMut, start: usize, end: usize) {
+    const _: () = assert!(BLOCK_STRIPES == 64);
+    if start >= end || (g.protected.is_empty() && g.alias.is_empty()) {
+        return;
+    }
+    if !g.alias.is_empty() {
+        open(&mut g, start, end);
+        return;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    if first + 1 == last {
+        if g.protected.remove(&first) {
+            PUBLISHED.clear(first);
+            g.clean.remove(&first);
+            g.dirty.insert(first);
+            let stripe_idx = block_stripe(first);
+            OFF_LOCK_OPEN[stripe_idx].fetch_add(1, Ordering::SeqCst);
+            drop(g);
+            let _ = set_block(first, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+            bump_region_epochs(first * BLOCK, (first + 1) * BLOCK);
+            OFF_LOCK_OPEN[stripe_idx].fetch_sub(1, Ordering::Release);
+        }
+        return;
+    }
+    let to_open: Vec<usize> = g.protected.range(first..last).copied().collect();
+    if to_open.is_empty() {
+        return;
+    }
+    let mut stripe_mask = 0u64;
+    for &block in &to_open {
+        g.protected.remove(&block);
+        PUBLISHED.clear(block);
+        g.clean.remove(&block);
+        g.dirty.insert(block);
+        stripe_mask |= 1u64 << block_stripe(block);
+    }
+    let mut m = stripe_mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        OFF_LOCK_OPEN[s].fetch_add(1, Ordering::SeqCst);
+    }
+    drop(g);
+    open_blocks_slice(&to_open);
+    for &block in &to_open {
+        bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
+    }
+    let mut m = stripe_mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        OFF_LOCK_OPEN[s].fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Gives write access back to `to_open` (blocks [`open_into`] took off the
 /// guards), one protection change per run of adjoining blocks.
 fn open_blocks(mut to_open: Vec<usize>) {
-    let _zone = larp_tracy::zone!("guards: open blocks");
-    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if !to_open.is_empty() {
         to_open.sort_unstable();
         to_open.dedup();
-        let mut i = 0;
-        while i < to_open.len() {
-            let mut k = i + 1;
-            while k < to_open.len() && to_open[k] == to_open[k - 1] + 1 {
-                k += 1;
-            }
-            // One call for the run; block by block if it spans views and
-            // fails (as `protect` does when it guards).
-            if !set_blocks(to_open[i], to_open[k - 1] + 1, PAGE_READWRITE) {
-                for &block in &to_open[i..k] {
-                    set_block(block, PAGE_READWRITE);
-                }
-            }
-            i = k;
+        open_blocks_slice(&to_open);
+    }
+}
+
+/// Same as [`open_blocks`] for an already strictly-ascending slice of blocks.
+fn open_blocks_slice(to_open: &[usize]) {
+    let _zone = larp_tracy::zone!("guards: open blocks");
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    let mut i = 0;
+    while i < to_open.len() {
+        let mut k = i + 1;
+        while k < to_open.len() && to_open[k] == to_open[k - 1] + 1 {
+            k += 1;
         }
+        // One call for the run; block by block if it spans views and
+        // fails (as `protect` does when it guards).
+        if !set_blocks(to_open[i], to_open[k - 1] + 1, PAGE_READWRITE) {
+            for &block in &to_open[i..k] {
+                set_block(block, PAGE_READWRITE);
+            }
+        }
+        i = k;
     }
 }
 
@@ -2580,8 +2643,8 @@ fn write_begins(at: usize, len: usize) {
     let end = at.saturating_add(len);
     if guards_may_exist() {
         let _stripes = lock_block_stripes(at, end);
-        let mut g = guards_mut();
-        open(&mut g, at, end);
+        let g = guards_mut();
+        open_off_lock(g, at, end);
     }
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);

@@ -67,6 +67,7 @@ pub(crate) extern "system" fn create(
 
 /// A signature's record stride and arguments (type, then up to three
 /// fields each).
+#[inline(always)]
 pub(crate) fn layout<'a>(this: This) -> Option<(u32, &'a [[u32; 4]])> {
     if this.is_null() {
         return None;

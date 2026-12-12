@@ -958,7 +958,7 @@ struct Views {
     pinned: Option<crate::host::FastMap<u64, View>>,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -1112,7 +1112,7 @@ pub(crate) fn shapes_line(frames: f64) {
 /// Tiny 16-entry L1-resident direct-mapped inline hot-shape front cache (`~2 KiB`/thread)
 /// ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`: eliminates the 3-hop cold `SHAPE_PAGES` chase
 /// on the hottest repeated buffer-SRV shapes across ~15,150 `create_placed_srv` calls/frame.
-const HOT_SHAPES_LEN: usize = 16;
+const HOT_SHAPES_LEN: usize = 64;
 
 struct HotShapeSlot {
     hash: u64,
@@ -1235,7 +1235,7 @@ fn shape_number_hashed(shape: &Shape, h: u64) -> Option<u32> {
             #[cfg(feature = "diagnostics")]
             had(2);
             match VIEWS
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .shape(*shape, h)
             {
@@ -1266,7 +1266,7 @@ fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
     SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     match VIEWS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .shape(*shape, h)
     {
@@ -1285,6 +1285,11 @@ fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
 fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(number) = hot_shape_lookup(h, shape) {
+        #[cfg(feature = "diagnostics")]
+        had(0);
+        return Some(Some(number));
+    }
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
         #[cfg(feature = "diagnostics")]
@@ -1795,7 +1800,7 @@ fn words_for_placed_buffer_srv_lazy(
         return placed_words(shape, address);
     }
     VIEWS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .entry(View::Placed(false, *resource, *desc))
 }
@@ -1827,7 +1832,7 @@ fn words_for_placed(view: &View, unordered: bool, resource: &[u32; 14], desc: &[
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return placed_words(shape, address);
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1867,7 +1872,7 @@ fn words_for(view: &View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1881,7 +1886,7 @@ fn words_for(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     debug_assert_eq!(
         views.index.len(),
         views.list.len() - views.free.len() - views.placed_free.len()
@@ -2382,7 +2387,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -2445,13 +2450,18 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            // Fast shared read-lock path when `bound::placed_active()` is false
+            // (100% of normal gameplay): eliminates 8-thread Mutex serialization
+            // in `HeapMirrorPool` during `heap_pass` bursts.
+            if !bound::placed_active() {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                let (view, current) = views.list.get(i as usize)?;
+                return (*current == generation).then(|| view.clone());
+            }
+            let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             if *current != generation {
-                if bound::placed_active()
-                    && bound::guard() == bound::Guard::On
-                    && bound::marked(i).0 != 0
-                {
+                if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
                     if let Some(view) = views.grave_view(i, generation) {
                         bound::add(bound::C::BoundRecovered);
                         return Some(view);
@@ -2460,7 +2470,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                 }
                 return None;
             }
-            if bound::placed_active() && matches!(view, View::Placed(..)) {
+            if matches!(view, View::Placed(..)) {
                 let guard = bound::guard();
                 if guard != bound::Guard::Off {
                     let view = view.clone();

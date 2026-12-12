@@ -101,10 +101,14 @@ pub fn filled(table: u64, layout: u64) {
 /// note is a table just filled, whatever was bound at its address before.
 #[inline]
 pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
-    (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
+    NOTE.with(|cell| {
+        let (at, layout) = cell.get();
+        if at == table && layout != 0 {
+            cell.set((0, 0));
+            Some(layout)
+        } else {
+            None
+        }
     })
 }
 
@@ -169,7 +173,7 @@ fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
 /// Thread-local direct-mapped cache of parsed transient `rage_desc_table_layout`
 /// headers & entry lists, validated by the 8-byte header word (`count`, `n_srv`,
 /// `n_uav`, `n_cbv`) at `layout + 8` on every lookup.
-const LAYOUT_CACHE_SLOTS: usize = 256;
+const LAYOUT_CACHE_SLOTS: usize = 1024;
 
 #[derive(Default)]
 struct CachedLayout {
@@ -276,7 +280,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 return None;
             }
             let hdr = layout_header(layout);
-            let slot_idx = ((layout >> 4) as usize) & (LAYOUT_CACHE_SLOTS - 1);
+            let slot_idx = ((layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize) & (LAYOUT_CACHE_SLOTS - 1);
             LAYOUT_CACHE.with_borrow_mut(|cache| {
                 if cache.is_empty() {
                     cache.resize_with(LAYOUT_CACHE_SLOTS, CachedLayout::default);
@@ -335,12 +339,18 @@ struct ParsedLayout {
     entries: Box<[u32]>,
 }
 
+/// Immutable 4 KiB-page occupancy bitmap over `[low, high)` for O(1) rejection
+/// of writes to non-persistent descriptor-heap gaps (capped at 512 MiB span = 16 KiB).
+const PERSISTENT_PAGE_SHIFT: u64 = 12; // 4 KiB = 128 descriptors
+const PERSISTENT_BITMAP_MAX_SPAN: u64 = 512 << 20;
+
 /// The persistent tables, by address, and by its index in the title's
 /// array each one's pre-parsed layout and count of writes.
 struct Persistent {
     tables: Vec<Table>,
     parsed: Box<[Option<ParsedLayout>]>,
     writes: Box<[AtomicU64]>,
+    page_bits: Box<[u64]>,
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
@@ -353,7 +363,48 @@ impl Persistent {
         let (low, high) =
             (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
         let writes = (0..parsed.len()).map(|_| AtomicU64::new(0)).collect();
-        Self { tables, parsed, writes, low, high }
+        let span = high.saturating_sub(low);
+        let page_bits = if span > 0 && span <= PERSISTENT_BITMAP_MAX_SPAN {
+            let pages = ((span - 1) >> PERSISTENT_PAGE_SHIFT) as usize + 1;
+            let mut bits = vec![0u64; pages.div_ceil(64)];
+            for t in &tables {
+                if t.end > t.start {
+                    let p0 = ((t.start - low) >> PERSISTENT_PAGE_SHIFT) as usize;
+                    let p1 = ((t.end - 1 - low) >> PERSISTENT_PAGE_SHIFT) as usize;
+                    for p in p0..=p1 {
+                        bits[p >> 6] |= 1u64 << (p & 63);
+                    }
+                }
+            }
+            bits.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        Self { tables, parsed, writes, page_bits, low, high }
+    }
+
+    #[inline]
+    fn page_bits_overlap(&self, dst: u64, end: u64) -> bool {
+        if self.page_bits.is_empty() {
+            return true;
+        }
+        let p0 = ((dst.max(self.low) - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+        let p1 = ((end.min(self.high) - 1 - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+        let w0 = p0 >> 6;
+        let w1 = p1 >> 6;
+        if w0 == w1 {
+            let mask = (u64::MAX << (p0 & 63)) & (u64::MAX >> (63 - (p1 & 63)));
+            return (self.page_bits[w0] & mask) != 0;
+        }
+        if (self.page_bits[w0] & (u64::MAX << (p0 & 63))) != 0 {
+            return true;
+        }
+        for &word in &self.page_bits[(w0 + 1)..w1] {
+            if word != 0 {
+                return true;
+            }
+        }
+        (self.page_bits[w1] & (u64::MAX >> (63 - (p1 & 63)))) != 0
     }
 
     /// The index of the table that begins at `table`.
@@ -379,7 +430,7 @@ impl Persistent {
             return;
         }
         let end = dst.saturating_add(len);
-        if end <= self.low || dst >= self.high {
+        if end <= self.low || dst >= self.high || !self.page_bits_overlap(dst, end) {
             return;
         }
         // Tables are disjoint: from the last that begins at or before `dst`.

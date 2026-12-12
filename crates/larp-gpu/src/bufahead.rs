@@ -159,7 +159,12 @@ fn worker() {
     }
     crate::host::bulk_thread("bufahead");
 
+    let max_frame_bytes = frame_mb() << 20;
+    let max_frame_n = frame_n();
+    let max_idle_bytes = idle_mb() << 20;
+
     let mut frame = 0u64;
+    let mut last_prune_frame = 0u64;
     let (mut frame_bytes, mut frame_count) = (0u64, 0u64);
     let mut idle: VecDeque<(Weak<Shadow>, u64, u64)> = VecDeque::new();
     let mut idle_bytes = 0u64;
@@ -183,25 +188,39 @@ fn worker() {
             frame = now_frame;
             frame_bytes = 0;
             frame_count = 0;
-        }
-
-        // Age out dropped or old pre-created copies (purely worker-local, no locks).
-        idle.retain(|(weak, bytes, made_frame)| {
-            let dead = weak.strong_count() == 0 || now_frame.saturating_sub(*made_frame) > AGE_FRAMES;
-            if dead {
-                idle_bytes = idle_bytes.saturating_sub(*bytes);
-                false
-            } else {
-                true
+            // `idle` is pushed in non-decreasing `now_frame` order: expire old entries from front in O(expired).
+            while let Some(&(_, bytes, made_frame)) = idle.front() {
+                if now_frame.saturating_sub(made_frame) > AGE_FRAMES {
+                    idle_bytes = idle_bytes.saturating_sub(bytes);
+                    idle.pop_front();
+                } else {
+                    break;
+                }
             }
-        });
+        }
 
-        let max_frame_bytes = frame_mb() << 20;
-        if frame_bytes.saturating_add(len) > max_frame_bytes || frame_count >= frame_n() {
+        if frame_bytes.saturating_add(len) > max_frame_bytes || frame_count >= max_frame_n {
             continue;
         }
-        if idle_bytes > (idle_mb() << 20) {
-            continue;
+        if idle_bytes > max_idle_bytes
+            || (idle.len() > 256 && now_frame.saturating_sub(last_prune_frame) >= 64)
+        {
+            if last_prune_frame != now_frame {
+                last_prune_frame = now_frame;
+                idle.retain(|(weak, bytes, made_frame)| {
+                    let dead = weak.strong_count() == 0
+                        || now_frame.saturating_sub(*made_frame) > AGE_FRAMES;
+                    if dead {
+                        idle_bytes = idle_bytes.saturating_sub(*bytes);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if idle_bytes > max_idle_bytes {
+                continue;
+            }
         }
 
         let before = CREATED_BY_THREAD.with(Cell::get);

@@ -53,16 +53,32 @@ pub(super) fn now_ms() -> u64 {
 }
 
 /// Tracks recently dropped names and the protected SLRU set (guarded by `MIPS.lock()`).
-#[derive(Default)]
 pub(super) struct Guard {
     dropped: FastMap<Key, u64>,
     protected: FastMap<Key, u64>,
+    /// Lower bound on the minimum timestamp present in `protected` (`u64::MAX` when empty).
+    /// When `now.saturating_sub(oldest_protected) <= PROTECT_MS`, no entry can be expired,
+    /// avoiding O(N) `protected.retain()` scans under `MIPS.lock()`.
+    oldest_protected: u64,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self {
+            dropped: FastMap::default(),
+            protected: FastMap::default(),
+            oldest_protected: u64::MAX,
+        }
+    }
 }
 
 impl Guard {
     pub(super) fn dropped(&mut self, name: Key, now: u64) {
         add(DROPS, 1);
         self.protected.remove(&name);
+        if self.protected.is_empty() {
+            self.oldest_protected = u64::MAX;
+        }
         if self.dropped.len() >= MOST_NAMES {
             prune(&mut self.dropped);
         }
@@ -76,17 +92,28 @@ impl Guard {
             return;
         }
         add(AGAIN_SOON, 1);
-        if self.protected.len() >= limit {
-            self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+        if self.protected.len() >= limit && now.saturating_sub(self.oldest_protected) > PROTECT_MS {
+            let mut oldest = u64::MAX;
+            self.protected.retain(|_, &mut last| {
+                if now.saturating_sub(last) <= PROTECT_MS {
+                    oldest = oldest.min(last);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.oldest_protected = oldest;
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
             self.protected.insert(name, now);
+            self.oldest_protected = self.oldest_protected.min(now);
         }
     }
 
     pub(super) fn found(&mut self, name: Key, now: u64) {
         if let Some(last) = self.protected.get_mut(&name) {
             *last = now;
+            self.oldest_protected = self.oldest_protected.min(now);
         }
     }
 
@@ -94,6 +121,9 @@ impl Guard {
         let Some(&last) = self.protected.get(&name) else { return false };
         if now.saturating_sub(last) > PROTECT_MS {
             self.protected.remove(&name);
+            if self.protected.is_empty() {
+                self.oldest_protected = u64::MAX;
+            }
             return false;
         }
         add(CHANCES, 1);

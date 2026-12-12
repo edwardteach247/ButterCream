@@ -155,48 +155,39 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     }
 }
 
-/// Core TTAS recursive mutex lock shared by the live entry point and unit tests.
-///
-/// Matches `FUN_140004b40` bit-for-bit on layout and semantics:
-/// - `[lock + 0x00]`: `AtomicU64` (`owner_tid << 32 | waiters_or_owned`; unlocked = `0xffff_ffff_0000_0000`)
-/// - `[lock + 0x10]`: `u32` recursion depth
-/// - `[lock + 0x1c]`: `u32` spin budget
-#[inline(always)]
-unsafe fn critical_section_lock_inner(
+#[cold]
+#[inline(never)]
+unsafe fn init_tid_cold(tid_slot: *mut u32, init_tid: InitTlsTidFn) -> u32 {
+    let tid = unsafe { init_tid() };
+    unsafe { tid_slot.write(tid) };
+    tid
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_lock_contended(
     lock: *mut u8,
-    tid_slot: *mut u32,
-    init_tid: InitTlsTidFn,
+    state_atomic: &AtomicU64,
+    mut state: u64,
+    tid: u32,
+    desired: u64,
     slow_wait: CritSectionWaitFn,
 ) {
-    // SAFETY: caller ensures `lock` and `tid_slot` are valid for the title.
+    // SAFETY: caller ensures `lock` is valid for the title.
     let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
-    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
-    let mut state = state_atomic.load(Relaxed);
-
-    let mut tid = unsafe { tid_slot.read() };
-    if tid == u32::MAX {
-        tid = unsafe { init_tid() };
-        unsafe { tid_slot.write(tid) };
-    }
-
-    // Reentrant fast path: current thread already owns the lock.
-    if (state >> 32) as u32 == tid {
-        let depth = unsafe { lock.add(0x10) as *mut u32 };
-        unsafe { depth.write(depth.read().wrapping_add(1)) };
-        return;
-    }
-
-    let desired = ((tid as u64) << 32) | 1;
 
     // TTAS spin loop: test with a shared-cache-line read before issuing LOCK CMPXCHG,
     // and execute inline `PAUSE` instead of calling out-of-line `+0x4f4b620`.
     if spin_budget != 0 {
         loop {
             if state == UNLOCKED_STATE
-                && state_atomic.compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed).is_ok() {
-                    unsafe { (lock.add(0x10) as *mut u32).write(1) };
-                    return;
-                }
+                && state_atomic
+                    .compare_exchange_weak(UNLOCKED_STATE, desired, Acquire, Relaxed)
+                    .is_ok()
+            {
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                return;
+            }
             core::hint::spin_loop();
             spin_budget -= 1;
             if spin_budget == 0 {
@@ -228,14 +219,98 @@ unsafe fn critical_section_lock_inner(
     }
 }
 
+/// Core TTAS recursive mutex lock shared by the live entry point and unit tests.
+///
+/// Matches `FUN_140004b40` bit-for-bit on layout and semantics:
+/// - `[lock + 0x00]`: `AtomicU64` (`owner_tid << 32 | waiters_or_owned`; unlocked = `0xffff_ffff_0000_0000`)
+/// - `[lock + 0x10]`: `u32` recursion depth
+/// - `[lock + 0x1c]`: `u32` spin budget
+#[cfg(test)]
+#[inline(always)]
+unsafe fn critical_section_lock_inner(
+    lock: *mut u8,
+    tid_slot: *mut u32,
+    init_tid: InitTlsTidFn,
+    slow_wait: CritSectionWaitFn,
+) {
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let state = state_atomic.load(Relaxed);
+
+    let mut tid = unsafe { tid_slot.read() };
+    if tid == u32::MAX {
+        tid = unsafe { init_tid_cold(tid_slot, init_tid) };
+    }
+
+    // Reentrant fast path: current thread already owns the lock.
+    if (state >> 32) as u32 == tid {
+        let depth = unsafe { lock.add(0x10) as *mut u32 };
+        unsafe { depth.write(depth.read().wrapping_add(1)) };
+        return;
+    }
+
+    let desired = ((tid as u64) << 32) | 1;
+    if state == UNLOCKED_STATE
+        && state_atomic
+            .compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed)
+            .is_ok()
+    {
+        unsafe { (lock.add(0x10) as *mut u32).write(1) };
+        return;
+    }
+
+    unsafe { critical_section_lock_contended(lock, state_atomic, state, tid, desired, slow_wait) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn recomp_critical_section_init_tid_cold(tid_slot: *mut u32) -> u32 {
+    let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) };
+    unsafe { init_tid_cold(tid_slot, init_tid) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn recomp_critical_section_contended_cold(
+    lock: *mut u8,
+    state_atomic: &AtomicU64,
+    state: u64,
+    tid: u32,
+    desired: u64,
+) {
+    let slow_wait: CritSectionWaitFn =
+        unsafe { std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed)) };
+    unsafe { critical_section_lock_contended(lock, state_atomic, state, tid, desired, slow_wait) };
+}
+
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
+        let state_atomic = &*(lock as *const AtomicU64);
+        let state = state_atomic.load(Relaxed);
         let tls = current_title_tls_block();
         let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
-        let init_tid: InitTlsTidFn = std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed));
-        let slow_wait: CritSectionWaitFn = std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed));
-        critical_section_lock_inner(lock, tid_slot, init_tid, slow_wait);
+        let mut tid = tid_slot.read();
+        if tid == u32::MAX {
+            tid = recomp_critical_section_init_tid_cold(tid_slot);
+        }
+
+        if (state >> 32) as u32 == tid {
+            let depth = lock.add(0x10) as *mut u32;
+            depth.write(depth.read().wrapping_add(1));
+            return;
+        }
+
+        let desired = ((tid as u64) << 32) | 1;
+        if state == UNLOCKED_STATE
+            && state_atomic
+                .compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed)
+                .is_ok()
+        {
+            (lock.add(0x10) as *mut u32).write(1);
+            return;
+        }
+
+        recomp_critical_section_contended_cold(lock, state_atomic, state, tid, desired);
     }
 }
 
@@ -264,11 +339,11 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
         if top_prio < 0 {
             return 0;
         }
-        let mut prio = top_prio as isize;
+        let mut prio = top_prio as usize;
         let base = (pool.add(0x08) as *const *mut u8).read();
+        let mut ring = base.add(prio * MPMC_RING_STRIDE);
 
-        while prio >= 0 {
-            let ring = base.add((prio as usize) * MPMC_RING_STRIDE);
+        loop {
             let head = (&*(ring as *const AtomicU32)).load(Relaxed);
             let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
             let mut tail = tail_atomic.load(Relaxed);
@@ -298,10 +373,12 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
                             }
                             Err(actual) => {
                                 tail = actual;
+                                core::hint::spin_loop();
                             }
                         }
                     } else if diff > 0 {
                         // Another consumer advanced `tail`; reload and retry.
+                        core::hint::spin_loop();
                         tail = tail_atomic.load(Relaxed);
                     } else {
                         // Queue is empty (`diff < 0`); try next lower priority.
@@ -309,7 +386,11 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
                     }
                 }
             }
+            if prio == 0 {
+                break;
+            }
             prio -= 1;
+            ring = ring.sub(MPMC_RING_STRIDE);
         }
         0
     }
@@ -431,9 +512,16 @@ pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
 
 type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
 
-#[inline(always)]
-unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) {
-    // SAFETY: mirrors `+0x4d9dab0` bit-for-bit.
+#[cold]
+#[inline(never)]
+unsafe fn critical_section_wake_cold(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    let wake: CritSectionWakeFn = unsafe { std::mem::transmute(base + CRIT_SECTION_WAKE_RVA) };
+    unsafe { wake(lock) };
+}
+
+pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
+    // SAFETY: mirrors `+0x4d9dab0` bit-for-bit without loading `IMAGE_BASE` on uncontended unlocks.
     unsafe {
         let depth_ptr = lock.add(0x10) as *mut u32;
         let next_depth = depth_ptr.read().wrapping_sub(1);
@@ -454,17 +542,8 @@ unsafe fn critical_section_unlock_inner(lock: *mut u8, wake: CritSectionWakeFn) 
             }
         }
         if (state as u32) & 0xffff_fffe != 0 {
-            wake(lock);
+            critical_section_wake_cold(lock);
         }
-    }
-}
-
-pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: `IMAGE_BASE` is initialized before detours are installed.
-    unsafe {
-        let wake: CritSectionWakeFn = std::mem::transmute(base + CRIT_SECTION_WAKE_RVA);
-        critical_section_unlock_inner(lock, wake);
     }
 }
 

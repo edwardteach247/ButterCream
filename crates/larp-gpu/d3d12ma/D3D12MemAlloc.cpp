@@ -8751,7 +8751,7 @@ void BlockVector::Free(Allocation* hAllocation)
     NormalBlock* pBlockToDelete = NULL;
 
     bool budgetExceeded = false;
-    if (IsHeapTypeStandard(m_HeapProps.Type))
+    if (IsHeapTypeStandard(m_HeapProps.Type) && !m_ExplicitBlockSize)
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
@@ -8974,18 +8974,19 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
-    {
-        Budget budget = {};
-        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
-        freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
-    }
-
     const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
 
     const bool canCreateNewBlock =
         ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0) &&
         (m_Blocks.size() < m_MaxBlockCount);
+
+    UINT64 freeMemory = UINT64_MAX;
+    if (canCreateNewBlock && !canExceedFreeMemory)
+    {
+        Budget budget = {};
+        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+        freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
+    }
 
     // 1. Search existing allocations
     {
@@ -8994,6 +8995,10 @@ HRESULT BlockVector::AllocatePage(
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (pCurrBlock->m_pMetadata->GetSumFreeSize() < size)
+            {
+                continue;
+            }
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,

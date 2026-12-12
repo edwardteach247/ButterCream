@@ -452,11 +452,11 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// the gate's wait. With the store after the last look, no frame followed
 /// (five runs, the first frame of the world at a cap of
 /// 60).
-/// How long [`watch_values`] briefly spin-yields after a queue enters a
-/// memory-value wait before falling back to `sleep(VALUE_WATCH)` (Windows'
-/// timer resolution rounds 100 us sleeps to 0.5-1.0 ms; short spin-yield wakes
-/// CPU-written gates in ~10 us without sustained CPU burn).
-const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(120);
+/// How long [`watch_values`] briefly spin-yields once when a queue first enters
+/// a memory-value wait (or right after a wait is satisfied) before sleeping on
+/// [`VALUE_WAKE`]. Capped at 25 us with exponential backoff so CPU-written gates
+/// wake immediately without sustained CPU burn on multi-ms GPU-written waits.
+const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(25);
 
 fn check_value_waits_met() -> bool {
     WAITING.try_lock().is_ok_and(|waiting| {
@@ -470,21 +470,26 @@ fn check_value_waits_met() -> bool {
 
 fn watch_values() {
     crate::host::frame_thread();
+    let mut spun = false;
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
+                spun = false;
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
         let mut met = check_value_waits_met();
-        if !met {
+        if !met && !spun {
+            spun = true;
             let deadline = std::time::Instant::now() + VALUE_WATCH_SPIN;
-            while std::time::Instant::now() < deadline {
-                for _ in 0..32 {
+            let mut spins = 16u32;
+            while WAITING_NONEMPTY.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                for _ in 0..spins {
                     std::hint::spin_loop();
                 }
+                spins = (spins << 1).min(128);
                 std::thread::yield_now();
                 if check_value_waits_met() {
                     met = true;
@@ -493,11 +498,20 @@ fn watch_values() {
             }
         }
         if !met {
-            std::thread::sleep(VALUE_WATCH);
-            // Without a wait for a lock a looker holds: it looks itself.
+            let wake_epoch = *lock(&VALUE_WAKE.0);
+            // Re-check after capturing `wake_epoch` so a concurrent submit wake is not missed.
             met = check_value_waits_met();
+            if !met {
+                let g = lock(&VALUE_WAKE.0);
+                if *g == wake_epoch {
+                    let _ = VALUE_WAKE.1.wait_timeout(g, VALUE_WATCH);
+                }
+                // Without a wait for a lock a looker holds: it looks itself.
+                met = check_value_waits_met();
+            }
         }
         if met {
+            spun = false;
             notify_value_wake();
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;

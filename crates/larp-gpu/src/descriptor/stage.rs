@@ -1024,6 +1024,7 @@ fn moved_now() {
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
+#[inline(always)]
 pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
@@ -1031,6 +1032,7 @@ pub(crate) fn moved() -> u64 {
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
+#[inline(always)]
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
@@ -1802,21 +1804,28 @@ impl SharedSet {
 #[derive(Clone, Copy)]
 pub(crate) struct StageLookupCtx {
     pub(crate) moved: u64,
-    frame_bucket: u64,
     heap_base: u32,
     heap_slots: u32,
     pub(crate) placed_active: bool,
-    use_tls: bool,
+    /// Pre-resolved, epoch-synced pointer to this thread's heap-allocated
+    /// [`StageTlsCache`] (null when TLS cache is disabled). Valid for the
+    /// thread's lifetime (`StageTlsBox` never moves or reallocates it), and
+    /// `!Send`/`!Sync` prevents crossing threads.
+    tls: *mut StageTlsCache,
 }
 
 impl StageLookupCtx {
     #[inline(always)]
     pub(crate) fn capture(moved_val: u64) -> Self {
-        let use_tls = stage_tls_cache_enabled();
-        let frame_bucket = if use_tls {
-            crate::frame::current() & STAGE_TLS_FRAME_MASK
+        let tls = if stage_tls_cache_enabled() {
+            let bucket = crate::frame::current() & STAGE_TLS_FRAME_MASK;
+            STAGE_TLS.with(|slot| {
+                let cache = slot.get_mut();
+                cache.sync_epoch(moved_val, bucket);
+                cache as *mut StageTlsCache
+            })
         } else {
-            0
+            std::ptr::null_mut()
         };
         let (heap_base, heap_slots) = match REGION.get() {
             Some(h) => (h.base, h.slots),
@@ -1824,11 +1833,10 @@ impl StageLookupCtx {
         };
         Self {
             moved: moved_val,
-            frame_bucket,
             heap_base,
             heap_slots,
             placed_active: super::bound::placed_active(),
-            use_tls,
+            tls,
         }
     }
 
@@ -1840,6 +1848,48 @@ impl StageLookupCtx {
             .checked_sub(self.heap_base)
             .filter(|&n| n < self.heap_slots)
             .map(|n| n as usize)
+    }
+
+    #[inline(always)]
+    fn tls_get(&self, words: u64) -> Option<(u32, bool, *const Kept)> {
+        if self.tls.is_null() {
+            return None;
+        }
+        // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
+        unsafe { (&mut *self.tls).get_synced(words) }
+    }
+
+    #[inline(always)]
+    fn tls_put_quick(&self, words: u64, index: u32, texture: bool) {
+        if !self.tls.is_null() && moved() == self.moved {
+            // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
+            unsafe { (&mut *self.tls).put_quick_synced(words, index, texture) };
+        }
+    }
+
+    #[inline(always)]
+    fn tls_put_kept(&self, words: u64, index: u32, texture: bool, kept: *const Kept) {
+        if !self.tls.is_null() && moved() == self.moved {
+            // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
+            unsafe { (&mut *self.tls).put_kept_synced(words, index, texture, kept) };
+        }
+    }
+
+    #[inline(always)]
+    fn tls_get_shared(&self, key: u64) -> Option<*const Kept> {
+        if self.tls.is_null() {
+            return None;
+        }
+        // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
+        unsafe { (&mut *self.tls).get_shared_synced(key) }
+    }
+
+    #[inline(always)]
+    fn tls_put_shared(&self, key: u64, kept: *const Kept) {
+        if !self.tls.is_null() && moved() == self.moved {
+            // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
+            unsafe { (&mut *self.tls).put_shared_synced(key, kept) };
+        }
     }
 }
 
@@ -1898,11 +1948,10 @@ impl StageTlsCache {
     }
 
     #[inline(always)]
-    fn get(&mut self, m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
+    fn get_synced(&mut self, words: u64) -> Option<(u32, bool, *const Kept)> {
         if words == 0 {
             return None;
         }
-        self.sync_epoch(m, bucket);
         let ep = self.epoch;
         let s = &mut self.sets[Self::set_idx(words)];
         if s.tag[0] == words && s.epoch[0] == ep {
@@ -1918,12 +1967,21 @@ impl StageTlsCache {
         None
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    fn put_quick(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool) {
+    fn get(&mut self, m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
+        if words == 0 {
+            return None;
+        }
+        self.sync_epoch(m, bucket);
+        self.get_synced(words)
+    }
+
+    #[inline(always)]
+    fn put_quick_synced(&mut self, words: u64, index: u32, texture: bool) {
         if words == 0 {
             return;
         }
-        self.sync_epoch(m, bucket);
         let ep = self.epoch;
         let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
         let s = &mut self.sets[Self::set_idx(words)];
@@ -1952,12 +2010,21 @@ impl StageTlsCache {
         s.lru = (way ^ 1) as u8;
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    fn put_kept(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept: *const Kept) {
+    fn put_quick(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool) {
         if words == 0 {
             return;
         }
         self.sync_epoch(m, bucket);
+        self.put_quick_synced(words, index, texture);
+    }
+
+    #[inline(always)]
+    fn put_kept_synced(&mut self, words: u64, index: u32, texture: bool, kept: *const Kept) {
+        if words == 0 {
+            return;
+        }
         let ep = self.epoch;
         let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
         let s = &mut self.sets[Self::set_idx(words)];
@@ -1979,12 +2046,21 @@ impl StageTlsCache {
         s.lru = (way ^ 1) as u8;
     }
 
+    #[cfg(test)]
     #[inline(always)]
-    fn get_shared(&mut self, m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
+    fn put_kept(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept: *const Kept) {
+        if words == 0 {
+            return;
+        }
+        self.sync_epoch(m, bucket);
+        self.put_kept_synced(words, index, texture, kept);
+    }
+
+    #[inline(always)]
+    fn get_shared_synced(&mut self, key: u64) -> Option<*const Kept> {
         if key == 0 {
             return None;
         }
-        self.sync_epoch(m, bucket);
         let ep = self.epoch;
         let s = &mut self.shared[Self::shared_set_idx(key)];
         if s.tag[0] == key && s.epoch[0] == ep {
@@ -1999,11 +2075,10 @@ impl StageTlsCache {
     }
 
     #[inline(always)]
-    fn put_shared(&mut self, m: u64, bucket: u64, key: u64, kept: *const Kept) {
+    fn put_shared_synced(&mut self, key: u64, kept: *const Kept) {
         if key == 0 || kept.is_null() {
             return;
         }
-        self.sync_epoch(m, bucket);
         let ep = self.epoch;
         let s = &mut self.shared[Self::shared_set_idx(key)];
         let way = if s.tag[0] == key && s.epoch[0] == ep {
@@ -2021,6 +2096,20 @@ impl StageTlsCache {
         s.epoch[way] = ep;
         s.kept[way] = kept;
         s.lru = (way ^ 1) as u8;
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn get_shared(&mut self, m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
+        self.sync_epoch(m, bucket);
+        self.get_shared_synced(key)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn put_shared(&mut self, m: u64, bucket: u64, key: u64, kept: *const Kept) {
+        self.sync_epoch(m, bucket);
+        self.put_shared_synced(key, kept);
     }
 }
 
@@ -2064,31 +2153,6 @@ impl Drop for StageTlsBox {
 
 thread_local! {
     static STAGE_TLS: StageTlsBox = const { StageTlsBox::new() };
-}
-
-#[inline(always)]
-fn tls_kept_get(m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
-    STAGE_TLS.with(|slot| slot.get_mut().get(m, bucket, words))
-}
-
-#[inline(always)]
-fn tls_kept_put_quick(m: u64, bucket: u64, words: u64, index: u32, texture: bool) {
-    STAGE_TLS.with(|slot| slot.get_mut().put_quick(m, bucket, words, index, texture));
-}
-
-#[inline(always)]
-fn tls_kept_put(m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept: *const Kept) {
-    STAGE_TLS.with(|slot| slot.get_mut().put_kept(m, bucket, words, index, texture, kept));
-}
-
-#[inline(always)]
-fn tls_shared_get(m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
-    STAGE_TLS.with(|slot| slot.get_mut().get_shared(m, bucket, key))
-}
-
-#[inline(always)]
-fn tls_shared_put(m: u64, bucket: u64, key: u64, kept: *const Kept) {
-    STAGE_TLS.with(|slot| slot.get_mut().put_shared(m, bucket, key, kept));
 }
 
 /// Lock-free check for V2 Loop 2C (`LARP_COPY_RUN_FAST`): returns `true` when
@@ -2488,11 +2552,9 @@ pub(crate) fn read_staged_ctx<R>(
                 }
                 return ReadStaged::Miss;
             }
-            let use_tls = ctx.use_tls;
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
-            let (m, bucket) = (ctx.moved, ctx.frame_bucket);
             let mut is_ready = Some(is_ready);
-            if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
+            if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
                 if hit_index != word {
                     return ReadStaged::Miss;
                 }
@@ -2512,18 +2574,14 @@ pub(crate) fn read_staged_ctx<R>(
             }
             let texture = ((key >> 32) as u32) & TEXTURE != 0;
             if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
-                if use_tls && moved() == m {
-                    // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                    tls_kept_put_quick(m, bucket, words, word, texture);
-                }
+                // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                ctx.tls_put_quick(words, word, texture);
                 return ReadStaged::Ready(ready, texture);
             }
             let Some(kept) = kept_answering(e, key, r.generation, None) else {
                 return ReadStaged::Miss;
             };
-            if use_tls && moved() == m {
-                tls_kept_put(m, bucket, words, word, texture, kept);
-            }
+            ctx.tls_put_kept(words, word, texture, kept);
             ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
         PLACED => {
@@ -2561,10 +2619,8 @@ fn read_staged_placed_entry_ctx<R>(
         return ReadStaged::Miss;
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let use_tls = ctx.use_tls;
-    let (m, bucket) = (ctx.moved, ctx.frame_bucket);
     let mut is_ready = Some(is_ready);
-    if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
+    if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
         if hit_index != word {
             return ReadStaged::Miss;
         }
@@ -2587,17 +2643,13 @@ fn read_staged_placed_entry_ctx<R>(
     }
     let texture = ((key >> 32) as u32) & TEXTURE != 0;
     if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
-        if use_tls && moved() == m {
-            // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-            tls_kept_put_quick(m, bucket, words, word, texture);
-        }
+        // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+        ctx.tls_put_quick(words, word, texture);
         return ReadStaged::Ready(ready, texture);
     }
     if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
         touch(&e.used, now());
-        if use_tls && moved() == m {
-            tls_kept_put(m, bucket, words, word, texture, kept);
-        }
+        ctx.tls_put_kept(words, word, texture, kept);
         return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
     if e.generation.load(Acquire) != generation {
@@ -2648,10 +2700,8 @@ pub(crate) fn quick_or_take_ctx<R>(
             {
                 return QuickOrTake::Quick(q, res);
             }
-            let use_tls = ctx.use_tls;
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
-            let (m, bucket) = (ctx.moved, ctx.frame_bucket);
-            if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
+            if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
                 if let Some(f) = on_quick.take() {
                     let q = Quick { index: hit_index, texture: hit_texture, carried: false };
                     if let Some(res) = f(q) {
@@ -2678,18 +2728,14 @@ pub(crate) fn quick_or_take_ctx<R>(
                             carried: false,
                         };
                         if let Some(res) = f(q) {
-                            if use_tls && moved() == m {
-                                // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                                tls_kept_put_quick(m, bucket, words, index, texture);
-                            }
+                            // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                            ctx.tls_put_quick(words, index, texture);
                             return QuickOrTake::Quick(q, res);
                         }
                     }
                     if let Some(kept) = kept_answering(e, key, r.generation, None) {
                         touch(&e.used, now());
-                        if use_tls && moved() == m {
-                            tls_kept_put(m, bucket, words, index, texture, kept);
-                        }
+                        ctx.tls_put_kept(words, index, texture, kept);
                         return QuickOrTake::Taken(Got::Staged(Taken {
                             shows: Shows::Kept(kept),
                             found: Found::Table,
@@ -2741,10 +2787,8 @@ fn take_entry_with_quick_ctx<R>(
         return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let use_tls = ctx.use_tls;
-    let (m, bucket) = (ctx.moved, ctx.frame_bucket);
     let mut on_quick = Some(on_quick);
-    if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
+    if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
         if let Some(f) = on_quick.take() {
             let q = Quick { index: hit_index, texture: hit_texture, carried: false };
             if let Some(res) = f(q) {
@@ -2776,18 +2820,14 @@ fn take_entry_with_quick_ctx<R>(
                 carried: false,
             };
             if let Some(res) = f(q) {
-                if use_tls && moved() == m {
-                    // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                    tls_kept_put_quick(m, bucket, words, index, texture);
-                }
+                // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                ctx.tls_put_quick(words, index, texture);
                 return QuickOrTake::Quick(q, res);
             }
         }
         if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
             touch(&e.used, now());
-            if use_tls && moved() == m {
-                tls_kept_put(m, bucket, words, index, texture, kept);
-            }
+            ctx.tls_put_kept(words, index, texture, kept);
             return QuickOrTake::Taken(Got::Staged(Taken {
                 shows: Shows::Kept(kept),
                 found: Found::Table,
@@ -3101,8 +3141,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupCtx>) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
     if let Some(c) = ctx
-        && c.use_tls
-        && let Some(kept) = tls_shared_get(c.moved, c.frame_bucket, key)
+        && let Some(kept) = c.tls_get_shared(key)
     {
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Fallback, made: false });
     }
@@ -3159,11 +3198,8 @@ fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupC
             && !found.met.load(Acquire)
         {
             touch(&found.used, now);
-            if let Some(c) = ctx
-                && c.use_tls
-                && moved() == c.moved
-            {
-                tls_shared_put(c.moved, c.frame_bucket, key, Arc::as_ptr(found));
+            if let Some(c) = ctx {
+                c.tls_put_shared(key, Arc::as_ptr(found));
             }
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
@@ -3875,6 +3911,7 @@ pub(crate) mod ways {
     /// A thread's counts go to the totals after this many.
     pub(crate) const TOGETHER: u32 = 256;
 
+    #[inline]
     pub(crate) fn add(way: Way) {
         if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
             return;

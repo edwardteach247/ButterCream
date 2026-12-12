@@ -546,6 +546,7 @@ pub(crate) fn lock_opened(object: &Object) {
 /// open and noted the use (`crate::host::HostList::note_open_use`). This
 /// is how a table's entry of an object's copy is asked once per list and
 /// again only after a lock opens (`crate::draw`'s `Seen`).
+#[inline(always)]
 pub(crate) fn opened() -> u64 {
     OPENED.load(std::sync::atomic::Ordering::Acquire)
 }

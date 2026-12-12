@@ -42,6 +42,11 @@ struct MadeStripe(Mutex<()>);
 struct KeptSlots {
     locks: Box<[MadeStripe]>,
     slots: Box<[std::cell::UnsafeCell<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each slot's raw COM pointer (`0` when `None`),
+    /// written under `locks[kept_stripe(idx)]`, letting `keep_shown` /
+    /// `has_raw` / `raw_ptr` skip stripe locks & COM `AddRef`/`Release`
+    /// on same-resource overwrites.
+    raw_ptrs: Box<[std::sync::atomic::AtomicUsize]>,
     present: Box<[std::sync::atomic::AtomicU64]>,
 }
 
@@ -56,6 +61,7 @@ impl KeptSlots {
         Self {
             locks: (0..KEPT_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
             slots: (0..len).map(|_| std::cell::UnsafeCell::new(None)).collect(),
+            raw_ptrs: (0..len).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             present: (0..len.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -68,6 +74,7 @@ impl KeptSlots {
         self.slots.len()
     }
 
+    #[cfg(feature = "diagnostics")]
     #[inline]
     fn present_bit(&self, idx: usize) -> bool {
         self.present
@@ -81,7 +88,8 @@ impl KeptSlots {
         if idx >= self.slots.len() {
             return None;
         }
-        if resource.is_none() && !self.present_bit(idx) {
+        let new_raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+        if self.raw_ptrs[idx].load(std::sync::atomic::Ordering::Acquire) == new_raw {
             return None;
         }
         let _guard = self.locks[kept_stripe(idx)]
@@ -97,6 +105,7 @@ impl KeptSlots {
         }
         let has = resource.is_some();
         let old = std::mem::replace(slot, resource);
+        self.raw_ptrs[idx].store(new_raw, std::sync::atomic::Ordering::Release);
         let word = idx >> 6;
         let bit = 1u64 << (idx & 63);
         if has {
@@ -113,6 +122,10 @@ impl KeptSlots {
         if idx >= self.slots.len() {
             return None;
         }
+        let new_raw = resource.as_raw() as usize;
+        if self.raw_ptrs[idx].load(std::sync::atomic::Ordering::Acquire) == new_raw {
+            return None;
+        }
         let _guard = self.locks[kept_stripe(idx)]
             .0
             .lock()
@@ -123,6 +136,7 @@ impl KeptSlots {
             return None;
         }
         let old = slot.replace(resource.clone());
+        self.raw_ptrs[idx].store(new_raw, std::sync::atomic::Ordering::Release);
         self.present[idx >> 6].fetch_or(1u64 << (idx & 63), std::sync::atomic::Ordering::Release);
         old
     }
@@ -160,6 +174,7 @@ impl KeptSlots {
                     // SAFETY: `idx < to <= self.slots.len()` and stripe lock is held.
                     let slot = unsafe { &mut *self.slots[idx].get() };
                     let old = slot.take();
+                    self.raw_ptrs[idx].store(0, std::sync::atomic::Ordering::Release);
                     self.present[w].fetch_and(!(1u64 << bit), std::sync::atomic::Ordering::Release);
                     old
                 };
@@ -172,44 +187,23 @@ impl KeptSlots {
 
     #[inline]
     fn is_some(&self, idx: usize) -> bool {
-        if idx >= self.slots.len() || !self.present_bit(idx) {
-            return false;
-        }
-        let _guard = self.locks[kept_stripe(idx)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
-        unsafe { (*self.slots[idx].get()).is_some() }
+        self.raw_ptrs
+            .get(idx)
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     #[inline]
     fn has_raw(&self, idx: usize, raw: *mut core::ffi::c_void) -> bool {
-        use windows::core::Interface;
-        if idx >= self.slots.len() || !self.present_bit(idx) {
-            return false;
-        }
-        let _guard = self.locks[kept_stripe(idx)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
-        unsafe { (*self.slots[idx].get()).as_ref().is_some_and(|k| k.as_raw() == raw) }
+        self.raw_ptrs
+            .get(idx)
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == raw as usize)
     }
 
     #[cfg(feature = "diagnostics")]
     #[inline]
     fn raw_ptr(&self, idx: usize) -> Option<usize> {
-        use windows::core::Interface;
-        if idx >= self.slots.len() || !self.present_bit(idx) {
-            return None;
-        }
-        let _guard = self.locks[kept_stripe(idx)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `idx < self.slots.len()` and stripe lock is held.
-        unsafe { (*self.slots[idx].get()).as_ref().map(|r| r.as_raw() as usize) }
+        let p = self.raw_ptrs.get(idx)?.load(std::sync::atomic::Ordering::Acquire);
+        (p != 0).then_some(p)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -3030,6 +3024,7 @@ impl HostHeap {
                 }
             }
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            let made_ok = kept.is_some();
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
@@ -3039,7 +3034,17 @@ impl HostHeap {
                 match (kept.flatten(), stand_in) {
                     (Some(r), _) => self.keep(index, Some(r)),
                     (None, Some(t)) => self.keep_shown(index, t),
-                    (None, None) => self.keep(index, None),
+                    (None, None) => {
+                        if made_ok
+                            && let Some(Some((found, _))) = out_shadow.as_deref()
+                        {
+                            // Deferred buffer keep: avoids COM AddRef/Release in
+                            // `buffer_srv`/`buffer_uav` when `raw_ptrs[index]` already matches.
+                            self.keep_shown(index, &found.buffer);
+                        } else {
+                            self.keep(index, None);
+                        }
+                    }
                 }
             }
             if final_made != 0 {
@@ -3737,8 +3742,15 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let made = buffer_srv_on(&shadow, address, len, desc, at)
-        .map(|(on_grid, shift)| (Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift));
+    let defer_keep = out_shadow.is_some();
+    let made = buffer_srv_on(&shadow, address, len, desc, at).map(|(on_grid, shift)| {
+        let kept = match on_grid {
+            Some(r) => Some(r),
+            None if defer_keep => None,
+            None => Some(shadow.buffer.clone()),
+        };
+        (kept, shift)
+    });
     if let Some(slot) = out_shadow {
         *slot = Some((shadow, (address, len)));
     }
@@ -4157,11 +4169,15 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    let kept = shadow.buffer.clone();
+    let kept = if out_shadow.is_some() {
+        None
+    } else {
+        Some(shadow.buffer.clone())
+    };
     if let Some(slot) = out_shadow {
         *slot = Some((shadow, (address, len)));
     }
-    Some((Some(kept), shift))
+    Some((kept, shift))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.

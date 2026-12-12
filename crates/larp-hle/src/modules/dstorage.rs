@@ -1517,44 +1517,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
-    // For zlib-only writes into guarded `Destination::Title`, inflate into the
-    // reusable `bounce_slot` scratch buffer first so `kernel_write_begins..kernel_wrote`
-    // only brackets a single fast `memcpy` instead of a 1-45 ms inflate!
-    if bc == 0 && (options & ZLIB != 0) && matches!(into, Some(Destination::Title)) {
-        let source = read_source(request, &mut source_slot)
-            .map_err(|hr| fail(hr, "reading the source"))?;
-        let mut scratch = bounce_slot.get(size);
-        let n = unpack(request, bc, tables, &source, &mut scratch[..size], None)?;
-        crate::exitgame::patch_inflated(&mut scratch[..n]);
-        if let Some(wanted) = &wanted {
-            kept = stats::timed(Phase::Store, || wanted.keep(&scratch[..n]));
-        } else if zlib_admit && zlib_ram_cache().accepts(n) {
-            cache_bytes = Some(Arc::from(&scratch[..n]));
-        }
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&scratch[..n]);
-                Ok(n)
-            })
-        })?;
-    } else {
-        let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
-        let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                let n = unpack(request, bc, tables, &source, out, records)?;
-                if bc == 0 && (options & ZLIB != 0) {
-                    crate::exitgame::patch_inflated(&mut out[..n]);
-                }
-                if let Some(wanted) = &wanted {
-                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-                } else if zlib_admit && zlib_ram_cache().accepts(n) {
-                    cache_bytes = Some(Arc::from(&out[..n]));
-                }
-                Ok(n)
-            })
-        })?;
-    }
+    let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
+    let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
+    stats::timed(Phase::Write, || {
+        into_destination(request, into, size, |out| {
+            let n = unpack(request, bc, tables, &source, out, records)?;
+            if bc == 0 && (options & ZLIB != 0) {
+                crate::exitgame::patch_inflated(&mut out[..n]);
+            }
+            if let Some(wanted) = &wanted {
+                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            } else if zlib_admit && zlib_ram_cache().accepts(n) {
+                cache_bytes = Some(Arc::from(&out[..n]));
+            }
+            Ok(n)
+        })
+    })?;
     if let (Some(key), Some(bytes)) = (zlib_only_key, cache_bytes) {
         zlib_ram_cache().insert(key, bytes);
     }

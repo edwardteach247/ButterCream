@@ -62,6 +62,9 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// Cached formatted description for `(self.rasterizer, quad=false, dynamic_bias=false)`
+    /// (shared across all interned pipelines referencing this `Arc<GraphicsState>`).
+    described: OnceLock<Box<str>>,
 }
 
 // SAFETY: `inputs[i].SemanticName` points exclusively to `&'static CStr`
@@ -121,6 +124,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: OnceLock::new(),
         }
     }
 }
@@ -437,10 +441,14 @@ impl GraphicsState {
 
     /// Formats the state identically to the historical `describe_raster` text
     /// into a thread-local scratch buffer (zero permanent heap retention —
-    /// reclaiming ~363 MB across ~84,000 graphics pipelines — and zero per-call
-    /// `Vec<String>` allocations) and passes `&str` to `f`.
+    /// Formats the graphics state description and passes `&str` to `f`.
+    /// Caches the default `(self.rasterizer, quad=false, dynamic_bias=false)`
+    /// string once per globally-interned `GraphicsState`, eliminating hundreds
+    /// of millions of `Debug::fmt` / `String::write_str` calls across pipeline
+    /// key lookups while remaining bit-for-bit identical for disk cache keys.
     pub(crate) fn with_described<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        self.with_described_raster(self.rasterizer, false, false, f)
+        let base = self.described.get_or_init(|| self.format_described_raster(self.rasterizer));
+        f(base)
     }
 
     pub(crate) fn with_described_raster<R>(
@@ -450,57 +458,76 @@ impl GraphicsState {
         dynamic_bias: bool,
         f: impl FnOnce(&str) -> R,
     ) -> R {
-        use std::fmt::Write;
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<(String, String)> =
-                const { std::cell::RefCell::new((String::new(), String::new())) };
-        }
-        SCRATCH.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let (out, elem) = &mut *borrow;
-            out.clear();
-            let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
-            let _ = write!(
-                out,
-                "{:?} {} {:?} {:?}{bounds} [",
-                self.blend, self.sample_mask, raster, self.depth
-            );
-            for (idx, e) in self.inputs.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+        if raster == self.rasterizer {
+            let base = self.described.get_or_init(|| self.format_described_raster(self.rasterizer));
+            if !quad && !dynamic_bias {
+                return f(base);
+            }
+            thread_local! {
+                static SUFFIX_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            }
+            return SUFFIX_SCRATCH.with(|cell| {
+                let mut out = cell.borrow_mut();
+                out.clear();
+                out.push_str(base);
+                if quad {
+                    out.push_str(" quad mask");
                 }
-                // SAFETY: `SemanticName` points to a `&'static CStr` interned by `intern_semantic`.
-                let name = unsafe { CStr::from_ptr(e.SemanticName.0.cast()) };
-                elem.clear();
-                let _ = write!(
-                    elem,
-                    "{name:?} {} {} {} {} {} {}",
-                    e.SemanticIndex,
-                    e.Format.0,
-                    e.InputSlot,
-                    e.AlignedByteOffset,
-                    e.InputSlotClass.0,
-                    e.InstanceDataStepRate
-                );
-                let _ = write!(out, "{elem:?}");
+                if dynamic_bias {
+                    out.push_str(" dynamic depth bias");
+                }
+                f(out.as_str())
+            });
+        }
+        let mut s = self.format_described_raster(raster).into_string();
+        if quad {
+            s.push_str(" quad mask");
+        }
+        if dynamic_bias {
+            s.push_str(" dynamic depth bias");
+        }
+        f(s.as_str())
+    }
+
+    fn format_described_raster(&self, raster: D3D12_RASTERIZER_DESC) -> Box<str> {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(2048);
+        let mut elem = String::with_capacity(64);
+        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+        let _ = write!(
+            out,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, raster, self.depth
+        );
+        for (idx, e) in self.inputs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
             }
+            // SAFETY: `SemanticName` points to a `&'static CStr` interned by `intern_semantic`.
+            let name = unsafe { CStr::from_ptr(e.SemanticName.0.cast()) };
+            elem.clear();
             let _ = write!(
-                out,
-                "] {} {} {:?} {} {:?}",
-                self.strip_cut.0,
-                self.topology.0,
-                self.targets,
-                self.depth_format.0,
-                self.samples
+                elem,
+                "{name:?} {} {} {} {} {} {}",
+                e.SemanticIndex,
+                e.Format.0,
+                e.InputSlot,
+                e.AlignedByteOffset,
+                e.InputSlotClass.0,
+                e.InstanceDataStepRate
             );
-            if quad {
-                out.push_str(" quad mask");
-            }
-            if dynamic_bias {
-                out.push_str(" dynamic depth bias");
-            }
-            f(out.as_str())
-        })
+            let _ = write!(out, "{elem:?}");
+        }
+        let _ = write!(
+            out,
+            "] {} {} {:?} {} {:?}",
+            self.strip_cut.0,
+            self.topology.0,
+            self.targets,
+            self.depth_format.0,
+            self.samples
+        );
+        out.into_boxed_str()
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -969,6 +996,9 @@ pub(crate) struct HostPipeline {
     /// Precomputed: for compute pipelines whose shader consumes `USER_GROUP_BASE`,
     /// `(root_param, dword_index)` of the user-data word holding the base group.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Precomputed static indirect-dispatch bound class for `stages[0]` (eliminates
+    /// per-call `&str` binary searches in `State::execute_indirect`).
+    pub(crate) indirect_bound: crate::indirect::BoundClass,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -1488,6 +1518,9 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let indirect_bound = stages.first().map_or(crate::indirect::BoundClass::Unread, |s| {
+                crate::indirect::BoundClass::classify(s.shader.hash.as_str())
+            });
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -1500,6 +1533,7 @@ impl HostPipeline {
                 any_stores,
                 any_uav_writes,
                 group_base,
+                indirect_bound,
                 name,
                 name_id,
                 slots: 0,
@@ -1616,6 +1650,7 @@ impl HostPipeline {
                 any_stores,
                 any_uav_writes,
                 group_base: None,
+                indirect_bound: crate::indirect::BoundClass::Unread,
                 name,
                 name_id,
                 slots: 0,
@@ -1808,6 +1843,7 @@ impl HostPipeline {
             any_stores,
             any_uav_writes,
             group_base: None,
+            indirect_bound: crate::indirect::BoundClass::Unread,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },

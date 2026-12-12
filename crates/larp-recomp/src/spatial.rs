@@ -67,9 +67,9 @@ unsafe fn spatial_radius_cull_avx512(
 ) -> u32 {
     use std::arch::x86_64::{
         _CMP_LE_OQ, _mm512_add_epi32, _mm512_cmp_ps_mask, _mm512_cmpgt_epi32_mask,
-        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_compressstoreu_epi32,
-        _mm512_mask_compressstoreu_ps, _mm512_mul_ps, _mm512_set_epi32, _mm512_set1_epi32,
-        _mm512_set1_ps, _mm512_sub_ps,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_storeu_epi32, _mm512_mask_storeu_ps,
+        _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps, _mm512_mul_ps, _mm512_set_epi32,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_sub_ps,
     };
 
     let xs = grid.xs;
@@ -81,7 +81,6 @@ unsafe fn spatial_radius_cull_avx512(
     let cx = _mm512_set1_ps(center[0]);
     let cy = _mm512_set1_ps(center[1]);
     let cz = _mm512_set1_ps(center[2]);
-    let v_count = _mm512_set1_epi32(count);
     let step16 = _mm512_set1_epi32(16);
 
     let mut chunk = start_chunk;
@@ -91,8 +90,49 @@ unsafe fn spatial_radius_cull_avx512(
         _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
     );
 
-    // Process 2 chunks (16 entities) per iteration.
+    // Interior 16-entity loop: all 16 lanes are strictly `< count`, skipping `m_cnt`
+    // and using register VPCOMPRESS + masked store (avoids Zen 4 microcoded compressstoreu).
+    let full_chunks = ((count as u32) >> 3).min(end_chunk);
+    while full_chunks.saturating_sub(chunk) >= 2 {
+        let vx = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
+        let vy = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
+        let vz = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
+        let vr = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off)) };
+
+        let dx = _mm512_sub_ps(vx, cx);
+        let dy = _mm512_sub_ps(vy, cy);
+        let dz = _mm512_sub_ps(vz, cz);
+
+        let d2 = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
+        let mask = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2, vr);
+
+        if mask != 0 {
+            let n = mask.count_ones();
+            let store_mask = ((1u32 << n) - 1) as u16;
+            let comp_idx = _mm512_maskz_compress_epi32(mask, v_idx);
+            let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
+            unsafe {
+                _mm512_mask_storeu_epi32(
+                    out_indices.add(out_pos as usize).cast(),
+                    store_mask,
+                    comp_idx,
+                );
+                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+            }
+            out_pos = out_pos.wrapping_add(n);
+        }
+
+        chunk += 2;
+        elem_off += 16;
+        v_idx = _mm512_add_epi32(v_idx, step16);
+    }
+
+    // Boundary 16-entity loop when remaining chunks straddle `count`.
+    let v_count = _mm512_set1_epi32(count);
     while end_chunk.wrapping_sub(chunk) >= 2 {
+        if (elem_off as i32) >= count {
+            return out_pos;
+        }
         // SAFETY: title guarantees 8-float chunks up to `end_chunk * 8` are readable.
         // Using unaligned loads because title SoA arrays are 32-byte aligned, not necessarily 64-byte.
         let vx = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
@@ -111,15 +151,19 @@ unsafe fn spatial_radius_cull_avx512(
         let mask = m_rad & m_cnt;
 
         if mask != 0 {
+            let n = mask.count_ones();
+            let store_mask = ((1u32 << n) - 1) as u16;
+            let comp_idx = _mm512_maskz_compress_epi32(mask, v_idx);
+            let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
             unsafe {
-                _mm512_mask_compressstoreu_epi32(
+                _mm512_mask_storeu_epi32(
                     out_indices.add(out_pos as usize).cast(),
-                    mask,
-                    v_idx,
+                    store_mask,
+                    comp_idx,
                 );
-                _mm512_mask_compressstoreu_ps(out_dist_sq.add(out_pos as usize), mask, d2);
+                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
             }
-            out_pos = out_pos.wrapping_add(mask.count_ones());
+            out_pos = out_pos.wrapping_add(n);
         }
 
         chunk += 2;
@@ -258,6 +302,9 @@ pub extern "win64" fn recomp_spatial_radius_cull(
     // SAFETY: ABI and pointer validity match `vic_SpatialRadiusCullAvx2` (`+0x54c03e0`).
     unsafe {
         let g = &*grid;
+        if g.count <= 0 {
+            return dst_base_idx;
+        }
         let c = *center;
         #[cfg(target_arch = "x86_64")]
         {

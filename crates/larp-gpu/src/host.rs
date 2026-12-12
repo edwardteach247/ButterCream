@@ -234,11 +234,11 @@ static SMALL_LISTS: Mutex<std::collections::VecDeque<SmallList>> = Mutex::new(st
 static SMALL_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_SMALL_LISTS: Mutex<Vec<SmallCmd>> = Mutex::new(Vec::new());
 
-/// The copy queue's lists ([`Host::copy_send`]), each with the submission
-/// it went ahead of and the lease of the allocator it was recorded from:
-/// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, crate::allocators::Lease, ID3D12GraphicsCommandList);
+/// The copy queue's allocator leases ([`Host::copy_send`]): the closed
+/// `ID3D12GraphicsCommandList` is recycled into [`READY_COPY_LISTS`] immediately
+/// after `ExecuteCommandLists` returns (valid per D3D12 spec), while only the
+/// allocator lease waits for submission `number` to finish ([`FINISHED`]).
+type CopyList = (u64, crate::allocators::Lease);
 static COPY_LISTS: Mutex<std::collections::VecDeque<CopyList>> = Mutex::new(std::collections::VecDeque::new());
 static COPY_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_COPY_LISTS: Mutex<Vec<ID3D12GraphicsCommandList>> = Mutex::new(Vec::new());
@@ -257,24 +257,28 @@ fn keep_small(number: u64, (lease, cmd): Small, held: Vec<std::sync::Arc<crate::
     SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
-/// Keeps `copy`, closed and sent ahead of submission `number` on the copy
-/// queue ([`COPY_LISTS`]).
+/// Immediately recycles the closed copy command list into [`READY_COPY_LISTS`]
+/// after `ExecuteCommandLists` returns, and keeps only its allocator `lease`
+/// until submission `number` finishes.
 fn keep_copy(number: u64, (lease, list): CopySmall) {
     lease.closed();
+    READY_COPY_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(list);
     let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if pool.back().is_some_and(|e| e.0 > number) {
         let pos = pool.partition_point(|e| e.0 <= number);
-        pool.insert(pos, (number, lease, list));
+        pool.insert(pos, (number, lease));
     } else {
-        pool.push_back((number, lease, list));
+        pool.push_back((number, lease));
     }
     COPY_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
 /// Harvests finished `SMALL_LISTS` and `COPY_LISTS` entries (submission `<= finished`)
-/// into `READY_SMALL_LISTS` / `READY_COPY_LISTS`, batch-returning allocator leases
-/// and offloading shadow drops off `larp-submit` (called on `larp-land`, and lazily
-/// on miss).
+/// into `READY_SMALL_LISTS`, batch-returning allocator leases and offloading shadow
+/// drops off `larp-submit` (called on `larp-land`, and lazily on miss).
 fn reap_finished_small_and_copy_lists(finished: u64) {
     let check_small = SMALL_LISTS_COUNT.load(Ordering::Acquire) > 0;
     let check_copy = COPY_LISTS_COUNT.load(Ordering::Acquire) > 0;
@@ -303,22 +307,14 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .extend(ready_small);
     }
-    let mut ready_copy: Vec<ID3D12GraphicsCommandList> = Vec::new();
     if check_copy {
         let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         while pool.front().is_some_and(|e| e.0 <= finished) {
-            if let Some((_, lease, list)) = pool.pop_front() {
+            if let Some((_, lease)) = pool.pop_front() {
                 leases.push(lease);
-                ready_copy.push(list);
             }
         }
         COPY_LISTS_COUNT.store(pool.len(), Ordering::Release);
-    }
-    if !ready_copy.is_empty() {
-        READY_COPY_LISTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(ready_copy);
     }
     if !leases.is_empty() {
         crate::allocators::drop_leases_batch(leases);
@@ -2343,8 +2339,8 @@ pub(crate) fn host() -> Option<&'static Host> {
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
             crate::heaps::prewarm_boot();
-            // Prewarm 4 closed COPY command lists so burst copy submissions never
-            // stall mid-frame creating fresh copy lists on `larp-submit`.
+            // Prewarm 4 closed COPY + 4 closed DIRECT small command lists so burst
+            // copy/readback submissions never stall mid-frame creating fresh lists.
             let mut pre = Vec::with_capacity(4);
             for _ in 0..4 {
                 if let Some(list) = host.closed_list(crate::allocators::COPY) {
@@ -2356,6 +2352,20 @@ pub(crate) fn host() -> Option<&'static Host> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend(pre);
+            }
+            let mut pre_small = Vec::with_capacity(4);
+            for _ in 0..4 {
+                if let Some(list) = host.closed_list(crate::allocators::DIRECT)
+                    && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+                {
+                    pre_small.push(SmallCmd { list, list7 });
+                }
+            }
+            if !pre_small.is_empty() {
+                READY_SMALL_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(pre_small);
             }
         }
     }
@@ -8668,7 +8678,7 @@ impl Host {
     /// Any readback objects are returned untouched to be submitted on the graphics queue
     /// in [`Self::small_and_heap_send`].
     fn early_copy_kick(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
-        let pieces = crate::pieces::take();
+        let (pieces, pieces_overwrite) = crate::pieces::take_with_overwrite();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -8717,7 +8727,7 @@ impl Host {
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                     }
-                    self.copy_send_refs_on(number, &copies, false);
+                    self.copy_send_refs_on(number, &copies, false, true);
                     drop(copies);
                     let copy_fence_val = self.signal_copies();
                     for send in &up {
@@ -8740,7 +8750,7 @@ impl Host {
                             len: c.len,
                         });
                     }
-                    self.copy_send_refs_on(number, &piece_copies, true);
+                    self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite);
                     drop(piece_copies);
                     self.signal_stream_copies();
                 }
@@ -8895,7 +8905,15 @@ impl Host {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let hitch_on = crate::hitch::enabled();
         let t_start = hitch_on.then(std::time::Instant::now);
-        let pieces = crate::pieces::take();
+        // `early_copy_kick` already drained all pieces referenced by this submission's
+        // lists (`pieces::make` calls `go_up()` before returning its GPU address). Only
+        // re-drain mid-submit if `pieces::filled()` queued an in-place vertex overwrite,
+        // halving `stream_copy_queue` WDDM submissions and avoiding spurious backpressure.
+        let (pieces, pieces_overwrite) = if crate::pieces::has_filled_copies() {
+            crate::pieces::take_with_overwrite()
+        } else {
+            (Vec::new(), false)
+        };
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -8913,16 +8931,22 @@ impl Host {
         } else {
             None
         };
+        let t_after_take = t_start.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
         let n_pieces = pieces.len();
         let n_up = up.len();
         let n_heap = heap.as_ref().map_or(0, |(q, ..)| q.len());
         let n_owned = owned.len();
         struct SmallSendLog {
             start: Option<std::time::Instant>,
+            take_us: u64,
+            copy_us: u64,
+            sig_us: u64,
+            owned_us: u64,
             pieces: usize,
             up: usize,
             heap: usize,
             owned: usize,
+            stream_q: bool,
         }
         impl Drop for SmallSendLog {
             fn drop(&mut self) {
@@ -8933,22 +8957,32 @@ impl Host {
                             target: "larp_gpu::hitch",
                             frame = crate::frame::current(),
                             total_ms = format_args!("{:.1}", us as f64 / 1000.0),
+                            take_ms = format_args!("{:.1}", self.take_us as f64 / 1000.0),
+                            copy_ms = format_args!("{:.1}", self.copy_us as f64 / 1000.0),
+                            sig_ms = format_args!("{:.1}", self.sig_us as f64 / 1000.0),
+                            owned_ms = format_args!("{:.1}", self.owned_us as f64 / 1000.0),
                             pieces = self.pieces,
                             up = self.up,
                             heap = self.heap,
                             owned = self.owned,
+                            stream_q = self.stream_q,
                             "small_send_detail"
                         );
                     }
                 }
             }
         }
-        let _small_log = SmallSendLog {
+        let mut _small_log = SmallSendLog {
             start: t_start,
+            take_us: t_after_take,
+            copy_us: 0,
+            sig_us: 0,
+            owned_us: 0,
             pieces: n_pieces,
             up: n_up,
             heap: n_heap,
             owned: n_owned,
+            stream_q: stream_copy_queue_on(),
         };
         let non_pieces = n_up + n_heap;
         let total = n_pieces + non_pieces;
@@ -8985,10 +9019,18 @@ impl Host {
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                     }
-                    self.copy_send_refs_on(number, &copies, false);
+                    let t_c = hitch_on.then(std::time::Instant::now);
+                    self.copy_send_refs_on(number, &copies, false, true);
+                    if let Some(t) = t_c {
+                        _small_log.copy_us += t.elapsed().as_micros() as u64;
+                    }
                     drop(copies);
                     if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
+                        let t_s = hitch_on.then(std::time::Instant::now);
                         let copy_fence_val = self.signal_copies();
+                        if let Some(t) = t_s {
+                            _small_log.sig_us += t.elapsed().as_micros() as u64;
+                        }
                         for send in &up {
                             send.copy.note_copy_fence(copy_fence_val);
                         }
@@ -9010,9 +9052,17 @@ impl Host {
                             len: c.len,
                         });
                     }
-                    self.copy_send_refs_on(number, &piece_copies, true);
+                    let t_c = hitch_on.then(std::time::Instant::now);
+                    self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite);
+                    if let Some(t) = t_c {
+                        _small_log.copy_us += t.elapsed().as_micros() as u64;
+                    }
                     drop(piece_copies);
+                    let t_s = hitch_on.then(std::time::Instant::now);
                     self.signal_stream_copies();
+                    if let Some(t) = t_s {
+                        _small_log.sig_us += t.elapsed().as_micros() as u64;
+                    }
                 }
             } else {
                 // If `pieces` are waiting behind uncompleted graphics tile mappings,
@@ -9203,6 +9253,7 @@ impl Host {
                 list.ResourceBarrier(&back_barriers);
             }
         };
+        let t_own = hitch_on.then(std::time::Instant::now);
         let standalone = if let Some(batch) = pre.as_deref_mut() {
             record_owned(batch.list());
             None
@@ -9226,6 +9277,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
             Some((lease, cmd))
         };
+        if let Some(t) = t_own {
+            _small_log.owned_us += t.elapsed().as_micros() as u64;
+        }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -9464,10 +9518,10 @@ impl Host {
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
-        self.copy_send_refs_on(number, copies, false);
+        self.copy_send_refs_on(number, copies, false, true);
     }
 
-    fn copy_send_refs_on(&self, number: u64, copies: &[CopyRef<'_>], stream: bool) {
+    fn copy_send_refs_on(&self, number: u64, copies: &[CopyRef<'_>], stream: bool, needs_ahead_barrier: bool) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -9477,9 +9531,13 @@ impl Host {
         let unsignalled = if use_stream { &STREAM_COPIES_UNSIGNALLED } else { &COPIES_UNSIGNALLED };
         // `LARP_FRAME_AHEAD=1`: after an early frame-end release whose card work may
         // still be reading buffers, put a GPU-side wait on the copy queue before DMA.
-        if crate::queue::ahead::on() {
+        // Brand-new `pieces::make()` slots on `stream_copy_queue` (`!needs_ahead_barrier`)
+        // cannot be read by Frame N-1 (freed piece units rest until true GPU `FINISHED`),
+        // so skipping the `GRAPHICS` wait prevents 49 ms `stream_copy_queue` stalls.
+        if needs_ahead_barrier && crate::queue::ahead::on() {
+            let q_idx = usize::from(use_stream);
             let completed = ahead_completed();
-            let (seen, barrier) = crate::queue::ahead::copy_barrier(completed);
+            let (seen, barrier) = crate::queue::ahead::copy_barrier(q_idx, completed);
             if let Some(targets) = barrier {
                 for (queue, &target) in targets.iter().enumerate() {
                     if target > completed[queue] {
@@ -9490,7 +9548,7 @@ impl Host {
                     }
                 }
             }
-            crate::queue::ahead::copy_sent(completed, seen);
+            crate::queue::ahead::copy_sent(q_idx, completed, seen);
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let compacted = if crate::perf_flags::heap_copy_compact() {
@@ -9824,7 +9882,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let (copies, pieces_overwrite) = crate::pieces::take_with_overwrite();
         if copies.is_empty() {
             return;
         }
@@ -9841,7 +9899,7 @@ impl Host {
                     len: c.len,
                 })
                 .collect();
-            self.copy_send_refs_on(number, &refs, true);
+            self.copy_send_refs_on(number, &refs, true, pieces_overwrite);
             self.signal_stream_copies();
         } else {
             self.copies_behind_tiles();
@@ -15341,6 +15399,7 @@ impl HostList {
     /// is, so the report reads the two alike; with nothing else noted, a
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
