@@ -127,17 +127,56 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// instructions' byte offsets and their replacements, the same multiplies
 /// by 1.0 (`a = 1.0 * c`, `a' = 1.0 * a`), so the colour goes on unchanged.
 /// Anything else (not three of each, a product taken twice) is left alone.
+/// Opt-in gate for stripping the local-exposure bilateral grid's copy of the
+/// screen gradient (`LARP_POSTFX_GRID=1`, default OFF: stripping the grid
+/// unconditionally causes 1440p sky blocks per `09-darner` `1a15691a`/`c47cafb8`).
+pub fn postfx_grid_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_POSTFX_GRID").is_some_and(|v| v == "1"))
+}
+
 fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
     if native.stage != HwStage::Ps {
         return None;
     }
     let insns = gfx10::decode(&native.code).ok()?;
+    // Height and width lerps are on (v5, v4) in most variants, other VGPR pairs
+    // in variants with extra inputs (`09-darner` `fb6d8844`). Try (5, 4) first,
+    // then every other distinct pair written by a one-word `v_fmac_f32`.
+    let mut on: Vec<u32> = insns
+        .iter()
+        .filter_map(|i| match i.words.as_slice() {
+            &[w] if w >> 25 == 0x2b => Some((w >> 9) & 0xff),
+            _ => None,
+        })
+        .collect();
+    on.sort_unstable();
+    on.dedup();
+    let mut pairs = vec![(5, 4)];
+    pairs.extend(
+        on.iter()
+            .flat_map(|&v| on.iter().map(move |&h| (v, h)))
+            .filter(|&(v, h)| v != h && (v, h) != (5, 4)),
+    );
+    pairs
+        .into_iter()
+        .find_map(|(v, h)| gradient_muls_on(native, &insns, v, h))
+}
+
+fn gradient_muls_on(
+    native: &NativeProgram,
+    insns: &[gfx10::Instruction],
+    v: u32,
+    h: u32,
+) -> Option<[(usize, u32); 6]> {
     let load16 = |i: &gfx10::Instruction, at: i32| {
         i.name() == Some("s_buffer_load_dwordx16")
             && matches!(i.fields(native.wave64), Fields::Smem { data: Some(Operand::Scalar { dwords: 16, .. }), offset, .. } if offset == at)
     };
-    let start = insns.iter().position(|i| load16(i, 0x290))?;
-    let horizontal = start + insns[start..].iter().position(|i| load16(i, 0x2d0))?;
+    // The two loads may appear in either order (`0x2d0` before `0x290` in some variants).
+    let top = insns.iter().position(|i| load16(i, 0x290))?;
+    let side = insns.iter().position(|i| load16(i, 0x2d0))?;
+    let (start, horizontal) = (top.min(side), top.max(side));
     let end = horizontal
         + insns[horizontal..]
             .iter()
@@ -164,12 +203,12 @@ fn find_postfx_gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]
         let pair = [(s0, s1), (s1, s0)];
         if let Some(&(_, c)) = pair
             .iter()
-            .find(|&&(g, c)| lerp_on(k, g, 5) && !lerp_on(k, c, 5))
+            .find(|&&(g, c)| lerp_on(k, g, v) && !lerp_on(k, c, v))
         {
             firsts.push((k, d, c));
-        } else if let Some((a, j)) = pair.iter().find_map(|&(a, h)| {
+        } else if let Some((a, j)) = pair.iter().find_map(|&(a, w)| {
             let j = last_writer(k, a)?;
-            (lerp_on(k, h, 4) && firsts.iter().any(|f| f.0 == j)).then_some((a, j))
+            (lerp_on(k, w, h) && firsts.iter().any(|f| f.0 == j)).then_some((a, j))
         }) {
             seconds.push((k, d, a, j));
         }
@@ -522,6 +561,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     // (cheap tests first: this is asked of every shader while an effect is left out)
     let composite = container.len() <= 16_384 && container.windows(9).any(|w| w == b"Composite");
     let grid = asked.gradient
+        && postfx_grid_enabled()
         && container.len() <= 65_536
         && container.windows(GRID.len()).any(|w| w == GRID);
     // (the names of the programs that work out a circle of confusion)

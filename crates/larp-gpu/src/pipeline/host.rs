@@ -1065,7 +1065,6 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
-        let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad).is_none_or(|t| t.stores));
         let is_shared_sys_srv = |slot: u8| {
             slot == larp_shader::emit::SLOT_SHIFTS
                 || slot == larp_shader::emit::SLOT_STRIDES
@@ -1151,6 +1150,7 @@ impl HostPipeline {
             };
             for (stage_idx, &(shader, visibility, quad)) in stages.iter().enumerate() {
                 let translated = translation(shader, quad)?;
+                let stage_stores = translated.stores;
                 let t = &translated.host;
                 combined_global_samplers |= t.global_samplers_mask;
                 let mut user_data = hoisted_user_data[stage_idx];
@@ -1251,7 +1251,7 @@ impl HostPipeline {
                         } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
                             if is_shared_sys_srv(slot) {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                            } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
+                            } else if larp_shader::emit::sites::is_rtas_slot(slot) || !stage_stores {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                             } else {
                                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE

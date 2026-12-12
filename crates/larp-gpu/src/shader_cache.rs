@@ -90,6 +90,15 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_amd())]);
         hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
         hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
+        if let Some(key) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"no_live_quads=");
+            hash.update(key.as_bytes());
+        }
+        hash.update(&[u8::from(larp_shader::emit::join_edges())]);
+        hash.update(&[u8::from(larp_shader::emit::postfx_grid_enabled())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

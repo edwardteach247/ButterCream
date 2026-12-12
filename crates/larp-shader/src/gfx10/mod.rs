@@ -63,17 +63,26 @@ impl Instruction {
     }
 }
 
+/// The bits selected by a SOPK hardware-register operand for HW_REG_MODE (`larpcity/larp#4694`).
+pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
+    let first = imm >> 6 & 31;
+    (imm & 63 == 1).then_some(first..first + (imm >> 11) + 1)
+}
+
+pub(crate) const MODE_IEEE: u16 = 9;
+
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // Grow the index lazily as control flow reaches new offsets; input may have an unused tail (#2088).
+    let mut slot = Vec::with_capacity(words.min(8192));
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
@@ -82,7 +91,15 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                     .rev()
                     .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
             })?;
-            slot[offset / 4] = list.len() as u32;
+            let index = offset / 4;
+            if index == slot.len() {
+                slot.push(list.len() as u32);
+            } else {
+                if index > slot.len() {
+                    slot.resize(index + 1, u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -212,7 +229,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_nop, v_pipeflush and v_clrexcp ignore SRC0 (#2068).
+                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
+                (Encoding::Vop1, opcode, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {

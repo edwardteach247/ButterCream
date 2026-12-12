@@ -1303,6 +1303,9 @@ pub struct Hooks {
     /// Eliminates upscaler/FG double-vision ghosting during rapid mouse flicks
     /// (`LARP_TURN_LIMIT=1` leaves the console clamp intact).
     pub turn_limit: Option<Load>,
+    /// Ultra RT 2.0 (`DropItLikeItsHot` PR #282 / sov87): Q3 NaN + full-res direct SR +
+    /// `sr_destroy` double-free guards, decoupled Q3 ScreenProbes, GI High+, and denoiser clarity.
+    pub rt_clarity: Option<RtClarity>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2234,7 +2237,95 @@ const HOOKS: &[Hooks] = &[Hooks {
         old: &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00],
         new: &[0x90; 6],
     }),
+    // Ultra RT 2.0 (DropItLikeItsHot PR #282 / sov87): `larp_hle::rt_clarity` verifies
+    // each value against stock 1.0.2.1 data before writing.
+    rt_clarity: Some(RtClarity {
+        // push rbp; push r15; push r14; push r13 (7 bytes, whole instructions only — NEVER 8B).
+        sr_init_reset: Function {
+            rva: 0x1EE_A9E0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi; push rbx; sub rsp, 28h (6 bytes, whole instructions).
+        sr_frame_update: Function {
+            rva: 0x22_AEE0,
+            entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push r15; push r14; push r13; push r12 (8 bytes, whole instructions).
+        sr_destroy: Function {
+            rva: 0x358_D170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        q2_ssr_steps: 0x6B4_D9A0,
+        q2_atlas_dim: 0x6B4_DA50,
+        q3_probe_spacing: 0x6B4_DA60,
+        q3_probe_mult: 0x6B4_DA64,
+        q3_probe_scale: 0x6B4_DA6C,
+        q3_rough_table: [0x6B4_DAC0, 0x6B4_DAD0],
+        q3_nan_table: [0x6B4_DAE0, 0x6B4_DAF0, 0x6B4_DB00],
+        sr_live_rough: [0x6B4_DF70, 0x6B4_DF80, 0x6B4_DF90],
+        sr_live_vecs: [0x876_E160, 0x876_E170, 0x876_E180],
+        sr_active_gi_tier: 0x6B4_DEF4,
+        sr_upscale_mode: 0x6B4_DF58,
+        rtgi_probe_clamp: 0x6B4_DC88,
+        sr_tile_buf_a: 0x876_E640,
+        sr_tile_view_a: 0x876_E660,
+        sr_tile_buf_b: 0x876_E680,
+        sr_tile_view_b: 0x876_E6A0,
+        sr_min_alpha2: 0x6B4_DF00,
+        sr_temp_cap: [0x6B4_DF18, 0x6B4_DF1C],
+        sr_denoiser_enable: 0x6B4_DF28,
+        sr_min_blend_alpha: 0x6B4_DF40,
+        sr_temporal_ramp: 0x6B4_DF48,
+        sr_trace_dist4: 0x6B4_E010,
+        sr_spatial_steps: 0x6B4_E030,
+        rtgi_screen_weight: 0x6B4_DC94,
+        rtgi_screen_hyst: 0x6B4_DC98,
+        rtgi_hyst: [0x6B4_DD94, 0x6B4_DD9C, 0x6B4_DE28],
+        rtgi_iters: 0x6B4_DE20,
+        rtgi_batch: 0x6B4_DE24,
+    }),
 }];
+
+/// Ultra RT 2.0: the Ultra row's QNaN + full-res direct SR + `SR_Destroy` guards,
+/// decoupled Q3 ScreenProbes density, clean GI High+, and RT denoiser clarity
+/// (`larp_hle::rt_clarity`; `DropItLikeItsHot` PR #282 / sov87).
+#[derive(Debug, Clone, Copy)]
+pub struct RtClarity {
+    pub sr_init_reset: Function,
+    pub sr_frame_update: Function,
+    pub sr_destroy: Function,
+    pub q2_ssr_steps: usize,
+    pub q2_atlas_dim: usize,
+    pub q3_probe_spacing: usize,
+    pub q3_probe_mult: usize,
+    pub q3_probe_scale: usize,
+    pub q3_rough_table: [usize; 2],
+    pub q3_nan_table: [usize; 3],
+    pub sr_live_rough: [usize; 3],
+    pub sr_live_vecs: [usize; 3],
+    pub sr_active_gi_tier: usize,
+    pub sr_upscale_mode: usize,
+    pub rtgi_probe_clamp: usize,
+    pub sr_tile_buf_a: usize,
+    pub sr_tile_view_a: usize,
+    pub sr_tile_buf_b: usize,
+    pub sr_tile_view_b: usize,
+    pub sr_min_alpha2: usize,
+    pub sr_temp_cap: [usize; 2],
+    pub sr_denoiser_enable: usize,
+    pub sr_min_blend_alpha: usize,
+    pub sr_temporal_ramp: usize,
+    pub sr_trace_dist4: usize,
+    pub sr_spatial_steps: usize,
+    pub rtgi_screen_weight: usize,
+    pub rtgi_screen_hyst: usize,
+    pub rtgi_hyst: [usize; 3],
+    pub rtgi_iters: usize,
+    pub rtgi_batch: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
@@ -2305,6 +2396,25 @@ mod tests {
         for &(rva, old, new) in &cap.reflection_filter_off {
             assert!(rva > 0);
             assert_eq!(old.len(), new.len());
+        }
+        let r = h.rt_clarity.expect("1.0.2.1 rt_clarity entry");
+        for f in [&r.sr_init_reset, &r.sr_frame_update, &r.sr_destroy] {
+            assert!((5..=19).contains(&f.entry.len()));
+            assert!(f.rip_relative.is_empty());
+            #[cfg(windows)]
+            assert!(larp_loader::whole_instructions(f.entry));
+        }
+        for at in [
+            r.sr_min_alpha2,
+            r.sr_min_blend_alpha,
+            r.sr_temporal_ramp,
+            r.sr_trace_dist4,
+            r.sr_active_gi_tier,
+        ] {
+            assert_eq!(at % 4, 0, "{at:#x} not on 4 bytes");
+        }
+        for at in [r.sr_tile_buf_a, r.sr_tile_view_a, r.sr_tile_buf_b, r.sr_tile_view_b] {
+            assert_eq!(at % 8, 0, "{at:#x} not on 8 bytes");
         }
     }
 }

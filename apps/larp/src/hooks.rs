@@ -3070,3 +3070,150 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
+static SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn sr_init_reset_hook(arg: usize) {
+    larp_hle::rt_clarity::before_sr_reset();
+    // SAFETY: stored before the detour is enabled; the original's signature.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(SR_INIT_RESET.load(Ordering::Acquire)) };
+    original(arg);
+    larp_hle::rt_clarity::after_sr_reset();
+}
+
+/// Preserves caller volatile registers (`rcx..r11`, `xmm0..xmm5`, flags) across `$pre`
+/// before tail-jumping to `$original` (`DropItLikeItsHot` PR #282 / sov87).
+macro_rules! pre_hook {
+    ($name:ident, $pre:path, $original:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "sub rsp, 0x88",
+                "movups [rsp + 0x20], xmm0",
+                "movups [rsp + 0x30], xmm1",
+                "movups [rsp + 0x40], xmm2",
+                "movups [rsp + 0x50], xmm3",
+                "movups [rsp + 0x60], xmm4",
+                "movups [rsp + 0x70], xmm5",
+                "call {pre}",
+                "movups xmm0, [rsp + 0x20]",
+                "movups xmm1, [rsp + 0x30]",
+                "movups xmm2, [rsp + 0x40]",
+                "movups xmm3, [rsp + 0x50]",
+                "movups xmm4, [rsp + 0x60]",
+                "movups xmm5, [rsp + 0x70]",
+                "add rsp, 0x88",
+                "pop r11",
+                "pop r10",
+                "pop r9",
+                "pop r8",
+                "pop rdx",
+                "pop rcx",
+                "pop rax",
+                "popfq",
+                "jmp qword ptr [rip + {original}]",
+                pre = sym $pre,
+                original = sym $original,
+            )
+        }
+    };
+}
+
+extern "C" fn sr_frame_updating() {
+    larp_hle::rt_clarity::on_sr_frame_update();
+}
+
+extern "C" fn sr_destroying() {
+    larp_hle::rt_clarity::before_sr_destroy();
+}
+
+pre_hook!(sr_frame_update_hook, sr_frame_updating, SR_FRAME_UPDATE);
+pre_hook!(sr_destroy_hook, sr_destroying, SR_DESTROY);
+
+/// Ultra RT 2.0 ray-tracing tuning (`DropItLikeItsHot` PR #282 / sov87): detours
+/// `sr_init_reset`, `sr_frame_update`, and (when Q3 guard is asked) `sr_destroy`
+/// only when asked via `LARP_RT_CLARITY`, `LARP_GI_HIGH_PLUS`, `LARP_RT_Q3_NAN_GUARD=1`,
+/// or `LARP_GI_ULTRA_PROBES`. Default OFF: places zero hooks unless requested.
+pub fn rt_clarity(blake3_hex: &str, base: usize) {
+    larp_hle::rt_clarity::read_env();
+    if !larp_hle::rt_clarity::asked() {
+        tracing::debug!("rt tuning: nothing asked; no hooks placed");
+        return;
+    }
+    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
+        tracing::warn!("rt tuning: no table for this build; Ultra RT 2.0 tuning inactive");
+        return;
+    };
+    let f = &table.sr_init_reset;
+    // SAFETY: table verified for this exact image hash; single-threaded before title entry.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            sr_init_reset_hook as *const () as usize,
+            &SR_INIT_RESET,
+        )
+    } {
+        Ok(()) => {
+            // SAFETY: `base` is the mapped image `table` describes.
+            unsafe { larp_hle::rt_clarity::hooked(base, table) };
+            let fu = &table.sr_frame_update;
+            match unsafe {
+                larp_loader::detour(
+                    base + fu.rva,
+                    fu.entry,
+                    fu.rip_relative,
+                    sr_frame_update_hook as *const () as usize,
+                    &SR_FRAME_UPDATE,
+                )
+            } {
+                Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
+                Err(e) => tracing::warn!(
+                    "rt tuning: sr_frame_update at title+{:#x} not placed: {e}; timecycle ticks may revert SR tuning",
+                    fu.rva
+                ),
+            }
+            if larp_hle::rt_clarity::q3_guard_asked() {
+                let fd = &table.sr_destroy;
+                match unsafe {
+                    larp_loader::detour(
+                        base + fd.rva,
+                        fd.entry,
+                        fd.rip_relative,
+                        sr_destroy_hook as *const () as usize,
+                        &SR_DESTROY,
+                    )
+                } {
+                    Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
+                    Err(e) => {
+                        larp_hle::rt_clarity::disable_q3_guard();
+                        tracing::warn!(
+                            "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
+                            fd.rva
+                        );
+                    }
+                }
+            }
+            tracing::info!(
+                clarity = larp_hle::rt_clarity::mode().label(),
+                q3_guard = larp_hle::rt_clarity::q3_guard_asked(),
+                q3_probes = larp_hle::rt_clarity::q3_probes().label(),
+                "rt tuning: sr_init_reset at title+{:#x} hooked (Ultra RT 2.0)",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}", f.rva),
+    }
+}

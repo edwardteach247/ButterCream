@@ -52,6 +52,26 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// AMD-only code rules (`04-jaxe` `a11cc8d`): distant foliage `64ea0f3428db6a24`
+/// + 333 PS `s_wqm_b64 -> s_mov_b64` waterfall fixes, gated strictly to `host_amd()`
+/// so NVIDIA/Intel retain full foliage volume occlusion and alpha-edge derivatives.
+const CODE_AMD: &[Code] = include!("by_hash/code_amd.rs");
+
+/// LDS a program takes that its console header does not give it: what a [`CODE`]
+/// entry of the same program needs beyond the console's allocation (`Nerr` 5.1/5.2).
+const LDS_BYTES: &[(usize, u64, u32)] = &[
+    // CS_TemporalResolve2_Opaque_FrameStatistics: 192-entry cache (12x16).
+    (8512, 0x425f_4f8e_ab8c_7578, 3584),
+    // CS_TemporalResolve1_Alpha: same 192-entry cache.
+    (9728, 0x4a91_3b36_d8c4_f41d, 3584),
+];
+
+/// Extra LDS bytes [`LDS_BYTES`] gives the program whose stored GFX10 code is `code`.
+pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
+    let (len, fnv) = (code.len(), code_key(code));
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -88,8 +108,10 @@ pub fn no_vignette_tint_only() -> bool {
 /// its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let amd: &[Code] = if super::host_amd() { CODE_AMD } else { &[] };
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     CODE.iter()
+        .chain(amd)
         .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -352,6 +374,12 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point-filtered samples need a `+1/512` texel nudge on NVIDIA (`#4426`).
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+/// Programs whose dynamic-offset scalar buffer reads require a bounded slot view (`#3261`).
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -371,16 +399,25 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
-    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
-    pub uint_buffer: Option<(u8, u32)>,
+    /// [`ROUNDED_POINT_SAMPLES`] (`#4426`).
+    pub rounded_point_samples: bool,
+    /// [`BOUNDED_SCALAR_READS`] (`#3261`).
+    pub bounded_scalar_reads: bool,
+    /// All 30 `R32_UINT` shadow-tile / tiled-cascade compute shaders (`08-victory-xmem` `0eb13b2`).
+    pub cascade_tiles: Option<super::cascade_tiles::Kind>,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
+    lowering_for(hash(c), c.raw)
 }
 
-fn lowering_of(h: u64) -> Lowering {
+fn cascade_tiles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CASCADE_TILES_U32").map_or(true, |v| v.trim() != "0"))
+}
+
+fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -390,20 +427,12 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
-        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
-        uint_buffer: (classifier_uint()
-            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-            .then_some((4, 480)),
+        rounded_point_samples: ROUNDED_POINT_SAMPLES.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cascade_tiles: cascade_tiles_enabled()
+            .then(|| super::cascade_tiles::kind_of(raw))
+            .flatten(),
     }
-}
-
-/// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
-fn classifier_uint() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
 }
 
 thread_local! {
@@ -418,7 +447,9 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
-            uint_buffer: None,
+            rounded_point_samples: false,
+            bounded_scalar_reads: false,
+            cascade_tiles: None,
         }) };
 }
 
@@ -497,6 +528,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_for_host(h, super::host_nvidia())
+}
+
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -560,10 +600,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering_of(h);
+    let l = lowering_for(h, c.raw);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            rounded_point_samples,
+            bounded_scalar_reads,
+            cascade_tiles,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -578,10 +628,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
-            f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
+        if rounded_point_samples {
+            f.u64(9);
+        }
+        if bounded_scalar_reads {
+            f.u64(10);
+        }
+        if let Some(kind) = cascade_tiles {
+            f.u64(11);
+            f.u64(match kind {
+                super::cascade_tiles::Kind::TileList => 0,
+                super::cascade_tiles::Kind::Cascade => 1,
+            });
         }
         any = true;
     }
@@ -634,6 +692,7 @@ impl Feed {
                 self.u64(2);
                 self.u8(n);
             }
+            Reg::ModeIeee => self.u64(3),
         }
     }
 

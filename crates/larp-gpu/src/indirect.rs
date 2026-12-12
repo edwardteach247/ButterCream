@@ -764,17 +764,51 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`], plus unread programs
-/// when rendering above [`BIG_RENDER`] effective pixels (`big_render()`).
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+/// Additional SR and RTGI programs whose indirect dispatches can pass [`PART`]
+/// groups in x only when GI Ultra (Q3) runs full-resolution stochastic
+/// reflections (4x tile count vs Q0-Q2 half-res) or 8 px ScreenProbes at
+/// 1440p and up. Gated by [`Q3_SPLIT`] so Q0-Q2 pays zero extra clamp passes
+/// or global barriers (`DropItLikeItsHot` PR #282 / sov87). By hash, in order.
+const OVER_Q3: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (Q3 full-res SR)
+    "63381c3250b287fa", // SpatialFilter_Std (4x larger at Q3 full-res SR)
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (Q3 full-res SR)
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (Q3 full-res SR)
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (Q3 full-res SR)
+    "dd411d22d78b3625", // CS_GenerateRayBins (Q3 full-res SR)
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (8px/Q3)
+    "ff6fdf23ce0b9048", // SpatialFilter (4x larger at Q3 full-res SR)
+];
+
+/// Armed by `larp_hle::rt_clarity` while GI Ultra (Q3) full-res SR is active.
+static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables indirect dispatch splitting for [`OVER_Q3`].
+pub(crate) fn set_q3_split(on: bool) {
+    Q3_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`OVER_Q3`] is split now.
+pub(crate) fn q3_split() -> bool {
+    Q3_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn bounded_at(hash: &str, q3: bool, big: bool) -> Option<Bound> {
+    if OVER.binary_search(&hash).is_ok() || (q3 && OVER_Q3.binary_search(&hash).is_ok()) {
         return None;
     }
     match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
         Ok(i) => Some(BOUNDED[i].1),
-        Err(_) => (!big_render()).then_some(Bound::Unread),
+        Err(_) => (!big).then_some(Bound::Unread),
     }
+}
+
+/// Whether an indirect dispatch of program `hash` is executed as the title
+/// made it, and why: every program but those of [`OVER`] (and [`OVER_Q3`]
+/// when GI Ultra full-res SR is active), plus unread programs when rendering
+/// above [`BIG_RENDER`] effective pixels (`big_render()`).
+pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+    bounded_at(hash, q3_split(), big_render())
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -1001,5 +1035,17 @@ mod tests {
         assert_eq!(SPLIT, 8);
         assert!(u64::from(SPLIT) * u64::from(PART) >= 524_280);
         assert_eq!(u64::from(SPLIT) * PART_BYTES, 96);
+    }
+
+    #[test]
+    fn over_q3_is_sorted_disjoint_from_over_and_gated() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted");
+        assert!(OVER_Q3.windows(2).all(|w| w[0] < w[1]), "OVER_Q3 must stay sorted");
+        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted");
+        for &h in OVER_Q3 {
+            assert!(OVER.binary_search(&h).is_err(), "{h} is already in OVER");
+            assert_ne!(bounded_at(h, false, false), None, "{h} is not split below GI Ultra");
+            assert_eq!(bounded_at(h, true, false), None, "{h} must split when Q3 is active");
+        }
     }
 }

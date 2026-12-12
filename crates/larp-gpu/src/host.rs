@@ -2203,10 +2203,49 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
+    &HOST
+}
+
+pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+    cell.get().and_then(|o| o.as_ref())
+}
+
+/// Whether [`larp_shader::emit::ps_keep_waterfall_enabled`] defaults on:
+/// only on Windows AMD GPUs without native `SV_Barycentrics` (RDNA 1 / RX 5000),
+/// where `amdxc64.dll` hangs (`0x887A0006`) on pixel-shader
+/// `createHandleFromHeap(..., nonUniform=true)` feeding implicit-LOD samples (`#5437`).
+pub(crate) fn ps_keep_waterfall_default_for(
+    is_amd: bool,
+    wine: bool,
+    missing_barycentrics: bool,
+) -> bool {
+    is_amd && !wine && missing_barycentrics
+}
+
+/// Whether the device supports `SV_Barycentrics`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
+pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     let res = HOST
         .get_or_init(|| match create() {
             Ok(host) => Some(host),
@@ -18756,6 +18795,35 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    /// Whether the adapter is an NVIDIA Blackwell GPU (RTX 50xx / Blackwell workstation)
+    /// on native Windows (used to scope `#249`'s `ptxas` OOM workaround away from
+    /// Ada/Ampere/Turing `#1201`).
+    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
+        static BLACKWELL: OnceLock<bool> = OnceLock::new();
+        *BLACKWELL.get_or_init(|| {
+            if on_wine() {
+                return false;
+            }
+            let Some(adapter) = self.adapter.as_ref() else {
+                return false;
+            };
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                return false;
+            };
+            if desc.VendorId != 0x10de {
+                return false;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            is_nvidia_blackwell_description(&name)
+        })
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
@@ -20328,5 +20396,46 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
     );
     if !unique.is_empty() {
         retire_release(bytes, unique);
+    }
+}
+
+pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    if upper.contains("QUADRO")
+        || upper.contains("RTX 5000")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 50")
+}
+
+#[cfg(test)]
+mod blackwell_and_waterfall_tests {
+    use super::*;
+
+    #[test]
+    fn blackwell_description_excludes_quadro_and_ada() {
+        assert!(is_nvidia_blackwell_description("NVIDIA GeForce RTX 5090"));
+        assert!(is_nvidia_blackwell_description("NVIDIA GeForce RTX 5080"));
+        assert!(is_nvidia_blackwell_description("NVIDIA RTX PRO 6000 Blackwell"));
+        assert!(!is_nvidia_blackwell_description("NVIDIA GeForce RTX 3080 Ti"));
+        assert!(!is_nvidia_blackwell_description("NVIDIA GeForce RTX 4090"));
+        assert!(!is_nvidia_blackwell_description("NVIDIA RTX 5000 Ada Generation"));
+        assert!(!is_nvidia_blackwell_description("NVIDIA Quadro RTX 5000"));
+    }
+
+    #[test]
+    fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
+        assert!(!ps_keep_waterfall_default_for(false, false, false));
+        assert!(!ps_keep_waterfall_default_for(false, false, true));
+        assert!(!ps_keep_waterfall_default_for(true, true, true));
+        assert!(!ps_keep_waterfall_default_for(true, false, false));
+        assert!(ps_keep_waterfall_default_for(true, false, true));
     }
 }

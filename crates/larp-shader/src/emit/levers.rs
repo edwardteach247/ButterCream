@@ -20,9 +20,3 @@ pub(super) fn isa_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| switch("LARP_ISA_EXACT"))
 }
-
-/// `LARP_W32_DST_READS=1` (larpcity/larp `#2096`).
-pub(super) fn w32_dst_reads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| switch("LARP_W32_DST_READS"))
-}

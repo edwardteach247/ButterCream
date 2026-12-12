@@ -623,10 +623,17 @@ impl Pairing<'_> {
             let cx = copy[&x];
             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = second(self, *v));
-                if let Op::Phi(inc) = &mut op {
-                    for e in inc.iter_mut() {
-                        e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = second(self, *v));
+                    if let Op::Phi(inc) = &mut op {
+                        for e in inc.iter_mut() {
+                            e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                        }
                     }
                 }
                 self.m.insts[i as usize].op = op;
@@ -643,7 +650,14 @@ impl Pairing<'_> {
             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
             for &i in self.m.blocks[x].phis.iter().chain(&body) {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = self.at(*v, 0));
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = self.at(*v, 0));
+                }
                 self.m.insts[i as usize].op = op;
             }
             self.m.blocks[x].body = body;
@@ -760,12 +774,14 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (k0, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    // RDNA2 v_readlane_b32 masks src1 to 6 bits, so bit 5 selects the half (#5604).
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, k0));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));

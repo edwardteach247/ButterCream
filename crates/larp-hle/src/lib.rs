@@ -38,6 +38,7 @@ pub mod modules;
 pub mod recguard;
 mod registry;
 pub mod rainrange;
+pub mod rt_clarity;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;

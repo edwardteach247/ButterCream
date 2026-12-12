@@ -103,6 +103,7 @@ mod bitcode;
 mod widen_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, no_vignette, no_vignette_mode, rules_for};
+pub mod cascade_tiles;
 pub mod sites;
 mod container;
 mod counted;
@@ -117,7 +118,7 @@ mod made;
 mod meshexact;
 mod own_bits;
 mod postfx;
-pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
@@ -132,9 +133,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
-    global_root_sig_enabled, hdr_clamp_on, host_amd, host_float_bits, host_max_wave, host_native_16bit, host_nvidia,
-    host_uses_wave32, nan_guard_on, set_host_amd, set_host_max_wave, set_host_native_16bit,
-    set_host_nvidia, with_space0_samplers,
+    global_root_sig_enabled, hdr_clamp_on, host_amd, host_float_bits, host_max_wave,
+    host_native_16bit, host_nvidia, host_uses_wave32, nan_guard_on, ps_keep_waterfall_enabled,
+    set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
+    set_ps_keep_waterfall_default, with_space0_samplers,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -192,6 +194,58 @@ pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
+    })
+}
+
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`), for
+/// switches whose defaults were measured on native Windows only.
+pub fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null()
+                    && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// The host GPU's PCI vendor id (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel; `0` unknown),
+/// set by `larp-gpu` when the host device is created, before the first translation.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host GPU's PCI vendor id, for vendor-default switches.
+pub fn set_host_vendor(id: u32) {
+    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Default for a switch targeting AMD's Windows D3D12 compiler: explicit override, else
+/// ON on AMD under native Windows, OFF elsewhere (including under Wine/vkd3d-proton).
+fn amd_default(asked: Option<bool>, vendor: u32, wine: bool) -> bool {
+    asked.unwrap_or(vendor == AMD && !wine)
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out on the 64 classified light-gather
+/// programs ([`bitcode::Module::skip_empty_edges`], ported from `JAXE` / `cool_fox`
+/// `1e316adbe`). Default ON on native Windows, OFF under Wine; `0` / `1` override.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_JOIN_EDGES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine(),
     })
 }
 
@@ -295,7 +349,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let default_on = bitcode::opt::ALL | ALL_FP16_OPTS | OPT_MINMAX_EQUAL;
-    let allowed = default_on | FAST_MUL_LEGACY | FAST_FP;
+    let allowed = default_on | FAST_MUL_LEGACY | FAST_FP | bitcode::opt::GUARDED_FACTS;
     parsed.map_or(default_on, |n| n & allowed)
 }
 
@@ -549,13 +603,169 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// What `LARP_NO_LIVE_QUADS` says of pixel programs whose killed lanes go on with their
+/// quad (`structure::live_quad_sources`, ported from `DropItLikeItsHot` / `larpcity/larp`
+/// AMD `release/amd-v1.2.4`): default ON on AMD under Windows to prevent 0x887A0006 page
+/// faults in weapons/alpha-tested PS, OFF on NVIDIA/Intel/Wine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    ByHost,
+    None,
+    All,
+    Named(Vec<u64>),
+}
+
+const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (NoLiveQuads::ByHost, Vec::new());
+    }
+    if NO_LIVE_QUADS_NONE.contains(&word.as_str()) {
+        return (NoLiveQuads::None, Vec::new());
+    }
+    if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
+        return (NoLiveQuads::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h
+            .strip_prefix("0x")
+            .or_else(|| h.strip_prefix("0X"))
+            .unwrap_or(h);
+        (digits.len() == 16)
+            .then(|| u64::from_str_radix(digits, 16).ok())
+            .flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if NO_LIVE_QUADS_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        NoLiveQuads::All
+    } else if named.is_empty() || !unread.is_empty() {
+        NoLiveQuads::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        NoLiveQuads::Named(named)
+    };
+    (asked, unread)
+}
+
+impl NoLiveQuads {
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    fn key(&self, host_amd: bool) -> Option<String> {
+        match self {
+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => Some(
+                named
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        }
+    }
+
+    fn said(&self, vendor: u32, wine: bool) -> String {
+        let card = match vendor {
+            AMD => "an AMD card",
+            0x10DE => "an NVIDIA card",
+            0x8086 => "an Intel card",
+            _ => "this card",
+        };
+        let leave = "killed pixels leave at the kill, not with their quad";
+        let stay = "killed pixels go on with their quad";
+        match self {
+            NoLiveQuads::ByHost if live_quads_host_for(vendor, wine) => {
+                format!("{leave} (default on AMD cards under Windows; LARP_NO_LIVE_QUADS=0 turns it off)")
+            }
+            NoLiveQuads::ByHost => format!(
+                "{stay} (default on {card}{}; LARP_NO_LIVE_QUADS=1 for the other form)",
+                if wine { " under Wine" } else { "" }
+            ),
+            NoLiveQuads::None => format!("{stay} (LARP_NO_LIVE_QUADS=0)"),
+            NoLiveQuads::All => format!("{leave} (LARP_NO_LIVE_QUADS=1)"),
+            NoLiveQuads::Named(named) => format!(
+                "{leave} in the {} pixel programs LARP_NO_LIVE_QUADS names; the others go on with their quad",
+                named.len()
+            ),
+        }
+    }
+}
+
+fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    &no_live_quads_read().0
+}
+
+pub fn no_live_quads_unread() -> &'static [String] {
+    &no_live_quads_read().1
+}
+
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(live_quads_host())
+}
+
+pub fn no_live_quads_said() -> String {
+    no_live_quads().said(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
+}
+
+fn live_quads_host_for(vendor: u32, wine: bool) -> bool {
+    amd_default(None, vendor, wine)
+}
+
+fn live_quads_host() -> bool {
+    live_quads_host_for(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
+}
+
+fn leaves_at_kills_first(
+    asked: &NoLiveQuads,
+    host_amd: bool,
+    hash: impl FnOnce() -> u64,
+    p: &ir::Program,
+) -> bool {
+    let taken = match asked {
+        NoLiveQuads::Named(_) => asked.takes(host_amd, hash()),
+        _ => asked.takes(host_amd, 0),
+    };
+    taken && !structure::live_quad_sources(p).is_empty()
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
+/// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if leaves_at_kills_first(no_live_quads(), live_quads_host(), || by_hash::hash(c), p) {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -689,16 +899,16 @@ fn emit_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them. With `LARP_WAVE32_NATIVE=1` (default ON), any un-ruled
-    // wave64 compute program with no guest LDS (or explicit `own_barriers`) that passes the
-    // exact `wave_local` proof also takes native Wave32 directly — eliminating all
-    // `exchange_halves` barriers while keeping every early-out and skip intact.
-    let lds_bytes = match native.io {
-        crate::native::StageIo::Cs(cs) => cs.lds_bytes(),
+    // wave64 compute program that passes the exact `wave_local` proof also takes native Wave32
+    // directly (including LDS programs: `split_lds` still guards guest LDS accesses while
+    // eliminating all `exchange_halves` barriers and keeping early-outs intact).
+    let _lds_bytes = match native.io {
+        crate::native::StageIo::Cs(cs) => cs
+            .lds_bytes()
+            .max(by_hash::lds_bytes(&native.code).unwrap_or(0)),
         _ => 0,
     };
-    let auto_local = lower::wave32_native()
-        && by_hash::rule(c).is_none()
-        && (lds_bytes == 0 || by_hash::current_lowering().own_barriers.is_some());
+    let auto_local = lower::wave32_native() && by_hash::rule(c).is_none();
     if (by_hash::rule(c) == Some(by_hash::Rule::LocalWaves) || auto_local)
         && native.stage == HwStage::Cs
         && native.wave64
@@ -712,6 +922,21 @@ fn emit_forms(
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
+    if native.stage == HwStage::Cs
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::IEEE_WAVE)
+    {
+        // A host lane cannot have its own MODE bit (`larpcity/larp` #4694). Start from the
+        // original program and widen all its lane branches, including those choosing an SGPR
+        // written to MODE.
+        let wide: std::collections::HashSet<usize> = lower::ieee_lane_branches(st).collect();
+        if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
+            let (shader, wave) = widen_loop(c, native, p, io, None, wide)?;
+            if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
+                return Ok(shader);
+            }
+        }
+        return original.map(|(shader, _)| shader);
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1013,9 +1238,9 @@ const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
     what: "a group barrier in a wave-wide branch in a thread group of several console waves",
 };
 
-/// Whether a group barrier (`s_barrier`) of `p` stands in the region of one of the branches
-/// `wide` names (closing those IR blocks); where the regions are not known (an indirect exit),
-/// whether `p` has a group barrier at all.
+/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
+/// reached again from that region (`larpcity/larp` #5980). With an indirect exit, any group
+/// barrier is considered guarded.
 fn barrier_in_wide(
     p: &ir::Program,
     st: &structure::Structured,
@@ -1028,11 +1253,55 @@ fn barrier_in_wide(
     let Some(regions) = lower::branch_regions(st, true) else {
         return true;
     };
-    regions.iter().filter(|(b, _)| wide.contains(b)).any(|(_, region)| {
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target {
+                return true;
+            }
+            if u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
         region
             .iter()
             .enumerate()
             .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+            || (p.blocks.get(d).is_some_and(barrier)
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> = (0..st.exits.len())
+                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
+                        .collect();
+                    can_reach(&starts, d)
+                }))
     })
 }
 
@@ -1611,4 +1880,56 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod wave5b_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires LARP_TEST_TOP_CS_DIR with unpacked game .cdxil containers"]
+    fn top_cs_containers_translate_and_validate() {
+        let dir = std::env::var("LARP_TEST_TOP_CS_DIR")
+            .expect("set LARP_TEST_TOP_CS_DIR to a directory of .cdxil containers");
+        let out_dir = std::env::var("LARP_TEST_TOP_CS_OUT").ok();
+        if let Some(ref d) = out_dir {
+            std::fs::create_dir_all(d).expect("create LARP_TEST_TOP_CS_OUT");
+        }
+        set_host_vendor(0x10DE);
+        set_host_nvidia(true);
+        set_host_max_wave(32);
+        set_host_native_16bit(true);
+        let path = validator::Validator::default_path()
+            .expect("dxil.dll not found via Windows SDK default_path");
+        let mut val = validator::Validator::load(Some(&path)).expect("load dxil.dll");
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "cdxil"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        assert!(!entries.is_empty(), "no .cdxil files in {dir}");
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = std::fs::read(entry.path()).expect("read container");
+            let mut res = translate(&bytes)
+                .unwrap_or_else(|e| panic!("{name}: translate failed: {e}"));
+            val.validate(&mut res.dxil)
+                .unwrap_or_else(|e| panic!("{name}: dxil.dll validation failed: {e}"));
+            let old_path = entry.path().with_extension("dxil");
+            let old_len = std::fs::metadata(&old_path).map(|m| m.len()).unwrap_or(0);
+            if let Some(ref d) = out_dir {
+                let dst = std::path::Path::new(d)
+                    .join(entry.path().file_name().unwrap())
+                    .with_extension("dxil");
+                std::fs::write(&dst, &res.dxil).expect("write new dxil");
+            }
+            eprintln!(
+                "VALIDATED {name}: old={}B -> new={}B ({:+}B)",
+                old_len,
+                res.dxil.len(),
+                res.dxil.len() as i64 - old_len as i64,
+            );
+        }
+    }
 }

@@ -27,6 +27,8 @@ pub enum Reg {
     S(u8),
     Scc,
     V(u8),
+    /// Bit 9 of HW_REG_MODE, set for the whole wave (`larpcity/larp#4694`).
+    ModeIeee,
 }
 
 pub const VCC: u8 = 106;
@@ -247,6 +249,13 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             });
         }
     }
+    if blocks.iter().any(|b| b.insts.iter().any(|i| i.writes.last().is_some_and(|w| w.0 == Reg::ModeIeee))) {
+        for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            if inst.name() == "v_med3_f32" {
+                inst.reads.push((Reg::ModeIeee, NONE));
+            }
+        }
+    }
     link(&mut blocks);
     if !blocks[0].preds.is_empty() {
         return Err(ShaderError::Unsupported {
@@ -254,9 +263,9 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             what: "a branch to the program entry",
         });
     }
-    split_irreducible(&mut blocks)?;
+    let order = split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    Ok(rename_with_order(blocks, wave64, vgprs, order))
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -362,7 +371,7 @@ fn unspill(
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc => {}
+                    Reg::Scc | Reg::ModeIeee => {}
                 }
             }
         }
@@ -843,9 +852,12 @@ fn site_pairs(
     webs
 }
 
-/// Rename register reads and writes after changing edges in a reducible graph.
-fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
-    let order = reverse_postorder(&blocks);
+fn rename_with_order(
+    mut blocks: Vec<Block>,
+    wave64: bool,
+    vgprs: u16,
+    order: Vec<usize>,
+) -> Program {
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
     let mut new_value = || {
@@ -925,8 +937,8 @@ pub(crate) fn rebuilt(
     }
     edit(&mut blocks).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
     link(&mut blocks);
-    split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    let order = split_irreducible(&mut blocks)?;
+    Ok(rename_with_order(blocks, p.wave64, p.vgprs, order))
 }
 
 /// The IR instruction of `machine`, as [`build`] makes it (values unset); `None` if the IR
@@ -984,8 +996,8 @@ pub(crate) fn thread_edges(
         blocks.push(copy);
     }
     link(&mut blocks);
-    split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    let order = split_irreducible(&mut blocks)?;
+    Ok(rename_with_order(blocks, p.wave64, p.vgprs, order))
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
@@ -1032,8 +1044,8 @@ fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
             block.phis.clear();
         }
         link(&mut blocks);
-        split_irreducible(&mut blocks).ok()?;
-        let stripped = rename(blocks, p.wave64, p.vgprs);
+        let order = split_irreducible(&mut blocks).ok()?;
+        let stripped = rename_with_order(blocks, p.wave64, p.vgprs, order);
         if !gone_on() {
             return Some(stripped);
         }
@@ -1656,7 +1668,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for phi in &join.phis {
             let scalar = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc => true,
+                Reg::Scc | Reg::ModeIeee => true,
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
@@ -1777,7 +1789,7 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
     while added {
         added = false;
         for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc | Reg::ModeIeee) {
                 continue;
             }
             if let Some(one) = single_source(copy, phi) {
@@ -1790,8 +1802,8 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255, MODE.IEEE.
+const REGS: usize = 256 + 1 + 256 + 1;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1799,6 +1811,7 @@ fn index(reg: Reg) -> usize {
         Reg::S(c) => usize::from(c),
         Reg::Scc => 256,
         Reg::V(r) => 257 + usize::from(r),
+        Reg::ModeIeee => 513,
     }
 }
 
@@ -1806,7 +1819,9 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        257..=512 => Reg::V((i - 257) as u8),
+        513 => Reg::ModeIeee,
+        _ => unreachable!("register index outside RegSet"),
     }
 }
 
@@ -1867,6 +1882,61 @@ fn link(blocks: &mut [Block]) {
             blocks[s].preds.push(b);
         }
     }
+}
+
+/// Drops blocks unreachable from entry (`0`), remaps exit targets, preserves
+/// original block order, and recomputes predecessors (`VIctory-xmem`).
+fn prune_unreachable(blocks: &mut Vec<Block>) -> Vec<usize> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let order = reverse_postorder(blocks);
+    if order.len() == blocks.len() {
+        return order;
+    }
+    let mut reachable = vec![false; blocks.len()];
+    for &b in &order {
+        reachable[b] = true;
+    }
+    let mut remap = vec![usize::MAX; blocks.len()];
+    let mut next = 0usize;
+    for (b, &keep) in reachable.iter().enumerate() {
+        if keep {
+            remap[b] = next;
+            next += 1;
+        }
+    }
+    let mut idx = 0usize;
+    blocks.retain(|_| {
+        let keep = reachable[idx];
+        idx += 1;
+        keep
+    });
+    for block in blocks.iter_mut() {
+        match &mut block.exit {
+            Exit::Jump(t) => {
+                assert_ne!(remap[*t], usize::MAX, "reachable jump target was pruned");
+                *t = remap[*t];
+            }
+            Exit::Branch { taken, not_taken } => {
+                assert_ne!(
+                    remap[*taken],
+                    usize::MAX,
+                    "reachable taken target was pruned"
+                );
+                assert_ne!(
+                    remap[*not_taken],
+                    usize::MAX,
+                    "reachable fallthrough target was pruned"
+                );
+                *taken = remap[*taken];
+                *not_taken = remap[*not_taken];
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+    }
+    link(blocks);
+    order.into_iter().map(|b| remap[b]).collect()
 }
 
 /// An edge to an earlier block in reverse postorder whose target does not
@@ -1943,16 +2013,16 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
 /// entry's outside predecessors move to a copy of everything that entry
 /// reaches in the loop before the header. The copies run the same
 /// instructions, so behaviour is unchanged.
-fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
+fn split_irreducible(blocks: &mut Vec<Block>) -> Result<Vec<usize>, ShaderError> {
     let limit = 4 * blocks.len() + 64;
     loop {
-        let order = reverse_postorder(blocks);
+        let order = prune_unreachable(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
         let Some((from, _)) = irreducible_edge(blocks, &order, &index) else {
-            return Ok(());
+            return Ok(order);
         };
         let found = multi_entry_loop(blocks, &vec![true; blocks.len()]);
         let Some((region, mut entries)) = found.filter(|_| blocks.len() < limit) else {
@@ -2211,8 +2281,9 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2222,7 +2293,7 @@ fn effects(
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
     );
     match fields {
-        Fields::Sop { dst, src, .. } => {
+        Fields::Sop { dst, src, imm } => {
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -2254,6 +2325,17 @@ fn effects(
             }
             if writes_scc(inst.encoding, name) {
                 w.push(Reg::Scc);
+            }
+            match name {
+                "s_setreg_imm32_b32" | "s_setreg_b32"
+                    if imm.and_then(gfx10::mode_bits).is_some_and(|bits| bits.contains(&gfx10::MODE_IEEE)) =>
+                {
+                    w.push(Reg::ModeIeee);
+                }
+                "s_getreg_b32" if imm.and_then(gfx10::mode_bits) == Some(gfx10::MODE_IEEE..gfx10::MODE_IEEE + 1) => {
+                    r.push(Reg::ModeIeee);
+                }
+                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {
@@ -2533,14 +2615,18 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
 /// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
-            // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // Machine operands end within 0..128; only parked scalars in `unspill`'s
+            // scalar moves (`Fields::Sop`) may use `PARKED..256` (`07-oceandrive` `2add1bd`).
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }

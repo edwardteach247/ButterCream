@@ -939,7 +939,7 @@ impl Fold<'_> {
         let code = |r: &Reg| match *r {
             Reg::S(c) => Some(c),
             Reg::Scc => Some(SCC),
-            Reg::V(_) => None,
+            Reg::V(_) | Reg::ModeIeee => None,
         };
         let (r, w): (Vec<u8>, Vec<u8>) = (r.iter().filter_map(code).collect(), w.iter().filter_map(code).collect());
         // (nor SCC, which the rewrite of a scalar instruction may change and restore only
