@@ -2362,6 +2362,8 @@ fn create() -> windows::core::Result<Host> {
         let device = host_device()?;
         // The card's maker, capabilities, and wave size, before any translation.
         crate::vendor::at_device(&device);
+        // Switch off D3D12's background shader re-compilation threads unless opted in.
+        crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
         crate::posfetch::after_device(&device);
         // Before Streamline, built-in passes, or title pipelines create static samplers.
@@ -11763,6 +11765,13 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let (mut start, mut e, mut r) = (0, 0, 0);
         loop {
+            while let Some((_, b)) = rt.get(r) {
+                if b.launches.is_empty() && !crate::rt::buildq::has_unwaited_on(queue) {
+                    r += 1;
+                } else {
+                    break;
+                }
+            }
             let at = match (ends.get(e), rt.get(r)) {
                 (None, None) => break,
                 (a, b) => (*a.unwrap_or(&usize::MAX)).min(b.map_or(usize::MAX, |b| b.0)),
@@ -11781,8 +11790,12 @@ impl Host {
                 crate::queues::marked(queue);
                 e += 1;
             }
+            let signalled = [
+                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+            ];
             while let Some((_, b)) = rt.get(r).filter(|b| b.0 == at) {
-                crate::rt::buildq::boundary(queue, &self.queues[queue], &self.fences[queue], mark, b);
+                crate::rt::buildq::boundary(queue, &self.queues[queue], &self.fences, mark, signalled, b);
                 r += 1;
             }
         }
@@ -11880,6 +11893,9 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        // D3D12 forbids UpdateTileMappings on sparse RT buffers while the async
+        // RT build compute queue has in-flight writes (`id=1047`).
+        crate::rt::buildq::wait_queue(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS]);
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
@@ -14243,6 +14259,15 @@ impl HostList {
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
+    /// Legacy resource state bits legal on a D3D12 COMPUTE command list.
+    const COMPUTE_STATES: u32 = (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+        | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
+        | D3D12_RESOURCE_STATE_COPY_DEST.0
+        | D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32;
+
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
@@ -14262,6 +14287,14 @@ impl HostList {
             }
             from
         };
+        let (from, to) = if self.alloc_kind == crate::allocators::COMPUTE {
+            (from & Self::COMPUTE_STATES, to & Self::COMPUTE_STATES)
+        } else {
+            (from, to)
+        };
+        if from == to {
+            return;
+        }
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         self.mark_gpu_barrier_work();
         // SAFETY: an open list and a live texture.
@@ -14275,11 +14308,19 @@ impl HostList {
             return;
         }
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
+        let compute = self.alloc_kind == crate::allocators::COMPUTE;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = if compute {
+                    (*state & Self::COMPUTE_STATES, rest & Self::COMPUTE_STATES)
+                } else {
+                    (*state, rest)
+                };
+                (from != to).then(|| {
+                    transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32))
+                })
             })
             .collect();
         if !barriers.is_empty() {
@@ -14584,9 +14625,17 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
+                let read_state = if self.alloc_kind == crate::allocators::COMPUTE {
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        | D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_GENERIC_READ
+                };
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
@@ -14972,10 +15021,15 @@ impl HostList {
         let at = *used;
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // table's constants): omit PIXEL_SHADER_RESOURCE on compute lists.
+        let constants = if self.alloc_kind == crate::allocators::COMPUTE {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         self.mark_gpu_work();
@@ -19607,8 +19661,48 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    if erase_background(hwnd.0, message, wparam.0) {
+        return LRESULT(1);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// For the procedure of a window the picture may be shown in (the title's,
+/// through `larp-hle`, or ours), before anything else sees `message`: true
+/// if it is `WM_ERASEBKGND`, which is then answered here and goes no
+/// further (the procedure returns 1, erased). The client area is filled
+/// black in the device context the message names; without a usable
+/// context or client rectangle nothing is erased and this is false.
+///
+/// The default procedure erases with the class's brush, and a title's
+/// class may name `COLOR_WINDOW + 1`, white in the light theme. Erasing
+/// black avoids an SDR white flash over HDR10 when Alt+Tab uncovers the
+/// window.
+pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC};
+    if message != WM_ERASEBKGND {
+        return false;
+    }
+    let hdc = HDC(wparam as *mut std::ffi::c_void);
+    let mut client = RECT::default();
+    // SAFETY: the device context and window the system named for this
+    // message, on the window's thread; a stock brush, never deleted.
+    unsafe {
+        if hdc.is_invalid() || GetClientRect(HWND(hwnd), &mut client).is_err() {
+            return false;
+        }
+        FillRect(hdc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            hwnd = format_args!("{hwnd:p}"),
+            shown_in = hwnd as usize == SHOWN_IN.load(Ordering::Acquire),
+            "window: background erased black, not with its class's brush (first 8 said)"
+        );
+    }
+    true
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
@@ -19797,6 +19891,7 @@ fn switch_borderless(hwnd: HWND) {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
@@ -19807,6 +19902,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -19835,6 +19931,61 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetPixel, GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITENESS,
+    };
+
+    #[test]
+    fn erase_background_answers_only_its_message_and_fills_black() {
+        let hwnd = make_window(64, 48).expect("a window");
+        // SAFETY: the test's own window, a memory device context, all
+        // released before the test ends.
+        unsafe {
+            assert_eq!(
+                GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND),
+                GetStockObject(BLACK_BRUSH).0 as usize,
+                "the layer's own window class erases black"
+            );
+            let screen = GetDC(Some(hwnd));
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 64, 48);
+            let old = SelectObject(dc, bitmap.into());
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert!(!erase_background(hwnd.0, WM_PAINT, dc.0 as usize));
+            assert!(
+                !erase_background(hwnd.0, WM_ERASEBKGND, 0),
+                "no device context: nothing erased"
+            );
+            assert_ne!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "other messages leave the surface alone"
+            );
+            assert!(erase_background(hwnd.0, WM_ERASEBKGND, dc.0 as usize));
+            assert_eq!(GetPixel(dc, 4, 4).0, 0, "erased black");
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert_eq!(
+                SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None),
+                LRESULT(1)
+            );
+            assert_eq!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "the layer's window procedure erases black"
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(Some(hwnd), screen);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 

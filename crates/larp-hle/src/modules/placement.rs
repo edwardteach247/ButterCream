@@ -419,6 +419,18 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    // JAXE 735b23a: do not squeeze 14+ title threads onto fewer than 12 logical
+    // P-cores (e.g. 4P/8T laptops or non-SMT 6P/8P Intel Core Ultra desktop CPUs).
+    const MIN_BOUND: u32 = 12;
+    if wanted.count_ones() < MIN_BOUND {
+        tracing::info!(
+            bound = listed(wanted),
+            count = wanted.count_ones(),
+            min = MIN_BOUND,
+            "thread placement: too few better logical processors to hold the title alone; nothing is bound"
+        );
+        return None;
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),

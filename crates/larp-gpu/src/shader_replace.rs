@@ -307,7 +307,7 @@ pub fn open() -> Result<(), String> {
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
-fn switched_off() -> bool {
+pub(crate) fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
@@ -328,7 +328,7 @@ pub(super) fn missing_wide_variants() -> usize {
 /// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
-fn folder() -> Result<PathBuf, String> {
+pub(crate) fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
     }

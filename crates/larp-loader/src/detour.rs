@@ -54,6 +54,8 @@ static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 pub enum DetourError {
     #[error("a detour displaces 5 to {MAX_DISPLACED} bytes and a patch as many as it replaces, not {0}")]
     Length(usize),
+    #[error("the {0} displaced bytes split an x86-64 instruction")]
+    Split(usize),
     #[error("a displacement at {0} is not inside the displaced bytes")]
     Displacement(usize),
     #[error("the code at {0:#x} is not the code the hook was written for")]
@@ -79,6 +81,26 @@ pub enum DetourError {
 /// that hold no relative branch; `hook` has the function's signature and
 /// lives as long as the process; no thread is executing those bytes (the
 /// write over them is not atomic: detours go in before the title runs).
+/// Returns `true` iff `bytes` is non-empty and decodes cleanly into an exact
+/// sequence of valid whole x86-64 instructions with no trailing partial bytes
+/// (`iced_x86` guard against silent mid-instruction REX/prefix splits).
+pub fn whole_instructions(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut decoder = iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE);
+    let mut instr = iced_x86::Instruction::default();
+    let mut covered = 0usize;
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instr);
+        if instr.is_invalid() {
+            return false;
+        }
+        covered += instr.len();
+    }
+    covered == bytes.len()
+}
+
 pub unsafe fn detour(
     target: usize,
     displaced: &[u8],
@@ -89,6 +111,9 @@ pub unsafe fn detour(
     let len = displaced.len();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
+    }
+    if !whole_instructions(displaced) {
+        return Err(DetourError::Split(len));
     }
     if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
         return Err(DetourError::Displacement(at));
@@ -227,6 +252,9 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
+    if !whole_instructions(entry) {
+        return Err(DetourError::Split(len));
+    }
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != entry {
         return Err(DetourError::OtherCode(target));
@@ -330,6 +358,9 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
+    }
+    if !whole_instructions(old) {
+        return Err(DetourError::Split(old.len()));
     }
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));

@@ -676,6 +676,20 @@ fn crc32(parts: &[&[u8]]) -> u32 {
 /// as long as the device's longest output report (`length`, 547 bytes for
 /// these pads over Bluetooth), so the report is padded with zeros to that
 /// after the CRC, which stays at 74.
+/// `LARP_DS_RUMBLE_V1=1` opts back into legacy `COMPATIBLE_VIBRATION` (bit 0)
+/// instead of DualSense fw >= 2.24 `COMPATIBLE_VIBRATION2` (`valid_flag2` bit 2).
+fn rumble_v1() -> bool {
+    static V1: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_DS_RUMBLE_V1").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    });
+    *V1
+}
+
 #[cfg(test)]
 pub(super) fn rumble_report(
     pad: Sony,
@@ -685,7 +699,7 @@ pub(super) fn rumble_report(
     high: u16,
     triggers: Triggers,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
+    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None, false)
 }
 
 pub(super) fn rumble_report_with_lightbar(
@@ -696,13 +710,12 @@ pub(super) fn rumble_report_with_lightbar(
     high: u16,
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
+    audio_haptics_active: bool,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
-    };
+    // DualSense USB reports always need >= 48 bytes so `valid_flag2` at
+    // `r[common + 38]` (byte 39) is in bounds for `COMPATIBLE_VIBRATION2`.
+    let min_usb = if pad == Sony::DualSense { 48 } else { 32 };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
     let common = match (pad, bluetooth) {
@@ -726,18 +739,30 @@ pub(super) fn rumble_report_with_lightbar(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: the motors only (not the light bar).
-    r[common] = match pad {
-        Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
-    };
-    let motors = match pad {
-        Sony::DualSense => common + 2,
-        Sony::DualShock4 => common + 3,
-    };
-    r[motors] = high;
-    r[motors + 1] = low;
+    // DualSense: when USB audio haptics are streaming on channels 3 & 4, leave
+    // `COMPATIBLE_VIBRATION` / `HAPTICS_SELECT` clear so HID reports (trigger
+    // effects, lightbar) never mute the VCM audio path (`10-revictory` fa82be4).
+    // When audio haptics are NOT streaming, always send the motor mode bits
+    // (even on 0,0) so Bluetooth/non-audio rumble stops cleanly.
+    match pad {
+        Sony::DualSense => {
+            if !audio_haptics_active {
+                r[common] |= 0x02; // HAPTICS_SELECT
+                if rumble_v1() {
+                    r[common] |= 0x01; // COMPATIBLE_VIBRATION (legacy)
+                } else if common + 38 < r.len() {
+                    r[common + 38] |= 0x04; // COMPATIBLE_VIBRATION2 (fw >= 2.24)
+                }
+                r[common + 2] = high;
+                r[common + 3] = low;
+            }
+        }
+        Sony::DualShock4 => {
+            r[common] = 0x01;
+            r[common + 3] = high;
+            r[common + 4] = low;
+        }
+    }
     if pad == Sony::DualSense {
         if triggers.right[0] != 0 {
             r[common] |= 0x04;
@@ -798,7 +823,10 @@ pub(super) fn mode() -> Mode {
 /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
 #[cfg(windows)]
 pub(super) fn present() -> bool {
-    mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+    mode() != Mode::Off
+        && super::hidwatch::paths(std::time::Duration::from_secs(1))
+            .iter()
+            .any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -930,9 +958,16 @@ mod host {
     pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
+                let mut since = std::time::Instant::now();
                 loop {
+                    let seen = super::super::hidwatch::changes();
                     scan();
-                    std::thread::sleep(SCAN);
+                    if super::super::hidwatch::wait(
+                        seen,
+                        super::super::hidwatch::pace(SCAN, since.elapsed()),
+                    ) {
+                        since = std::time::Instant::now();
+                    }
                 }
             });
         });
@@ -1080,7 +1115,7 @@ mod host {
 
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
-        let paths = hid_paths();
+        let paths = super::super::hidwatch::paths(Duration::from_secs(1));
         {
             let pads = lock();
             // A twin whose pad went away is opened again: over USB, say,
@@ -1092,23 +1127,23 @@ mod host {
                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
                 });
         }
-        for path in paths {
+        for path in paths.iter() {
             // Cheap filter before opening anything: Sony's vendor id is in
             // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
-            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+            let lower = String::from_utf16_lossy(path).to_ascii_lowercase();
             if !lower.contains("054c") {
                 continue;
             }
-            if lock().iter().any(|pad| pad.path == path)
+            if lock().iter().any(|pad| pad.path == *path)
                 || TWINS
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .iter()
-                    .any(|(twin, _)| *twin == path)
+                    .any(|(twin, _)| twin == path)
             {
                 continue;
             }
-            let Some((handle, mut reports, pad, dongle)) = open(&path) else {
+            let Some((handle, mut reports, pad, dongle)) = open(path) else {
                 continue;
             };
             // The Bluetooth HID service in the path; reports longer than USB's
@@ -1152,7 +1187,7 @@ mod host {
                     TWINS
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push((path, mac));
+                        .push((path.clone(), mac));
                 }
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
@@ -1216,6 +1251,7 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_streaming = false;
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
@@ -1223,8 +1259,13 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
+            let audio_haptics =
+                kind == Sony::DualSense && !bluetooth && super::super::haptics::is_streaming();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if (wanted != sent
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || audio_haptics != sent_streaming)
                 && reports.output > 0
                 && !wrote.is_null()
             {
@@ -1232,6 +1273,7 @@ mod host {
                 sent = wanted;
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
+                sent_streaming = audio_haptics;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1240,6 +1282,7 @@ mod host {
                     wanted.1,
                     outgoing_triggers,
                     lightbar,
+                    audio_haptics,
                 );
                 if !write(handle, wrote, &report) && !write_failed {
                     write_failed = true;
@@ -1704,7 +1747,8 @@ mod tests {
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
         let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(&r[..5], &[0x02, 0x02, 0x00, 0x80, 0xFF]);
+        assert_eq!(r[39] & 0x04, 0x04);
         let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000, Triggers::default());
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
@@ -1720,9 +1764,47 @@ mod tests {
             }
         }
         let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0, Triggers::default());
-        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
+        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x02, 0x00, 0x00, 0xFF]);
+        assert_eq!(r[41] & 0x04, 0x04);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0, Triggers::default());
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn dualsense_audio_haptics_unmutes_usb_and_bt_stops_on_zero() {
+        // Streaming USB audio haptics: leave HID vibration mode bits clear so
+        // trigger/lightbar reports never mute USB audio channels 3 & 4.
+        let r = rumble_report_with_lightbar(
+            Sony::DualSense,
+            false,
+            32,
+            0x8000,
+            0x4000,
+            Triggers::default(),
+            Some([0x10, 0x20, 0x30]),
+            true,
+        );
+        assert_eq!(r.len(), 48);
+        assert_eq!(r[1] & 0x03, 0);
+        assert_eq!(r[39] & 0x04, 0);
+        assert_eq!(r[39] & 0x02, 0x02); // lightbar setup still set
+        assert_eq!(&r[3..5], &[0, 0]);
+
+        // Not streaming: (0, 0) MUST still set HAPTICS_SELECT + COMPATIBLE_VIBRATION2
+        // so Bluetooth stops running HID rumble cleanly.
+        let stop = rumble_report_with_lightbar(
+            Sony::DualSense,
+            false,
+            32,
+            0,
+            0,
+            Triggers::default(),
+            None,
+            false,
+        );
+        assert_eq!(stop.len(), 48);
+        assert_eq!(stop[1] & 0x03, 0x02);
+        assert_eq!(stop[39] & 0x04, 0x04);
     }
 
     #[test]
@@ -1732,14 +1814,16 @@ mod tests {
             left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
         };
         let r = rumble_report(Sony::DualSense, false, 48, 0, 0, triggers);
-        assert_eq!(r[1], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[1], 0x02 | 0x04 | 0x08);
+        assert_eq!(r[39] & 0x04, 0x04);
         assert_eq!(&r[11..22], &triggers.right);
         assert_eq!(&r[22..33], &triggers.left);
 
         // Bluetooth moves the shared part three bytes in, so the effects do
         // too.
         let r = rumble_report(Sony::DualSense, true, 547, 0, 0, triggers);
-        assert_eq!(r[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[3], 0x02 | 0x04 | 0x08);
+        assert_eq!(r[41] & 0x04, 0x04);
         assert_eq!(&r[13..24], &triggers.right);
         assert_eq!(&r[24..35], &triggers.left);
 
@@ -1790,6 +1874,7 @@ mod tests {
             0,
             Triggers::default(),
             Some(title_presets::LIGHTBAR_MAGENTA),
+            false,
         );
         assert_eq!(usb[2] & 0x04, 0x04);
         assert_eq!(&usb[45..48], &[0xF3, 0x30, 0xD9]);
@@ -1802,6 +1887,7 @@ mod tests {
             0,
             Triggers::default(),
             Some(title_presets::LIGHTBAR_RED),
+            false,
         );
         assert_eq!(bt[4] & 0x04, 0x04);
         assert_eq!(&bt[47..50], &[0xFF, 0x00, 0x00]);
@@ -1825,6 +1911,7 @@ mod tests {
             0,
             Triggers::default(),
             parse_lightbar_color("off"),
+            false,
         );
         assert_eq!(usb[2] & 0x04, 0x04);
         assert_eq!(&usb[45..48], &[0, 0, 0]);

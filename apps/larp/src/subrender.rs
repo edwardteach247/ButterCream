@@ -784,19 +784,21 @@ fn is_intel_core_ultra() -> bool {
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most` (5 on Intel Core Ultra unless overridden).
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+    let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let trimmed = text.as_deref().map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         if is_intel_core_ultra() {
             tracing::info!("recording threads: Intel Core Ultra detected; defaulting to {BUILT} workers (override with LARP_SUBRENDER_WORKERS)");
             return None;
         }
         let auto = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
         return (auto > BUILT).then_some(auto);
-    };
-    match text.trim().parse::<usize>() {
+    }
+    match trimmed.parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={trimmed} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
     }

@@ -549,18 +549,16 @@ fn reflection_resolution(c: &larp_game::hooks::Capacities, base: usize) {
 
 /// Takes out the title's limit on the camera's turn between two frames in
 /// the image at `base`, if it is a build we have it for
-/// (`larp_game::hooks::Hooks::turn_limit`): with it, a fast turn's motion
-/// vectors are short, and upscalers and frame generation ghost.
-/// `LARP_TURN_LIMIT=1` leaves it. The six bytes are compared first
-/// (`larp_loader::patch`): on any difference nothing is written. Call
-/// before the title runs.
+/// (`larp_game::hooks::Hooks::turn_limit`). Kept ON by default (JAXE a11cc8d:
+/// removing it can cause world/tail-light smearing when turning vehicles);
+/// set `LARP_TURN_LIMIT=0` to opt in to removing the clamp.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
         tracing::warn!("hook: none for this build (camera frame): the motion vectors of fast turns stay short");
         return;
     };
-    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
-        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+    if !std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "0") {
+        tracing::info!("hook: keeping title camera turn-rate clamp (set LARP_TURN_LIMIT=0 to remove)");
         return;
     }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title

@@ -181,8 +181,26 @@ fn wanted_limit(mode: u8) -> u32 {
     (1_000_000.0 / (f64::from(cap) * f64::from(generated + 1))).round() as u32
 }
 
+/// `LARP_REFLEX_WITH_XEFG=1` forces NVAPI Reflex to stay active alongside
+/// Intel XeSS frame generation (which already drives latency pacing via XeLL).
+fn reflex_with_xefg() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("LARP_REFLEX_WITH_XEFG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    if crate::xefg::on() && !reflex_with_xefg() {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
+            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+        } else {
+            String::new()
+        };
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return larp_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -202,6 +220,15 @@ pub fn status() -> String {
 /// `NvAPI_D3D_Sleep()` is not yet called) and when `LARP_REFLEX_SLEEP=0`
 /// is set outside Streamline FG (for the same reason).
 fn wanted_now() -> u8 {
+    if crate::xefg::on() && !reflex_with_xefg() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+            );
+        });
+        return Mode::Off as u8;
+    }
     let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
     let fg_needs = streamline && crate::dlssfg::asked_count() != 0;
     if !TICKED.load(Relaxed) && !fg_needs {

@@ -1,9 +1,10 @@
-//! `larp nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! `larp nv-profile`: NVIDIA's shader heap and isolated DXCache for the game,
+//! through the driver's own profiles.
 //!
-//! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
-//! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
-//! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
-//! crashes without needing NVIDIA Profile Inspector manually.
+//! Combines `09-darner` (`870b08c6`: full-path `own_path()` DRS update) and
+//! `02-larpcity` (`#5925` `fc99aee`: isolated DXCache `0x00199FFF`, cap
+//! `0x00AC8497`, global profile read, and foreign-profile refusal guard).
+//! GPL-3.0-or-later.
 
 use std::ffi::c_void;
 
@@ -11,10 +12,27 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+/// The driver setting: per-profile NVIDIA shader disk-cache directory (`WSTRING`).
+pub const SHADER_DISK_CACHE_PATH_SETTING: u32 = 0x0019_9FFF;
+/// The driver setting: NVIDIA `PS_SHADERDISKCACHE_MAX_SIZE` in MiB (`DWORD`).
+pub const SHADER_DISK_CACHE_MAX_SIZE_SETTING: u32 = 0x00AC_8497;
+/// `PS_SHADERDISKCACHE_MAX_SIZE` value for an unlimited shader disk cache.
+pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
+/// Minimum finite shader disk-cache cap accepted when configuring a profile (MiB).
+pub const MIN_DXCACHE_MB: u32 = 4096;
+/// Maximum finite shader disk-cache cap accepted when configuring a profile (MiB).
+pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
+
+/// Fits inside `NvMemMapStoragex.dll`'s 256-unit buffer with room for `\<16-hex-id>.nvph` + NUL.
+const MAX_DXCACHE_DIR_UTF16: usize = 230;
+const NVDRS_DWORD_TYPE: u32 = 0;
+const NVDRS_WSTRING_TYPE: u32 = 3;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_RAMDISK: u32 = 6;
 
 const UNICODE_LEN: usize = 2048;
 type Unicode = [u16; UNICODE_LEN];
@@ -24,6 +42,17 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+const ACCESS_DENIED: i32 = -175;
+
+fn write_failed(call: &str, status: i32) -> anyhow::Error {
+    if matches!(status, INVALID_USER_PRIVILEGE | ACCESS_DENIED) {
+        anyhow::anyhow!(
+            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
+        )
+    } else {
+        anyhow::anyhow!("{call} failed ({status})")
+    }
+}
 
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
@@ -83,6 +112,160 @@ fn zeroed<T>() -> Box<T> {
     unsafe { Box::new(std::mem::zeroed()) }
 }
 
+fn encode_wstring(s: &str, dst: &mut [u8; 4100]) -> Result<()> {
+    if s.contains('\0') {
+        bail!("string setting contains an interior NUL");
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if units.len() >= UNICODE_LEN {
+        bail!("string setting exceeds {UNICODE_LEN}-unit NUL-terminated buffer");
+    }
+    dst.fill(0);
+    for (idx, unit) in units.into_iter().enumerate() {
+        dst[idx * 2..idx * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn decode_wstring(src: &[u8; 4100]) -> Option<String> {
+    let units: Vec<u16> = src[..UNICODE_LEN * 2]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// Parses `--dxcache-mb`: finite `4096..=1048576` MiB or `unlimited`.
+pub fn parse_dxcache_mb(raw: &str) -> std::result::Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("unlimited") {
+        return Ok(SHADER_DISK_CACHE_UNLIMITED);
+    }
+    let mb = trimmed.parse::<u32>().map_err(|_| {
+        format!(
+            "DXCache cap must be {MIN_DXCACHE_MB}..={MAX_DXCACHE_MB} MiB or `unlimited`"
+        )
+    })?;
+    if (MIN_DXCACHE_MB..=MAX_DXCACHE_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!(
+            "DXCache cap must be {MIN_DXCACHE_MB}..={MAX_DXCACHE_MB} MiB or `unlimited`"
+        ))
+    }
+}
+
+/// Normalizes a DXCache override path to `X:\...\subdir` without `\\?\` or trailing `\`.
+fn normalize_dxcache_dir(raw: &str) -> Result<(String, char)> {
+    use std::path::{Component, Path, Prefix};
+
+    if raw.is_empty() {
+        bail!("DXCache directory path cannot be empty");
+    }
+    if raw.contains('\0') {
+        bail!("DXCache directory path cannot contain NUL");
+    }
+    if raw.starts_with('%') {
+        bail!(
+            "NVIDIA's NvMemMapStoragex.dll requires a literal local drive path, not an unexpanded %ENVVAR%"
+        );
+    }
+    let s = raw.replace('/', "\\");
+    if s.starts_with(r"\\?\") && s.split('\\').any(|part| part.ends_with(['.', ' '])) {
+        bail!("stripping the verbatim path prefix would change the directory path");
+    }
+    let path = Path::new(&s);
+    let mut components = path.components();
+    let drive = match (components.next(), components.next()) {
+        (Some(Component::Prefix(p)), Some(Component::RootDir)) => match p.kind() {
+            Prefix::Disk(b) | Prefix::VerbatimDisk(b) => char::from(b).to_ascii_uppercase(),
+            Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
+                bail!("NVIDIA DXCache directory must be on a local fixed drive, not a UNC share");
+            }
+            _ => bail!(
+                "NVIDIA DXCache directory must be a local DOS drive path (e.g. C:\\path\\to\\dir)"
+            ),
+        },
+        _ => bail!(
+            "NVIDIA DXCache directory must be an absolute local drive path (e.g. C:\\path\\to\\dir)"
+        ),
+    };
+    let mut segments = Vec::new();
+    for comp in components {
+        match comp {
+            Component::Normal(seg) => {
+                let seg = seg
+                    .to_str()
+                    .context("DXCache directory path is not valid Unicode")?;
+                segments.push(seg);
+            }
+            Component::CurDir | Component::ParentDir => {
+                bail!("NVIDIA DXCache directory path cannot contain '.' or '..' components");
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                bail!("unexpected path component in DXCache directory");
+            }
+        }
+    }
+    if segments.is_empty() {
+        bail!(
+            "refusing to place NVIDIA DXCache directly at drive root {drive}:\\; use a dedicated subdirectory"
+        );
+    }
+    let normalized = format!("{drive}:\\{}", segments.join("\\"));
+    let utf16_len = normalized.encode_utf16().count();
+    if utf16_len > MAX_DXCACHE_DIR_UTF16 {
+        bail!(
+            "NVIDIA DXCache directory path is {utf16_len} UTF-16 units (max {MAX_DXCACHE_DIR_UTF16})"
+        );
+    }
+    Ok((normalized, drive))
+}
+
+fn check_fixed_drive(drive: char) -> Result<()> {
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    let root = [drive as u16, u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated 4-unit UTF-16 drive root (`X:\`).
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if kind != DRIVE_FIXED && kind != DRIVE_RAMDISK {
+        bail!(
+            "drive {drive}:\\ is not a fixed local or RAM disk (GetDriveTypeW={kind}); NVIDIA DXCache refuses removable/network drives"
+        );
+    }
+    Ok(())
+}
+
+/// Default isolated NVIDIA DXCache directory under `<cache_dir>/nv-dxcache`.
+pub fn default_dxcache_dir() -> Result<std::path::PathBuf> {
+    Ok(larp_core::Config::load()?.cache_dir.join("nv-dxcache"))
+}
+
+/// Validates, checks drive type, ensures outside repo, creates on disk, and returns normalized `0x00199FFF` path.
+pub fn prepare_dxcache_dir(path: &std::path::Path) -> Result<String> {
+    let raw = path
+        .to_str()
+        .context("DXCache directory path is not valid Unicode")?;
+    if raw.starts_with('%') {
+        bail!(
+            "NVIDIA's NvMemMapStoragex.dll requires a literal local drive path, not an unexpanded %ENVVAR%"
+        );
+    }
+    let abs = std::path::absolute(path)
+        .with_context(|| format!("resolving DXCache directory {}", path.display()))?;
+    let abs_str = abs
+        .to_str()
+        .context("resolved DXCache directory path is not valid Unicode")?;
+    let (normalized, drive) = normalize_dxcache_dir(abs_str)?;
+    larp_core::ensure_outside_repo(std::path::Path::new(&normalized))?;
+    check_fixed_drive(drive)?;
+    std::fs::create_dir_all(&normalized)
+        .with_context(|| format!("creating NVIDIA DXCache directory {normalized}"))?;
+    Ok(normalized)
+}
+
 pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
@@ -109,8 +292,70 @@ pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     names
 }
 
+/// NvAPI only promises the profile used at launch for a fully qualified path.
+fn lookup_name(exe: &str) -> Result<String> {
+    use std::path::{Component, Path, Prefix};
+
+    let mut name = exe.replace('/', "\\");
+    if name.starts_with(r"\\?\") && name.split('\\').any(|part| part.ends_with(['.', ' '])) {
+        bail!("stripping the verbatim path prefix would change the executable name");
+    }
+    let path = Path::new(&name);
+    match path.components().next() {
+        Some(Component::Prefix(p)) if path.is_absolute() => match p.kind() {
+            Prefix::VerbatimDisk(_) => name.replace_range(..4, ""),
+            Prefix::VerbatimUNC(_, _) => name.replace_range(..8, r"\\"),
+            Prefix::Disk(_) | Prefix::UNC(_, _) => (),
+            _ => bail!("not a DOS or UNC executable path"),
+        },
+        Some(Component::Normal(_)) if !name.contains(['\\', ':']) => {
+            if !name.to_ascii_lowercase().ends_with(".exe") {
+                name.push_str(".exe");
+            }
+        }
+        _ => bail!("use a full executable path or a bare executable name"),
+    }
+    if name.contains('\0') || name.encode_utf16().count() >= UNICODE_LEN {
+        bail!("executable name does not fit the driver's {UNICODE_LEN}-unit NUL-terminated string");
+    }
+    Ok(name)
+}
+
+pub fn own_path() -> Result<String> {
+    let path = std::env::current_exe()?;
+    lookup_name(path.to_str().context("executable path is not valid Unicode")?)
+}
+
+fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
+    let mut names = vec![lookup_name(own)?];
+    for exe in extra {
+        let name = lookup_name(exe)?;
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 type Session = *mut c_void;
 type Handle = *mut c_void;
+
+struct MatchedApp<H> {
+    profile: H,
+    name: String,
+}
+
+fn effective_application<H: Copy + PartialEq>(
+    exe: &str,
+    mut find: impl FnMut(&str) -> Result<Option<MatchedApp<H>>>,
+) -> Result<(Option<MatchedApp<H>>, bool)> {
+    let effective = find(exe)?;
+    let same_profile = exe.rsplit_once('\\').is_none_or(|(_, bare)| {
+        find(bare)
+            .is_ok_and(|other| other.map(|a| a.profile) == effective.as_ref().map(|a| a.profile))
+    });
+    Ok((effective, same_profile))
+}
 
 struct Api {
     create_session: unsafe extern "C" fn(*mut Session) -> i32,
@@ -118,6 +363,7 @@ struct Api {
     load_settings: unsafe extern "C" fn(Session) -> i32,
     save_settings: unsafe extern "C" fn(Session) -> i32,
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
+    get_current_global_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
@@ -133,6 +379,7 @@ impl Api {
             GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
         };
         let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+        // SAFETY: loading system nvapi64.dll.
         let module = unsafe {
             LoadLibraryExW(
                 name.as_ptr(),
@@ -143,10 +390,13 @@ impl Api {
         if module.is_null() {
             bail!("nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do");
         }
+        // SAFETY: `module` is a live handle to `nvapi64.dll`.
         let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
             .context("nvapi64.dll has no nvapi_QueryInterface")?;
+        // SAFETY: `nvapi_QueryInterface` has this ABI signature.
         let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
         let get = |id: u32, what: &str| -> Result<*mut c_void> {
+            // SAFETY: querying well-known NvAPI interface IDs.
             let f = unsafe { query(id) };
             if f.is_null() {
                 bail!("this NVIDIA driver does not give {what}")
@@ -155,11 +405,18 @@ impl Api {
             }
         };
         let initialize = get(0x0150_E828, "NvAPI_Initialize")?;
-        let status =
-            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
+        // SAFETY: `NvAPI_Initialize` takes no arguments and returns NvAPI_Status.
+        let status = unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)()
+        };
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
+        Self::bind(get)
+    }
+
+    fn bind(get: impl Fn(u32, &str) -> Result<*mut c_void>) -> Result<Self> {
+        // SAFETY: each NvAPI DRS function pointer matches the official NvAPI C ABI.
         unsafe {
             Ok(Self {
                 create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
@@ -167,6 +424,7 @@ impl Api {
                 load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
                 save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
+                get_current_global_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0x617B_FF9F, "NvAPI_DRS_GetCurrentGlobalProfile")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
                 create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
@@ -188,11 +446,13 @@ impl Drs {
     fn open() -> Result<Self> {
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
+        // SAFETY: valid out-pointer to NvDRSSessionHandle.
         let status = unsafe { (api.create_session)(&mut session) };
         if status != OK {
             bail!("NvAPI_DRS_CreateSession failed ({status})");
         }
         let drs = Self { api, session };
+        // SAFETY: `drs.session` is live.
         let status = unsafe { (drs.api.load_settings)(drs.session) };
         if status != OK {
             bail!("NvAPI_DRS_LoadSettings failed ({status})");
@@ -203,6 +463,7 @@ impl Drs {
     fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
         let name = unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live session and NUL-terminated UTF-16 profile name.
         match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &mut handle) } {
             OK => Ok(Some(handle)),
             PROFILE_NOT_FOUND => Ok(None),
@@ -210,13 +471,28 @@ impl Drs {
         }
     }
 
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
+    fn global_profile(&self) -> Result<Handle> {
+        let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live session and valid out-pointer.
+        match unsafe { (self.api.get_current_global_profile)(self.session, &mut handle) } {
+            OK => Ok(handle),
+            status => bail!("NvAPI_DRS_GetCurrentGlobalProfile failed ({status})"),
+        }
+    }
+
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Handle>>> {
         let name = unicode(exe);
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
-        match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
-            OK => Ok(Some((handle, self.profile_name(handle)?))),
+        // SAFETY: live session, UTF-16 exe name, versioned `Application` struct.
+        match unsafe {
+            (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app)
+        } {
+            OK => Ok(Some(MatchedApp {
+                profile: handle,
+                name: from_unicode(&app.app_name),
+            })),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
         }
@@ -225,6 +501,7 @@ impl Drs {
     fn profile_name(&self, handle: Handle) -> Result<String> {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
+        // SAFETY: live session and valid profile handle.
         let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
@@ -232,31 +509,101 @@ impl Drs {
         Ok(from_unicode(&info.name))
     }
 
-    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+    fn get_setting(
+        &self,
+        profile: Handle,
+        id: u32,
+        expected_kind: u32,
+        what: &str,
+    ) -> Result<Option<Box<Setting>>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        match unsafe {
-            (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting)
-        } {
-            OK => Ok(Some(u32::from_le_bytes(
-                setting.current[..4].try_into().expect("4 bytes"),
-            ))),
+        // SAFETY: live session, valid profile handle, versioned `Setting`.
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
+            OK => {
+                if setting.kind != expected_kind {
+                    bail!(
+                        "NVIDIA setting {what} (0x{id:08X}) has unexpected type {} (expected {expected_kind})",
+                        setting.kind
+                    );
+                }
+                Ok(Some(setting))
+            }
             SETTING_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
+            status => bail!("NvAPI_DRS_GetSetting({what}) failed ({status})"),
         }
     }
 
-    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+    fn get_dword(&self, profile: Handle, id: u32, what: &str) -> Result<Option<u32>> {
+        Ok(self
+            .get_setting(profile, id, NVDRS_DWORD_TYPE, what)?
+            .map(|s| u32::from_le_bytes(s.current[..4].try_into().expect("4 bytes"))))
+    }
+
+    fn set_dword(&self, profile: Handle, id: u32, value: u32) -> Result<()> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        setting.id = SHADER_HEAP_SETTING;
-        setting.kind = 0; // NVDRS_DWORD_TYPE
-        setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
+        setting.id = id;
+        setting.kind = NVDRS_DWORD_TYPE;
+        setting.current[..4].copy_from_slice(&value.to_le_bytes());
+        // SAFETY: live session, valid profile handle, versioned DWORD setting.
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
+    }
+
+    fn get_wstring(&self, profile: Handle, id: u32, what: &str) -> Result<Option<String>> {
+        Ok(self
+            .get_setting(profile, id, NVDRS_WSTRING_TYPE, what)?
+            .and_then(|s| decode_wstring(&s.current)))
+    }
+
+    fn set_wstring(&self, profile: Handle, id: u32, value: &str) -> Result<()> {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        setting.id = id;
+        setting.kind = NVDRS_WSTRING_TYPE;
+        encode_wstring(value, &mut setting.current)?;
+        // SAFETY: live session, valid profile handle, versioned WSTRING setting.
+        let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
+        if status != OK {
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
+        }
+        Ok(())
+    }
+
+    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.get_dword(profile, SHADER_HEAP_SETTING, "shader heap")
+    }
+
+    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+        self.set_dword(profile, SHADER_HEAP_SETTING, bytes)
+    }
+
+    fn dxcache_dir(&self, profile: Handle) -> Result<Option<String>> {
+        self.get_wstring(
+            profile,
+            SHADER_DISK_CACHE_PATH_SETTING,
+            "shader disk cache directory",
+        )
+    }
+
+    fn set_dxcache_dir(&self, profile: Handle, dir: &str) -> Result<()> {
+        self.set_wstring(profile, SHADER_DISK_CACHE_PATH_SETTING, dir)
+    }
+
+    fn dxcache_cap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.get_dword(
+            profile,
+            SHADER_DISK_CACHE_MAX_SIZE_SETTING,
+            "shader disk cache cap",
+        )
+    }
+
+    fn set_dxcache_cap(&self, profile: Handle, mb: u32) -> Result<()> {
+        self.set_dword(profile, SHADER_DISK_CACHE_MAX_SIZE_SETTING, mb)
     }
 
     fn create_profile(&self, name: &str) -> Result<Handle> {
@@ -264,9 +611,10 @@ impl Drs {
         profile.version = version::<Profile>(1);
         profile.name = *unicode(name);
         let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live session and versioned `Profile`.
         let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_CreateProfile", status));
         }
         Ok(handle)
     }
@@ -276,106 +624,428 @@ impl Drs {
         app.version = version::<Application>(1);
         app.app_name = *unicode(exe);
         app.friendly_name = *unicode(exe);
+        // SAFETY: live session, valid profile handle, versioned `Application`.
         let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
+            let call = format!("NvAPI_DRS_CreateApplication({exe})");
+            return Err(write_failed(&call, status));
         }
         Ok(())
     }
 
     fn delete_profile(&self, profile: Handle) -> Result<()> {
+        // SAFETY: live session and valid profile handle.
         let status = unsafe { (self.api.delete_profile)(self.session, profile) };
         if status != OK {
-            bail!("NvAPI_DRS_DeleteProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_DeleteProfile", status));
         }
         Ok(())
     }
 
     fn save(&self) -> Result<()> {
+        // SAFETY: live session.
         match unsafe { (self.api.save_settings)(self.session) } {
             OK => Ok(()),
-            INVALID_USER_PRIVILEGE => {
-                bail!(
-                    "the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
-                )
-            }
-            status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
+            status => Err(write_failed("NvAPI_DRS_SaveSettings", status)),
         }
     }
 }
 
 impl Drop for Drs {
     fn drop(&mut self) {
+        // SAFETY: destroys the session created by `Drs::open`.
         unsafe { (self.api.destroy_session)(self.session) };
     }
 }
 
-fn describe(value: Option<u32>) -> String {
-    match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
-        None => "not set (the driver's 512 MiB)".to_owned(),
+trait DrsBackend {
+    type ProfileHandle: Copy + PartialEq;
+
+    fn find_profile(&self, name: &str) -> Result<Option<Self::ProfileHandle>>;
+    fn create_profile(&mut self, name: &str) -> Result<Self::ProfileHandle>;
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Self::ProfileHandle>>>;
+    fn profile_name(&self, profile: Self::ProfileHandle) -> Result<String>;
+    fn heap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
+    fn dxcache_dir(&self, profile: Self::ProfileHandle) -> Result<Option<String>>;
+    fn profile_of(&self, exe: &str) -> Result<Option<(Self::ProfileHandle, String)>> {
+        self.application(exe)?
+            .map(|app| Ok((app.profile, self.profile_name(app.profile)?)))
+            .transpose()
+    }
+    fn add_app(&mut self, profile: Self::ProfileHandle, exe: &str) -> Result<()>;
+    fn set_heap(&mut self, profile: Self::ProfileHandle, bytes: u32) -> Result<()>;
+    fn set_dxcache_dir(&mut self, profile: Self::ProfileHandle, dir: &str) -> Result<()>;
+    fn set_dxcache_cap(&mut self, profile: Self::ProfileHandle, mb: u32) -> Result<()>;
+    fn dxcache_cap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
+    fn global_dxcache_cap(&self) -> Result<Option<u32>>;
+    fn save(&mut self) -> Result<()>;
+}
+
+impl DrsBackend for Drs {
+    type ProfileHandle = Handle;
+
+    fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
+        Drs::find_profile(self, name)
+    }
+
+    fn create_profile(&mut self, name: &str) -> Result<Handle> {
+        Drs::create_profile(self, name)
+    }
+
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Handle>>> {
+        Drs::application(self, exe)
+    }
+
+    fn profile_name(&self, profile: Handle) -> Result<String> {
+        Drs::profile_name(self, profile)
+    }
+
+    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        Drs::heap(self, profile)
+    }
+
+    fn dxcache_dir(&self, profile: Handle) -> Result<Option<String>> {
+        Drs::dxcache_dir(self, profile)
+    }
+
+    fn add_app(&mut self, profile: Handle, exe: &str) -> Result<()> {
+        Drs::add_app(self, profile, exe)
+    }
+
+    fn set_heap(&mut self, profile: Handle, bytes: u32) -> Result<()> {
+        Drs::set_heap(self, profile, bytes)
+    }
+
+    fn set_dxcache_dir(&mut self, profile: Handle, dir: &str) -> Result<()> {
+        Drs::set_dxcache_dir(self, profile, dir)
+    }
+
+    fn set_dxcache_cap(&mut self, profile: Handle, mb: u32) -> Result<()> {
+        Drs::set_dxcache_cap(self, profile, mb)
+    }
+
+    fn dxcache_cap(&self, profile: Handle) -> Result<Option<u32>> {
+        Drs::dxcache_cap(self, profile)
+    }
+
+    fn global_dxcache_cap(&self) -> Result<Option<u32>> {
+        Drs::dxcache_cap(self, Drs::global_profile(self)?)
+    }
+
+    fn save(&mut self) -> Result<()> {
+        Drs::save(self)
     }
 }
 
-pub fn status(exes: &[String]) -> Result<()> {
-    let drs = Drs::open()?;
-    for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((handle, name)) => {
-                println!(
-                    "{exe}: profile \"{name}\", shader heap {}",
-                    describe(drs.heap(handle)?)
-                );
-            }
-            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
-        }
+fn apply_options<B: DrsBackend>(
+    drs: &mut B,
+    profile: B::ProfileHandle,
+    opts: &InstallOptions,
+) -> Result<()> {
+    if let Some(mb) = opts.heap_mb {
+        drs.set_heap(profile, bytes_of(mb))?;
+    }
+    if let Some(ref dir) = opts.dxcache_dir {
+        drs.set_dxcache_dir(profile, dir)?;
+    }
+    if let Some(mb) = opts.dxcache_mb {
+        drs.set_dxcache_cap(profile, mb)?;
     }
     Ok(())
 }
 
-/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
-/// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
-/// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
-pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
-    let drs = Drs::open().ok()?;
-    let bytes = match drs.profile_of(exe).ok()? {
-        Some((handle, _)) => drs.heap(handle).ok()?,
-        None => None,
-    };
-    Some(bytes.map(|b| b >> 20))
+fn heap_mib(bytes: u32) -> u32 {
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
 }
 
-pub fn install(mb: u32, exes: &[String]) -> Result<()> {
-    if !SIZES_MB.contains(&mb) {
+fn describe(value: Option<u32>) -> String {
+    match value {
+        Some(bytes) if bytes % (1 << 20) == 0 => {
+            format!("{} MiB (0x{bytes:08X})", bytes >> 20)
+        }
+        Some(bytes) => {
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
+        }
+        None => "not set (the driver's 512 MiB)".to_owned(),
+    }
+}
+
+fn describe_dxcache_dir(value: Option<&str>) -> String {
+    match value {
+        Some(dir) => format!("\"{dir}\""),
+        None => "not set (driver default)".to_owned(),
+    }
+}
+
+fn describe_dxcache_cap(value: Option<u32>, is_global: bool) -> String {
+    match value {
+        None if is_global => "not set (driver default)".to_owned(),
+        None => "not set (inherits global/driver default)".to_owned(),
+        Some(SHADER_DISK_CACHE_UNLIMITED) => "Unlimited (0xFFFFFFFF)".to_owned(),
+        Some(0) => "Disabled (0 MiB)".to_owned(),
+        Some(mb) => format!("{mb} MiB (0x{mb:08X})"),
+    }
+}
+
+/// Silent read-only check for startup advisor / F10 menu: returns
+/// `None` if no NVIDIA driver is present (or lookup failed),
+/// `Some(None)` if `exe` has no shader heap override (driver default 512 MiB),
+/// or `Some(Some(mb))` for the effective MiB size. Accepts full paths (`own_path()`)
+/// as well as bare names so NVIDIA App full-path overrides are reflected accurately.
+pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    let key = lookup_name(exe).ok()?;
+    let drs = Drs::open().ok()?;
+    let app = drs.application(&key).ok()?;
+    match app {
+        Some(app) => Some(drs.heap(app.profile).ok()?.map(heap_mib)),
+        None => Some(None),
+    }
+}
+
+fn report_heap(drs: &impl DrsBackend, exe: &str) -> Result<(Option<u32>, bool)> {
+    let (app, same_profile) = effective_application(exe, |key| drs.application(key))?;
+    let label = if same_profile {
+        exe.rsplit('\\').next().unwrap_or(exe)
+    } else {
+        exe
+    };
+    let bytes = if let Some(app) = app {
+        let name = drs.profile_name(app.profile)?;
+        let bytes = drs.heap(app.profile)?;
+        let dir = drs.dxcache_dir(app.profile)?;
+        let cap = drs.dxcache_cap(app.profile)?;
+        println!(
+            "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}, dxcache dir {}, dxcache cap {}",
+            app.name,
+            describe(bytes),
+            describe_dxcache_dir(dir.as_deref()),
+            describe_dxcache_cap(cap, false),
+        );
+        bytes
+    } else {
+        println!(
+            "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
+        );
+        None
+    };
+    if !same_profile {
+        eprintln!(
+            "{label}: full-path profile differs from basename lookup (e.g. NVIDIA App profile). Use `--allow-existing-profile` with `larp nv-profile` to update that path's profile too."
+        );
+    }
+    Ok((bytes.map(heap_mib), same_profile))
+}
+
+pub fn status(extra: &[String]) -> Result<()> {
+    let names = status_names(&own_path()?, extra)?;
+    let drs = Drs::open()?;
+    let global = report_global_dxcache(&drs);
+    if let Err(error) = &global {
+        println!("global NVIDIA shader disk cache: could not be read ({error})");
+    }
+    let applications = report_each(
+        &names,
+        |exe| report_heap(&drs, exe).map(drop),
+        |row| println!("{row}"),
+    );
+    global.and(applications)
+}
+
+fn report_global_dxcache(drs: &Drs) -> Result<()> {
+    let global = drs.global_profile()?;
+    let cap = drs.dxcache_cap(global)?;
+    let dir = drs.dxcache_dir(global)?;
+    if let Some(dir) = dir {
+        println!(
+            "global NVIDIA shader disk cache: cap {}, dir \"{dir}\"",
+            describe_dxcache_cap(cap, true)
+        );
+    } else {
+        println!(
+            "global NVIDIA shader disk cache: cap {}",
+            describe_dxcache_cap(cap, true)
+        );
+    }
+    Ok(())
+}
+
+fn report_each(
+    exes: &[String],
+    mut report: impl FnMut(&str) -> Result<()>,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    let mut failed = 0usize;
+    for exe in exes {
+        if let Err(problem) = report(exe) {
+            failed += 1;
+            emit(&format!("{exe}: could not be read ({problem})"));
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} profile queries failed", exes.len());
+    }
+    Ok(())
+}
+
+/// Settings to apply to `PROFILE` and its associated executables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub heap_mb: Option<u32>,
+    pub dxcache_dir: Option<String>,
+    pub dxcache_mb: Option<u32>,
+    pub allow_existing_profile: bool,
+}
+
+fn validate_install_options(opts: &InstallOptions) -> Result<()> {
+    if opts.heap_mb.is_none() && opts.dxcache_dir.is_none() && opts.dxcache_mb.is_none() {
+        bail!("nothing to configure: specify at least one of --mb, --isolate-dxcache, --dxcache-dir, or --dxcache-mb");
+    }
+    if let Some(mb) = opts.heap_mb
+        && !SIZES_MB.contains(&mb)
+    {
         bail!("--mb {mb}: use 1024 or 2048");
     }
-    let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
+    if let Some(ref dir) = opts.dxcache_dir {
+        normalize_dxcache_dir(dir)?;
+    }
+    if let Some(mb) = opts.dxcache_mb
+        && mb != SHADER_DISK_CACHE_UNLIMITED
+        && !(MIN_DXCACHE_MB..=MAX_DXCACHE_MB).contains(&mb)
+    {
+        bail!("--dxcache-mb {mb}: use {MIN_DXCACHE_MB}..={MAX_DXCACHE_MB} or `unlimited`");
+    }
+    Ok(())
+}
+
+fn install_with<B: DrsBackend>(
+    drs: &mut B,
+    opts: &InstallOptions,
+    exes: &[String],
+    own_full_path: Option<&str>,
+) -> Result<()> {
+    validate_install_options(opts)?;
+
+    enum TargetAction<H> {
+        AlreadyInOurs,
+        Foreign { handle: H, name: String },
+        Unassigned,
+    }
+
+    // Pre-flight inspect every executable before creating or mutating any profile.
+    let mut targets = Vec::with_capacity(exes.len());
+    for exe in exes {
+        let action = match drs.profile_of(exe)? {
+            Some((_, name)) if name == PROFILE => TargetAction::AlreadyInOurs,
+            Some((handle, name)) => {
+                if !opts.allow_existing_profile {
+                    bail!(
+                        "{exe} already belongs to existing NVIDIA profile \"{name}\"; refusing to modify a non-LARP profile because changes can affect other applications sharing it and `larp nv-profile --remove` will not undo them. Pass `--allow-existing-profile` to opt in, or reassign the executable in NVIDIA Profile Inspector."
+                    );
+                }
+                TargetAction::Foreign { handle, name }
+            }
+            None => TargetAction::Unassigned,
+        };
+        targets.push((exe.as_str(), action));
+    }
+
+    // Also pre-flight inspect our own full executable path (`09-darner` `870b08c6`):
+    // NVIDIA App creates full-path entries that override basename entries at launch.
+    let full_path_foreign = if let Some(path) = own_full_path {
+        match drs.profile_of(path)? {
+            Some((_, name)) if name == PROFILE => None,
+            Some((handle, name)) => {
+                if !opts.allow_existing_profile {
+                    bail!(
+                        "{path} already belongs to existing NVIDIA profile \"{name}\" (which overrides basename entries at launch); pass `--allow-existing-profile` to apply settings there too, or remove the override in NVIDIA Profile Inspector."
+                    );
+                }
+                Some((path, handle, name))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let ours = match drs.find_profile(PROFILE)? {
         Some(handle) => handle,
         None => drs.create_profile(PROFILE)?,
     };
-    drs.set_heap(ours, bytes)?;
-    for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
-            Some((handle, name)) => {
-                drs.set_heap(handle, bytes)?;
+    apply_options(drs, ours, opts)?;
+    let mut applied = vec![ours];
+    for (exe, action) in targets {
+        match action {
+            TargetAction::AlreadyInOurs => println!("{exe}: already in \"{PROFILE}\""),
+            TargetAction::Foreign { handle, name } => {
+                if !applied.contains(&handle) {
+                    apply_options(drs, handle, opts)?;
+                    applied.push(handle);
+                }
                 println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                    "warning: {exe}: applied settings to existing non-LARP profile \"{name}\" because `--allow-existing-profile` was set (`larp nv-profile --remove` will not undo changes to \"{name}\")"
                 );
             }
-            None => {
+            TargetAction::Unassigned => {
                 drs.add_app(ours, exe)?;
                 println!("{exe}: added to \"{PROFILE}\"");
             }
         }
     }
+    if let Some((path, handle, name)) = full_path_foreign
+        && !applied.contains(&handle)
+    {
+        apply_options(drs, handle, opts)?;
+        println!(
+            "warning: {path}: applied settings to full-path profile \"{name}\" (used by the driver over basenames; `larp nv-profile --remove` will not undo changes to \"{name}\")"
+        );
+    }
     drs.save()?;
+    let mut parts = Vec::new();
+    if let Some(mb) = opts.heap_mb {
+        parts.push(format!("shader heap {mb} MiB"));
+    }
+    if let Some(ref dir) = opts.dxcache_dir {
+        parts.push(format!("DXCache dir \"{dir}\""));
+    }
+    if let Some(mb) = opts.dxcache_mb {
+        parts.push(format!("DXCache cap {}", describe_dxcache_cap(Some(mb), false)));
+    }
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "{} set. Start the game again for changes to apply; `larp nv-profile --remove` takes \"{PROFILE}\" away.",
+        parts.join(", ")
     );
+    if opts.dxcache_dir.is_some() && opts.dxcache_mb.is_none() {
+        let effective_cap = drs
+            .dxcache_cap(ours)
+            .context("LARP profile cap")
+            .and_then(|cap| match cap {
+                Some(_) => Ok(cap),
+                None => drs.global_dxcache_cap().context("global cap"),
+            });
+        match effective_cap {
+            Ok(Some(mb)) if mb < 10240 => println!(
+                "tip: effective DXCache cap is {mb} MiB (< 10240 MiB); consider adding `--dxcache-mb 16384` or `--dxcache-mb unlimited` to prevent eviction"
+            ),
+            Err(error) => eprintln!(
+                "warning: could not read the effective DXCache cap after saving NVIDIA profile settings ({error:#})"
+            ),
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+pub fn install(opts: &InstallOptions, exes: &[String]) -> Result<()> {
+    validate_install_options(opts)?;
+    let mut drs = Drs::open()?;
+    let own = own_path().ok();
+    install_with(&mut drs, opts, exes, own.as_deref())
 }
 
 pub fn remove() -> Result<()> {
@@ -391,4 +1061,74 @@ pub fn remove() -> Result<()> {
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_errors_suggest_elevation() {
+        for status in [INVALID_USER_PRIVILEGE, ACCESS_DENIED] {
+            let error = write_failed("NvAPI_DRS_SaveSettings", status).to_string();
+            assert!(error.contains("administrator prompt"));
+            assert!(error.contains(&status.to_string()));
+        }
+    }
+
+    #[test]
+    fn status_distinguishes_full_paths_and_bare_names() {
+        let own = r"C:\Games\larp.exe";
+        let extra = [r"D:\Games\larp.exe".to_owned(), "larp.exe".to_owned()];
+        assert_eq!(
+            status_names(own, &extra).unwrap(),
+            [own, r"D:\Games\larp.exe", "larp.exe"]
+        );
+        assert_eq!(exe_names(Some(own), &extra), ["larp.exe"]);
+    }
+
+    #[test]
+    fn driver_keys_strip_verbatim_prefixes_and_validate() {
+        for (input, expected) in [
+            (r"\\?\C:\Games ü\larp.exe", r"C:\Games ü\larp.exe"),
+            ("C:/Games ü/larp.exe", r"C:\Games ü\larp.exe"),
+            (r"\\?\UNC\server\share\larp.exe", r"\\server\share\larp.exe"),
+            ("runner", "runner.exe"),
+        ] {
+            assert_eq!(lookup_name(input).unwrap(), expected);
+        }
+        for invalid in [
+            r"C:larp.exe",
+            r"\Games\larp.exe",
+            r"\\.\pipe\larp",
+            r"\\?\C:\Games.\larp.exe",
+            "foo\0bar.exe",
+        ] {
+            assert!(lookup_name(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn dxcache_dir_and_cap_validation() {
+        assert_eq!(
+            normalize_dxcache_dir(r"C:\larp-cache\nv-dxcache\").unwrap(),
+            (r"C:\larp-cache\nv-dxcache".to_owned(), 'C')
+        );
+        for bad in ["", r"%LOCALAPPDATA%\nv", r"\\server\share\nv", r"C:\", r"C:\a\..\b"] {
+            assert!(normalize_dxcache_dir(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_dxcache_mb("unlimited"), Ok(SHADER_DISK_CACHE_UNLIMITED));
+        assert_eq!(parse_dxcache_mb("16384"), Ok(16384));
+        assert!(parse_dxcache_mb("0").is_err());
+        assert!(parse_dxcache_mb("1024").is_err());
+    }
+
+    #[test]
+    fn wstring_round_trip() {
+        let mut buf = [0xAAu8; 4100];
+        let sample = r"C:\Cache\nv-dxcache";
+        encode_wstring(sample, &mut buf).unwrap();
+        assert_eq!(decode_wstring(&buf).as_deref(), Some(sample));
+        assert!(encode_wstring("a\0b", &mut buf).is_err());
+    }
 }

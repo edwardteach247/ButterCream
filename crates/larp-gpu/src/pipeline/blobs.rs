@@ -240,6 +240,26 @@ impl Store {
     }
 }
 
+/// True when the scoped on-disk pipeline blob cache exists and holds entries
+/// (guards `LARP_WARM=auto` against a stale `shaders-ready.txt` after cache wipe).
+pub(super) fn cache_present() -> bool {
+    let Some(s) = store() else { return false };
+    let Some(dir) = s.entries.as_ref() else { return false };
+    if let Some(index) = s.disk_index.get() {
+        return !index.read().unwrap_or_else(|e| e.into_inner()).is_empty();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    for bucket in rd.flatten() {
+        if bucket.file_name().len() == 2
+            && let Ok(mut sub) = std::fs::read_dir(bucket.path())
+            && sub.next().is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Starts populating the on-disk blob index asynchronously so the NTFS scan
 /// overlaps with startup catalog loading (`make::listed`).
 pub(crate) fn prewarm_disk_index() {
@@ -797,7 +817,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -913,12 +933,19 @@ enum Job {
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// FIFO flush barrier after startup warm: commits `shaders-ready.txt`
+    /// atomically only after all earlier queued blobs and `save_created()` succeed.
+    WarmComplete {
+        path: PathBuf,
+        stamp: String,
+    },
 }
 
 const MAX_WRITER_BYTES: u64 = 128 << 20;
 const MAX_WRITER_JOBS: usize = 1024;
 static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
 static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static CREATED_WANTED: AtomicBool = AtomicBool::new(false);
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 static OFFLINE_WRITER: Mutex<()> = Mutex::new(());
 
@@ -950,11 +977,14 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     };
     let bytes = blob.len() as u64;
-    let _offline = OFFLINE.load(Relaxed).then(|| OFFLINE_WRITER.lock().unwrap_or_else(|e| e.into_inner()));
-    if _offline.is_some() && bytes <= MAX_WRITER_BYTES {
-        let until = Instant::now() + Duration::from_secs(30);
-        // Never wait with `store.pending` locked: the writer removes completed
-        // entries from `pending` to return their byte budget.
+    let offline = OFFLINE.load(Relaxed);
+    let startup_bulk = offline || super::make::bulk_building();
+    let _offline = offline.then(|| OFFLINE_WRITER.lock().unwrap_or_else(|e| e.into_inner()));
+    if startup_bulk && bytes <= MAX_WRITER_BYTES {
+        let wait_limit = if offline { Duration::from_secs(30) } else { Duration::from_secs(5) };
+        let until = Instant::now() + wait_limit;
+        // Backpressure compile workers during startup/offline burst instead of
+        // silently dropping freshly compiled blobs; never wait with `pending` locked.
         while (WRITER_BYTES.load(Relaxed) + bytes > MAX_WRITER_BYTES
             || COUNTS.queue.load(Relaxed) as usize >= MAX_WRITER_JOBS)
             && Instant::now() < until
@@ -989,10 +1019,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         WRITER_BYTES.fetch_sub(bytes, Relaxed);
         WRITER_SKIPPED.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
-    } else if let Some(index) = store.disk_index.get()
-        && let Some(key) = parse_blob_key(name)
-    {
-        index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
 }
 
@@ -1013,14 +1039,40 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = std::sync::mpsc::sync_channel::<Job>(MAX_WRITER_JOBS);
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
+            // Match compile workers (`NORMAL`) during startup bulk warm so the
+            // single writer is never starved behind compile threads; drop to
+            // `BELOW_NORMAL` in gameplay.
+            let mut bulk_prio = super::make::bulk_building();
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                let prio = if bulk_prio {
+                    THREAD_PRIORITY_NORMAL
+                } else {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), prio);
             }
             for job in jobs {
                 crate::host::bulk_thread("pipeline-blobs");
+                let now_bulk = super::make::bulk_building();
+                if now_bulk != bulk_prio {
+                    bulk_prio = now_bulk;
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let prio = if bulk_prio {
+                            THREAD_PRIORITY_NORMAL
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), prio);
+                    }
+                }
+                if CREATED_WANTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    save_created();
+                    say("a save of the list");
+                }
                 match job {
                     Job::Entry { dir, pending, pending_count, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
@@ -1029,6 +1081,26 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::WarmComplete { path, stamp } => {
+                        save_created();
+                        let skipped = WRITER_SKIPPED.load(Relaxed);
+                        let failed = COUNTS.write_failed.load(Relaxed);
+                        if skipped > 0 || failed > 0 {
+                            tracing::warn!(
+                                skipped,
+                                failed,
+                                "warm: holding back shaders-ready.txt after async writer flush errors"
+                            );
+                            continue;
+                        }
+                        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+                        let wrote = std::fs::write(&tmp, &stamp)
+                            .and_then(|()| std::fs::rename(&tmp, &path));
+                        if let Err(e) = wrote {
+                            let _ = std::fs::remove_file(&tmp);
+                            tracing::warn!(error = %e, "warm: shaders-ready.txt not written");
+                        }
                     }
                 }
             }
@@ -1085,6 +1157,14 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            // Insert into `disk_index` ONLY after the disk rename succeeds so
+            // failed writes never poison `on_disk()`.
+            if let Some(s) = store()
+                && let Some(index) = s.disk_index.get()
+                && let Some(key) = parse_blob_key(name)
+            {
+                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            }
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1092,6 +1172,25 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
         }
+    }
+}
+
+/// Enqueues a FIFO flush barrier onto the async blob writer to commit
+/// `shaders-ready.txt` once all earlier blobs and `save_created()` succeed.
+pub(super) fn finish_warm(path: PathBuf, stamp: String) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if send(Job::WarmComplete {
+            path: path.clone(),
+            stamp: stamp.clone(),
+        }) {
+            return;
+        }
+        if Instant::now() >= until {
+            tracing::warn!("warm: async blob writer busy; shaders-ready.txt deferred");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1111,10 +1210,12 @@ pub(crate) fn save_soon() {
     if !super::created::waiting() && !super::opening::slow_waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
-    if send(Job::Created) {
-        LAST.store(now, Relaxed);
-        WRITTEN.store(written, Relaxed);
-    }
+    CREATED_WANTED.store(true, Release);
+    // Wake the writer if idle; if its channel is busy, the writer checks
+    // `CREATED_WANTED` before its next entry job so list saves never starve.
+    let _ = send(Job::Created);
+    LAST.store(now, Relaxed);
+    WRITTEN.store(written, Relaxed);
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

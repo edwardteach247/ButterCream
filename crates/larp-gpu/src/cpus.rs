@@ -157,8 +157,8 @@ impl Budget {
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
             Pool::Recording => match logical {
-                0..=11 => 5,
-                12..=15 => 6,
+                0..=19 => 5,
+                20..=23 => 6,
                 _ => 8,
             },
         }
@@ -282,10 +282,10 @@ mod tests {
         let cases = [
             (Topology::of(4, 0, true), [6, 2, 4, 5]),
             (Topology::of(6, 0, false), [4, 3, 3, 5]),
-            (Topology::of(6, 0, true), [9, 3, 6, 6]),
-            (Topology::of(8, 0, true), [12, 4, 8, 8]),
+            (Topology::of(6, 0, true), [9, 3, 6, 5]),
+            (Topology::of(8, 0, true), [12, 4, 8, 5]),
             (Topology::of(16, 0, true), [24, 6, 8, 8]),
-            (Topology::of(6, 8, true), [15, 3, 8, 8]),
+            (Topology::of(6, 8, true), [15, 3, 8, 6]),
             (Topology::of(3, 0, true), [4, 2, 3, 5]),
         ];
         for (pc, want) in cases {

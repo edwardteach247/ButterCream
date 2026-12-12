@@ -291,7 +291,26 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
                 if let Item::Opt(o) = *item
                     && s.opts[o].env.is_none()
                 {
-                    menu::change(s, o, None);
+                    let def = s.opts[o].def;
+                    // Preserve the player's FPS cap on Reset All (Darner 964a891a);
+                    // reset upscaler to off and upscaler_mode to native on Series X
+                    // (or quality on Series S, where native is hidden to avoid +0x2219650).
+                    let pick_opt = match def.key {
+                        "frame_rate" => None,
+                        "upscaler" => Some(def.choices.iter().position(|c| c.text == "off")),
+                        "upscaler_mode" => {
+                            let target = if larp_gpu::console::current() == larp_gpu::console::Console::SeriesS {
+                                "quality"
+                            } else {
+                                "native"
+                            };
+                            Some(def.choices.iter().position(|c| c.text == target))
+                        }
+                        _ => Some(None),
+                    };
+                    if let Some(pick) = pick_opt {
+                        menu::change(s, o, pick);
+                    }
                 }
             }
             s.menu.look.ask_reset = false;

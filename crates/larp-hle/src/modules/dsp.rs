@@ -78,6 +78,17 @@ impl ConvolutionState {
         {
             return None;
         }
+        // Bound impulse response length so a corrupt or uninitialized count
+        // cannot read gigabytes past `ir` (title's longest is 243,712 floats).
+        const MAX_IR_FLOATS: u32 = 0x8_0000;
+        if ir_floats > MAX_IR_FLOATS {
+            tracing::warn!(
+                ir_floats,
+                max = MAX_IR_FLOATS,
+                "audio DSP: impulse response exceeds bound; stream will output silence"
+            );
+            return None;
+        }
         let fft_size = 2 * block;
         let per_chan_floats = (ir_floats as usize / fft_size) * fft_size;
         if per_chan_floats == 0 {
@@ -853,6 +864,47 @@ mod tests {
         assert!((deint[BLOCK_512] - (-0.5)).abs() < 2e-3, "deint R[0]={}", deint[BLOCK_512]);
         assert!((deint[BLOCK_512 + 1] - 1.0).abs() < 2e-3, "deint R[1]={}", deint[BLOCK_512 + 1]);
         assert_eq!(XDspDeactivate(stream2), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn corrupt_ir_floats_exceeding_bound_outputs_silence_without_oob_read() {
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnect(base.as_mut_ptr().cast(), base.len() as u32, 1, &mut dsp), S_OK);
+        let tiny = [0.0f32; 4];
+        for (options, channels, ir_floats) in [
+            (0u32, 1u32, 0x8_0001u32),
+            (0, 1, 0xFFFF_F800),
+            (STEREO_IR, 2, 0x8_0001),
+            (STEREO_IR, 2, 0xFFFF_F800),
+        ] {
+            let desc = StreamDesc {
+                kind: CONVOLUTION,
+                options,
+                frames: BLOCK_512 as u32,
+                channels,
+                ir_floats,
+                ir: tiny.as_ptr(),
+            };
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            let input = vec![1.0f32; BLOCK_512 * channels as usize];
+            let mut output = vec![99.0f32; BLOCK_512 * channels as usize];
+            let cmd = Command {
+                gains: [1.0, 1.0],
+                input: input.as_ptr(),
+                output: output.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            while unsafe { &*status }.completed.load(Ordering::Acquire) < ticket {
+                std::thread::yield_now();
+            }
+            assert!(output.iter().all(|&s| s == 0.0), "expected silence for ir_floats={ir_floats:#x}");
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

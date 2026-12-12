@@ -174,15 +174,30 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// Inspect or configure NVIDIA's shader heap (`0x001ABC0F`) and isolated
+    /// DXCache (`0x00199FFF`, `0x00AC8497`) for `larp.exe`.
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
-        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        /// Isolate NVIDIA's DXCache to `<cache_dir>/nv-dxcache` (requires Administrator).
+        #[arg(long, conflicts_with = "dxcache_dir")]
+        isolate_dxcache: bool,
+        /// Set an explicit local fixed-drive NVIDIA DXCache directory (requires Administrator).
+        #[arg(long, value_name = "DIR")]
+        dxcache_dir: Option<PathBuf>,
+        /// Set NVIDIA's shader disk-cache cap (`4096..=1048576` MiB or `unlimited`).
+        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
+        dxcache_mb: Option<u32>,
+        /// Allow updating an existing non-LARP NVIDIA profile (e.g. NVIDIA App full-path profile).
         #[arg(long)]
+        allow_existing_profile: bool,
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        #[arg(
+            long,
+            conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile"]
+        )]
         remove: bool,
         /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
@@ -202,9 +217,27 @@ enum Console {
     SeriesS,
 }
 
+#[cfg(windows)]
+fn dpi_aware() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: constant context, called once before any window creation.
+    unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 }
+}
+
 fn main() -> Result<()> {
     agility::choose();
+    #[cfg(windows)]
+    let dpi_aware = dpi_aware();
     larp_core::logging::init();
+    #[cfg(windows)]
+    tracing::info!(
+        per_monitor_v2 = dpi_aware,
+        "start: DPI awareness (false: already set or refused)"
+    );
     // SAFETY: startup single-threaded environment check (`LARP_DEV=1` overrides).
     unsafe { larp_core::sense::scrub_env() };
     larp_tracy::thread_name("larp-main");
@@ -360,17 +393,38 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile {
+            mb,
+            isolate_dxcache,
+            dxcache_dir,
+            dxcache_mb,
+            allow_existing_profile,
+            remove,
+            exes,
+        } => {
             let own = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
             let names = nvprofile::exe_names(own.as_deref(), &exes);
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+            } else if mb.is_some() || isolate_dxcache || dxcache_dir.is_some() || dxcache_mb.is_some() {
+                let dir = if let Some(dir) = dxcache_dir {
+                    Some(nvprofile::prepare_dxcache_dir(&dir)?)
+                } else if isolate_dxcache {
+                    Some(nvprofile::prepare_dxcache_dir(&nvprofile::default_dxcache_dir()?)?)
+                } else {
+                    None
+                };
+                let opts = nvprofile::InstallOptions {
+                    heap_mb: mb,
+                    dxcache_dir: dir,
+                    dxcache_mb,
+                    allow_existing_profile,
+                };
+                nvprofile::install(&opts, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }

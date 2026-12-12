@@ -6097,6 +6097,9 @@ impl State {
             // the console's structures, which nothing builds.
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
+                if crate::rt::drop_unbuilt_walks() {
+                    return false;
+                }
             }
             let touches_tables = plan.lists || !plan.table_used.is_empty();
             let flipped_stores = touches_tables && !t.stores;

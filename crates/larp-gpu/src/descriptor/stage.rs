@@ -258,6 +258,8 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
+    view: View,
+    is_buffer: bool,
     resource: Option<ID3D12Resource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
@@ -271,9 +273,13 @@ unsafe impl Sync for Staged {}
 
 /// A retired staged slot and its optional host resource, released on
 /// `larp-reaper` only after in-flight GPU submissions have finished reading the
-/// slot; the descriptor is nulled before returning the slot to `heap.free`.
+/// slot; the descriptor is nulled with its exact view kind and its raw-view
+/// shift cleared before returning the slot to `heap.free`.
 struct RetiredStaged {
     slot: u32,
+    index: u32,
+    view: View,
+    is_buffer: bool,
     resource: Option<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -282,7 +288,8 @@ unsafe impl Send for RetiredStaged {}
 impl Drop for RetiredStaged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            super::host::null_view(cpu(heap, self.slot));
+            super::host::null_for_kind(&self.view, cpu(heap, self.slot), self.is_buffer);
+            super::host::write_shift(heap.shifts.as_deref(), self.index, 0);
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         drop(self.resource.take());
@@ -293,7 +300,13 @@ impl Drop for Staged {
     fn drop(&mut self) {
         crate::host::retire_release(
             0,
-            RetiredStaged { slot: self.slot, resource: self.resource.take() },
+            RetiredStaged {
+                slot: self.slot,
+                index: self.index,
+                view: self.view.clone(),
+                is_buffer: self.is_buffer,
+                resource: self.resource.take(),
+            },
         );
     }
 }
@@ -404,6 +417,7 @@ impl Drop for FrameSet {
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
     view: View,
+    is_buffer: bool,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
@@ -579,10 +593,11 @@ enum Ended {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
-/// Retired per-frame staging slots and host resources, nulled and returned to
-/// `heap.free` on `larp-reaper` after in-flight GPU submissions finish.
+/// Retired per-frame staging slots and host resources, nulled with their exact
+/// view kind and raw-view shift cleared before returning to `heap.free` on
+/// `larp-reaper` after in-flight GPU submissions finish.
 struct RetiredSet {
-    slots: Vec<u32>,
+    entries: Vec<(u32, u32, View, bool)>,
     resources: Vec<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -591,15 +606,16 @@ unsafe impl Send for RetiredSet {}
 impl Drop for RetiredSet {
     fn drop(&mut self) {
         if let Some(heap) = heap()
-            && !self.slots.is_empty()
+            && !self.entries.is_empty()
         {
-            for &slot in &self.slots {
-                super::host::null_view(cpu(heap, slot));
+            for &(slot, index, ref view, is_buffer) in &self.entries {
+                super::host::null_for_kind(view, cpu(heap, slot), is_buffer);
+                super::host::write_shift(heap.shifts.as_deref(), index, 0);
             }
             heap.free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .extend(self.slots.drain(..));
+                .extend(self.entries.drain(..).map(|(slot, _, _, _)| slot));
         }
         self.resources.clear();
     }
@@ -618,11 +634,13 @@ impl Drop for Ended {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
         }
+        let entries: Vec<(u32, u32, View, bool)> =
+            framed.iter().map(|f| (f.slot, f.index, f.view.clone(), f.is_buffer)).collect();
         drop(framed);
         // A running submission may still read these descriptors and resources;
         // null descriptors and return slots + resources together on `larp-reaper`.
-        if !slots.is_empty() || !resources.is_empty() {
-            crate::host::retire_release(0, RetiredSet { slots, resources });
+        if !entries.is_empty() || !resources.is_empty() {
+            crate::host::retire_release(0, RetiredSet { entries, resources });
         }
     }
 }
@@ -2901,9 +2919,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
     let staged = Staged {
         slot,
         index: heap.base + slot,
+        view: view.clone(),
+        is_buffer,
         resource,
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
@@ -3171,8 +3192,10 @@ impl Mine {
         let resolved = super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
         let framed = Framed {
             view,
+            is_buffer,
             slot,
             index: heap.base + slot,
             range,

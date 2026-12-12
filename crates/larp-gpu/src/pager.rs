@@ -195,14 +195,36 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
+/// Reserve kept outside the title's streamed pool on <10 GiB cards (2560 MiB:
+/// swap chain, render targets, shader/RT heaps) and minimum stream-pool floor
+/// (2500 MiB) so 6-8 GB cards don't starve streaming (`09-darner` `2f367082`).
+const AUTO_RESERVE: u64 = 2560 << 20;
+const AUTO_FLOOR: u64 = 2500 << 20;
+/// Categories at or below 16 MiB (map UI, small metadata) are exempt from
+/// proportional downscaling so tightening the pool never freezes the map screen
+/// (`05-larp-dilih` `c39a535` / `larpcity/larp#3895`).
+const SMALL_CATEGORY: u64 = 16 << 20;
+
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if physical == 0 || physical >= (10 << 30) || process_budget == 0 {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    process_budget
+        .min(physical)
+        .saturating_sub(AUTO_RESERVE)
+        .max(AUTO_FLOOR)
+        & !0xFFFF
+}
+
+fn category_budget(cat: u64, asked: u64, own: u64) -> u64 {
+    if cat <= SMALL_CATEGORY {
+        cat.min(asked)
+    } else {
+        ((u128::from(cat) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
@@ -241,7 +263,7 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
-        tracing::warn!(
+        tracing::info!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
             "streamed memory: the budget asked for ({}) is not below the title's, which stays",
@@ -257,8 +279,10 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -1435,20 +1459,26 @@ mod tests {
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // No ask on <10 GiB cards: leave 2560 MiB reserve with a 2500 MiB floor.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), (8192 - 2560) * MIB);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), (6144 - 2560) * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 2500 * MIB);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
         // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
+        // nothing is asked for (never clamps up to AUTO_FLOOR when budget == 0).
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        assert_eq!(auto_stream_budget(0, 0, 8 << 30), 0);
+
+        // Categories <= 16 MiB are exempt from proportional downscaling.
+        assert_eq!(category_budget(12 * MIB, 2500 * MIB, 5000 * MIB), 12 * MIB);
+        assert_eq!(category_budget(16 * MIB, 2500 * MIB, 5000 * MIB), 16 * MIB);
+        assert_eq!(category_budget(100 * MIB, 2500 * MIB, 5000 * MIB), 50 * MIB);
     }
 
     #[test]

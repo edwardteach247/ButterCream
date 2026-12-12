@@ -72,18 +72,22 @@ impl Fields {
 }
 
 /// Console secondary LOD bias (`words[12]`, e.g. -1.58 at 2/3 scale, -2.0 at
-/// half scale): restores sharp texture sampling under upscalers (as GIMZZY /
-/// larp-frontier 6d88d32). Enabled by default; `LARP_SAMPLER_SECONDARY_BIAS=0`
-/// restores the primary-bias-only path for A/B comparison.
+/// half scale): OFF by default (JAXE a11cc8d: -1.6 bias makes skin and wet
+/// surfaces look overly glossy/oily); set `LARP_SAMPLER_SECONDARY_BIAS=1` to
+/// opt in.
 fn secondary_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("LARP_SAMPLER_SECONDARY_BIAS").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SAMPLER_SECONDARY_BIAS").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 fn level_bias(first: f32, second: f32) -> f32 {
-    let second = if second.is_nan() { 0.0 } else { second.clamp(-2.0, 1.9375) };
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let first = finite(first);
+    let second = finite(second).clamp(-2.0, 1.9375);
     if second == 0.0 {
-        return first;
+        return first.clamp(-16.0, 15.99);
     }
     (first + second).clamp(-16.0, 15.99)
 }
@@ -94,6 +98,7 @@ fn level_bias(first: f32, second: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let primary = f(11);
     Fields {
         mag: words[1],
         min: words[2],
@@ -102,7 +107,13 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: if secondary_bias_enabled() { level_bias(f(11), f(12)) } else { f(11) },
+        bias: if secondary_bias_enabled() {
+            level_bias(primary, f(12))
+        } else if primary.is_finite() {
+            primary.clamp(-16.0, 15.99)
+        } else {
+            0.0
+        },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

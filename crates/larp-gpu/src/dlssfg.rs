@@ -178,7 +178,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 Skodar, 6 XeSS, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -200,21 +200,67 @@ const NO_UPSCALER: &str =
 
 const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport records): no camera";
 
+/// Dedicated VRAM threshold below which generated frames default to at most
+/// 2x (`1` generated) to prevent driver resets under memory pressure; lift
+/// with `LARP_FG_SMALL_CARD_ANY=1`.
+const SMALL_CARD_MB: u32 = 10 * 1024;
+
+fn small_card_any() -> bool {
+    static ANY: OnceLock<bool> = OnceLock::new();
+    *ANY.get_or_init(|| {
+        std::env::var("LARP_FG_SMALL_CARD_ANY").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+fn small_card(most: u32, own_mb: u32) -> u32 {
+    if !small_card_any() && own_mb != 0 && own_mb < SMALL_CARD_MB {
+        most.min(1)
+    } else {
+        most
+    }
+}
+
+fn rtx_20_30(generator: Generator, most: u32, turing_or_ampere: bool) -> u32 {
+    if matches!(generator, Generator::Dlss | Generator::Skodar) && turing_or_ampere {
+        most.min(1)
+    } else {
+        most
+    }
+}
+
+/// Applies the card-VRAM (<10 GiB) and RTX 20/30 2x safety caps uniformly
+/// across `found()`, `wanted()`, `slfg::switch()`, and `skodar::present()`.
+pub(crate) fn cap_generated(generator: Generator, most: u32) -> u32 {
+    let most = small_card(most, crate::vendor::own_mb());
+    rtx_20_30(
+        generator,
+        most,
+        crate::vendor::turing_or_ampere(crate::vendor::vendor(), crate::vendor::device()),
+    )
+}
+
 fn found(generator: Generator) -> Option<Result<u32, String>> {
     let found = OFFERED[generator.index()].get().cloned();
     let found = match found {
         Some(Ok(_)) if generator == Generator::Skodar => Some(available_skodar()),
         found => found,
     };
-    // Past what the card reports with the RTX 40 unlock (`crate::mfg_unlock`) or MFG Unlocker loaded.
-    if matches!(generator, Generator::Dlss | Generator::Skodar)
-        && (crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded())
-    {
-        if let Some(Ok(most)) = found {
-            return Some(Ok(most.max(MOST_GENERATED)));
+    let found = match found {
+        // Past what the card reports with the RTX 40 unlock (`crate::mfg_unlock`) or MFG Unlocker loaded.
+        Some(Ok(most))
+            if matches!(generator, Generator::Dlss | Generator::Skodar)
+                && (crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded()) =>
+        {
+            Some(Ok(most.max(MOST_GENERATED)))
         }
-    }
-    found
+        other => other,
+    };
+    found.map(|res| res.map(|most| cap_generated(generator, most)))
 }
 
 /// `generator` can generate in this run.
@@ -272,17 +318,32 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present. Skodar only generates where it was
-/// asked for when the host device was made.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar, 6 XeSS;
+/// `None`: the default, DLSS where it can generate, else FSR), from any thread
+/// at any time; taken at the title's next present. Skodar and XeSS only
+/// generate where asked for when the host device/swap chain is made.
 pub fn ask_generator(which: Option<u32>) {
-    let requested = which.filter(|n| (1..=5).contains(n)).unwrap_or(0);
+    let requested = which.filter(|n| (1..=6).contains(n)).unwrap_or(0);
     if SKODAR_AT_START.get().is_some_and(|&active| active != (requested == 5)) {
         tracing::info!("frame generation: switching to or from Skodar takes effect at the next start");
         return;
     }
     ASKED_GENERATOR.store(requested, Relaxed);
+}
+
+/// Desired XeSS frame-generation multiplier (`2..=4`, or `0` when off) when
+/// `frame_generator = xess` (ID `6`). Clamps ButterCreme's `5x`/`6x` asks down
+/// to XeFG's 4x ceiling instead of silently disabling it.
+pub(crate) fn asked_xess_multiplier() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) != 6 {
+        return 0;
+    }
+    let generated = ASKED.load(Relaxed);
+    if generated >= 1 {
+        (generated + 1).min(4)
+    } else {
+        0
+    }
 }
 
 static SKODAR_AT_START: OnceLock<bool> = OnceLock::new();
@@ -309,6 +370,16 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((ver, each)) if !ver.is_empty() => format!("Intel XeSS FG {ver}: {each}x"),
+            Some((_, each)) => format!("Intel XeSS FG: {each}x"),
+            None => "Intel XeSS FG: waiting for world frames".to_owned(),
+        };
+    }
+    if ASKED_GENERATOR.load(Relaxed) == 6 {
+        return "Intel XeSS FG: restart to create the XeSS swap chain".to_owned();
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -365,8 +436,11 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+    if ASKED_GENERATOR.load(Relaxed) == 6 {
+        return (generator, 0);
+    }
+    match found(generator) {
+        Some(Ok(most)) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
     }
 }
@@ -1890,6 +1964,9 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::xefg::presents() {
+        return false;
+    }
     let target = wanted();
     // Skodar: Streamline's swap chain makes, shows and paces the frames at the caller's present.
     if target.0 == Generator::Skodar {
@@ -2507,6 +2584,10 @@ pub(crate) struct StreamlineRecovery {
 impl StreamlineRecovery {
     pub(crate) const fn new() -> Self {
         Self { single: 0, tries: 0, next_try: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
     }
 
     pub(crate) fn retry(&mut self, swap_chain: &IDXGISwapChain3, presented: u32, status: u32) -> bool {

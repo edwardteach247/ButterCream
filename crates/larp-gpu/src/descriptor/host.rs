@@ -4943,8 +4943,44 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    write_null(view, at, is_buffer);
+}
+
+/// Like [`null_for`], for a retired staging slot whose title object pointer
+/// may already have been freed: uses the precomputed `is_buffer` flag without
+/// dereferencing any title resource pointer.
+pub(super) fn null_for_kind(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: bool) {
+    write_null(view, at, |_| is_buffer);
+}
+
+/// Returns whether `view` refers to a buffer resource (while the title object is live).
+pub(super) fn view_is_buffer(view: &View, resource: Option<&ID3D12Resource>) -> bool {
+    if let Some(r) = resource {
+        // SAFETY: live host resource.
+        return unsafe { r.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    }
+    match view {
+        View::Unordered(r, _, desc) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+                || desc.is_some_and(|d| d[1] == 1)
+        }
+        View::Shader(r, desc) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+                || desc.is_some_and(|d| d[1] == 1)
+        }
+        View::Placed(_, resource, _) => resource[0] == 1,
+        View::Constant(_, _) => true,
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+fn write_null(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    is_buffer: impl Fn(&usize) -> bool,
+) {
+    let Some(host) = host() else { return };
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (

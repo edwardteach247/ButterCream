@@ -7,7 +7,7 @@
 //!   percentile of the last 120 frames + 3% so frame generation doesn't judder).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,13 @@ fn smooth_asked() -> bool {
 }
 
 fn shown_each() -> u32 {
-    if crate::dlssfg::running().is_some() {
+    if crate::slfg::live() {
+        crate::slfg::shown_per_frame()
+            .max(crate::slfg::asked_per_frame())
+            .max(1)
+    } else if crate::xefg::presents() {
+        crate::xefg::shown_each()
+    } else if crate::dlssfg::running().is_some() {
         crate::dlssfg::generated_each() + 1
     } else {
         1
@@ -119,6 +125,7 @@ fn shown_each() -> u32 {
 }
 
 static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
+static WAITED_US: AtomicU64 = AtomicU64::new(0);
 
 fn frame_interval_us() -> u32 {
     let cap = cap_fps();
@@ -130,9 +137,19 @@ fn frame_interval_us() -> u32 {
     base.max(SMOOTH_US.load(Relaxed))
 }
 
+/// Bounds a streaming/hitch p90 outlier so smooth pacing does not drop to
+/// 20-30 FPS during uneven scenes while staying >= the median frame time.
+fn held_p90(p90: u32, median: u32) -> u32 {
+    let most = (f64::from(median) * 1.2 / 1.03) as u32;
+    p90.min(most.max(median))
+}
+
 fn smooth_next(now: u32, p90: u32, looks: u32) -> u32 {
+    let want = f64::from(p90) * 1.03;
     let next = if now == 0 || f64::from(p90) > f64::from(now) * 1.05 {
-        (f64::from(p90) * 1.03) as u32
+        want as u32
+    } else if want < f64::from(now) * 0.97 {
+        want.max(f64::from(now) * 0.8) as u32
     } else if looks.is_multiple_of(4) && f64::from(p90) <= f64::from(now) * 1.01 {
         (f64::from(now) * 0.97) as u32
     } else {
@@ -161,12 +178,13 @@ fn frame_took(gap: Duration) {
     let mut sorted: Vec<u32> = recent.0.iter().copied().collect();
     drop(recent);
     sorted.sort_unstable();
-    let p90 = sorted[sorted.len() * 9 / 10];
+    let median = sorted[sorted.len() / 2];
+    let p90 = held_p90(sorted[sorted.len() * 9 / 10], median);
     let now = SMOOTH_US.load(Relaxed);
     let next = smooth_next(now, p90, looks);
     if next != now {
         SMOOTH_US.store(next, Relaxed);
-        tracing::debug!(interval_us = next, p90_us = p90, "frame pacing: updated");
+        tracing::debug!(interval_us = next, p90_us = p90, median_us = median, "frame pacing: updated");
     }
 }
 
@@ -178,8 +196,9 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
     static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);
     if game_frame && smooth_asked() {
         let now = Instant::now();
+        let waited = Duration::from_micros(WAITED_US.swap(0, Relaxed));
         if let Some(last) = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
-            frame_took(now - last);
+            frame_took(now.saturating_duration_since(last).saturating_sub(waited));
         }
     }
     let frame = frame_interval_us();
@@ -207,6 +226,11 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         while Instant::now() < due {
             std::hint::spin_loop();
         }
+        let waited = Instant::now()
+            .saturating_duration_since(now)
+            .as_micros()
+            .min(u128::from(u32::MAX)) as u64;
+        WAITED_US.fetch_add(waited, Relaxed);
     }
     *next = Some(due + step);
 }
@@ -233,5 +257,11 @@ mod tests {
         assert_eq!(smooth_next(20_000, 22_000, 2), 22_660);
         assert_eq!(smooth_next(20_000, 19_000, 3), 20_000);
         assert_eq!(smooth_next(20_000, 19_000, 4), 19_400);
+        // Fast recovery after a loading screen / heavy spike (up to 20% drop per look).
+        assert_eq!(smooth_next(40_000, 16_000, 1), 32_000);
+        assert_eq!(smooth_next(20_000, 18_000, 1), 18_540);
+        // Outlier p90 is capped relative to the median.
+        assert_eq!(held_p90(45_000, 16_000), (16_000.0 * 1.2 / 1.03) as u32);
+        assert_eq!(held_p90(17_000, 16_000), 17_000);
     }
 }

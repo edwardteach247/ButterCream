@@ -45,12 +45,42 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
+/// The camera counts as live while the title asked for it this recently
+/// (decides whether mouse goes to camera vs right stick).
 const LIVE_US: u64 = 100_000;
-/// A second look camera that asks within this time gets the same motion.
-const BLEND_US: u64 = 1_500;
+/// Maximum hitch window before dropping accumulated camera motion on next pull
+/// (prevents 100–350 ms frame spikes from eating fast mouse swipes).
+const TAKE_STALE_US: u64 = 350_000;
+/// Wall-clock fallback window for a second camera in the same tick when engine_ms == 0.
+const BLEND_US: u64 = 2_500;
+/// Hard wall-clock cap on same-tick latch if the engine clock is paused.
+const BLEND_MAX_US: u64 = 45_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+
+/// Engine-tick-aware latch for handing the same motion to a second camera
+/// (`1P`/`3P` transition blend) within the same frame without leaking across ticks.
+struct BlendLatch {
+    block: usize,
+    when_us: u64,
+    engine_ms: u32,
+    dx: i32,
+    dy: i32,
+}
+
+impl BlendLatch {
+    const fn new() -> Self {
+        Self { block: 0, when_us: 0, engine_ms: 0, dx: 0, dy: 0 }
+    }
+
+    fn same_tick(&self, block: usize, now_us: u64, engine_ms: u32) -> bool {
+        let elapsed = now_us.saturating_sub(self.when_us);
+        if block == self.block || self.block == 0 || elapsed >= BLEND_MAX_US {
+            return false;
+        }
+        (engine_ms != 0 && engine_ms == self.engine_ms) || elapsed < BLEND_US
+    }
+}
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -64,8 +94,8 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// Last hand-out state, for a second camera blending in the same engine tick.
+static BLEND_LATCH: Mutex<BlendLatch> = Mutex::new(BlendLatch::new());
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
@@ -161,21 +191,36 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
+fn engine_ms() -> u32 {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: `base + ENGINE_TIME_MS` lies inside the mapped `.data` section.
+    unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+}
+
+/// The motion since the last hand-out; repeated for a second camera that asks
+/// in the same engine tick (or within [`BLEND_US`]). Motion gathered while the
+/// camera was not asked for (`>= TAKE_STALE_US`, e.g. menus/map) is dropped.
 fn take_motion(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    if last == 0 || now.saturating_sub(last) >= TAKE_STALE_US {
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+        let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+        *latch = BlendLatch { block, when_us: now, engine_ms: engine_ms(), dx: 0, dy: 0 };
+        return (0, 0);
+    }
+    let eng_ms = engine_ms();
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    if latch.same_tick(block, now, eng_ms) {
+        return (latch.dx, latch.dy);
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
+    *latch = BlendLatch { block, when_us: now, engine_ms: eng_ms, dx, dy };
     (dx, dy)
 }
 

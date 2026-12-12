@@ -29,6 +29,10 @@ pub const INTEL: u32 = 0x8086;
 /// The host card's PCI vendor id; 0 until the device is made or where it
 /// cannot be asked.
 static VENDOR: AtomicU32 = AtomicU32::new(0);
+/// The host card's PCI device id; 0 until the device is made.
+static DEVICE: AtomicU32 = AtomicU32::new(0);
+/// The host card's dedicated video memory in MiB; 0 until the device is made.
+static OWN_MB: AtomicU32 = AtomicU32::new(0);
 /// The line [`at_device`] wrote.
 static LINE: OnceLock<String> = OnceLock::new();
 
@@ -47,6 +51,31 @@ pub fn name(id: u32) -> &'static str {
 /// The host card's PCI vendor id (0: not known).
 pub fn vendor() -> u32 {
     VENDOR.load(Relaxed)
+}
+
+/// The host card's PCI device id (0: not known).
+pub fn device() -> u32 {
+    DEVICE.load(Relaxed)
+}
+
+/// The host card's dedicated video memory in MiB (0: not known).
+pub fn own_mb() -> u32 {
+    OWN_MB.load(Relaxed)
+}
+
+/// An NVIDIA card with tensor cores (RTX 20 / Turing TU10x and newer, excluding
+/// GTX 16 / MX chips TU116, TU117, and GTX 1660S/1650 on TU106).
+pub(crate) fn rtx(device: u32) -> bool {
+    device >= 0x1e00
+        && !(0x1f80..=0x1fff).contains(&device)
+        && !(0x2180..=0x21ff).contains(&device)
+        && !matches!(device, 0x1f09 | 0x1f0a)
+}
+
+/// An NVIDIA RTX 20 (Turing) or RTX 30 (Ampere) card: tensor cores without
+/// RTX 40/50 optical-flow multi-frame generation.
+pub(crate) fn turing_or_ampere(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && rtx(device) && device < 0x2680
 }
 
 /// Ok where NVIDIA's features may be tried: an NVIDIA card, a card not
@@ -123,6 +152,8 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         .and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
         .unwrap_or(0) as u64;
     VENDOR.store(desc.VendorId, Relaxed);
+    DEVICE.store(desc.DeviceId, Relaxed);
+    OWN_MB.store((desc.DedicatedVideoMemory >> 20).min(u32::MAX as usize) as u32, Relaxed);
     crate::pipeline::set_driver_version(umd);
 
     // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).

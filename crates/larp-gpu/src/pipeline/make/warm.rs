@@ -73,30 +73,49 @@ fn stamp() -> Option<String> {
         }
         hash.update(&[0]);
     }
-    let replacements = std::env::current_exe().ok()?.parent()?.join("shader-replace");
-    let mut files: Vec<(String, u64, std::time::SystemTime)> = Vec::new();
-    fn collect_dir(base: &std::path::Path, prefix: &str, out: &mut Vec<(String, u64, std::time::SystemTime)>) {
-        for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-            if path.is_dir() {
-                collect_dir(&path, &rel, out);
-            } else if let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-            {
-                out.push((rel, meta.len(), modified));
+    hash.update(&[u8::from(larp_shader::emit::f16_native_live())]);
+    if !crate::shader_replace::switched_off()
+        && let Ok(replacements) = crate::shader_replace::folder()
+    {
+        let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        fn collect_dir(base: &std::path::Path, prefix: &str, out: &mut Vec<(String, std::path::PathBuf)>) {
+            for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+                if path.is_dir() {
+                    collect_dir(&path, &rel, out);
+                } else if path.is_file() {
+                    out.push((rel, path));
+                }
+            }
+        }
+        collect_dir(&replacements, "", &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in files {
+            hash.update(name.as_bytes());
+            hash.update(&[0]);
+            if let Ok(bytes) = std::fs::read(&path) {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(blake3::hash(&bytes).as_bytes());
             }
         }
     }
-    collect_dir(&replacements, "", &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, len, modified) in files {
-        hash.update(name.as_bytes());
-        hash.update(&len.to_le_bytes());
-        hash.update(&modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().to_le_bytes());
-    }
     Some(format!("{} {}", hash.finalize().to_hex(), DRIVER.load(Relaxed)))
+}
+
+/// Permanently unbuildable creations (logged only; do not poison `LARP_WARM=auto`).
+static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Transient/panicked/unwritten failures that MUST hold back `shaders-ready.txt`.
+static UNSAVED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(super) fn failed(n: u64) {
+    FAILED.fetch_add(n, Relaxed);
+}
+
+pub(super) fn unsaved(n: u64) {
+    UNSAVED.fetch_add(n, Relaxed);
 }
 
 fn marker() -> Option<std::path::PathBuf> {
@@ -104,19 +123,37 @@ fn marker() -> Option<std::path::PathBuf> {
 }
 
 fn ready() -> bool {
+    if !super::super::blobs::cache_present() {
+        return false;
+    }
     let made = marker().and_then(|path| std::fs::read_to_string(path).ok());
     made.is_some() && made == stamp()
 }
 
-/// Records `shaders-ready.txt` after a full startup warm completes cleanly.
+/// Records `shaders-ready.txt` after a full startup warm completes cleanly and
+/// the async blob writer flushes all queued entries (`03-gimzzy` `bc024de`).
 pub(super) fn complete() {
     if mode() != WarmMode::All {
         return;
     }
-    if let (Some(path), Some(stamp)) = (marker(), stamp())
-        && let Err(e) = std::fs::write(&path, stamp)
-    {
-        tracing::warn!(error = %e, "warm: shaders-ready.txt not written");
+    let unsaved = UNSAVED.load(Relaxed);
+    let failed = FAILED.load(Relaxed);
+    if unsaved > 0 {
+        tracing::warn!(
+            unsaved,
+            failed,
+            "warm: holding back shaders-ready.txt because some pipelines could not be saved"
+        );
+        return;
+    }
+    if failed > 0 {
+        tracing::info!(
+            failed,
+            "warm: permanently unbuildable pipelines skipped; proceeding to flush shaders-ready.txt"
+        );
+    }
+    if let (Some(path), Some(stamp)) = (marker(), stamp()) {
+        super::super::blobs::finish_warm(path, stamp);
     }
 }
 
@@ -126,7 +163,16 @@ fn parse_mode(raw: Option<&str>) -> WarmMode {
         "0" | "off" => WarmMode::Off,
         "used" => WarmMode::Used,
         "used_only" | "used-only" => WarmMode::UsedOnly,
-        "auto" => if ready() { WarmMode::UsedOnly } else { WarmMode::All },
+        "auto" => {
+            if ready() {
+                WarmMode::UsedOnly
+            } else {
+                if let Some(path) = marker() {
+                    let _ = std::fs::remove_file(path);
+                }
+                WarmMode::All
+            }
+        }
         other => {
             tracing::warn!(value = other, "LARP_WARM: expected all, auto, used, used_only, or 0/off; using all");
             WarmMode::All
