@@ -1099,8 +1099,16 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
         let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let r = g.get_or_insert_with(Registry::default);
         let res = f(r);
-        let evicted = std::mem::take(&mut r.evicted);
-        let evicted_hosted = std::mem::take(&mut r.evicted_hosted);
+        let evicted = if r.evicted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut r.evicted)
+        };
+        let evicted_hosted = if r.evicted_hosted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut r.evicted_hosted)
+        };
         (res, evicted, evicted_hosted)
     };
     if !evicted.is_empty() || !evicted_hosted.is_empty() {

@@ -158,6 +158,7 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
 /// and returns `1` as soon as a valid entry (`(packed_key & 3) == 0` and
 /// `val != u32::MAX`) is found.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn lookup_shader_param_avx512(
@@ -170,9 +171,6 @@ unsafe fn lookup_shader_param_avx512(
         _mm512_mask_cmpeq_epi32_mask, _mm512_maskz_loadu_epi32, _mm512_set1_epi32,
     };
 
-    const TAIL_LOAD_MASKS: [u16; 8] = [0, 0x0003, 0x000F, 0x003F, 0x00FF, 0x03FF, 0x0FFF, 0x3FFF];
-    const TAIL_KEY_MASKS: [u16; 8] = [0, 0x0001, 0x0005, 0x0015, 0x0055, 0x0155, 0x0555, 0x1555];
-
     let v_mask = _mm512_set1_epi32(!3u32 as i32);
     let v_needle = _mm512_set1_epi32((needle << 2) as i32);
 
@@ -180,7 +178,8 @@ unsafe fn lookup_shader_param_avx512(
     unsafe {
         for i in 0..count {
             if i + 1 < count {
-                _mm_prefetch((*array.add(i + 1)).cast(), _MM_HINT_T0);
+                // Prefetch the next object's `+0xc98` table-pointer cache line.
+                _mm_prefetch((*(*array.add(i + 1))).add(0xc98).cast(), _MM_HINT_T0);
             }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
@@ -192,7 +191,26 @@ unsafe fn lookup_shader_param_avx512(
             let pairs = table.add(off) as *const u32;
             let mut j = 0usize;
             let mut matched = false;
-            while j + 8 <= n {
+            // 2x8 = 16-pair unroll halves loop & branch overhead on larger tables.
+            while j + 16 <= n {
+                let p = pairs.add(j * 2);
+                let v0 = _mm512_loadu_si512(p as *const __m512i);
+                let v1 = _mm512_loadu_si512(p.add(16) as *const __m512i);
+                let hit0 = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v0, v_mask), v_needle);
+                let hit1 = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v1, v_mask), v_needle);
+                if (hit0 | hit1) != 0 {
+                    let (base_p, hit) = if hit0 != 0 { (p, hit0) } else { (p.add(16), hit1) };
+                    let lane = hit.trailing_zeros() as usize;
+                    let packed = base_p.add(lane).read();
+                    if (packed & 3) == 0 && base_p.add(lane + 1).read() != u32::MAX {
+                        return 1;
+                    }
+                    matched = true;
+                    break;
+                }
+                j += 16;
+            }
+            if !matched && j + 8 <= n {
                 let p = pairs.add(j * 2);
                 let v = _mm512_loadu_si512(p as *const __m512i);
                 let hit = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v, v_mask), v_needle);
@@ -203,14 +221,13 @@ unsafe fn lookup_shader_param_avx512(
                         return 1;
                     }
                     matched = true;
-                    break;
                 }
                 j += 8;
             }
             if !matched && j < n {
                 let rem = n - j; // 1..=7 pairs -> 2..=14 dwords
-                let load_mask = *TAIL_LOAD_MASKS.get_unchecked(rem);
-                let key_mask = *TAIL_KEY_MASKS.get_unchecked(rem);
+                let load_mask = ((1u32 << (rem * 2)) - 1) as u16;
+                let key_mask = load_mask & 0x5555;
                 let p = pairs.add(j * 2);
                 // Fault-suppressing masked load never reads past `pairs[2 * n]`.
                 let v = _mm512_maskz_loadu_epi32(load_mask, p.cast());
@@ -229,7 +246,7 @@ unsafe fn lookup_shader_param_avx512(
 }
 
 /// Direct AVX-512F detour entry installed at load time on AVX-512 hosts
-/// (eliminates wrapper call overhead on ~43.8M calls).
+/// (inlines `lookup_shader_param_avx512` directly under matching target feature).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]

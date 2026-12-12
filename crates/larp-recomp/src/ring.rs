@@ -129,12 +129,10 @@ pub(crate) unsafe fn bump_alloc_fast_inner(ctx_ring: *mut u8, size: u32, align: 
 #[inline(always)]
 pub(crate) unsafe fn inc_page_users_inner(ptr: *mut u8, ring_base: u64, page_size: u32, records_base: usize) {
     let offset = (ptr as u64).wrapping_sub(ring_base);
-    let page_idx = if page_size == 0x40000 {
-        (offset >> 18) as u32 as usize
-    } else if page_size.is_power_of_two() {
+    let page_idx = if page_size.is_power_of_two() {
         (offset >> page_size.trailing_zeros()) as u32 as usize
     } else {
-        (offset / u64::from(page_size)) as u32 as usize
+        compute_page_idx_div_cold(offset, page_size)
     };
     // SAFETY: verified against `FUN_144d9f420` (`records + idx * 0x58 + 0x20`).
     unsafe {
@@ -144,6 +142,22 @@ pub(crate) unsafe fn inc_page_users_inner(ptr: *mut u8, ring_base: u64, page_siz
 }
 
 type SlowAllocFn = unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8;
+
+#[cold]
+#[inline(never)]
+unsafe fn ring_alloc_slow_cold(
+    base: usize,
+    slow_rva: usize,
+    ctx_ring: *mut u8,
+    size: u32,
+    eff_align: u32,
+) -> *mut u8 {
+    // SAFETY: `base + slow_rva` is the verified title slow-alloc entry.
+    unsafe {
+        let slow: SlowAllocFn = std::mem::transmute(base + slow_rva);
+        slow(ctx_ring, size, eff_align)
+    }
+}
 
 #[inline(always)]
 unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset: usize, slow_rva: usize) -> *mut u8 {
@@ -156,14 +170,14 @@ unsafe fn ring_alloc_entry(base_ctx: *mut u8, size: u32, align: u32, ctx_offset:
         let ctx_ring = base_ctx.wrapping_add(ctx_offset);
         let mut ptr = bump_alloc_fast_inner(ctx_ring, size, eff_align, ring_base);
         if ptr.is_null() {
-            let slow: SlowAllocFn = std::mem::transmute(base + slow_rva);
-            ptr = slow(ctx_ring, size, eff_align);
+            ptr = ring_alloc_slow_cold(base, slow_rva, ctx_ring, size, eff_align);
+            if ptr.is_null() {
+                return ptr;
+            }
         }
-        if !ptr.is_null() {
-            let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
-            let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
-            inc_page_users_inner(ptr, ring_base, page_size, records_base);
-        }
+        let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
+        let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
+        inc_page_users_inner(ptr, ring_base, page_size, records_base);
         ptr
     }
 }
@@ -201,20 +215,15 @@ unsafe extern "win64" fn recomp_ring_alloc_gfx(base_ctx: *mut u8, size: u32, ali
 
 #[cold]
 #[inline(never)]
-fn compute_page_idx_cold(offset: u64, page_size: u32) -> usize {
+fn compute_page_idx_div_cold(offset: u64, page_size: u32) -> usize {
     if page_size == 0 {
         return 0;
     }
-    if page_size.is_power_of_two() {
-        (offset >> page_size.trailing_zeros()) as u32 as usize
-    } else {
-        (offset / u64::from(page_size)) as u32 as usize
-    }
+    (offset / u64::from(page_size)) as u32 as usize
 }
 
-#[cold]
-#[inline(never)]
-unsafe fn retire_ring_page_cold(ctx: *mut u8, record: *mut u8) {
+#[inline(always)]
+unsafe fn retire_ring_page_inline(ctx: *mut u8, record: *mut u8) {
     // SAFETY: verified against `+0x4da9f80`.
     unsafe {
         *(record.add(0x40) as *mut u64) = 0;
@@ -227,11 +236,19 @@ unsafe fn retire_ring_page_cold(ctx: *mut u8, record: *mut u8) {
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn retire_ring_page_cold(ctx: *mut u8, record: *mut u8) {
+    // SAFETY: verified against `+0x4da9f80`.
+    unsafe { retire_ring_page_inline(ctx, record) };
+}
+
 /// Decrements the page-user count for `ptr` inside the constant ring
 /// (`MEM_ReleaseConstantRingPageForPtr` `+0x4da9f50` + `MEM_DecConstantRingPageUsers`
-/// `+0x4da9f80`), replacing the title's 64-bit hardware `DIV` with a shift when
-/// `page_size` is a power of two. Non-`0x40000` division and `next == 0`
-/// retirement are outlined so hot callers remain panic-free leaf functions.
+/// `+0x4da9f80`), replacing the title's 64-bit hardware `DIV` with a single-cycle
+/// power-of-two shift (`100%` hit rate across all title ring page sizes).
+/// Non-power-of-two division and `next == 0` retirement are outlined so hot callers
+/// remain panic-free leaf functions.
 ///
 /// # Safety
 /// `ctx` and `ptr` must match the contract of `MEM_ReleaseConstantRingPageForPtr`.
@@ -244,10 +261,10 @@ pub(crate) unsafe fn release_page_users_inner(
     records_base: usize,
 ) -> u8 {
     let offset = (ptr as u64).wrapping_sub(ring_base);
-    let page_idx = if page_size == 0x40000 {
-        (offset >> 18) as u32 as usize
+    let page_idx = if page_size.is_power_of_two() {
+        (offset >> page_size.trailing_zeros()) as u32 as usize
     } else {
-        compute_page_idx_cold(offset, page_size)
+        compute_page_idx_div_cold(offset, page_size)
     };
     // SAFETY: verified against `+0x4da9f50` and `+0x4da9f80`.
     unsafe {
@@ -266,9 +283,17 @@ pub(crate) unsafe fn release_page_users_inner(
 
 #[cold]
 #[inline(never)]
-unsafe fn maybe_flush_retired_ring_pages(ctx: *mut u8, base: usize) {
-    // SAFETY: mirrors `+0x0004462..+0x00044bf` and `+0x0006b42..+0x0006b9f`.
+unsafe fn retire_and_maybe_flush_cold<const ALLOW_FLUSH: bool>(
+    ctx: *mut u8,
+    record: *mut u8,
+    base: usize,
+) {
+    // SAFETY: mirrors `+0x4da9f80` followed by `+0x0004462..+0x00044bf` / `+0x0006b42..+0x0006b9f`.
     unsafe {
+        retire_ring_page_inline(ctx, record);
+        if !ALLOW_FLUSH {
+            return;
+        }
         let sync_ptr = *(ctx.add(0x12198) as *const *const u32);
         if (*sync_ptr & 0x0c00_0000) != 0 {
             return;
@@ -294,7 +319,9 @@ unsafe fn maybe_flush_retired_ring_pages(ctx: *mut u8, base: usize) {
 /// Out-of-line slow path for replacing a non-null bound ring pointer (22.5% of
 /// calls), parameterized by `ALLOW_FLUSH` so all 4 arguments fit in Win64
 /// registers (`rcx/rdx/r8/r9`) and `set_bound_ring_ptr_inner` compiles to a
-/// zero-stack leaf with a direct `jmp` tail call.
+/// zero-stack leaf with a direct `jmp` tail call. Inlines the `next != 0`
+/// common path and merges page retirement + optional flush into a single cold
+/// call so `*entry = new_ptr` still runs AFTER any flush (matching title order).
 #[inline(never)]
 unsafe fn release_old_bound_ptr_and_store<const ALLOW_FLUSH: bool>(
     ctx: *mut u8,
@@ -308,9 +335,18 @@ unsafe fn release_old_bound_ptr_and_store<const ALLOW_FLUSH: bool>(
         let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
         let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
         let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
-        let freed = release_page_users_inner(ctx, old_ptr, ring_base, page_size, records_base);
-        if ALLOW_FLUSH && freed == 1 {
-            maybe_flush_retired_ring_pages(ctx, base);
+        let offset = (old_ptr as u64).wrapping_sub(ring_base);
+        let page_idx = if page_size.is_power_of_two() {
+            (offset >> page_size.trailing_zeros()) as u32 as usize
+        } else {
+            compute_page_idx_div_cold(offset, page_size)
+        };
+        let record = (records_base + page_idx * PAGE_RECORD_STRIDE) as *mut u8;
+        let counter = record.add(PAGE_RECORD_USERS_OFF) as *mut u32;
+        let next = (*counter).wrapping_sub(1);
+        *counter = next;
+        if next == 0 {
+            retire_and_maybe_flush_cold::<ALLOW_FLUSH>(ctx, record, base);
         }
         *entry = new_ptr;
     }

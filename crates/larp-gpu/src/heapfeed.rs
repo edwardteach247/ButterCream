@@ -376,13 +376,31 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
         LAST_COPY_FENCE.store(fence_val, Ordering::Release);
     }
 }
-/// 512-way cache-line-padded address-striped futex locks (64 KiB granularity ->
-/// 32 MiB wrap, 8x less aliasing on the 174 MiB fed heap). Uncontended lock/unlock
-/// is a single `cmpxchg`/`xchg` (draining WC line-fill buffers with zero DLL calls);
-/// contention spins briefly (8 pauses) then sleeps in the kernel via `WaitOnAddress`,
-/// eliminating both busy-spin CPU burn (`1.018B` PGO spins) and `Vec<usize>` allocs.
-const DIRECT_STRIPE_SHIFT: usize = 16;
-const DIRECT_STRIPES: usize = 512;
+/// 2048-way cache-line-padded address-striped futex locks (8 KiB granularity ->
+/// 16 MiB wrap, 8x finer than 64 KiB so concurrent DrawPacket / WriteBack
+/// announcements on disjoint ranges within a 64 KiB page avoid false collisions
+/// while typical <=8 KiB writes stay inside ONE stripe with a single atomic pair).
+/// Uncontended lock/unlock is a single `cmpxchg`/`xchg`; contention spins briefly
+/// (8 pauses) then sleeps via `WaitOnAddress`.
+const DIRECT_STRIPE_SHIFT: usize = 13;
+const DIRECT_STRIPES: usize = 2048;
+
+/// Number of unlocked staging-buffer copies currently in flight after reserving
+/// disjoint staging slices under `FEED.lock()`. `take_for_send()` drains `FEED`
+/// in <1 us, drops `FEED.lock()`, and waits for `STAGING_IN_FLIGHT == 0` before
+/// handing the staging arenas to `ExecuteCommandLists`.
+static STAGING_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct StagingFlightGuard(usize);
+
+impl Drop for StagingFlightGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            STAGING_IN_FLIGHT.fetch_sub(self.0, Ordering::Release);
+        }
+    }
+}
 
 #[repr(align(64))]
 struct StripeLock(AtomicU32);
@@ -614,13 +632,20 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+#[inline(always)]
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
+    take_faulted(src, dst, len);
+}
+
+#[cold]
+#[inline(never)]
+fn take_faulted(src: usize, dst: *mut u8, len: usize) {
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // by this thread.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -628,6 +653,54 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    /// Reserves staging upload memory under `FEED.lock()` and queues the copy,
+    /// returning `Ok(Some((from, dst, len)))` with `STAGING_IN_FLIGHT` incremented
+    /// so the caller performs the WC `take()` copy completely OUTSIDE `FEED.lock()`.
+    /// Falls back to synchronous `queue()` only when `LARP_HEAP_CHECK` model is active
+    /// or on an idle in-place tail overwrite.
+    fn reserve_copy(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+    ) -> Result<Option<(usize, *mut u8, usize)>, Want> {
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            self.queue(start, from, to, made)?;
+            return Ok(None);
+        }
+        let at = (from - start) as u64;
+        let len = (to - from) as u64;
+        if let Some(last) = self.queued.last_mut()
+            && let Some(arena) = last.arena
+        {
+            let old_end = last.at + last.len;
+            if at == old_end {
+                // Strictly disjoint adjacent extension: safe to copy unlocked!
+                if self.staging.try_extend(arena, last.offset + last.len, len).is_some()
+                    && let Some(data) = self.staging.arena_data(arena, last.offset + last.len)
+                {
+                    last.len += len;
+                    STAGING_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+                    return Ok(Some((from, data, to - from)));
+                }
+            } else if at >= last.at
+                && at + len <= old_end
+                && STAGING_IN_FLIGHT.load(Ordering::Acquire) == 0
+                && let Some(data) = self.staging.arena_data(arena, last.offset + (at - last.at))
+            {
+                // Idle in-place sub-range overwrite: copy synchronously under lock.
+                take(from, data, to - from);
+                return Ok(None);
+            }
+        }
+        let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
+        self.queued.push(Queued { own_buffer, offset, arena, at, len });
+        QUEUED.store(true, Ordering::Release);
+        STAGING_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Ok(Some((from, data, to - from)))
+    }
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -829,6 +902,7 @@ pub(crate) fn range() -> Option<(u64, u64)> {
 static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
+#[inline(always)]
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     if !holds(at, len) {
         return None;
@@ -906,10 +980,16 @@ pub fn written(address: usize, len: usize, event: Event) {
                 || (fence_target != u64::MAX && crate::host::copy_completed_at_least(fence_target)));
         if can_direct {
             if from < to {
-                // Copy per 64 KiB stripe boundary so each thread holds at most ONE
+                // Copy per 8 KiB stripe boundary so each thread holds at most ONE
                 // stripe lock at a time: eliminates multi-stripe lock convoys on
                 // large WriteBack/TransientRelease flushes AND eliminates `Vec<usize>`.
                 let copy_chunked = |a: usize, b: usize| {
+                    if ((a ^ (b - 1)) >> DIRECT_STRIPE_SHIFT) == 0 {
+                        let _stripe = lock_single_stripe(a);
+                        let dst = (direct + (a - start)) as *mut u8;
+                        take(a, dst, b - a);
+                        return;
+                    }
                     let mut cur = a;
                     while cur < b {
                         let next_boundary = ((cur >> DIRECT_STRIPE_SHIFT) + 1) << DIRECT_STRIPE_SHIFT;
@@ -961,10 +1041,27 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let has_direct = direct != 0;
     loop {
+        if has_direct {
+            // Dekker handshake OUTSIDE `FEED.lock()`: bump generation, block new
+            // direct writes, and wait for active direct writes to finish without
+            // holding `FEED.lock()` (eliminates 6-12 ms `heap_take_ms` convoys!).
+            COPY_GEN.fetch_add(1, Ordering::Relaxed);
+            LAST_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
+            while any_direct_in_flight() {
+                std::hint::spin_loop();
+            }
+        }
         let mut feed = feed();
         #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
+        if has_direct && LAST_COPY_FENCE.load(Ordering::Relaxed) != u64::MAX {
+            // A concurrent `copy_signaled()` cleared `LAST_COPY_FENCE` before we
+            // entered `FEED.lock()`; drop lock and re-run Dekker handshake.
+            drop(feed);
+            continue;
+        }
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -975,21 +1072,18 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut single_deferred: Option<(usize, *mut u8, usize)> = None;
+        let mut extra_deferred: Vec<(usize, *mut u8, usize)> = Vec::new();
+        let mut deferred_count = 0usize;
         if from < to {
-            if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
-                // Dekker handshake: bump generation, block new direct writes,
-                // and wait for any active direct write to finish + sfence before
-                // queueing copy-queue DMA.
-                COPY_GEN.fetch_add(1, Ordering::Relaxed);
-                LAST_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
-                while any_direct_in_flight() {
-                    std::hint::spin_loop();
-                }
-            }
             let mut kept = 0;
             if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
-                match feed.queue(start, from, to, &mut made) {
-                    Ok(()) => {
+                match feed.reserve_copy(start, from, to, &mut made) {
+                    Ok(def) => {
+                        if let Some(d) = def {
+                            single_deferred = Some(d);
+                            deferred_count = 1;
+                        }
                         kept = to - from;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, kept as u64);
@@ -1005,8 +1099,16 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let pieces = outside(from, to, &feed.cards_own);
                 for (a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made) {
-                        Ok(()) => {
+                    match feed.reserve_copy(start, a, b, &mut made) {
+                        Ok(def) => {
+                            if let Some(d) = def {
+                                if single_deferred.is_none() {
+                                    single_deferred = Some(d);
+                                } else {
+                                    extra_deferred.push(d);
+                                }
+                                deferred_count += 1;
+                            }
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
@@ -1034,6 +1136,18 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        // Perform the WC staging copies completely OUTSIDE `FEED.lock()`!
+        // `StagingFlightGuard` guarantees `STAGING_IN_FLIGHT` is decremented
+        // even on unwind; `take_for_send()` waits for `STAGING_IN_FLIGHT == 0`.
+        if deferred_count != 0 {
+            let _flight = StagingFlightGuard(deferred_count);
+            if let Some((src, dst, n)) = single_deferred {
+                take(src, dst, n);
+            }
+            for (src, dst, n) in extra_deferred {
+                take(src, dst, n);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
@@ -2157,6 +2271,11 @@ pub(crate) fn take_for_send(
         let heap = feed.heap.as_ref()?;
         (queued, arenas, heap.shadow.buffer.clone(), copy_gen)
     };
+    // Wait for any unlocked staging writes into the drained slices to complete
+    // before `ExecuteCommandLists` reads the upload arenas.
+    while STAGING_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
     if crate::cardzones::times() {
         lie(&queued);
     }

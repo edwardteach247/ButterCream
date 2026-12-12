@@ -289,16 +289,136 @@ impl Object {
     }
 }
 
+/// Lock-free 16,384-bit (2 KiB) 64 KiB page occupancy bitmap for registered
+/// buffer objects: rejects non-overlapping `at`, `holding`, `meets`,
+/// `leave_over`, `allocated_over`, and `released*` queries without taking
+/// `OBJECTS` read/write locks. Maintained with exact per-bit refcounts under
+/// `OBJECTS.write()` so removal never produces false negatives.
+const OBJ_PAGE_SHIFT: usize = 16;
+const OBJ_PAGE_BITS: usize = 16_384;
+const OBJ_PAGE_WORDS: usize = OBJ_PAGE_BITS / 64;
+const OBJ_PAGE_MAX_CHECK: usize = 64;
+static OBJ_PAGES: [AtomicU64; OBJ_PAGE_WORDS] = [const { AtomicU64::new(0) }; OBJ_PAGE_WORDS];
+
+#[inline(always)]
+fn obj_page_bit(page: usize) -> usize {
+    ((page as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize
+}
+
+#[inline(always)]
+fn obj_page_may_contain(addr: usize) -> bool {
+    let bit = obj_page_bit(addr >> OBJ_PAGE_SHIFT);
+    (OBJ_PAGES[bit >> 6].load(std::sync::atomic::Ordering::Acquire) & (1u64 << (bit & 63))) != 0
+}
+
+#[inline(always)]
+fn obj_range_may_contain(start: usize, end: usize) -> bool {
+    if end <= start {
+        return false;
+    }
+    let first = start >> OBJ_PAGE_SHIFT;
+    let last = (end - 1) >> OBJ_PAGE_SHIFT;
+    if last.saturating_sub(first) >= OBJ_PAGE_MAX_CHECK {
+        return true;
+    }
+    for p in first..=last {
+        let bit = obj_page_bit(p);
+        if (OBJ_PAGES[bit >> 6].load(std::sync::atomic::Ordering::Acquire) & (1u64 << (bit & 63))) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+struct ObjRegistry {
+    map: BTreeMap<usize, Arc<Object>>,
+    by_start: Option<crate::host::FastMap<usize, Arc<Object>>>,
+    page_counts: Vec<u16>,
+}
+
+impl ObjRegistry {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            by_start: None,
+            page_counts: Vec::new(),
+        }
+    }
+
+    fn note_pages_add(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if self.page_counts.is_empty() {
+            self.page_counts.resize(OBJ_PAGE_BITS, 0);
+        }
+        let first = start >> OBJ_PAGE_SHIFT;
+        let last = start.saturating_add(len).saturating_sub(1) >> OBJ_PAGE_SHIFT;
+        for p in first..=last {
+            let bit = obj_page_bit(p);
+            let prev = self.page_counts[bit];
+            self.page_counts[bit] = prev.saturating_add(1);
+            if prev == 0 {
+                OBJ_PAGES[bit >> 6].fetch_or(1u64 << (bit & 63), std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn note_pages_sub(&mut self, start: usize, len: usize) {
+        if len == 0 || self.page_counts.is_empty() {
+            return;
+        }
+        let first = start >> OBJ_PAGE_SHIFT;
+        let last = start.saturating_add(len).saturating_sub(1) >> OBJ_PAGE_SHIFT;
+        for p in first..=last {
+            let bit = obj_page_bit(p);
+            let prev = self.page_counts[bit];
+            if prev == u16::MAX {
+                continue;
+            }
+            let next = prev.saturating_sub(1);
+            self.page_counts[bit] = next;
+            if next == 0 {
+                OBJ_PAGES[bit >> 6].fetch_and(!(1u64 << (bit & 63)), std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn insert(&mut self, object: Arc<Object>) {
+        let start = object.start;
+        let len = object.len;
+        // Set occupancy bits BEFORE exposing in `map`/`by_start` so lock-free
+        // readers never observe a false negative.
+        self.note_pages_add(start, len);
+        let prev = self.map.insert(start, object.clone());
+        self.by_start
+            .get_or_insert_with(crate::host::FastMap::default)
+            .insert(start, object);
+        if let Some(old) = prev {
+            self.note_pages_sub(old.start, old.len);
+        }
+    }
+
+    fn remove(&mut self, start: usize) -> Option<Arc<Object>> {
+        let old = self.map.remove(&start)?;
+        if let Some(by_start) = self.by_start.as_mut() {
+            by_start.remove(&start);
+        }
+        self.note_pages_sub(old.start, old.len);
+        Some(old)
+    }
+}
+
 /// The objects by start; they do not overlap.
-static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+static OBJECTS: RwLock<ObjRegistry> = RwLock::new(ObjRegistry::new());
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
+fn objects() -> std::sync::RwLockReadGuard<'static, ObjRegistry> {
     OBJECTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
+fn objects_mut() -> std::sync::RwLockWriteGuard<'static, ObjRegistry> {
     OBJECTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -357,14 +477,14 @@ pub(crate) fn left_out(why: Out) {
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale: Vec<Arc<Object>> = {
-        let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
+        let mut reg = objects_mut();
+        let over: Vec<usize> = meeting(&reg.map, object.start, object.start + object.len)
             .filter(|o| !Arc::ptr_eq(o, object))
             .map(|o| o.start)
             .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
+        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| reg.remove(s)).collect();
+        reg.insert(object.clone());
+        ANY.store(true, std::sync::atomic::Ordering::Release);
         stale
     };
     add(CREATED + object.heap as usize, 1);
@@ -383,12 +503,15 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
 /// class: objects still registered over it (releases not seen) are taken
 /// out (counted with [`created`]'s) and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
-    if !ANY.load(Relaxed) || len == 0 {
+    if !ANY.load(Relaxed) || len == 0 || !obj_range_may_contain(start, start.saturating_add(len)) {
         return Vec::new();
     }
-    let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    let mut reg = objects_mut();
+    let over: Vec<usize> = meeting(&reg.map, start, start + len).map(|o| o.start).collect();
+    if over.is_empty() {
+        return Vec::new();
+    }
+    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| reg.remove(s)).collect();
     add(STALE, stale.len() as u64);
     stale
 }
@@ -396,7 +519,14 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && meeting(&objects(), start, start.saturating_add(len.max(1))).next().is_some()
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    let end = start.saturating_add(len.max(1));
+    if !obj_range_may_contain(start, end) {
+        return false;
+    }
+    meeting(&objects().map, start, end).next().is_some()
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -405,12 +535,12 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 /// check takes its first hash.
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
     {
-        let mut map = objects_mut();
-        if meeting(&map, object.start, object.start + object.len).next().is_some() {
+        let mut reg = objects_mut();
+        if meeting(&reg.map, object.start, object.start + object.len).next().is_some() {
             return false;
         }
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
+        reg.insert(object.clone());
+        ANY.store(true, std::sync::atomic::Ordering::Release);
     }
     add(BORROWED_IN + object.heap as usize, 1);
     add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
@@ -429,15 +559,15 @@ pub(crate) fn borrowed_out(why: Out) {
 /// buffer owned): out of the registry (returned). An object on borrowed
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.load(Relaxed) || !obj_page_may_contain(start) {
         return None;
     }
-    let mut map = objects_mut();
-    if map.get(&start).is_none_or(|o| o.borrowed) {
+    let mut reg = objects_mut();
+    if reg.by_start.as_ref().and_then(|m| m.get(&start)).is_none_or(|o| o.borrowed) {
         return None;
     }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = reg.remove(start)?;
+    drop(reg);
     add(RELEASED, 1);
     Some(gone)
 }
@@ -446,34 +576,44 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// the object on borrowed memory there, if any, out of the registry
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.load(Relaxed) || !obj_page_may_contain(start) {
         return None;
     }
-    let mut map = objects_mut();
-    if !map.get(&start).is_some_and(|o| o.borrowed) {
+    let mut reg = objects_mut();
+    if !reg.by_start.as_ref().and_then(|m| m.get(&start)).is_some_and(|o| o.borrowed) {
         return None;
     }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = reg.remove(start)?;
+    drop(reg);
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }
 
 /// The object at `start`, in the class or not.
+#[inline]
 pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.load(Relaxed) || !obj_page_may_contain(start) {
         return None;
     }
-    objects().get(&start).cloned()
+    objects().by_start.as_ref()?.get(&start).cloned()
 }
 
 /// The object holding `address`, in the class or not.
+#[inline]
 pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.load(Relaxed) || !obj_page_may_contain(address) {
         return None;
     }
-    let map = objects();
-    map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+    let reg = objects();
+    if let Some(o) = reg.by_start.as_ref().and_then(|m| m.get(&address)) {
+        return Some(o.clone());
+    }
+    reg.map
+        .range(..=address)
+        .next_back()
+        .map(|(_, o)| o)
+        .filter(|o| address < o.start + o.len)
+        .cloned()
 }
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
@@ -487,10 +627,29 @@ pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
     if !ANY.load(Relaxed) || len == 0 {
         return;
     }
-    let hit: Vec<Arc<Object>> =
-        meeting(&objects(), at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
-    for o in hit {
+    let end = at.saturating_add(len);
+    if !obj_range_may_contain(at, end) {
+        return;
+    }
+    let mut first: Option<Arc<Object>> = None;
+    let mut rest: Vec<Arc<Object>> = Vec::new();
+    {
+        let reg = objects();
+        for o in meeting(&reg.map, at, end) {
+            if o.in_class() {
+                if first.is_none() {
+                    first = Some(o.clone());
+                } else {
+                    rest.push(o.clone());
+                }
+            }
+        }
+    }
+    if let Some(o) = first {
         o.leave(why);
+        for o in rest {
+            o.leave(why);
+        }
     }
 }
 
@@ -925,7 +1084,8 @@ pub(crate) mod check {
         let mut bytes = 0usize;
         let mut next = 0usize;
         {
-            let map = objects();
+            let reg = objects();
+            let map = &reg.map;
             for (&start, o) in map.range(from..).chain(map.range(..from)) {
                 if bytes >= PER_FRAME {
                     next = start;
@@ -1007,9 +1167,9 @@ pub(crate) fn report(frames: f64) {
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
     let (alive, alive_bytes, left, left_bytes, used) = {
-        let map = objects();
+        let reg = objects();
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in map.values() {
+        for o in reg.map.values() {
             if o.in_class() {
                 v.0 += 1;
                 v.1 += o.len as u64;
@@ -1047,8 +1207,8 @@ pub(crate) fn report(frames: f64) {
         ever[OVERLAID],
     );
     let (borrowed, borrowed_bytes) = {
-        let map = objects();
-        map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
+        let reg = objects();
+        reg.map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
     };
     let outs: Vec<String> = (0..OUTS)
         .map(|i| format!("{} {:.2} ({} since the start)", OUT_WORDS[i], per(BORROWED_OUT + i), ever[BORROWED_OUT + i]))

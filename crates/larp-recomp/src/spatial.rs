@@ -54,6 +54,36 @@ pub struct SpatialGrid {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn emit_cull_hits_avx512(
+    out_indices: *mut u32,
+    out_dist_sq: *mut f32,
+    out_pos: &mut u32,
+    elem_off: usize,
+    lane_iota: std::arch::x86_64::__m512i,
+    d2: std::arch::x86_64::__m512,
+    mask: u16,
+) {
+    use std::arch::x86_64::{
+        _mm512_add_epi32, _mm512_mask_storeu_epi32, _mm512_mask_storeu_ps,
+        _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps, _mm512_set1_epi32,
+    };
+    let n = mask.count_ones();
+    let store_mask = ((1u32 << n) - 1) as u16;
+    let v_idx = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
+    let comp_idx = _mm512_maskz_compress_epi32(mask, v_idx);
+    let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
+    let pos = *out_pos as usize;
+    unsafe {
+        _mm512_mask_storeu_epi32(out_indices.add(pos).cast(), store_mask, comp_idx);
+        _mm512_mask_storeu_ps(out_dist_sq.add(pos), store_mask, comp_d2);
+    }
+    *out_pos = out_pos.wrapping_add(n);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn spatial_radius_cull_avx512(
@@ -87,10 +117,80 @@ unsafe fn spatial_radius_cull_avx512(
     let full_chunks = ((count.max(0) as u32) >> 3).min(end_chunk);
     let full_end_off = (full_chunks as usize) << 3;
 
-    // 2x16 = 32-entity unrolled interior loop: fused `(mask0 | mask1) != 0` check
-    // cuts branches in half on the 86.4% culled majority and drops redundant SW prefetches
-    // (HW L1/L2 stream prefetcher already tracks all 4 sequential SoA arrays).
-    while elem_off + 32 <= full_end_off {
+    // 4x16 = 64-entity unrolled interior loop: fused 4-way mask check halves
+    // branch/loop overhead vs 2x16 while staying within 12 live ZMM registers.
+    while elem_off + 64 <= full_end_off {
+        let vx0 = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
+        let vy0 = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
+        let vz0 = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
+        let vr0 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off)) };
+
+        let vx1 = unsafe { _mm512_loadu_ps(xs.add(elem_off + 16)) };
+        let vy1 = unsafe { _mm512_loadu_ps(ys.add(elem_off + 16)) };
+        let vz1 = unsafe { _mm512_loadu_ps(zs.add(elem_off + 16)) };
+        let vr1 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off + 16)) };
+
+        let dx0 = _mm512_sub_ps(vx0, cx);
+        let dy0 = _mm512_sub_ps(vy0, cy);
+        let dz0 = _mm512_sub_ps(vz0, cz);
+        let d2_0 = _mm512_fmadd_ps(dz0, dz0, _mm512_fmadd_ps(dy0, dy0, _mm512_mul_ps(dx0, dx0)));
+        let mask0 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_0, vr0);
+
+        let dx1 = _mm512_sub_ps(vx1, cx);
+        let dy1 = _mm512_sub_ps(vy1, cy);
+        let dz1 = _mm512_sub_ps(vz1, cz);
+        let d2_1 = _mm512_fmadd_ps(dz1, dz1, _mm512_fmadd_ps(dy1, dy1, _mm512_mul_ps(dx1, dx1)));
+        let mask1 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_1, vr1);
+
+        let vx2 = unsafe { _mm512_loadu_ps(xs.add(elem_off + 32)) };
+        let vy2 = unsafe { _mm512_loadu_ps(ys.add(elem_off + 32)) };
+        let vz2 = unsafe { _mm512_loadu_ps(zs.add(elem_off + 32)) };
+        let vr2 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off + 32)) };
+
+        let vx3 = unsafe { _mm512_loadu_ps(xs.add(elem_off + 48)) };
+        let vy3 = unsafe { _mm512_loadu_ps(ys.add(elem_off + 48)) };
+        let vz3 = unsafe { _mm512_loadu_ps(zs.add(elem_off + 48)) };
+        let vr3 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off + 48)) };
+
+        let dx2 = _mm512_sub_ps(vx2, cx);
+        let dy2 = _mm512_sub_ps(vy2, cy);
+        let dz2 = _mm512_sub_ps(vz2, cz);
+        let d2_2 = _mm512_fmadd_ps(dz2, dz2, _mm512_fmadd_ps(dy2, dy2, _mm512_mul_ps(dx2, dx2)));
+        let mask2 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_2, vr2);
+
+        let dx3 = _mm512_sub_ps(vx3, cx);
+        let dy3 = _mm512_sub_ps(vy3, cy);
+        let dz3 = _mm512_sub_ps(vz3, cz);
+        let d2_3 = _mm512_fmadd_ps(dz3, dz3, _mm512_fmadd_ps(dy3, dy3, _mm512_mul_ps(dx3, dx3)));
+        let mask3 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_3, vr3);
+
+        if ((mask0 | mask1) | (mask2 | mask3)) != 0 {
+            if mask0 != 0 {
+                unsafe {
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off, lane_iota, d2_0, mask0);
+                }
+            }
+            if mask1 != 0 {
+                unsafe {
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off + 16, lane_iota, d2_1, mask1);
+                }
+            }
+            if mask2 != 0 {
+                unsafe {
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off + 32, lane_iota, d2_2, mask2);
+                }
+            }
+            if mask3 != 0 {
+                unsafe {
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off + 48, lane_iota, d2_3, mask3);
+                }
+            }
+        }
+
+        elem_off += 64;
+    }
+
+    if elem_off + 32 <= full_end_off {
         let vx0 = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
         let vy0 = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
         let vz0 = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
@@ -115,37 +215,14 @@ unsafe fn spatial_radius_cull_avx512(
 
         if (mask0 | mask1) != 0 {
             if mask0 != 0 {
-                let n = mask0.count_ones();
-                let store_mask = ((1u32 << n) - 1) as u16;
-                let v_idx0 = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
-                let comp_idx = _mm512_maskz_compress_epi32(mask0, v_idx0);
-                let comp_d2 = _mm512_maskz_compress_ps(mask0, d2_0);
                 unsafe {
-                    _mm512_mask_storeu_epi32(
-                        out_indices.add(out_pos as usize).cast(),
-                        store_mask,
-                        comp_idx,
-                    );
-                    _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off, lane_iota, d2_0, mask0);
                 }
-                out_pos = out_pos.wrapping_add(n);
             }
-
             if mask1 != 0 {
-                let n = mask1.count_ones();
-                let store_mask = ((1u32 << n) - 1) as u16;
-                let v_idx1 = _mm512_add_epi32(_mm512_set1_epi32((elem_off + 16) as i32), lane_iota);
-                let comp_idx = _mm512_maskz_compress_epi32(mask1, v_idx1);
-                let comp_d2 = _mm512_maskz_compress_ps(mask1, d2_1);
                 unsafe {
-                    _mm512_mask_storeu_epi32(
-                        out_indices.add(out_pos as usize).cast(),
-                        store_mask,
-                        comp_idx,
-                    );
-                    _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+                    emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off + 16, lane_iota, d2_1, mask1);
                 }
-                out_pos = out_pos.wrapping_add(n);
             }
         }
 
@@ -165,20 +242,9 @@ unsafe fn spatial_radius_cull_avx512(
         let mask = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2, vr);
 
         if mask != 0 {
-            let n = mask.count_ones();
-            let store_mask = ((1u32 << n) - 1) as u16;
-            let v_idx = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
-            let comp_idx = _mm512_maskz_compress_epi32(mask, v_idx);
-            let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
             unsafe {
-                _mm512_mask_storeu_epi32(
-                    out_indices.add(out_pos as usize).cast(),
-                    store_mask,
-                    comp_idx,
-                );
-                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+                emit_cull_hits_avx512(out_indices, out_dist_sq, &mut out_pos, elem_off, lane_iota, d2, mask);
             }
-            out_pos = out_pos.wrapping_add(n);
         }
 
         elem_off += 16;

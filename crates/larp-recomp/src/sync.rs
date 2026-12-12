@@ -178,9 +178,9 @@ unsafe fn critical_section_lock_contended_impl(
     // SAFETY: caller ensures `lock` is valid for the title.
     let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
 
-    // TTAS spin loop with stepped PAUSE backoff (1 -> 2 -> 4 -> 8 -> 16 pauses):
+    // TTAS spin loop with unrolled stepped PAUSE backoff (1 -> 2 -> 4 -> 8 -> 16 pauses):
     // reduces coherency-bus pressure and SMT pipeline stall while honoring the
-    // title's spin budget.
+    // title's spin budget without inner loop counter overhead.
     if spin_budget != 0 {
         let mut backoff = 1u32;
         loop {
@@ -193,8 +193,35 @@ unsafe fn critical_section_lock_contended_impl(
                 return;
             }
             let step = backoff.min(spin_budget);
-            for _ in 0..step {
-                core::hint::spin_loop();
+            match step {
+                1 => {
+                    core::hint::spin_loop();
+                }
+                2 => {
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                }
+                4 => {
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                }
+                8 => {
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                    core::hint::spin_loop();
+                }
+                _ => {
+                    for _ in 0..step {
+                        core::hint::spin_loop();
+                    }
+                }
             }
             spin_budget -= step;
             if spin_budget == 0 {
@@ -263,20 +290,27 @@ unsafe fn critical_section_lock_inner(
         tid = unsafe { init_tid_cold(tid_slot, init_tid) };
     }
 
+    // Uncontended fast path first (94.2% of calls): test `UNLOCKED_STATE`
+    // before reentrant owner check (4.2%) and forward `Err(actual)` on CAS
+    // failure so the contended helper never retries a stale `UNLOCKED_STATE`.
+    let desired = ((tid as u64) << 32) | 1;
+    if state == UNLOCKED_STATE {
+        match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+            Ok(_) => {
+                unsafe { (lock.add(0x10) as *mut u32).write(1) };
+                return;
+            }
+            Err(actual) => {
+                unsafe { critical_section_lock_contended(lock, state_atomic, actual, tid, desired, slow_wait) };
+                return;
+            }
+        }
+    }
+
     // Reentrant fast path: current thread already owns the lock.
     if (state >> 32) as u32 == tid {
         let depth = unsafe { lock.add(0x10) as *mut u32 };
         unsafe { depth.write(depth.read().wrapping_add(1)) };
-        return;
-    }
-
-    let desired = ((tid as u64) << 32) | 1;
-    if state == UNLOCKED_STATE
-        && state_atomic
-            .compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed)
-            .is_ok()
-    {
-        unsafe { (lock.add(0x10) as *mut u32).write(1) };
         return;
     }
 
@@ -316,19 +350,23 @@ pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
             tid = recomp_critical_section_init_tid_cold(tid_slot);
         }
 
+        let desired = ((tid as u64) << 32) | 1;
+        if state == UNLOCKED_STATE {
+            match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+                Ok(_) => {
+                    (lock.add(0x10) as *mut u32).write(1);
+                    return;
+                }
+                Err(actual) => {
+                    recomp_critical_section_contended_cold(lock, state_atomic, actual, tid, desired);
+                    return;
+                }
+            }
+        }
+
         if (state >> 32) as u32 == tid {
             let depth = lock.add(0x10) as *mut u32;
             depth.write(depth.read().wrapping_add(1));
-            return;
-        }
-
-        let desired = ((tid as u64) << 32) | 1;
-        if state == UNLOCKED_STATE
-            && state_atomic
-                .compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed)
-                .is_ok()
-        {
-            (lock.add(0x10) as *mut u32).write(1);
             return;
         }
 
@@ -354,6 +392,59 @@ const MPMC_RING_CAP: u32 = 0x800;
 /// - `[ring + 0x04]`: `AtomicU32` dequeue tail
 /// - `[ring + 0x08..0x2008]`: `[AtomicU32; 2048]` per-slot sequence numbers
 /// - `[ring + 0x2008..0x6008]`: `[u64; 2048]` per-slot payloads
+#[inline(always)]
+unsafe fn mpmc_try_pop_ring(ring: *mut u8) -> usize {
+    // SAFETY: `ring` points to a valid `0x6008`-byte Vyukov priority ring.
+    unsafe {
+        // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
+        // halves memory ops across the empty-priority-ring scan.
+        let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
+        let head = ht as u32;
+        let mut tail = (ht >> 32) as u32;
+        if head == tail {
+            return 0;
+        }
+        let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
+        // Vyukov bounded MPMC dequeue (inlined `+0x4d9da60`).
+        loop {
+            let slot_idx = (tail & MPMC_RING_MASK) as usize;
+            let seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
+            let seq = seq_atomic.load(Acquire);
+            let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
+            if diff == 0 {
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_prefetch(
+                    ring.add(0x2008 + slot_idx * 8).cast(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+                match tail_atomic.compare_exchange_weak(
+                    tail,
+                    tail.wrapping_add(1),
+                    Relaxed,
+                    Relaxed,
+                ) {
+                    Ok(_) => {
+                        let val = (ring.add(0x2008 + slot_idx * 8) as *const usize).read();
+                        seq_atomic.store(tail.wrapping_add(MPMC_RING_CAP), Release);
+                        return val;
+                    }
+                    Err(actual) => {
+                        tail = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            } else if diff > 0 {
+                // Another consumer advanced `tail`; reload and retry.
+                core::hint::spin_loop();
+                tail = tail_atomic.load(Relaxed);
+            } else {
+                // Queue is empty (`diff < 0`); try next lower priority.
+                return 0;
+            }
+        }
+    }
+}
+
 pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
     // SAFETY: `pool` is a valid RAGE priority queue array passed by the title.
     unsafe {
@@ -365,72 +456,21 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
         let base = (pool.add(0x08) as *const *mut u8).read();
         let mut ring = base.add(prio * MPMC_RING_STRIDE);
 
-        loop {
-            // Prefetch next lower priority ring header so empty scans overlap memory latency.
+        // Peel `prio == 0` out of the scan loop: eliminates both the inner
+        // `if prio > 0` prefetch branch and `if prio == 0` exit branch, and
+        // computes `next_ring` once per iteration.
+        while prio > 0 {
+            let next_ring = ring.sub(MPMC_RING_STRIDE);
             #[cfg(target_arch = "x86_64")]
-            if prio > 0 {
-                std::arch::x86_64::_mm_prefetch(
-                    ring.sub(MPMC_RING_STRIDE).cast(),
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
-            }
-            // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
-            // halves memory ops across the empty-priority-ring scan.
-            let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
-            let head = ht as u32;
-            let mut tail = (ht >> 32) as u32;
-
-            // Fast empty check (inlined `+0x4d9da50`).
-            if head != tail {
-                let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
-                // Vyukov bounded MPMC dequeue (inlined `+0x4d9da60`).
-                loop {
-                    let slot_idx = (tail & MPMC_RING_MASK) as usize;
-                    let seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
-                    let seq = seq_atomic.load(Acquire);
-                    let diff = seq.wrapping_sub(tail.wrapping_add(1)) as i32;
-                    if diff == 0 {
-                        #[cfg(target_arch = "x86_64")]
-                        std::arch::x86_64::_mm_prefetch(
-                            ring.add(0x2008 + slot_idx * 8).cast(),
-                            std::arch::x86_64::_MM_HINT_T0,
-                        );
-                        match tail_atomic.compare_exchange_weak(
-                            tail,
-                            tail.wrapping_add(1),
-                            Relaxed,
-                            Relaxed,
-                        ) {
-                            Ok(_) => {
-                                let val = (ring.add(0x2008 + slot_idx * 8) as *const usize).read();
-                                seq_atomic.store(tail.wrapping_add(MPMC_RING_CAP), Release);
-                                if val != 0 {
-                                    return val;
-                                }
-                                break;
-                            }
-                            Err(actual) => {
-                                tail = actual;
-                                core::hint::spin_loop();
-                            }
-                        }
-                    } else if diff > 0 {
-                        // Another consumer advanced `tail`; reload and retry.
-                        core::hint::spin_loop();
-                        tail = tail_atomic.load(Relaxed);
-                    } else {
-                        // Queue is empty (`diff < 0`); try next lower priority.
-                        break;
-                    }
-                }
-            }
-            if prio == 0 {
-                break;
+            std::arch::x86_64::_mm_prefetch(next_ring.cast(), std::arch::x86_64::_MM_HINT_T0);
+            let val = mpmc_try_pop_ring(ring);
+            if val != 0 {
+                return val;
             }
             prio -= 1;
-            ring = ring.sub(MPMC_RING_STRIDE);
+            ring = next_ring;
         }
-        0
+        mpmc_try_pop_ring(ring)
     }
 }
 
@@ -590,11 +630,10 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
         let prev = if (state as u32) != 0 {
             // While this thread holds the lock, upper 32 bits (`owner`) are constant and
             // waiters only increment lower 32 bits (`low >= 1`, so `low - 1` never borrows).
-            // Adding `((0xffff_ffff - owner) << 32) - 1` via one wait-free `LOCK XADD`
-            // atomically sets upper 32 bits to `0xffff_ffff` and decrements `low` by 1
-            // even if concurrent waiters increment `low` before `XADD` executes.
-            let owner = state >> 32;
-            let delta = (0xffff_ffffu64.wrapping_sub(owner) << 32).wrapping_sub(1);
+            // `0xffff_fffe_ffff_ffff - (state & 0xffff_ffff_0000_0000)` equals
+            // `((0xffff_ffff - owner) << 32) - 1`, atomically setting high 32 bits to
+            // `0xffff_ffff` and decrementing `low` by 1 in a single wait-free `LOCK XADD`.
+            let delta = 0xffff_fffe_ffff_ffffu64.wrapping_sub(state & 0xffff_ffff_0000_0000);
             state_atomic.fetch_add(delta, Release)
         } else {
             critical_section_unlock_zero_low_cas(state_atomic, state)

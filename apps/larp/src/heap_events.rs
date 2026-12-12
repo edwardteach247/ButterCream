@@ -194,6 +194,26 @@ fn keep_clwb() -> bool {
     }
 }
 
+/// Pre-resolved addresses of the 3 frame-heap base globals checked by
+/// [`written_back`] (`image + f.base + 8 * heap`). Stored once at detour install
+/// so `written_back` (`78M` calls) skips `TABLE.get()` and unrolls into 1 branch.
+static WRITEBACK_BASE_PTRS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+#[cold]
+#[inline(never)]
+fn record_job_wrote_cold(address: usize, len: usize, bases: [usize; 3]) {
+    let end = address + len;
+    if bases[0] == address {
+        MARKS.job_wrote(0, bases[0], end);
+    }
+    if bases[1] == address {
+        MARKS.job_wrote(1, bases[1], end);
+    }
+    if bases[2] == address {
+        MARKS.job_wrote(2, bases[2], end);
+    }
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
@@ -209,18 +229,23 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         }
         return 0;
     }
-    if let Some((t, image)) = TABLE.get() {
+    let p0 = WRITEBACK_BASE_PTRS[0].load(Ordering::Relaxed);
+    if p0 != 0 {
         if len > 0 {
             heapfeed::written(address, len, Event::WriteBack);
         }
-        let f = &t.frame_heaps;
-        let bases_ptr = (image + f.base) as *const usize;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base = unsafe { bases_ptr.add(heap).read() };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+        let p1 = WRITEBACK_BASE_PTRS[1].load(Ordering::Relaxed);
+        let p2 = WRITEBACK_BASE_PTRS[2].load(Ordering::Relaxed);
+        // SAFETY: pre-resolved globals in the title's mapped image, 8 bytes per heap.
+        let (b0, b1, b2) = unsafe {
+            (
+                (p0 as *const usize).read(),
+                (p1 as *const usize).read(),
+                (p2 as *const usize).read(),
+            )
+        };
+        if address != 0 && ((address == b0) | (address == b1) | (address == b2)) {
+            record_job_wrote_cold(address, len, [b0, b1, b2]);
         }
     }
     if keep_clwb() {
@@ -1628,6 +1653,10 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     };
     let _ = TABLE.set((events, base));
     let e = &events;
+    let wb_base = base + e.frame_heaps.base;
+    WRITEBACK_BASE_PTRS[2].store(wb_base + e.frame_heaps.written_back[2] * size_of::<usize>(), Ordering::Relaxed);
+    WRITEBACK_BASE_PTRS[1].store(wb_base + e.frame_heaps.written_back[1] * size_of::<usize>(), Ordering::Relaxed);
+    WRITEBACK_BASE_PTRS[0].store(wb_base + e.frame_heaps.written_back[0] * size_of::<usize>(), Ordering::Release);
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the

@@ -1229,6 +1229,7 @@ impl Table {
     }
 
     /// Entry `i`, if its page is made.
+    #[inline(always)]
     fn made(&self, i: u32) -> Option<&Entry> {
         self.0.get(i as usize / PAGE)?.get()?.entries.get(i as usize % PAGE)
     }
@@ -1258,6 +1259,7 @@ fn entry(i: u32) -> Option<&'static Entry> {
 }
 
 /// The table's entry `i`, if its page is made.
+#[inline(always)]
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
@@ -1268,6 +1270,7 @@ pub(super) fn entry_used(i: u32) -> u64 {
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -1460,8 +1463,12 @@ struct Named {
     /// By the record's words (generation above, `i` below): the entry and
     /// the generation it was given out at.
     by_record: Map<(u32, u32)>,
-    /// By the address the view names (a mip handle's value, for a view of
-    /// one): the entries given out there, with their records' words.
+    /// Exact-point mip handles (`crate::mips::is_handle(place)`, bit 62 set,
+    /// strictly disjoint from title memory addresses): O(1) hash insert/remove
+    /// instead of B-tree search/rebalance.
+    by_mip: Map<PlaceEntries>,
+    /// By title memory address (placed textures and streamed buffer pieces):
+    /// ordered map supporting range removals in [`left`].
     by_place: std::collections::BTreeMap<u64, PlaceEntries>,
     free: Vec<u32>,
     /// Entries never given out start here.
@@ -1495,12 +1502,23 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
-    match named.by_place.entry(place) {
-        std::collections::btree_map::Entry::Vacant(v) => {
-            v.insert(PlaceEntries::One((i, key)));
+    if crate::mips::is_handle(place) {
+        match named.by_mip.entry(place) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(PlaceEntries::One((i, key)));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().push((i, key));
+            }
         }
-        std::collections::btree_map::Entry::Occupied(mut o) => {
-            o.get_mut().push((i, key));
+    } else {
+        match named.by_place.entry(place) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(PlaceEntries::One((i, key)));
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                o.get_mut().push((i, key));
+            }
         }
     }
     count(N::Named);
@@ -1535,10 +1553,24 @@ pub(crate) fn left(start: u64, end: u64) {
             count(N::NamedEnded);
         });
     };
-    // Exact-point fast path (mip handles & single-address removals): one B-tree lookup+remove.
+    // Exact-point fast path (mip handles & single-address removals): O(1) hash for mip handles.
     if end == start.saturating_add(1) {
-        if let Some(entries) = named.by_place.remove(&start) {
+        let removed = if crate::mips::is_handle(start) {
+            named.by_mip.remove(&start)
+        } else {
+            named.by_place.remove(&start)
+        };
+        if let Some(entries) = removed {
             retire_entries(&mut named.by_record, &mut named.free, entries);
+        }
+        return;
+    }
+    if crate::mips::is_handle(start) {
+        let keys: Vec<u64> = named.by_mip.keys().copied().filter(|&p| p >= start && p < end).collect();
+        for p in keys {
+            if let Some(entries) = named.by_mip.remove(&p) {
+                retire_entries(&mut named.by_record, &mut named.free, entries);
+            }
         }
         return;
     }
@@ -1872,6 +1904,21 @@ impl StageLookupCtx {
             heap_slots,
             placed_active: super::bound::placed_active(),
             tls,
+        }
+    }
+
+    /// Refreshes a previously captured [`StageLookupCtx`] on the same thread
+    /// when `moved_val` advances, avoiding redundant `STAGE_TLS`/`REGION`/`placed_active`
+    /// lookups across stages inside a single `bind_inner()` call.
+    #[inline(always)]
+    pub(crate) fn refresh_if_moved(&mut self, moved_val: u64) {
+        if self.moved != moved_val {
+            self.moved = moved_val;
+            if !self.tls.is_null() {
+                let bucket = self.frame_now & STAGE_TLS_FRAME_MASK;
+                // SAFETY: `self.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
+                unsafe { (&mut *self.tls).sync_epoch(moved_val, bucket) };
+            }
         }
     }
 
@@ -2357,11 +2404,28 @@ enum Shows {
 }
 
 /// The view at `p`, which a live list took ([`Shows`]).
+#[inline(always)]
 fn live_ref<'a, T>(p: *const T) -> &'a T {
     // SAFETY: what a live list found is let go only after the list ends
     // (the module notes, "The order of lists"), and a [`Taken`] is used
     // within the bind that took it, while its list is live.
     unsafe { &*p }
+}
+
+/// Fused classification of a [`Taken`] view returned by [`Taken::resolve`]:
+/// inspects `Shows` ONCE without repeating `answer()` + `is_texture()` + `texture()` + `view()`.
+pub(crate) enum StagedResolved<'a> {
+    Buffer {
+        view: &'a View,
+        answer: Answer<'a>,
+    },
+    Texture {
+        view: &'a View,
+        texture: Option<&'a super::host::TextureUse>,
+    },
+    Other {
+        view: &'a View,
+    },
 }
 
 impl Taken {
@@ -2373,8 +2437,45 @@ impl Taken {
         Taken { shows: Shows::Framed(framed), found, made }
     }
 
+    /// Single-branch fused resolution for `draw::readable`: replaces separate
+    /// `answer()`, `is_texture()`, `texture()`, and `view()` calls (and removes
+    /// `Option::zip` overhead).
+    #[inline(always)]
+    pub(crate) fn resolve(&self) -> StagedResolved<'_> {
+        match &self.shows {
+            Shows::Kept(k) => {
+                let k: &Kept = live_ref(*k);
+                if let (Some((copy, at, len)), Some(range)) = (&k.resolved, k.range) {
+                    return StagedResolved::Buffer {
+                        view: &k.view,
+                        answer: ((copy, *at, *len), k.stamp, range),
+                    };
+                }
+                if k.is_texture {
+                    return StagedResolved::Texture {
+                        view: &k.view,
+                        texture: k.texture.as_ref(),
+                    };
+                }
+                StagedResolved::Other { view: &k.view }
+            }
+            Shows::Framed(f) => {
+                let f: &Framed = live_ref(*f);
+                if let Some((copy, at, len)) = &f.resolved {
+                    StagedResolved::Buffer {
+                        view: &f.view,
+                        answer: ((copy, *at, *len), f.stamp, f.range),
+                    }
+                } else {
+                    StagedResolved::Other { view: &f.view }
+                }
+            }
+        }
+    }
+
     /// The slot's index in the shader-visible view heap, which a list
     /// names.
+    #[inline(always)]
     pub(crate) fn index(&self) -> u32 {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).staged.index,
@@ -2382,6 +2483,7 @@ impl Taken {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn view(&self) -> &View {
         match &self.shows {
             Shows::Kept(k) => &live_ref(*k).view,
@@ -2390,6 +2492,8 @@ impl Taken {
     }
 
     /// Its resolved copy, if it has one.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
             (copy, *at, *len)
@@ -2397,7 +2501,10 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => {
                 let k: &Kept = live_ref(*k);
-                k.resolved.as_ref().zip(k.range).map(|(c, range)| (r(c), k.stamp, range))
+                match (&k.resolved, k.range) {
+                    (Some(c), Some(range)) => Some((r(c), k.stamp, range)),
+                    _ => None,
+                }
             }
             Shows::Framed(f) => {
                 let f: &Framed = live_ref(*f);
@@ -2408,6 +2515,8 @@ impl Taken {
 
     /// Of a texture view, what a use of it finds it to be, if its making
     /// kept that ([`Kept::texture`]).
+    #[allow(dead_code)]
+    #[inline(always)]
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).texture.as_ref(),
@@ -2417,7 +2526,8 @@ impl Taken {
 
     /// Cached `is_texture_view(self.view())` computed once when the `Kept` view
     /// was created (`Framed` views are strictly per-frame buffers).
-    #[inline]
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn is_texture(&self) -> bool {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).is_texture,
@@ -2923,6 +3033,7 @@ fn now() -> u64 {
 
 /// A use at frame `now` noted in `used`: written only if it is another
 /// frame's, so a view's word is written once a frame, not at every use.
+#[inline(always)]
 fn touch(used: &AtomicU64, now: u64) {
     if used.load(Relaxed) != now {
         used.store(now, Relaxed);
@@ -2932,6 +3043,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline(always)]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -2945,6 +3057,7 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
+#[inline(always)]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;

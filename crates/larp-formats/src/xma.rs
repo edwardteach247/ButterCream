@@ -521,11 +521,11 @@ fn next_frame_indexed(
 struct Bits<'a> {
     data: &'a [u8],
     end: usize,
-    byte_pos: usize,
-    /// Left-aligned cached bits: top `avail` bits are valid, lower `64 - avail` bits are 0.
-    /// Invariant: exact consumed bit position is always `(byte_pos << 3) - avail as usize`.
-    cache: u64,
-    avail: u32,
+    /// Bit limit below which an unaligned 8-byte load at `bit_pos >> 3` is
+    /// guaranteed in-bounds (`data.len().saturating_sub(7) * 8`), yielding
+    /// at least 57 valid MSB-aligned bits with zero refill branches.
+    fast_end: usize,
+    bit_pos: usize,
 }
 
 impl<'a> Bits<'a> {
@@ -534,54 +534,46 @@ impl<'a> Bits<'a> {
         Self {
             data,
             end,
-            byte_pos: 0,
-            cache: 0,
-            avail: 0,
+            fast_end: data.len().saturating_sub(7).saturating_mul(8),
+            bit_pos: 0,
         }
     }
 
     #[cfg(test)]
     #[inline(always)]
     fn new_at(data: &'a [u8], pos: usize, end: usize) -> Self {
-        let mut b = Self::new(data, end);
-        if pos != 0 {
-            b.skip(pos);
-        }
-        b
-    }
-
-    #[inline(always)]
-    fn ensure32(&mut self) {
-        if self.avail < 32 {
-            self.refill();
+        Self {
+            data,
+            end,
+            fast_end: data.len().saturating_sub(7).saturating_mul(8),
+            bit_pos: pos,
         }
     }
 
+    /// Returns the next 57..=64 bits left-aligned in a `u64` (zero-padded past
+    /// `data.len()`), branch-free across the entire frame body until the last 7 bytes.
     #[inline(always)]
-    fn refill(&mut self) {
-        let word = if self.byte_pos + 4 <= self.data.len() {
-            // SAFETY: `byte_pos + 4 <= data.len()` verified above.
-            let bytes = unsafe { self.data.as_ptr().add(self.byte_pos).cast::<[u8; 4]>().read_unaligned() };
-            self.byte_pos += 4;
-            u32::from_be_bytes(bytes)
+    fn peek(&self) -> u64 {
+        let byte = self.bit_pos >> 3;
+        let shift = (self.bit_pos & 7) as u32;
+        if self.bit_pos < self.fast_end {
+            // SAFETY: `bit_pos < (data.len() - 7) * 8` guarantees `byte + 8 <= data.len()`.
+            let bytes = unsafe { self.data.as_ptr().add(byte).cast::<[u8; 8]>().read_unaligned() };
+            u64::from_be_bytes(bytes) << shift
         } else {
-            self.refill32_tail()
-        };
-        self.cache |= u64::from(word) << (32 - self.avail);
-        self.avail += 32;
+            self.peek_tail(byte, shift)
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn refill32_tail(&mut self) -> u32 {
-        let mut buf = [0u8; 4];
-        if self.byte_pos < self.data.len() {
-            let rem = (self.data.len() - self.byte_pos).min(4);
-            buf[..rem].copy_from_slice(&self.data[self.byte_pos..self.byte_pos + rem]);
+    fn peek_tail(&self, byte: usize, shift: u32) -> u64 {
+        let mut buf = [0u8; 8];
+        if byte < self.data.len() {
+            let rem = self.data.len() - byte;
+            buf[..rem].copy_from_slice(&self.data[byte..]);
         }
-        // Always advance by 4 bytes to preserve `consumed() == (byte_pos << 3) - avail`.
-        self.byte_pos += 4;
-        u32::from_be_bytes(buf)
+        u64::from_be_bytes(buf) << shift
     }
 
     #[inline(always)]
@@ -589,19 +581,15 @@ impl<'a> Bits<'a> {
         if n == 0 {
             return 0;
         }
-        self.ensure32();
-        let v = (self.cache >> (64 - n)) as u32;
-        self.cache <<= n;
-        self.avail -= n;
+        let v = (self.peek() >> (64 - n)) as u32;
+        self.bit_pos += n as usize;
         v
     }
 
     #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.ensure32();
-        let v = (self.cache as i64) < 0;
-        self.cache <<= 1;
-        self.avail -= 1;
+        let v = (self.peek() as i64) < 0;
+        self.bit_pos += 1;
         v
     }
 
@@ -610,38 +598,19 @@ impl<'a> Bits<'a> {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self, n: usize) {
-        if n <= self.avail as usize {
-            if n == 64 {
-                self.cache = 0;
-            } else if n > 0 {
-                self.cache <<= n as u32;
-            }
-            self.avail -= n as u32;
-        } else {
-            let pos = self.consumed() + n;
-            let byte = pos >> 3;
-            let bit = (pos & 7) as u32;
-            self.byte_pos = byte;
-            self.cache = 0;
-            self.avail = 0;
-            if bit != 0 {
-                self.ensure32();
-                self.cache <<= bit;
-                self.avail -= bit;
-            }
-        }
+        self.bit_pos = self.bit_pos.saturating_add(n);
     }
 
     #[inline(always)]
     fn consumed(&self) -> usize {
-        (self.byte_pos << 3) - self.avail as usize
+        self.bit_pos
     }
 
     #[inline(always)]
     fn overread(&self) -> bool {
-        self.consumed() > self.end
+        self.bit_pos > self.end
     }
 }
 
@@ -733,8 +702,7 @@ impl Vlc {
 
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        bits.ensure32();
-        let v = (bits.cache >> 32) as u32;
+        let v = (bits.peek() >> 32) as u32;
         let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
         let mut e = self.primary[p];
         if e & VLC_SUBTABLE_FLAG != 0 {
@@ -743,60 +711,122 @@ impl Vlc {
             let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        let len = e >> 24;
-        bits.cache <<= len;
-        bits.avail -= len;
+        bits.bit_pos += (e >> 24) as usize;
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
-    }
-
-    /// Specialized run-level coefficient decode for `codes.coef`: one `ensure32()`
-    /// covers both the VLC (<= 22 bits) and the following sign bit (total <= 23 <= 32),
-    /// returning `(sym, sign_mask)` where `sym == 0` is escape, `sym == 1` is EOB,
-    /// and `sym > 1` packs `(run << 8) | (level << 1)` with `sign_mask` ready to OR
-    /// into the `f32` bit pattern (`0` positive, `0x8000_0000` negative).
-    #[inline(always)]
-    fn read_coef(&self, bits: &mut Bits) -> (u32, u32) {
-        bits.ensure32();
-        let v = (bits.cache >> 32) as u32;
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
-        let mut e = self.primary[p];
-        if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
-        }
-        let len = e >> 24;
-        bits.cache <<= len;
-        bits.avail -= len;
-        let sym = ((e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS) as u32;
-        if sym > 1 {
-            let sign_mask = ((!bits.cache >> 32) as u32) & 0x8000_0000;
-            bits.cache <<= 1;
-            bits.avail -= 1;
-            (sym, sign_mask)
-        } else {
-            (sym, 0)
-        }
     }
 }
 
-/// Precomputed IEEE-754 `f32` bit patterns for integer levels `0..=63` so the
-/// run-level hot loop avoids both secondary level-table indexing and int-to-float
-/// conversion (`f32::from_bits(COEF_LEVEL_BITS[level] | sign_mask)`).
-const COEF_LEVEL_BITS: [u32; 64] = {
-    let mut t = [0u32; 64];
-    let mut i = 0usize;
-    while i < 64 {
-        t[i] = (i as f32).to_bits();
-        i += 1;
+/// First-level width for the dedicated run-level coefficient table
+/// (`4096 × 4B = 16 KiB` primary table eliminates 12-bit subtable misses).
+const COEF_PRIMARY_BITS: usize = 12;
+
+/// Dedicated 12-bit packed run-level coefficient VLC table:
+/// - Leaf (normal coef, `sym > 1`): `((len + 1) << 24) | (run << 16) | ((level_f32.to_bits() >> 16) & 0xffff)`
+///   (lossless since all integer levels `1..=52` have zero low 16 bits in IEEE-754 `f32`, and `hi16 >= 0x3f80 > 1`)
+/// - Leaf (escape `0` / EOB `1`): `(len << 24) | sym` (`lo16 <= 1`)
+/// - Subtable pointer: `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`
+struct CoefVlc {
+    primary: Box<[u32; 1 << COEF_PRIMARY_BITS]>,
+    sub: Vec<u32>,
+}
+
+impl CoefVlc {
+    fn new(entries: impl Iterator<Item = (u16, u8)>, run: &[u16], level: &[f32]) -> Self {
+        let mut code = 0u64;
+        let mut codes: Vec<(u32, u8, u32)> = Vec::new();
+        for (sym, len) in entries {
+            let leaf = if sym <= 1 {
+                debug_assert!(len > 0 && len < 64);
+                (u32::from(len) << 24) | u32::from(sym)
+            } else {
+                let r = run[sym as usize];
+                let lv_bits = level[sym as usize].to_bits();
+                debug_assert!(r <= 255);
+                debug_assert_eq!(lv_bits & 0xffff, 0);
+                debug_assert!((lv_bits >> 16) > 1);
+                debug_assert!(len + 1 < 64);
+                (u32::from(len + 1) << 24) | (u32::from(r) << 16) | (lv_bits >> 16)
+            };
+            codes.push((code as u32, len, leaf));
+            code += 1 << (32 - len);
+        }
+        let mut primary = vec![0u32; 1 << COEF_PRIMARY_BITS].into_boxed_slice();
+        let mut sub = Vec::new();
+        let n = codes.len();
+        let bucket_shift = 32 - COEF_PRIMARY_BITS;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n {
+                u64::from(codes[idx + 1].0)
+            } else {
+                1u64 << 32
+            };
+            if next_start >= hi {
+                *slot = codes[idx].2;
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - COEF_PRIMARY_BITS;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n {
+                    u64::from(codes[k + 1].0)
+                } else {
+                    1u64 << 32
+                }
+                .min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                sub[base + a..base + b].fill(codes[k].2);
+                k += 1;
+            }
+            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+        }
+        let primary = primary.try_into().unwrap();
+        Self { primary, sub }
     }
-    t
-};
+
+    /// Looks up one coefficient entry from `bits`, advancing `bits.bit_pos` by
+    /// `len + 1` (normal coef including sign bit) or `len` (escape/EOB), and
+    /// returns `(packed_leaf, peek_word)` so the caller extracts the sign bit
+    /// directly from `peek_word << (consume - 1)` without a second bitstream load.
+    #[inline(always)]
+    fn read_packed(&self, bits: &mut Bits) -> (u32, u64) {
+        let w = bits.peek();
+        let v = (w >> 32) as u32;
+        let p = (v >> (32 - COEF_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << COEF_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
+        }
+        bits.bit_pos += (e >> 24) as usize;
+        (e, w)
+    }
+}
 
 struct Codes {
     scale: Vlc,
     scale_rl: Vlc,
+    coef_rl: [CoefVlc; 2],
+    #[cfg(test)]
     coef: [Vlc; 2],
     vec4: Vlc,
     vec2: Vlc,
@@ -809,6 +839,7 @@ fn codes() -> &'static Codes {
         let pairs = |t: &'static [(u16, u8)], offset: i32| {
             Vlc::new(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
         };
+        #[cfg(test)]
         let pack_coef = |s: u16, run: &[u16], level: &[f32]| -> i32 {
             if s <= 1 {
                 i32::from(s)
@@ -822,6 +853,15 @@ fn codes() -> &'static Codes {
         Codes {
             scale: pairs(&SCALE, -60),
             scale_rl: pairs(&SCALE_RL, 0),
+            coef_rl: [
+                CoefVlc::new(
+                    COEF0_SYMS.iter().copied().zip(COEF0_LENS),
+                    &COEF0_RUN,
+                    &COEF0_LEVEL,
+                ),
+                CoefVlc::new(COEF1.iter().copied(), &COEF1_RUN, &COEF1_LEVEL),
+            ],
+            #[cfg(test)]
             coef: [
                 Vlc::new(
                     COEF0_SYMS
@@ -2223,21 +2263,34 @@ impl Decoder {
                     (idx & 0xf) as u32,
                 ];
             }
-            for v in vals {
-                if v != 0 {
-                    b.ensure32();
-                    let sign_mask = ((!b.cache >> 32) as u32) & 0x8000_0000;
-                    b.cache <<= 1;
-                    b.avail -= 1;
-                    ch.coeffs[cur] = f32::from_bits((v as f32).to_bits() | sign_mask);
-                    num_zeros = 0;
-                    max_nz = cur + 1;
-                } else {
-                    ch.coeffs[cur] = 0.0;
-                    num_zeros += 1;
-                    rl_mode |= num_zeros > subframe_len >> 8;
+            let any_nz = (vals[0] | vals[1] | vals[2] | vals[3]) != 0;
+            if any_nz {
+                let mut signs = b.peek();
+                let mut sign_bits = 0usize;
+                for v in vals {
+                    if v != 0 {
+                        let sign_mask = ((!signs >> 32) as u32) & 0x8000_0000;
+                        signs <<= 1;
+                        sign_bits += 1;
+                        ch.coeffs[cur] = f32::from_bits((v as f32).to_bits() | sign_mask);
+                        num_zeros = 0;
+                        max_nz = cur + 1;
+                    } else {
+                        ch.coeffs[cur] = 0.0;
+                        num_zeros += 1;
+                        rl_mode |= num_zeros > subframe_len >> 8;
+                    }
+                    cur += 1;
                 }
-                cur += 1;
+                b.bit_pos += sign_bits;
+            } else {
+                ch.coeffs[cur] = 0.0;
+                ch.coeffs[cur + 1] = 0.0;
+                ch.coeffs[cur + 2] = 0.0;
+                ch.coeffs[cur + 3] = 0.0;
+                num_zeros += 4;
+                rl_mode |= num_zeros > subframe_len >> 8;
+                cur += 4;
             }
         }
         if b.overread() {
@@ -2246,19 +2299,23 @@ impl Decoder {
         }
         if cur < subframe_len {
             zero_f32(&mut ch.coeffs[cur..subframe_len]);
-            // `ff_wma_run_level_decode`, version 1 (fused VLC + sign + packed run/level).
+            // `ff_wma_run_level_decode`, version 1: 12-bit packed `CoefVlc`
+            // delivers `(consume_len << 24) | (run << 16) | level_f32_hi16` and
+            // extracts the sign bit directly from the same 64-bit peek word.
             let mask = subframe_len - 1;
             let mut offset = cur;
-            let coef_vlc = &codes.coef[table];
+            let coef_vlc = &codes.coef_rl[table];
             while offset < subframe_len {
-                let (sym, sign_mask) = coef_vlc.read_coef(&mut b);
-                if sym > 1 {
-                    offset += (sym >> 8) as usize;
-                    let level_bits = COEF_LEVEL_BITS[((sym & 0xff) >> 1) as usize];
+                let (e, w) = coef_vlc.read_packed(&mut b);
+                let lo16 = e & 0xffff;
+                if lo16 > 1 {
+                    let consume = e >> 24;
+                    let sign_mask = ((!(w << (consume - 1)) >> 32) as u32) & 0x8000_0000;
+                    offset += ((e >> 16) & 0xff) as usize;
                     let idx = offset & mask;
-                    ch.coeffs[idx] = f32::from_bits(level_bits | sign_mask);
+                    ch.coeffs[idx] = f32::from_bits((lo16 << 16) | sign_mask);
                     max_nz = max_nz.max(idx + 1);
-                } else if sym == 1 {
+                } else if lo16 == 1 {
                     break;
                 } else {
                     let value = large_value(&mut b) as i32;
@@ -2527,6 +2584,8 @@ impl Decoder {
                     continue;
                 }
                 let sf = &ch.saved_scale_factors[ch.scale_factors];
+                let sf_step = ch.scale_factor_step;
+                let base_exp = ch.quant_step - ch.max_scale_factor * sf_step;
                 for band in 0..self.num_bands {
                     let start = sfb[band];
                     if start >= nz {
@@ -2535,7 +2594,7 @@ impl Decoder {
                     // Every `sfb` boundary is 4-aligned and `coeffs[nz..subframe_len]` is +0.0,
                     // so scaling the full 4-aligned band keeps trailing zeros exact with zero tail.
                     let end = sfb[band + 1];
-                    let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
+                    let exp = base_exp + sf[band] * sf_step;
                     let quant = quants
                         .get((exp - QUANT_MIN) as usize)
                         .copied()
@@ -2596,7 +2655,8 @@ impl Decoder {
     }
 }
 
-/// Scales a 4-aligned coefficient band by `gain` using 8-wide AVX2 / 4-wide SSE.
+/// Scales a 4-aligned coefficient band by `gain` with dedicated `n == 4` SSE
+/// and `n == 8` AVX2 fast paths (most low-frequency XMA2 SFB bands are 4 or 8 bins).
 #[inline(always)]
 fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
     #[cfg(target_arch = "x86_64")]
@@ -2604,27 +2664,39 @@ fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
         use std::arch::x86_64::*;
         let n = coeffs.len();
         let ptr = coeffs.as_mut_ptr();
+        if n == 4 {
+            // SAFETY: `n == 4` guarantees 4 `f32` elements at `ptr`.
+            unsafe {
+                let vg4 = _mm_set1_ps(gain);
+                _mm_storeu_ps(ptr, _mm_mul_ps(_mm_loadu_ps(ptr), vg4));
+            }
+            return;
+        }
         let mut i = 0usize;
         #[cfg(target_feature = "avx2")]
         unsafe {
             let vg8 = _mm256_set1_ps(gain);
+            if n == 8 {
+                _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), vg8));
+                return;
+            }
             while i + 8 <= n {
                 let p = ptr.add(i);
                 _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vg8));
                 i += 8;
             }
         }
-        unsafe {
-            let vg4 = _mm_set1_ps(gain);
-            while i + 4 <= n {
-                let p = ptr.add(i);
-                _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
-                i += 4;
+        if i + 4 <= n {
+            unsafe {
+                let vg4 = _mm_set1_ps(gain);
+                while i + 4 <= n {
+                    let p = ptr.add(i);
+                    _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
+                    i += 4;
+                }
             }
         }
-        for c in &mut coeffs[i..] {
-            *c *= gain;
-        }
+        debug_assert_eq!(i, n);
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -2806,6 +2878,17 @@ fn to_i16(v: f32) -> i16 {
 #[inline]
 fn write_mono_i16(src: &[f32], dst: &mut [i16]) {
     #[cfg(target_arch = "x86_64")]
+    if src.len() >= 32
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+    {
+        // SAFETY: AVX-512F+BW verified; `src.len() == dst.len()` (`FRAME_SAMPLES == 512`).
+        unsafe {
+            write_mono_i16_avx512(src, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if src.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 verified; `src.len() == dst.len()` and divisible by 8 (`FRAME_SAMPLES == 512`).
         unsafe {
@@ -2815,6 +2898,37 @@ fn write_mono_i16(src: &[f32], dst: &mut [i16]) {
     }
     for (o, &s) in dst.iter_mut().zip(src) {
         *o = to_i16(s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn write_mono_i16_avx512(src: &[f32], dst: &mut [i16]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let scale = _mm512_set1_ps(32768.0);
+        let lo = _mm512_set1_ps(-32768.0);
+        let hi = _mm512_set1_ps(32767.0);
+        // `_mm512_packs_epi32(i0, i1)` interleaves 64-bit chunks across lanes:
+        // `[i0[0..4], i1[0..4], i0[4..8], i1[4..8], i0[8..12], i1[8..12], i0[12..16], i1[12..16]]`.
+        // One `vpermq` gathers `[0, 2, 4, 6, 1, 3, 5, 7]` into linear `[i0[0..16], i1[0..16]]`.
+        let perm_q = _mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0);
+        let n = src.len().min(dst.len());
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let i0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(sp.add(i)), scale), lo), hi));
+            let i1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(sp.add(i + 16)), scale), lo), hi));
+            let packed = _mm512_permutexvar_epi64(perm_q, _mm512_packs_epi32(i0, i1));
+            _mm512_storeu_si512(dp.add(i).cast(), packed);
+            i += 32;
+        }
+        while i < n {
+            *dp.add(i) = to_i16(*sp.add(i));
+            i += 1;
+        }
     }
 }
 
@@ -3257,6 +3371,49 @@ mod tests {
                 let got_sym = t.read(&mut bits);
                 assert_eq!((got_sym, bits.consumed()), (exp_sym, exp_len as usize), "v={v:#010x}");
             }
+        }
+        // Verify 12-bit packed `CoefVlc` matches `Vlc` across every boundary + random probes.
+        for tab in 0..2 {
+            let ref_vlc = &c.coef[tab];
+            let fast_vlc = &c.coef_rl[tab];
+            for &(code, _, _) in &ref_vlc.codes {
+                for v in [code.wrapping_sub(1), code, code.wrapping_add(1)] {
+                    for sign_bit in [0u8, 1u8] {
+                        let mut data = [0u8; 8];
+                        data[..4].copy_from_slice(&v.to_be_bytes());
+                        let mut b_ref = Bits::new(&data, 64);
+                        let sym = ref_vlc.read(&mut b_ref) as u32;
+                        let ref_len = b_ref.consumed();
+                        if sym > 1 {
+                            set_bits(&mut data, ref_len, 1, u32::from(sign_bit));
+                        }
+                        let mut b_fast = Bits::new(&data, 64);
+                        let (e, w) = fast_vlc.read_packed(&mut b_fast);
+                        let lo16 = e & 0xffff;
+                        if sym <= 1 {
+                            assert_eq!((lo16, b_fast.consumed()), (sym, ref_len));
+                        } else {
+                            let consume = e >> 24;
+                            let sign_mask = ((!(w << (consume - 1)) >> 32) as u32) & 0x8000_0000;
+                            let exp_run = sym >> 8;
+                            let exp_lv = ((sym & 0xff) >> 1) as f32;
+                            let exp_sign = if sign_bit == 0 { 0x8000_0000 } else { 0 };
+                            assert_eq!(b_fast.consumed(), ref_len + 1);
+                            assert_eq!((e >> 16) & 0xff, exp_run);
+                            assert_eq!((lo16 << 16) | sign_mask, exp_lv.to_bits() | exp_sign);
+                        }
+                    }
+                }
+            }
+        }
+        // Verify `write_mono_i16` matches scalar `to_i16` bit-for-bit across clamping & ties-even.
+        let mono_in: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| ((i as f32 - 256.0) / 200.0) + if i % 7 == 0 { 0.5 / 32768.0 } else { 0.0 })
+            .collect();
+        let mut mono_out = vec![0i16; FRAME_SAMPLES];
+        write_mono_i16(&mono_in, &mut mono_out);
+        for (i, (&s, &got)) in mono_in.iter().zip(&mono_out).enumerate() {
+            assert_eq!(got, to_i16(s), "mono sample {i} ({s})");
         }
     }
 

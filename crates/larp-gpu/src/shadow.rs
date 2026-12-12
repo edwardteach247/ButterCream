@@ -4350,10 +4350,138 @@ struct Entry<S = Arc<Shadow>> {
 }
 
 /// Title buffers spanning more than `WIDE_THRESHOLD` bytes are mirrored in a
-/// compact sorted side-index with running `prefix_max_end` so reverse B-tree
-/// lookups (`holding`, `holding_span`, `collect_overlapping_table`) stop in
-/// 1–3 steps once `key.0 + WIDE_THRESHOLD <= cutoff` instead of walking 64 entries.
-const WIDE_THRESHOLD: u64 = 256 << 10;
+/// compact sorted side-index with running `prefix_max_end` and inline entry
+/// metadata (`WideEntry`) so reverse B-tree lookups (`holding`, `holding_span`,
+/// `collect_overlapping_table`) stop in 1–3 steps once `key.0 + WIDE_THRESHOLD <= cutoff`
+/// and never re-probe `table.map` for wide buffers.
+const WIDE_THRESHOLD: u64 = 32 << 10;
+
+struct WideEntry {
+    start: u64,
+    resource: usize,
+    end: u64,
+    shadow: Option<Arc<Shadow>>,
+    object: Option<Arc<crate::bufobj::Object>>,
+    taken: bool,
+    taken_ring: bool,
+}
+
+#[derive(Clone, Copy)]
+enum HoldingEntry<'a> {
+    Map(&'a Entry),
+    Wide(&'a WideEntry),
+}
+
+impl<'a> HoldingEntry<'a> {
+    #[inline(always)]
+    fn end(self) -> u64 {
+        match self {
+            Self::Map(e) => e.end,
+            Self::Wide(w) => w.end,
+        }
+    }
+
+    #[inline(always)]
+    fn shadow(self) -> &'a Option<Arc<Shadow>> {
+        match self {
+            Self::Map(e) => &e.shadow,
+            Self::Wide(w) => &w.shadow,
+        }
+    }
+
+    #[inline(always)]
+    fn object(self) -> &'a Option<Arc<crate::bufobj::Object>> {
+        match self {
+            Self::Map(e) => &e.object,
+            Self::Wide(w) => &w.object,
+        }
+    }
+
+    #[inline(always)]
+    fn taken(self) -> bool {
+        match self {
+            Self::Map(e) => e.taken,
+            Self::Wide(w) => w.taken,
+        }
+    }
+
+    #[inline(always)]
+    fn taken_ring(self) -> bool {
+        match self {
+            Self::Map(e) => e.taken_ring,
+            Self::Wide(w) => w.taken_ring,
+        }
+    }
+}
+
+/// Lock-free 16-entry ring of recent pure-insert / shadow-fill `OPENED` deltas
+/// (seqlock-guarded by `seq`) paired with `OPENED_REMOVED` so
+/// `BARRIER_COPY_CACHE` selectively validates cached slots on non-overlapping
+/// buffer registrations instead of wiping all 2,048 entries on every `OPENED` bump.
+const OPENED_DELTA_CAP: usize = 16;
+
+struct OpenedDelta {
+    seq: AtomicU64,
+    start: AtomicU64,
+    end: AtomicU64,
+}
+
+impl OpenedDelta {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+        }
+    }
+}
+
+static OPENED_RING: [OpenedDelta; OPENED_DELTA_CAP] = [const { OpenedDelta::new() }; OPENED_DELTA_CAP];
+static OPENED_REMOVED: AtomicU64 = AtomicU64::new(0);
+/// Generation bumped only when a `BUFFERS` change overlaps the fed graphics heap
+/// (or before the fed heap is created), keeping `KeptCache::fed` warm across
+/// unrelated buffer registrations/releases.
+static FED_OPENED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn overlaps_fed(start: u64, end: u64) -> bool {
+    match crate::heapfeed::range() {
+        Some((fs, fe)) => start < fe && end > fs,
+        None => true,
+    }
+}
+
+/// Returns `true` if every `OPENED` delta in `(verified_opened, opened]` is
+/// still present in `OPENED_RING` and disjoint from `[address, end)`.
+#[inline]
+fn opened_deltas_disjoint(verified_opened: u64, opened: u64, address: u64, end: u64) -> bool {
+    let diff = opened.wrapping_sub(verified_opened);
+    if diff == 0 {
+        return true;
+    }
+    if diff > OPENED_DELTA_CAP as u64 {
+        return false;
+    }
+    let mut seq = verified_opened.wrapping_add(1);
+    for _ in 0..diff {
+        let slot = &OPENED_RING[(seq as usize) & (OPENED_DELTA_CAP - 1)];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 != seq {
+            return false;
+        }
+        let ds = slot.start.load(Ordering::Relaxed);
+        let de = slot.end.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) != seq {
+            return false;
+        }
+        if ds < end && address < de {
+            return false;
+        }
+        seq = seq.wrapping_add(1);
+    }
+    true
+}
 
 /// Lock-free 16,384-bit (2 KiB) 2-hash bloom filter of base addresses for
 /// registered buffers with `(end - start) % 16 != 0`. Sized for thousands of
@@ -4390,10 +4518,11 @@ fn unaligned_bloom_may_contain(base: u64) -> bool {
 
 struct BuffersTable {
     map: Buffers,
-    /// `(start, resource, end)` for all entries with `end - start > WIDE_THRESHOLD`,
-    /// kept sorted by `(start, resource)`.
-    wide: Vec<(u64, usize, u64)>,
-    /// Running prefix maximum of `wide[..=i].2` for O(1) early-stop backwards scans.
+    /// All entries with `end - start > WIDE_THRESHOLD`, kept sorted by
+    /// `(start, resource)` with inline shadow/object metadata so wide lookups
+    /// never re-probe `self.map`.
+    wide: Vec<WideEntry>,
+    /// Running prefix maximum of `wide[..=i].end` for O(1) early-stop backwards scans.
     wide_max_end: Vec<u64>,
     /// Per-bit refcounts for [`UNALIGNED_BLOOM`] (maintained under `BUFFERS.write()`).
     /// Values reaching `u16::MAX` stay pinned (still zero false negatives).
@@ -4439,35 +4568,45 @@ impl BuffersTable {
     }
 
     #[inline]
-    fn mark_opened(&self) {
-        OPENED.fetch_add(1, Ordering::Release);
+    fn mark_opened_range(&self, start: u64, end: u64, removed: bool) {
+        if overlaps_fed(start, end) {
+            FED_OPENED.fetch_add(1, Ordering::Release);
+        }
+        let next = OPENED.load(Ordering::Relaxed).wrapping_add(1);
+        if removed {
+            OPENED_REMOVED.fetch_add(1, Ordering::Release);
+            OPENED.store(next, Ordering::Release);
+        } else {
+            let slot = &OPENED_RING[(next as usize) & (OPENED_DELTA_CAP - 1)];
+            slot.seq.store(0, Ordering::Release);
+            slot.start.store(start, Ordering::Relaxed);
+            slot.end.store(end, Ordering::Relaxed);
+            slot.seq.store(next, Ordering::Release);
+            OPENED.store(next, Ordering::Release);
+        }
     }
 
     fn recompute_wide_max_from(&mut self, from: usize) {
         let mut cur = if from == 0 { 0 } else { self.wide_max_end[from - 1] };
         for i in from..self.wide.len() {
-            cur = cur.max(self.wide[i].2);
+            cur = cur.max(self.wide[i].end);
             self.wide_max_end[i] = cur;
         }
     }
 
-    fn wide_insert(&mut self, key: (u64, usize), end: u64) {
+    fn wide_set_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<Arc<Shadow>>) {
         if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
             return;
         }
-        let pos = self.wide.partition_point(|&(s, r, _)| (s, r) < key);
-        if pos < self.wide.len() && (self.wide[pos].0, self.wide[pos].1) == key {
-            self.wide[pos].2 = end;
-        } else {
-            self.wide.insert(pos, (key.0, key.1, end));
-            self.wide_max_end.insert(pos, 0);
+        let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
+        if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
+            self.wide[pos].shadow = shadow;
         }
-        self.recompute_wide_max_from(pos);
     }
 
     fn wide_remove(&mut self, key: (u64, usize)) {
-        let pos = self.wide.partition_point(|&(s, r, _)| (s, r) < key);
-        if pos < self.wide.len() && (self.wide[pos].0, self.wide[pos].1) == key {
+        let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
+        if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
             self.wide.remove(pos);
             self.wide_max_end.remove(pos);
             self.recompute_wide_max_from(pos);
@@ -4475,9 +4614,21 @@ impl BuffersTable {
     }
 
     fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
-        self.mark_opened();
         let new_end = entry.end;
         let new_unaligned = new_end.saturating_sub(key.0) & 15 != 0;
+        let wide_snapshot = if new_end.saturating_sub(key.0) > WIDE_THRESHOLD {
+            Some(WideEntry {
+                start: key.0,
+                resource: key.1,
+                end: entry.end,
+                shadow: entry.shadow.clone(),
+                object: entry.object.clone(),
+                taken: entry.taken,
+                taken_ring: entry.taken_ring,
+            })
+        } else {
+            None
+        };
         let old = self.map.insert(key, entry);
         let old_unaligned = old.as_ref().is_some_and(|prev| prev.end.saturating_sub(key.0) & 15 != 0);
         if new_unaligned && !old_unaligned {
@@ -4491,21 +4642,30 @@ impl BuffersTable {
         {
             self.wide_remove(key);
         }
-        if new_end.saturating_sub(key.0) > WIDE_THRESHOLD {
-            self.wide_insert(key, new_end);
+        if let Some(wide) = wide_snapshot {
+            let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
+            if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
+                self.wide[pos] = wide;
+            } else {
+                self.wide.insert(pos, wide);
+                self.wide_max_end.insert(pos, 0);
+            }
+            self.recompute_wide_max_from(pos);
         }
+        let span_end = old.as_ref().map_or(new_end, |p| new_end.max(p.end));
+        self.mark_opened_range(key.0, span_end, old.is_some());
         old
     }
 
     fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
         let old = self.map.remove(key)?;
-        self.mark_opened();
         if old.end.saturating_sub(key.0) & 15 != 0 {
             self.note_unaligned_sub(key.0);
         }
         if old.end.saturating_sub(key.0) > WIDE_THRESHOLD {
             self.wide_remove(*key);
         }
+        self.mark_opened_range(key.0, old.end, true);
         Some(old)
     }
 }
@@ -4566,28 +4726,62 @@ struct Kept {
     copy: std::rc::Rc<Arc<Shadow>>,
 }
 
-/// Per-thread answer cache for [`found`] and [`take_width`].
-/// A single `opened` generation guards the whole cache so stale entries clear
-/// immediately on any `OPENED` change. The fed graphics heap gets a dedicated
-/// slot checked first so non-fed buffer traffic can never evict it; non-fed
-/// hits move to index 0 so the hottest buffer stays at the front.
+/// Per-thread answer cache for [`found`] and [`find_bounded`].
+/// `fed` is guarded by its own `FED_OPENED` generation so non-fed buffer traffic
+/// never evicts it; `other` stores compact `(from, until, end)` spans in a
+/// contiguous 384-byte SoA array (`6` cache lines) with MRU promotion on hits,
+/// accessed via `UnsafeCell` (zero `RefCell` borrow-flag overhead).
 struct KeptCache {
-    opened: u64,
+    fed_opened: u64,
     fed: Option<Kept>,
-    other: Vec<Kept>,
+    opened: u64,
+    len: usize,
     next: usize,
+    spans: [(u64, u64, u64); KEPT],
+    other: [Option<Kept>; KEPT],
 }
 
 impl KeptCache {
     const fn new() -> Self {
-        Self { opened: 0, fed: None, other: Vec::new(), next: 0 }
+        Self {
+            fed_opened: u64::MAX,
+            fed: None,
+            opened: u64::MAX,
+            len: 0,
+            next: 0,
+            spans: [(0, 0, 0); KEPT],
+            other: [const { None }; KEPT],
+        }
     }
 
-    fn reset(&mut self, opened: u64) {
-        self.fed = None;
-        self.other.clear();
+    #[inline]
+    fn reset_other(&mut self, opened: u64) {
+        for slot in &mut self.other[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
         self.next = 0;
         self.opened = opened;
+    }
+
+    #[inline]
+    fn swap_to_front(&mut self, i: usize) {
+        if i > 0 {
+            self.spans.swap(0, i);
+            self.other.swap(0, i);
+        }
+    }
+
+    #[inline]
+    fn remove_at(&mut self, i: usize) {
+        let last = self.len - 1;
+        if i != last {
+            self.spans[i] = self.spans[last];
+            self.other[i] = self.other[last].take();
+        } else {
+            self.other[i] = None;
+        }
+        self.len = last;
     }
 }
 
@@ -4630,8 +4824,8 @@ impl Found {
 const KEPT: usize = 16;
 
 thread_local! {
-    /// The thread's kept answers (dedicated fed-heap slot + MRU non-fed slots).
-    static KEPT_ANSWERS: std::cell::RefCell<KeptCache> = const { std::cell::RefCell::new(KeptCache::new()) };
+    /// The thread's kept answers (dedicated fed-heap slot + SoA MRU non-fed slots).
+    static KEPT_ANSWERS: std::cell::UnsafeCell<KeptCache> = const { std::cell::UnsafeCell::new(KeptCache::new()) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -4695,42 +4889,56 @@ pub(crate) struct Bounded {
     pub(crate) copy: Arc<Shadow>,
 }
 
-/// Lightweight TLS lookup for [`existing_copies_with`] that borrows the cached
-/// `&Arc<Shadow>` directly without cloning/dropping cross-core `Arc` refcounts.
+/// Lightweight TLS lookup for [`existing_copies_with`] that returns a thread-local
+/// `Rc<Arc<Shadow>>` (non-atomic refcount, zero cross-core bounce) and invokes
+/// `on_copy` after releasing the TLS borrow.
+#[inline]
 fn kept_single_copy_with(address: u64, end: u64, on_copy: &mut impl FnMut(&Arc<Shadow>)) -> bool {
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|cache| {
+    let hit: Option<std::rc::Rc<Arc<Shadow>>> = KEPT_ANSWERS.with(|cell| {
+        // SAFETY: leaf TLS access; `on_copy` is called only after this closure exits.
+        let cache = unsafe { &mut *cell.get() };
+        let fed_o = FED_OPENED.load(Ordering::Acquire);
+        if cache.fed_opened == fed_o {
+            if let Some(k) = &cache.fed
+                && k.from <= address
+                && end <= k.until
+                && end <= k.end
+            {
+                return Some(std::rc::Rc::clone(&k.copy));
+            }
+        } else {
+            cache.fed = None;
+            cache.fed_opened = fed_o;
+        }
+        let opened = OPENED.load(Ordering::Acquire);
         if cache.opened != opened {
-            cache.reset(opened);
-            return false;
+            cache.reset_other(opened);
+            return None;
         }
-        if let Some(k) = &cache.fed
-            && k.from <= address
-            && end <= k.until
-            && end <= k.end
-        {
-            on_copy(&k.copy);
-            return true;
-        }
-        for i in 0..cache.other.len() {
-            let k = &cache.other[i];
-            if k.from <= address && end <= k.until && end <= k.end {
+        let len = cache.len;
+        for i in 0..len {
+            let (from, until, kend) = cache.spans[i];
+            if from <= address && end <= until && end <= kend {
+                let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
                         note_small(&k.copy);
                     }
-                    if i > 0 {
-                        cache.other.swap(0, i);
-                    }
-                    on_copy(&cache.other[0].copy);
-                    return true;
+                    cache.swap_to_front(i);
+                    return Some(std::rc::Rc::clone(&cache.other[0].as_ref().unwrap().copy));
                 }
-                cache.other.swap_remove(i);
-                return false;
+                cache.remove_at(i);
+                return None;
             }
         }
+        None
+    });
+    if let Some(rc) = hit {
+        on_copy(&rc);
+        true
+    } else {
         false
-    })
+    }
 }
 
 /// Lightweight TLS lookup for [`existing_single_copy`] that checks the
@@ -4741,38 +4949,47 @@ fn kept_single_copy(address: u64, end: u64) -> Option<Arc<Shadow>> {
     found
 }
 
+#[inline]
 fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|cache| {
+    KEPT_ANSWERS.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrant calls.
+        let cache = unsafe { &mut *cell.get() };
+        let fed_o = FED_OPENED.load(Ordering::Acquire);
+        if cache.fed_opened == fed_o {
+            if let Some(k) = &cache.fed
+                && k.from <= address
+                && address < k.until
+                && end <= k.end
+            {
+                return Some(Bounded {
+                    from: k.from,
+                    until: k.until,
+                    end: k.end,
+                    opened: OPENED.load(Ordering::Acquire),
+                    object: k.object.clone(),
+                    copy: Arc::clone(&k.copy),
+                });
+            }
+        } else {
+            cache.fed = None;
+            cache.fed_opened = fed_o;
+        }
+        let opened = OPENED.load(Ordering::Acquire);
         if cache.opened != opened {
-            cache.reset(opened);
+            cache.reset_other(opened);
             return None;
         }
-        if let Some(k) = &cache.fed
-            && k.from <= address
-            && address < k.until
-            && end <= k.end
-        {
-            return Some(Bounded {
-                from: k.from,
-                until: k.until,
-                end: k.end,
-                opened,
-                object: k.object.clone(),
-                copy: Arc::clone(&k.copy),
-            });
-        }
-        for i in 0..cache.other.len() {
-            let k = &cache.other[i];
-            if k.from <= address && address < k.until && end <= k.end {
+        let len = cache.len;
+        for i in 0..len {
+            let (from, until, kend) = cache.spans[i];
+            if from <= address && address < until && end <= kend {
+                let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
                         note_small(&k.copy);
                     }
-                    if i > 0 {
-                        cache.other.swap(0, i);
-                    }
-                    let mru = &cache.other[0];
+                    cache.swap_to_front(i);
+                    let mru = cache.other[0].as_ref().unwrap();
                     return Some(Bounded {
                         from: mru.from,
                         until: mru.until,
@@ -4782,7 +4999,7 @@ fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
                         copy: Arc::clone(&mru.copy),
                     });
                 }
-                cache.other.swap_remove(i);
+                cache.remove_at(i);
                 return None;
             }
         }
@@ -4792,61 +5009,84 @@ fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
 /// end)`, if one does.
+#[inline]
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|cache| {
+    let hit: Option<std::rc::Rc<Arc<Shadow>>> = KEPT_ANSWERS.with(|cell| {
+        // SAFETY: leaf TLS access; `f` runs after this closure exits.
+        let cache = unsafe { &mut *cell.get() };
+        let fed_o = FED_OPENED.load(Ordering::Acquire);
+        if cache.fed_opened == fed_o {
+            if let Some(k) = &cache.fed
+                && k.from <= address
+                && address < k.until
+                && end <= k.end
+            {
+                return Some(std::rc::Rc::clone(&k.copy));
+            }
+        } else {
+            cache.fed = None;
+            cache.fed_opened = fed_o;
+        }
+        let opened = OPENED.load(Ordering::Acquire);
         if cache.opened != opened {
-            cache.reset(opened);
+            cache.reset_other(opened);
             return None;
         }
-        if let Some(k) = &cache.fed
-            && k.from <= address
-            && address < k.until
-            && end <= k.end
-        {
-            return Some(f(&k.copy));
-        }
-        for i in 0..cache.other.len() {
-            let k = &cache.other[i];
-            if k.from <= address && address < k.until && end <= k.end {
+        let len = cache.len;
+        for i in 0..len {
+            let (from, until, kend) = cache.spans[i];
+            if from <= address && address < until && end <= kend {
+                let k = cache.other[i].as_ref().unwrap();
                 if k.object.as_ref().is_none_or(|o| o.in_class()) {
                     if k.object.is_none() {
                         note_small(&k.copy);
                     }
-                    if i > 0 {
-                        cache.other.swap(0, i);
-                    }
-                    return Some(f(&cache.other[0].copy));
+                    cache.swap_to_front(i);
+                    return Some(std::rc::Rc::clone(&cache.other[0].as_ref().unwrap().copy));
                 }
-                cache.other.swap_remove(i);
+                cache.remove_at(i);
                 return None;
             }
         }
         None
-    })
+    });
+    hit.as_ref().map(f)
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; the fed heap has its own slot so
-/// non-fed buffers never evict it, and non-fed misses preserve slot 0 (MRU).
-fn keep(opened: u64, fed: bool, answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|cache| {
-        if cache.opened != opened {
-            cache.reset(opened);
-        }
+/// change has ended, with their copies; the fed heap has its own slot guarded
+/// by `FED_OPENED`, and non-fed misses preserve slot 0 (MRU).
+fn keep(opened: u64, fed_opened: u64, fed: bool, mut answer: Kept) {
+    KEPT_ANSWERS.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrant calls.
+        let cache = unsafe { &mut *cell.get() };
         if fed {
+            // Clamp `until` inside the fed buffer's own `end` so mutations
+            // outside the fed heap cannot narrow `[from, until)`.
+            answer.until = answer.until.min(answer.end);
+            cache.fed_opened = fed_opened;
             cache.fed = Some(answer);
             return;
         }
-        if let Some(existing) = cache.other.iter_mut().find(|k| k.from == answer.from && k.until == answer.until && k.end == answer.end) {
-            *existing = answer;
-            return;
+        if cache.opened != opened {
+            cache.reset_other(opened);
         }
-        if cache.other.len() < KEPT {
-            cache.other.push(answer);
+        let span = (answer.from, answer.until, answer.end);
+        for i in 0..cache.len {
+            if cache.spans[i] == span {
+                cache.other[i] = Some(answer);
+                return;
+            }
+        }
+        if cache.len < KEPT {
+            let idx = cache.len;
+            cache.spans[idx] = span;
+            cache.other[idx] = Some(answer);
+            cache.len = idx + 1;
         } else {
             let slot = 1 + (cache.next % (KEPT - 1));
-            cache.other[slot] = answer;
+            cache.spans[slot] = span;
+            cache.other[slot] = Some(answer);
             cache.next = cache.next.wrapping_add(1);
         }
     });
@@ -5765,6 +6005,7 @@ enum CachedCopies {
 struct BarrierCacheSlot {
     address: u64,
     len: u64,
+    verified_opened: u64,
     epoch: u32,
     copies: CachedCopies,
 }
@@ -5778,11 +6019,12 @@ struct BarrierCacheSet {
 
 struct BarrierCopyCache {
     opened: u64,
+    opened_removed: u64,
     loose_gen: u64,
     epoch: u32,
     sets: Option<Box<[BarrierCacheSet]>>,
     /// Set indices currently holding at least one `Single`/`Multi` `Arc<Shadow>`
-    /// so `sync()` drops stale `Arc`s promptly without scanning all 512 sets.
+    /// so `sync()` drops stale `Arc`s promptly without scanning all 1024 sets.
     arc_sets: Vec<u16>,
 }
 
@@ -5790,6 +6032,7 @@ impl BarrierCopyCache {
     const fn new() -> Self {
         Self {
             opened: u64::MAX,
+            opened_removed: u64::MAX,
             loose_gen: u64::MAX,
             epoch: 0,
             sets: None,
@@ -5816,9 +6059,13 @@ impl BarrierCopyCache {
     }
 
     #[inline]
-    fn sync(&mut self, opened: u64, loose_gen: u64) {
-        if self.opened != opened || self.loose_gen != loose_gen {
+    fn sync(&mut self, opened: u64, opened_removed: u64, loose_gen: u64) {
+        if self.opened_removed != opened_removed
+            || self.loose_gen != loose_gen
+            || opened.wrapping_sub(self.opened) > OPENED_DELTA_CAP as u64
+        {
             self.opened = opened;
+            self.opened_removed = opened_removed;
             self.loose_gen = loose_gen;
             if let Some(sets) = self.sets.as_deref_mut() {
                 for &idx in &self.arc_sets {
@@ -5839,6 +6086,10 @@ impl BarrierCopyCache {
                     }
                 }
             }
+        } else if self.opened != opened {
+            // Pure-insert / shadow-fill deltas <= 16: preserve cached slots and
+            // selectively validate each accessed slot against `OPENED_RING`.
+            self.opened = opened;
         }
     }
 
@@ -5846,18 +6097,28 @@ impl BarrierCopyCache {
     fn lookup_with(
         &mut self,
         opened: u64,
+        opened_removed: u64,
         loose_gen: u64,
         address: u64,
         len: u64,
         on_copy: &mut impl FnMut(&Arc<Shadow>),
     ) -> Option<ExistingCopies> {
-        self.sync(opened, loose_gen);
+        self.sync(opened, opened_removed, loose_gen);
         let sets = self.sets.as_deref_mut()?;
         let ep = self.epoch;
         let s = &mut sets[Self::set_idx(address, len)];
         for way in 0..2 {
-            let slot = &s.ways[way];
+            let slot = &mut s.ways[way];
             if slot.epoch == ep && slot.address == address && slot.len == len {
+                if slot.verified_opened != opened {
+                    if opened_deltas_disjoint(slot.verified_opened, opened, address, address.saturating_add(len)) {
+                        slot.verified_opened = opened;
+                    } else {
+                        slot.epoch = 0;
+                        slot.copies = CachedCopies::Empty;
+                        return None;
+                    }
+                }
                 s.lru = (way ^ 1) as u8;
                 return Some(match &slot.copies {
                     CachedCopies::Single(shadow) => {
@@ -5882,12 +6143,13 @@ impl BarrierCopyCache {
     fn insert(
         &mut self,
         opened: u64,
+        opened_removed: u64,
         loose_gen: u64,
         address: u64,
         len: u64,
         copies: CachedCopies,
     ) {
-        self.sync(opened, loose_gen);
+        self.sync(opened, opened_removed, loose_gen);
         let holds_arc = matches!(copies, CachedCopies::Single(_) | CachedCopies::Multi(_));
         let ep = self.epoch;
         let set_i = Self::set_idx(address, len);
@@ -5907,6 +6169,7 @@ impl BarrierCopyCache {
         s.ways[way] = BarrierCacheSlot {
             address,
             len,
+            verified_opened: opened,
             epoch: ep,
             copies,
         };
@@ -5919,8 +6182,8 @@ impl BarrierCopyCache {
 }
 
 thread_local! {
-    static BARRIER_COPY_CACHE: std::cell::RefCell<BarrierCopyCache> =
-        const { std::cell::RefCell::new(BarrierCopyCache::new()) };
+    static BARRIER_COPY_CACHE: std::cell::UnsafeCell<BarrierCopyCache> =
+        const { std::cell::UnsafeCell::new(BarrierCopyCache::new()) };
 }
 
 /// Pure B-tree overlap scan used by [`existing_copies`] (and unit-tested directly).
@@ -6028,27 +6291,25 @@ fn collect_overlapping_table(
         }
     }
     if let Some(stop_k) = stopped_key {
-        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        let mut i = table.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
         while i > 0 && table.wide_max_end[i - 1] > address {
             i -= 1;
-            let (ws, wr, wend) = table.wide[i];
-            if wend <= address {
+            let w = &table.wide[i];
+            if w.end <= address {
                 continue;
             }
-            if let Some(e) = table.map.get(&(ws, wr)) {
-                if e.object.as_ref().is_some_and(|o| !o.in_class()) {
-                    out.clear();
-                    return None;
-                }
-                if let Some(s) = &e.shadow
-                    && !push(s)
-                {
-                    out.clear();
-                    return None;
-                }
-                if e.end >= end {
-                    enclosed = true;
-                }
+            if w.object.as_ref().is_some_and(|o| !o.in_class()) {
+                out.clear();
+                return None;
+            }
+            if let Some(s) = &w.shadow
+                && !push(s)
+            {
+                out.clear();
+                return None;
+            }
+            if w.end >= end {
+                enclosed = true;
             }
         }
     }
@@ -6104,18 +6365,21 @@ pub(crate) fn existing_copies_with(
             None => ExistingCopies::Fallback,
         };
     }
-    // Check O(1) direct-mapped `BARRIER_COPY_CACHE` before scanning the 16-entry
+    // Check O(1) 2-way `BARRIER_COPY_CACHE` before scanning the 16-entry
     // `KEPT_ANSWERS.other` list, cutting linear TLS scans on repeated barrier targets.
     let use_cache = barrier_copy_cache_enabled();
     let cache_key = if use_cache {
         let o = OPENED.load(Ordering::Acquire);
+        let rem = OPENED_REMOVED.load(Ordering::Acquire);
         let lg = LOOSE_GEN.load(Ordering::Acquire);
-        if let Some(hit) =
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup_with(o, lg, address, len, &mut on_copy))
-        {
+        // SAFETY: `on_copy` callers (`barriers.rs`, `list.rs`, `existing_copies`) are leaf
+        // callbacks and never re-enter `BARRIER_COPY_CACHE`.
+        if let Some(hit) = BARRIER_COPY_CACHE.with(|cell| {
+            unsafe { &mut *cell.get() }.lookup_with(o, rem, lg, address, len, &mut on_copy)
+        }) {
             return hit;
         }
-        Some((o, lg))
+        Some((o, rem, lg))
     } else {
         None
     };
@@ -6131,11 +6395,14 @@ pub(crate) fn existing_copies_with(
         let map = buffers();
         collect_overlapping_table(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
     }) else {
-        if let Some((o, lg)) = cache_key
+        if let Some((o, rem, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
+            && OPENED_REMOVED.load(Ordering::Acquire) == rem
             && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+            BARRIER_COPY_CACHE.with(|cell| {
+                unsafe { &mut *cell.get() }.insert(o, rem, lg, address, len, CachedCopies::Fallback);
+            });
         }
         return ExistingCopies::Fallback;
     };
@@ -6151,12 +6418,14 @@ pub(crate) fn existing_copies_with(
             }
             if scratch.len() >= MAX_SCOPED_BARRIER_COPIES {
                 scratch.clear();
-                if let Some((o, lg)) = cache_key
+                if let Some((o, rem, lg)) = cache_key
                     && OPENED.load(Ordering::Acquire) == o
+                    && OPENED_REMOVED.load(Ordering::Acquire) == rem
                     && LOOSE_GEN.load(Ordering::Acquire) == lg
                 {
-                    BARRIER_COPY_CACHE
-                        .with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+                    BARRIER_COPY_CACHE.with(|cell| {
+                        unsafe { &mut *cell.get() }.insert(o, rem, lg, address, len, CachedCopies::Fallback);
+                    });
                 }
                 return ExistingCopies::Fallback;
             }
@@ -6165,8 +6434,9 @@ pub(crate) fn existing_copies_with(
     }
     if !scratch.is_empty() {
         let n = scratch.len();
-        if let Some((o, lg)) = cache_key
+        if let Some((o, rem, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
+            && OPENED_REMOVED.load(Ordering::Acquire) == rem
             && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
             let cached = if n == 1 {
@@ -6174,26 +6444,34 @@ pub(crate) fn existing_copies_with(
             } else {
                 CachedCopies::Multi(scratch.clone())
             };
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, cached));
+            BARRIER_COPY_CACHE.with(|cell| {
+                unsafe { &mut *cell.get() }.insert(o, rem, lg, address, len, cached);
+            });
         }
         for shadow in scratch.drain(..) {
             on_copy(&shadow);
         }
         ExistingCopies::Scoped(n)
     } else if found_enclosing && !crate::pager::in_arena(address as usize, len as usize) {
-        if let Some((o, lg)) = cache_key
+        if let Some((o, rem, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
+            && OPENED_REMOVED.load(Ordering::Acquire) == rem
             && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::NoneBacked));
+            BARRIER_COPY_CACHE.with(|cell| {
+                unsafe { &mut *cell.get() }.insert(o, rem, lg, address, len, CachedCopies::NoneBacked);
+            });
         }
         ExistingCopies::NoneBacked
     } else {
-        if let Some((o, lg)) = cache_key
+        if let Some((o, rem, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
+            && OPENED_REMOVED.load(Ordering::Acquire) == rem
             && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+            BARRIER_COPY_CACHE.with(|cell| {
+                unsafe { &mut *cell.get() }.insert(o, rem, lg, address, len, CachedCopies::Fallback);
+            });
         }
         ExistingCopies::Fallback
     }
@@ -6235,8 +6513,8 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
     if from > address || end > until {
         return None;
     }
-    let shadow = entry.shadow.as_ref()?;
-    if entry.object.as_ref().is_some_and(|o| !o.in_class()) {
+    let shadow = entry.shadow().as_ref()?;
+    if entry.object().as_ref().is_some_and(|o| !o.in_class()) {
         return None;
     }
     Some(Arc::clone(shadow))
@@ -6268,18 +6546,7 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(b);
     }
-    let copy = lookup(address, len, end)?;
-    if let Some(b) = kept_bounded(address, end) {
-        return Some(b);
-    }
-    Some(Bounded {
-        from: address,
-        until: address.saturating_add(1),
-        end,
-        opened: OPENED.load(Ordering::Acquire),
-        object: None,
-        copy,
-    })
+    lookup_bounded(address, len, end)
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -6414,12 +6681,12 @@ fn holding(table: &BuffersTable, address: u64, end: u64) -> Option<(u64, usize)>
         }
     }
     if let Some(stop_k) = stopped_key {
-        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        let mut i = table.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
         while i > 0 && table.wide_max_end[i - 1] >= end {
             i -= 1;
-            let (ws, wr, wend) = table.wide[i];
-            if wend >= end {
-                return Some((ws, wr));
+            let w = &table.wide[i];
+            if w.end >= end {
+                return Some((w.start, w.resource));
             }
         }
     }
@@ -6447,7 +6714,11 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// ([`Kept`]): from the start of the first buffer at or below `address`, or
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
-fn holding_span<'a>(table: &'a BuffersTable, address: u64, end: u64) -> Option<((u64, usize), &'a Entry, u64, u64)> {
+fn holding_span<'a>(
+    table: &'a BuffersTable,
+    address: u64,
+    end: u64,
+) -> Option<((u64, usize), HoldingEntry<'a>, u64, u64)> {
     let mut from_opt = None;
     let mut passed = 0u64;
     let mut stopped_key: Option<(u64, usize)> = None;
@@ -6463,29 +6734,26 @@ fn holding_span<'a>(table: &'a BuffersTable, address: u64, end: u64) -> Option<(
                 .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
                 .next()
                 .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, e, from.max(passed), until));
+            return Some((*k, HoldingEntry::Map(e), from.max(passed), until));
         }
         passed = passed.max(e.end);
     }
     if let Some(stop_k) = stopped_key
         && let Some(from) = from_opt
     {
-        let mut i = table.wide.partition_point(|&(s, r, _)| (s, r) <= stop_k);
+        let mut i = table.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
         while i > 0 && table.wide_max_end[i - 1] >= end {
             i -= 1;
-            let (ws, wr, wend) = table.wide[i];
-            if wend >= end {
+            let w = &table.wide[i];
+            if w.end >= end {
                 let until = table
                     .map
                     .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
                     .next()
                     .map_or(u64::MAX, |(k, _)| k.0);
-                let key = (ws, wr);
-                if let Some(e) = table.map.get(&key) {
-                    return Some((key, e, from.max(passed), until));
-                }
+                return Some(((w.start, w.resource), HoldingEntry::Wide(w), from.max(passed), until));
             }
-            passed = passed.max(wend);
+            passed = passed.max(w.end);
         }
     }
     None
@@ -6748,13 +7016,13 @@ struct Seen {
 }
 
 impl Seen {
-    fn of(entry: &Entry) -> Seen {
+    fn of(entry: HoldingEntry<'_>) -> Seen {
         Seen {
-            end: entry.end,
-            taken: entry.taken,
-            taken_ring: entry.taken_ring,
-            object: entry.object.clone(),
-            in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
+            end: entry.end(),
+            taken: entry.taken(),
+            taken_ring: entry.taken_ring(),
+            object: entry.object().clone(),
+            in_class: entry.object().as_ref().is_some_and(|o| o.in_class()),
         }
     }
 
@@ -6894,6 +7162,16 @@ mod one_maker {
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
 fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+    lookup_impl::<false>(address, len, end).map(|b| b.copy)
+}
+
+#[track_caller]
+fn lookup_bounded(address: u64, len: u64, end: u64) -> Option<Bounded> {
+    lookup_impl::<true>(address, len, end)
+}
+
+#[track_caller]
+fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Option<Bounded> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -6905,35 +7183,62 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, entry, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                let copy = missed(map, address, end, len)?;
+                return Some(Bounded {
+                    from: address,
+                    until: address.saturating_add(1),
+                    end,
+                    opened: OPENED.load(Ordering::Acquire),
+                    object: None,
+                    copy,
+                });
             };
-            if let Some(shadow) = &entry.shadow {
+            if let Some(shadow) = entry.shadow() {
                 // Any entry whose copy stands until the table is opened (or a
                 // buffer object leaves its class) is kept on this thread under
                 // the read lock so subsequent offsets in `[from, until)` skip
                 // the `BUFFERS` read lock and B-tree walk (e.g. indirect draw
                 // argument buffers, root SRVs, constant buffers, fed heap).
-                match &entry.object {
+                match entry.object() {
                     // A buffer object in its class: its copy as made.
                     Some(object) if object.in_class() => {
                         if shadow.has_direct() && !shadow.direct_ready.load(Ordering::Acquire) {
                             let shadow = shadow.clone();
                             drop(map);
                             shadow.wait_direct_ready();
-                            return Some(shadow);
+                            return Some(Bounded {
+                                from: address,
+                                until: address.saturating_add(1),
+                                end,
+                                opened: OPENED.load(Ordering::Acquire),
+                                object: None,
+                                copy: shadow,
+                            });
                         }
+                        let o = OPENED.load(Ordering::Acquire);
+                        let fo = FED_OPENED.load(Ordering::Acquire);
+                        let entry_end = entry.end();
+                        let bounded_obj = if NEED_BOUNDED { Some(object.clone()) } else { None };
                         keep(
-                            OPENED.load(Ordering::Acquire),
+                            o,
+                            fo,
                             false,
                             Kept {
                                 from,
                                 until,
-                                end: entry.end,
+                                end: entry_end,
                                 object: Some(object.clone()),
                                 copy: std::rc::Rc::new(shadow.clone()),
                             },
                         );
-                        return Some(shadow.clone());
+                        return Some(Bounded {
+                            from,
+                            until,
+                            end: entry_end,
+                            opened: o,
+                            object: bounded_obj,
+                            copy: shadow.clone(),
+                        });
                     }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
@@ -6943,31 +7248,49 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                             let shadow = shadow.clone();
                             drop(map);
                             shadow.wait_direct_ready();
-                            return Some(shadow);
+                            return Some(Bounded {
+                                from: address,
+                                until: address.saturating_add(1),
+                                end,
+                                opened: OPENED.load(Ordering::Acquire),
+                                object: None,
+                                copy: shadow,
+                            });
                         }
-                        let is_fed = entry.object.is_none() && shadow.fed;
+                        let is_fed = entry.object().is_none() && shadow.fed;
                         #[cfg(feature = "diagnostics")]
                         if is_fed {
                             KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                         }
+                        let o = OPENED.load(Ordering::Acquire);
+                        let fo = FED_OPENED.load(Ordering::Acquire);
+                        let entry_end = entry.end();
                         keep(
-                            OPENED.load(Ordering::Acquire),
+                            o,
+                            fo,
                             is_fed,
                             Kept {
                                 from,
                                 until,
-                                end: entry.end,
+                                end: entry_end,
                                 object: None,
                                 copy: std::rc::Rc::new(shadow.clone()),
                             },
                         );
                         note_small(shadow);
-                        return Some(shadow.clone());
+                        return Some(Bounded {
+                            from,
+                            until: if is_fed { until.min(entry_end) } else { until },
+                            end: entry_end,
+                            opened: o,
+                            object: None,
+                            copy: shadow.clone(),
+                        });
                     }
                 }
             }
-            let bytes = entry.end - key.0;
-            let plan = match &entry.object {
+            let bytes = entry.end() - key.0;
+            let plan = match entry.object() {
                 // A buffer object in its class: its copy is made at its first
                 // use, and title memory's bytes go up to it ahead of the next
                 // submission. Once it has left the class: its copy goes (the
@@ -6975,7 +7298,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => {
-                    Plan::Owned { taken_ring: entry.taken_ring }
+                    Plan::Owned { taken_ring: entry.taken_ring() }
                 }
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -7040,7 +7363,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     shadow.wait_direct_ready();
                 }
                 note_small(&shadow);
-                return Some(shadow);
+                return Some(Bounded {
+                    from: address,
+                    until: address.saturating_add(1),
+                    end,
+                    opened: OPENED.load(Ordering::Acquire),
+                    object: None,
+                    copy: shadow,
+                });
             }
             // A taken buffer whose title memory holds bytes the CPU wrote
             // (read here: a close may have said so since the plan) and a
@@ -7111,12 +7441,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 if first && copy.uploaded.is_none() {
                     entry.upload = false;
                 }
+                let entry_end = entry.end;
                 let old = if stale { entry.shadow.take() } else { None };
                 if old.is_some() {
-                    crate::descriptor::stage::changed(key.0, entry.end);
+                    crate::descriptor::stage::changed(key.0, entry_end);
                 }
                 entry.shadow = Some(copy.clone());
-                OPENED.fetch_add(1, Ordering::Release);
+                map.wide_set_shadow(key, entry_end, Some(copy.clone()));
+                map.mark_opened_range(key.0, entry_end, old.is_some());
                 drop(map);
                 if let Some(guard) = direct_first_guard {
                     if direct_first {
@@ -7141,7 +7473,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             note_small(&copy);
             crate::cardmem::placeline::note(&copy);
             crate::bufahead::note_created();
-            return Some(copy);
+            return Some(Bounded {
+                from: address,
+                until: address.saturating_add(1),
+                end,
+                opened: OPENED.load(Ordering::Acquire),
+                object: None,
+                copy,
+            });
         }
     }
 }
@@ -7500,17 +7839,17 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
     }
     let old = {
         let mut map = buffers_write();
-        let Some(entry) = map
+        let Some((&key, entry)) = map
             .map
             .range_mut((start, 0)..=(start, usize::MAX))
-            .map(|(_, e)| e)
-            .find(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
+            .find(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
         else {
             return false;
         };
         let end = entry.end;
         let old = entry.shadow.take();
-        OPENED.fetch_add(1, Ordering::Release);
+        map.wide_set_shadow(key, end, None);
+        map.mark_opened_range(start, end, true);
         crate::descriptor::stage::changed(start, end);
         old
     };

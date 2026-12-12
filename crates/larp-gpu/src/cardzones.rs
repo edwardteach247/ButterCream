@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -102,23 +102,30 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+/// Combined bitmask for `times()` and `CAPTURING` so `sums()` compiles to a
+/// single `cmp byte ptr [SUMS_STATE], 1` on the hot draw/dispatch path:
+/// - bit 0 (1): `LARP_CARD_TIMES` env var initialized
+/// - bit 1 (2): `LARP_CARD_TIMES` is enabled
+/// - bit 2 (4): `crate::profile` capture (`Shift+F11` / `F11`) is active
+static SUMS_STATE: AtomicU8 = AtomicU8::new(0);
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0). Cached in an `AtomicU8` (`0` = uninit, `1` = off, `2` = on)
-/// so hot-path callers (`mark`, `tablefill::add`) inline to a single byte load.
+/// set and not 0).
 #[inline(always)]
 pub(crate) fn times() -> bool {
-    static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_times(&ON),
+    let s = SUMS_STATE.load(Ordering::Relaxed);
+    if (s & 1) != 0 {
+        return (s & 2) != 0;
     }
+    init_times()
 }
 
 #[cold]
-fn init_times(slot: &AtomicU8) -> bool {
+#[inline(never)]
+fn init_times() -> bool {
     let on = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
-    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    let bits = if on { 3 } else { 1 };
+    SUMS_STATE.fetch_or(bits, Ordering::Relaxed);
     on
 }
 
@@ -142,14 +149,25 @@ fn init_pix_markers(slot: &AtomicU8) -> bool {
     on
 }
 
-/// Whether a profile capture (`crate::profile`, Shift+F11 / F11) is collecting
-/// sums right now.
-static CAPTURING: AtomicBool = AtomicBool::new(false);
-
 /// Whether the sums run now (`LARP_CARD_TIMES` or an active profile capture).
 #[inline(always)]
 pub(crate) fn sums() -> bool {
-    times() || CAPTURING.load(Ordering::Relaxed)
+    let s = SUMS_STATE.load(Ordering::Relaxed);
+    if s == 1 {
+        return false;
+    }
+    sums_slow(s)
+}
+
+#[cold]
+#[inline(never)]
+fn sums_slow(s: u8) -> bool {
+    if (s & 1) == 0 {
+        let on = init_times();
+        on || (SUMS_STATE.load(Ordering::Relaxed) & 4) != 0
+    } else {
+        (s & 6) != 0
+    }
 }
 
 /// Whether lists take timestamps or PIX markers at all right now.
@@ -981,7 +999,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// heaviest thirty.
 pub(crate) fn report() {
     // A capture keeps the sums of its window ([`capture_end`]).
-    if !times() || CAPTURING.load(Ordering::Relaxed) {
+    if !times() || (SUMS_STATE.load(Ordering::Relaxed) & 4) != 0 {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
@@ -1183,7 +1201,7 @@ fn covered(lists: &mut [(u64, u64)]) -> (u64, u64) {
 /// are on from here, from nothing, until [`capture_end`].
 pub(crate) fn capture_begin() {
     report();
-    CAPTURING.store(true, Ordering::Relaxed);
+    SUMS_STATE.fetch_or(4, Ordering::Relaxed);
     for queue in 0..2 {
         let _ = take_sums(queue);
         *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()) = Sum::default();
@@ -1200,7 +1218,7 @@ pub(crate) fn capture_begin() {
 /// lists that landed since [`capture_begin`] is the capture's. Lists still
 /// in the air are not read, and empty-list elision resumes immediately.
 pub(crate) fn capture_end() -> CardWindow {
-    CAPTURING.store(false, Ordering::Relaxed);
+    SUMS_STATE.fetch_and(!4, Ordering::Relaxed);
     let frames = FRAMES.swap(0, Ordering::Relaxed);
     let mut window = CardWindow { frames, full: FULL.swap(0, Ordering::Relaxed), ..Default::default() };
     let host = crate::host::host();

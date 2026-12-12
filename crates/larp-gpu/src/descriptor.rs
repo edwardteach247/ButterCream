@@ -171,11 +171,12 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// Conservative address envelope `[SHADER_HEAPS_MIN, SHADER_HEAPS_MAX)` across all
-/// live shader-visible descriptor heaps, rejecting the 99.14% non-shader CPU-heap
-/// writes in 2 relaxed integer compares without dereferencing `SHADER_HEAPS_READ`.
+/// Conservative address envelope `[SHADER_HEAPS_MIN, SHADER_HEAPS_MIN + SHADER_HEAPS_LEN)`
+/// across all live shader-visible descriptor heaps, rejecting the 99.14% non-shader CPU-heap
+/// writes in ONE unsigned range compare (`handle.wrapping_sub(min) < len`) without
+/// dereferencing `SHADER_HEAPS_READ`.
 static SHADER_HEAPS_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-static SHADER_HEAPS_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADER_HEAPS_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
@@ -189,7 +190,7 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let read = Box::leak(Box::new(heaps.clone()));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
     SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Relaxed);
-    SHADER_HEAPS_MAX.store(hi, std::sync::atomic::Ordering::Relaxed);
+    SHADER_HEAPS_LEN.store(hi.saturating_sub(lo), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether any shader-visible descriptor heap overlaps `[start, start + len)`.
@@ -198,8 +199,9 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;
     };
-    let max = SHADER_HEAPS_MAX.load(std::sync::atomic::Ordering::Relaxed);
-    if max == 0 || start >= max || end <= SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
+    if span == 0 || start >= min.saturating_add(span) || end <= min {
         return false;
     }
     // SAFETY: null, or a list published for the run.
@@ -210,12 +212,19 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-#[inline]
+#[inline(always)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    let max = SHADER_HEAPS_MAX.load(std::sync::atomic::Ordering::Relaxed);
-    if handle >= max || handle < SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+    let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
+    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    if handle.wrapping_sub(min) >= span {
         return None;
     }
+    shader_slot_slow(handle)
+}
+
+#[cold]
+#[inline(never)]
+fn shader_slot_slow<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
@@ -1455,11 +1464,17 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 /// The constant buffer view [`constant_words`] named.
-fn constant_of(i: u32, generation: u32) -> View {
+#[inline(always)]
+pub(super) fn constant_range(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+fn constant_of(i: u32, generation: u32) -> View {
+    let (addr, size) = constant_range(i, generation);
+    View::Constant(addr, size)
 }
 
 /// Zeroes struct padding and unused union tail words in a placed view
@@ -1548,6 +1563,20 @@ pub(crate) fn key_never_expires(i: u32, generation: u32) -> bool {
         PLACED => !is_ring_named(i, generation),
         _ => false,
     }
+}
+
+/// Lock-free shape decode for non-ring `PLACED` buffer views (`resource[0] == 1`)
+/// used by `HostHeap::make_from_with`'s `copy_run` buffer-null fast path without
+/// constructing a 128-byte `View::Placed`.
+#[inline]
+pub(super) fn placed_buffer_shape(i: u32, generation: u32) -> Option<(bool, u64, &'static [u32; 14], &'static [u32; 10])> {
+    if generation >> KIND_SHIFT != PLACED || is_ring_named(i, generation) {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let (unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    (resource[0] == 1).then_some((*unordered, address, resource, rest))
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle

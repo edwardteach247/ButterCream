@@ -1064,9 +1064,22 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
+struct CopyLut([(u32, usize, u16); 64]);
+
+impl Default for CopyLut {
+    fn default() -> Self {
+        Self([(0, 0, 0); 64])
+    }
+}
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
+    /// Generation counter for `copy_lut` (O(1) reset per `read_into`).
+    copy_gen: u32,
+    /// Direct-mapped 64-slot `(gen, arc_ptr, copy_idx)` cache eliminating O(N^2)
+    /// linear scans over `self.copies` inside `Read::texture`.
+    copy_lut: CopyLut,
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
     /// Resolvable buffer entries lowered to resource-scoped `D3D12_BUFFER_BARRIER`s,
@@ -1153,6 +1166,11 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.copy_gen = read.copy_gen.wrapping_add(1);
+    if read.copy_gen == 0 {
+        read.copy_lut.0.fill((0, 0, 0));
+        read.copy_gen = 1;
+    }
     read.says.clear();
     read.twins.clear();
     read.aliased_clears.clear();
@@ -1568,18 +1586,36 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let after = side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let tex_raw = copy.texture.as_raw();
         let copy_ptr = std::sync::Arc::as_ptr(copy);
+        let copy_key = copy_ptr as usize;
+        let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
+        let epoch = self.copy_gen;
         let at = if let Some(last) = self.copies.last()
             && std::sync::Arc::as_ptr(last) == copy_ptr
         {
             self.copies.len() - 1
-        } else if let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr) {
-            at
         } else {
-            self.copies.push(std::sync::Arc::clone(copy));
-            self.copies.len() - 1
+            let entry = self.copy_lut.0[lut_slot];
+            if entry.0 == epoch && entry.1 == copy_key {
+                entry.2 as usize
+            } else if entry.0 == epoch
+                && let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr)
+            {
+                if at <= u16::MAX as usize {
+                    self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                }
+                at
+            } else {
+                let at = self.copies.len();
+                self.copies.push(std::sync::Arc::clone(copy));
+                if at <= u16::MAX as usize {
+                    self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                }
+                at
+            }
         };
         if let Some(twin) = twin_opt {
             let [from, to] = r.layout;

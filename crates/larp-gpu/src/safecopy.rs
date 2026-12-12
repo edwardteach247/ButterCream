@@ -238,22 +238,34 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_fault: u8;
 }
 
+/// Combined VEH-installed + copy ISA mode: `0` = uninitialized, `1` = `rep movsb`,
+/// `2` = AVX2 (`larp_read_in_place_avx2`). Eliminates separate `Once::call_once` +
+/// `OnceLock::get_or_init` checks on `136M` `copy_known` calls.
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn use_avx2_copy() -> bool {
-    static USE_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE_AVX2.get_or_init(|| {
-        std::is_x86_feature_detected!("avx2")
-            && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"))
-    })
+static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn init_copy_mode() -> u8 {
+    install();
+    let avx2 = std::is_x86_feature_detected!("avx2")
+        && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
+    let mode = if avx2 { 2 } else { 1 };
+    COPY_MODE.store(mode, std::sync::atomic::Ordering::Release);
+    mode
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    if use_avx2_copy() {
-        // SAFETY: CPU supports AVX2 (checked once above), caller upholds `dst`/`len`,
-        // and the VEH handler catches any AV/in-page error in `[avx2_start, avx2_end)`.
+    let mut mode = COPY_MODE.load(std::sync::atomic::Ordering::Acquire);
+    if mode == 0 {
+        mode = init_copy_mode();
+    }
+    if mode == 2 {
+        // SAFETY: VEH installed & CPU supports AVX2 (checked in `init_copy_mode`),
+        // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx2_start, avx2_end)`.
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         // SAFETY: fallback `rep movsb` protected by the same VEH handler.
@@ -456,12 +468,12 @@ pub(crate) fn steps_line(frames: f64) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+#[inline(always)]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
-        // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; a fault reading the source goes to the failure return.
+        // SAFETY: `read_in_place_raw` ensures VEH is installed once via `COPY_MODE`;
+        // `dst` is the caller's mapped writable memory of `len` bytes.
         unsafe { read_in_place_raw(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]

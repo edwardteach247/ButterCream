@@ -654,7 +654,7 @@ impl Listed {
     pub(crate) fn key_bytes(&self) -> [u8; 16] {
         super::make::key_bytes_of(
             self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
-            self.graphics_raw().as_ref(),
+            self.graphics().as_deref(),
         )
     }
 }
