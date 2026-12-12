@@ -799,7 +799,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         // small frame/streaming reads, while the remaining bulk workers run at
         // `BELOW_NORMAL` priority (unless `LARP_DSTORAGE_PRIORITY=normal`) so heavy
         // background decompression never starves the 8 recording threads or submit.
-        let fast_workers = if workers >= 6 {
+        let fast_workers = if workers >= 10 {
             2
         } else if workers >= 3 {
             1
@@ -1958,6 +1958,10 @@ fn use_libdeflate() -> bool {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate_into_mode(source, out, use_libdeflate())
+}
+
+fn inflate_into_mode(source: &[u8], out: &mut [u8], libdeflate: bool) -> Result<usize, HRESULT> {
     thread_local! {
         static LIBDEFLATE: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
             std::cell::RefCell::new(larp_deflate::Decompressor::new());
@@ -1966,7 +1970,7 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    let valid_hdr = source.len() >= 6 && {
+    let valid_hdr = source.len() >= 2 && {
         let cmf = source[0];
         let flg = source[1];
         (cmf & 0x0f) == 8
@@ -1974,23 +1978,30 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             && (flg & 0x20) == 0
             && (((u16::from(cmf) << 8) | u16::from(flg)) % 31) == 0
     };
-    if use_libdeflate() && !out.is_empty() {
+    let raw_src = if valid_hdr { &source[2..] } else { source };
+    if libdeflate && !out.is_empty() {
         let fast = LIBDEFLATE.with_borrow_mut(|slot| {
             let d = slot.as_mut()?;
-            if valid_hdr
-                && let Ok(written) = d.deflate_raw(&source[2..source.len() - 4], out)
-            {
+            if let Ok(written) = d.deflate_raw(raw_src, out) {
                 return Some(written);
             }
-            d.zlib(source, out).ok()
+            if let Ok(written) = d.zlib(source, out) {
+                return Some(written);
+            }
+            valid_hdr.then(|| d.deflate_raw(source, out).ok()).flatten()
         });
         if let Some(written) = fast {
             return Ok(written);
         }
     }
+    if let Ok(written) =
+        RAW_INFLATE.with_borrow_mut(|state| inflate_run(state, false, raw_src, out))
+    {
+        return Ok(written);
+    }
     if valid_hdr
-        && let Ok(written) = RAW_INFLATE
-            .with_borrow_mut(|state| inflate_run(state, false, &source[2..source.len() - 4], out))
+        && let Ok(written) =
+            RAW_INFLATE.with_borrow_mut(|state| inflate_run(state, false, source, out))
     {
         return Ok(written);
     }
@@ -2297,5 +2308,47 @@ mod queue_tests {
             ZlibLookup::Hit(data) => assert_eq!(data.len(), 1024),
             _ => panic!("expected cache hit after 2-hit admission"),
         }
+    }
+
+    // Standard RFC 1950 zlib encoding of b"hello world":
+    // header: 0x78 0x9c, raw deflate: 0xcb 0x48 0xcd 0xc9 0xc9 0x57 0x28 0xcf 0x2f 0xca 0x49 0x01 0x00,
+    // adler32: 0x1a 0x0b 0x04 0x5d.
+    const ZLIB_HELLO: &[u8] = &[
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x01, 0x00,
+        0x1a, 0x0b, 0x04, 0x5d,
+    ];
+
+    fn assert_inflate_hello(source: &[u8]) {
+        let mut out = [0u8; 32];
+        let n = inflate_into(source, &mut out).expect("inflate_into (default/libdeflate)");
+        assert_eq!(&out[..n], b"hello world");
+
+        let mut fallback_out = [0u8; 32];
+        let fallback_n =
+            inflate_into_mode(source, &mut fallback_out, false).expect("inflate_into (zlib-rs)");
+        assert_eq!(&fallback_out[..fallback_n], b"hello world");
+    }
+
+    #[test]
+    fn inflate_into_handles_standard_rfc1950_zlib_stream() {
+        assert_inflate_hello(ZLIB_HELLO);
+    }
+
+    #[test]
+    fn inflate_into_handles_zlib_stream_with_64b_trailing_zero_padding() {
+        let mut padded = Vec::with_capacity(ZLIB_HELLO.len() + 64);
+        padded.extend_from_slice(ZLIB_HELLO);
+        padded.extend_from_slice(&[0u8; 64]);
+        assert_inflate_hello(&padded);
+    }
+
+    #[test]
+    fn inflate_into_handles_zlib_stream_missing_adler32_trailer() {
+        assert_inflate_hello(&ZLIB_HELLO[..ZLIB_HELLO.len() - 4]);
+    }
+
+    #[test]
+    fn inflate_into_handles_raw_rfc1951_deflate_stream() {
+        assert_inflate_hello(&ZLIB_HELLO[2..ZLIB_HELLO.len() - 4]);
     }
 }

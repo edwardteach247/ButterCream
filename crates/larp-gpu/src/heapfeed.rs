@@ -108,6 +108,11 @@ const EVENTS: usize = 9;
 /// Whether the title-side hooks are all in ([`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Cached `tracing::enabled!(DEBUG)` gate refreshed in `hooked()` and `line()`
+/// so Release `count()` exits in one relaxed load instead of 223M `tracing_core`
+/// dispatcher calls per PGO run.
+static DEBUG_COUNTS: AtomicBool = AtomicBool::new(false);
+
 /// Whether the heap is not fed: said once, at the first ask for its title
 /// buffer that finds it cannot be ([`feeding`], [`refused`]).
 static NOT_FED: AtomicBool = AtomicBool::new(false);
@@ -115,6 +120,7 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
+    DEBUG_COUNTS.store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
     HOOKED.store(true, Ordering::Relaxed);
 }
 
@@ -381,7 +387,7 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
 /// announcements on disjoint ranges within a 64 KiB page avoid false collisions
 /// while typical <=8 KiB writes stay inside ONE stripe with a single atomic pair).
 /// Uncontended lock/unlock is a single `cmpxchg`/`xchg`; contention spins briefly
-/// (8 pauses) then sleeps via `WaitOnAddress`.
+/// (64 stepped pauses + `SwitchToThread`) then sleeps via `WaitOnAddress`.
 const DIRECT_STRIPE_SHIFT: usize = 13;
 const DIRECT_STRIPES: usize = 2048;
 
@@ -421,6 +427,7 @@ impl StripeLock {
     #[inline(never)]
     fn lock_slow(&self) {
         let mut spins = 0u32;
+        let mut yielded = false;
         loop {
             let mut state = self.0.load(Ordering::Relaxed);
             if state == 0 {
@@ -436,6 +443,15 @@ impl StripeLock {
             if spins < 8 {
                 spins += 1;
                 std::hint::spin_loop();
+                continue;
+            }
+            if !yielded {
+                yielded = true;
+                // SAFETY: yields the current timeslice to another runnable thread
+                // before escalating to a kernel `WaitOnAddress` sleep.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SwitchToThread();
+                }
                 continue;
             }
             if state != 2 {
@@ -488,8 +504,10 @@ impl StripeLock {
 static DIRECT_LOCKS: [StripeLock; DIRECT_STRIPES] =
     [const { StripeLock(AtomicU32::new(0)) }; DIRECT_STRIPES];
 
+#[cfg(test)]
 struct SingleStripeGuard(usize);
 
+#[cfg(test)]
 impl Drop for SingleStripeGuard {
     #[inline(always)]
     fn drop(&mut self) {
@@ -497,6 +515,7 @@ impl Drop for SingleStripeGuard {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn lock_single_stripe(addr: usize) -> SingleStripeGuard {
     let idx = (addr >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
@@ -594,11 +613,17 @@ pub(crate) fn flush_wc() {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn count(at: usize, n: u64) {
-    if !(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG)) {
+    if !cfg!(feature = "diagnostics") && !DEBUG_COUNTS.load(Ordering::Relaxed) {
         return;
     }
+    count_slow(at, n);
+}
+
+#[cold]
+#[inline(never)]
+fn count_slow(at: usize, n: u64) {
     LOCAL_COUNTS.with(|l| {
         l.vals[at].set(l.vals[at].get() + n);
         let ops = l.ops.get() + 1;
@@ -985,18 +1010,24 @@ pub fn written(address: usize, len: usize, event: Event) {
                 // large WriteBack/TransientRelease flushes AND eliminates `Vec<usize>`.
                 let copy_chunked = |a: usize, b: usize| {
                     if ((a ^ (b - 1)) >> DIRECT_STRIPE_SHIFT) == 0 {
-                        let _stripe = lock_single_stripe(a);
+                        let lock = &DIRECT_LOCKS[(a >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
+                        lock.lock();
                         let dst = (direct + (a - start)) as *mut u8;
+                        // `take()` calls VEH-protected `safecopy` + `ReadProcessMemory` fallback and
+                        // cannot Rust-unwind, so direct lock/unlock avoids drop-glue unwind blocks.
                         take(a, dst, b - a);
+                        lock.unlock();
                         return;
                     }
                     let mut cur = a;
                     while cur < b {
                         let next_boundary = ((cur >> DIRECT_STRIPE_SHIFT) + 1) << DIRECT_STRIPE_SHIFT;
                         let chunk_end = next_boundary.min(b);
-                        let _stripe = lock_single_stripe(cur);
+                        let lock = &DIRECT_LOCKS[(cur >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
+                        lock.lock();
                         let dst = (direct + (cur - start)) as *mut u8;
                         take(cur, dst, chunk_end - cur);
+                        lock.unlock();
                         cur = chunk_end;
                     }
                 };
@@ -2103,6 +2134,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    DEBUG_COUNTS.store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;

@@ -166,6 +166,47 @@ unsafe fn init_tid_cold(tid_slot: *mut u32, init_tid: InitTlsTidFn) -> u32 {
     tid
 }
 
+const DEFAULT_CS_SPIN_CAP: u32 = 48;
+const CS_SPIN_CAP_UNINIT: u64 = u64::MAX;
+static CS_SPIN_CAP: AtomicU64 = AtomicU64::new(CS_SPIN_CAP_UNINIT);
+
+fn parse_cs_spin_cap(raw: Option<&str>) -> u32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_CS_SPIN_CAP;
+    };
+    if s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("uncapped")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("max")
+    {
+        return u32::MAX;
+    }
+    s.parse::<u32>().unwrap_or(DEFAULT_CS_SPIN_CAP)
+}
+
+#[cold]
+#[inline(never)]
+fn init_cs_spin_cap_cold() -> u32 {
+    let cap = parse_cs_spin_cap(std::env::var("LARP_RECOMP_CS_SPIN_CAP").ok().as_deref());
+    if CS_SPIN_CAP.swap(u64::from(cap), Relaxed) == CS_SPIN_CAP_UNINIT {
+        tracing::info!(
+            cap,
+            uncapped = (cap == u32::MAX),
+            "surgical recomp [sync]: critical-section spin cap (LARP_RECOMP_CS_SPIN_CAP)"
+        );
+    }
+    cap
+}
+
+#[inline(always)]
+fn cs_spin_cap() -> u32 {
+    let cached = CS_SPIN_CAP.load(Relaxed);
+    if cached != CS_SPIN_CAP_UNINIT {
+        return cached as u32;
+    }
+    init_cs_spin_cap_cold()
+}
+
 #[inline(always)]
 unsafe fn critical_section_lock_contended_impl(
     lock: *mut u8,
@@ -176,11 +217,12 @@ unsafe fn critical_section_lock_contended_impl(
     slow_wait: CritSectionWaitFn,
 ) {
     // SAFETY: caller ensures `lock` is valid for the title.
-    let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
+    let raw_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
+    let mut spin_budget = raw_budget.min(cs_spin_cap());
 
     // TTAS spin loop with unrolled stepped PAUSE backoff (1 -> 2 -> 4 -> 8 -> 16 pauses):
-    // reduces coherency-bus pressure and SMT pipeline stall while honoring the
-    // title's spin budget without inner loop counter overhead.
+    // reduces coherency-bus pressure and SMT pipeline stall while capping console
+    // spin budgets (1000-4000) so preempted owners on PC do not burn CPU cycles.
     if spin_budget != 0 {
         let mut backoff = 1u32;
         loop {
@@ -231,6 +273,14 @@ unsafe fn critical_section_lock_contended_impl(
             state = state_atomic.load(Relaxed);
         }
         state = state_atomic.load(Relaxed);
+        #[cfg(windows)]
+        if state != UNLOCKED_STATE {
+            // SAFETY: yield once to let a preempted lock owner run before OS wait.
+            unsafe {
+                windows_sys::Win32::System::Threading::SwitchToThread();
+            }
+            state = state_atomic.load(Relaxed);
+        }
     }
 
     // Contended fallback: CAS when unlocked, otherwise yield to the title's wait helper.
@@ -381,31 +431,19 @@ const MPMC_RING_STRIDE: usize = 0x6008;
 const MPMC_RING_MASK: u32 = 0x7ff; // 2048 slots
 const MPMC_RING_CAP: u32 = 0x800;
 
-/// Lock-free multi-priority Vyukov MPMC queue popper.
-///
-/// Layout of `pool` (`*const u8`):
-/// - `[pool + 0x08]`: `*mut u8` base pointer to array of priority rings
-/// - `[pool + 0x18]`: `i32` highest priority index (inclusive; `< 0` means none)
+/// Out-of-line Vyukov bounded MPMC dequeue (`+0x4d9da60`), invoked only when
+/// `recomp_mpmc_priority_pop` observes `head != tail`.
 ///
 /// Layout of each ring (`0x6008` bytes):
 /// - `[ring + 0x00]`: `AtomicU32` enqueue head
 /// - `[ring + 0x04]`: `AtomicU32` dequeue tail
 /// - `[ring + 0x08..0x2008]`: `[AtomicU32; 2048]` per-slot sequence numbers
 /// - `[ring + 0x2008..0x6008]`: `[u64; 2048]` per-slot payloads
-#[inline(always)]
-unsafe fn mpmc_try_pop_ring(ring: *mut u8) -> usize {
+#[inline(never)]
+unsafe fn mpmc_dequeue_nonempty(ring: *mut u8, mut tail: u32) -> usize {
     // SAFETY: `ring` points to a valid `0x6008`-byte Vyukov priority ring.
     unsafe {
-        // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
-        // halves memory ops across the empty-priority-ring scan.
-        let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
-        let head = ht as u32;
-        let mut tail = (ht >> 32) as u32;
-        if head == tail {
-            return 0;
-        }
         let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
-        // Vyukov bounded MPMC dequeue (inlined `+0x4d9da60`).
         loop {
             let slot_idx = (tail & MPMC_RING_MASK) as usize;
             let seq_atomic = &*(ring.add(0x08 + slot_idx * 4) as *const AtomicU32);
@@ -445,6 +483,11 @@ unsafe fn mpmc_try_pop_ring(ring: *mut u8) -> usize {
     }
 }
 
+/// Lock-free multi-priority Vyukov MPMC queue popper (`+0x4d9d9f0`).
+///
+/// Layout of `pool` (`*const u8`):
+/// - `[pool + 0x08]`: `*mut u8` base pointer to array of priority rings
+/// - `[pool + 0x18]`: `i32` highest priority index (inclusive; `< 0` means none)
 pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
     // SAFETY: `pool` is a valid RAGE priority queue array passed by the title.
     unsafe {
@@ -452,25 +495,26 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
         if top_prio < 0 {
             return 0;
         }
-        let mut prio = top_prio as usize;
         let base = (pool.add(0x08) as *const *mut u8).read();
-        let mut ring = base.add(prio * MPMC_RING_STRIDE);
+        let mut ring = base.add((top_prio as usize) * MPMC_RING_STRIDE);
 
-        // Peel `prio == 0` out of the scan loop: eliminates both the inner
-        // `if prio > 0` prefetch branch and `if prio == 0` exit branch, and
-        // computes `next_ring` once per iteration.
-        while prio > 0 {
-            let next_ring = ring.sub(MPMC_RING_STRIDE);
-            #[cfg(target_arch = "x86_64")]
-            std::arch::x86_64::_mm_prefetch(next_ring.cast(), std::arch::x86_64::_MM_HINT_T0);
-            let val = mpmc_try_pop_ring(ring);
-            if val != 0 {
-                return val;
+        loop {
+            // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
+            // keeps the hot empty-ring scan to ~4 instructions per ring without
+            // speculative L1 prefetches across the 24.5 KiB ring stride.
+            let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
+            let tail = (ht >> 32) as u32;
+            if (ht as u32) != tail {
+                let val = mpmc_dequeue_nonempty(ring, tail);
+                if val != 0 {
+                    return val;
+                }
             }
-            prio -= 1;
-            ring = next_ring;
+            if ring == base {
+                return 0;
+            }
+            ring = ring.sub(MPMC_RING_STRIDE);
         }
-        mpmc_try_pop_ring(ring)
     }
 }
 
@@ -1046,6 +1090,7 @@ pub(crate) fn init_base(base: usize) {
     CRIT_SECTION_WAIT_ADDR.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
     STREAMING_MGR_SLOT.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
     TITLE_TLS_INDEX.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
+    let _ = cs_spin_cap();
 }
 
 #[cfg(windows)]
@@ -1338,6 +1383,61 @@ mod tests {
             assert_eq!(seqs[0], 4);
             assert_eq!(seqs[1], 5);
             assert_eq!(DRAINED.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn critical_section_spin_cap_parses_default_zero_numeric_and_uncapped() {
+        assert_eq!(parse_cs_spin_cap(None), DEFAULT_CS_SPIN_CAP);
+        assert_eq!(parse_cs_spin_cap(Some("")), DEFAULT_CS_SPIN_CAP);
+        assert_eq!(parse_cs_spin_cap(Some("   ")), DEFAULT_CS_SPIN_CAP);
+        assert_eq!(parse_cs_spin_cap(Some("invalid")), DEFAULT_CS_SPIN_CAP);
+        assert_eq!(parse_cs_spin_cap(Some("-1")), DEFAULT_CS_SPIN_CAP);
+        assert_eq!(parse_cs_spin_cap(Some("0")), 0);
+        assert_eq!(parse_cs_spin_cap(Some(" 64 ")), 64);
+        assert_eq!(parse_cs_spin_cap(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_cs_spin_cap(Some("none")), u32::MAX);
+        assert_eq!(parse_cs_spin_cap(Some("NONE")), u32::MAX);
+        assert_eq!(parse_cs_spin_cap(Some("uncapped")), u32::MAX);
+        assert_eq!(parse_cs_spin_cap(Some("off")), u32::MAX);
+        assert_eq!(parse_cs_spin_cap(Some("max")), u32::MAX);
+
+        assert_eq!(4000u32.min(parse_cs_spin_cap(None)), 48);
+        assert_eq!(16u32.min(parse_cs_spin_cap(None)), 16);
+        assert_eq!(4000u32.min(parse_cs_spin_cap(Some("none"))), 4000);
+        assert_eq!(4000u32.min(parse_cs_spin_cap(Some("0"))), 0);
+
+        let expected =
+            parse_cs_spin_cap(std::env::var("LARP_RECOMP_CS_SPIN_CAP").ok().as_deref());
+        assert_eq!(cs_spin_cap(), expected);
+        assert_eq!(cs_spin_cap(), expected);
+    }
+
+    #[test]
+    fn mpmc_priority_pop_falls_through_unpublished_higher_ring_and_negative_top() {
+        let mut rings = vec![0u64; 2 * MPMC_RING_STRIDE / 8];
+        unsafe {
+            let r0 = rings.as_mut_ptr().cast::<u8>();
+            (r0 as *mut u32).write(1);
+            (r0.add(0x04) as *mut u32).write(0);
+            (r0.add(0x08) as *mut u32).write(1);
+            (r0.add(0x2008) as *mut usize).write(0xdead_beef);
+
+            // Ring 1 has head != tail (1 != 0) but seq[0] == 0 (producer not yet published).
+            let r1 = r0.add(MPMC_RING_STRIDE);
+            (r1 as *mut u32).write(1);
+            (r1.add(0x04) as *mut u32).write(0);
+            (r1.add(0x08) as *mut u32).write(0);
+
+            let mut pool_words = [0u64; 4];
+            let pool = pool_words.as_mut_ptr() as *mut u8;
+            (pool.add(0x08) as *mut *mut u8).write(r0);
+            (pool.add(0x18) as *mut i32).write(1);
+
+            assert_eq!(recomp_mpmc_priority_pop(pool), 0xdead_beef);
+
+            (pool.add(0x18) as *mut i32).write(-1);
+            assert_eq!(recomp_mpmc_priority_pop(pool), 0);
         }
     }
 }

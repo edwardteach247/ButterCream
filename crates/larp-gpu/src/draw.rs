@@ -252,7 +252,65 @@ fn precise_gfx_uav_stage() -> bool {
     init()
 }
 
-const RECT_INDIRECT_CACHE_SLOTS: usize = 4;
+/// Default ON (`LARP_SHARED_TABLE_READS=0` disables): when stage 0 of a
+/// multi-stage graphics pipeline builds/stands a root descriptor table shared
+/// with a later stage, pre-ready the union of both stages' `named_bits` in one
+/// `stand()` pass so stage 1 hits `fast_placed`.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn shared_table_reads_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_SHARED_TABLE_READS").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "draw: shared multi-stage table pre-readiness (LARP_SHARED_TABLE_READS)");
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Default ON (`LARP_DRAW_DIRTY_SKIP=0` disables): zero-dirty fast path in
+/// `State::execute_indirect` that skips `prepare_with_pipeline` when graphics
+/// state, host pipeline, epochs, persistent table writes, and plane-pass state
+/// are completely unchanged since the previous eligible draw on this list.
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn draw_dirty_skip_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_DRAW_DIRTY_SKIP").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "draw: zero-dirty ExecuteIndirect prepare skip (LARP_DRAW_DIRTY_SKIP)");
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+const RECT_INDIRECT_CACHE_SLOTS: usize = 16;
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
@@ -725,6 +783,11 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, dynamic depth bias, root signature, heaps.
     host_pipeline: usize,
+    /// Single-entry cache of `(title_pipeline, Some(&'static HostPipeline))` avoiding
+    /// repeated `pipeline::resolve_ready` dereferences across back-to-back draws with
+    /// the same bound pipeline. Cleared unconditionally on `set_pipeline`, `reset`,
+    /// and `clear_into`.
+    resolved_pipeline: (usize, Option<&'static HostPipeline>),
     /// Cached `(title_pipeline, traces_structures)` so `with_state` avoids repeated
     /// `host_pipeline()` lookups when checking RT compute queue trace cuts.
     pipeline_traces: (usize, bool),
@@ -845,6 +908,13 @@ pub(crate) struct State {
     indirect_args_cache: IndirectBufCache,
     #[cfg(not(feature = "diagnostics"))]
     indirect_count_cache: IndirectBufCache,
+    /// Monotonic counter bumped by every graphics state mutation so `execute_indirect`
+    /// can skip `prepare_with_pipeline` when consecutive draws share identical state.
+    #[cfg(not(feature = "diagnostics"))]
+    draw_state_gen: u64,
+    /// 64-byte inline snapshot of the last eligible clean graphics `execute_indirect`.
+    #[cfg(not(feature = "diagnostics"))]
+    last_draw: LastDrawClean,
     /// Per-list cast-use tracking (moved off TLS `CAST_USE_DIRTY`/`CAST_USE` to eliminate
     /// TLS lazy-init/RefCell overhead in `bind_inner` and `readable`).
     cast_use_dirty: bool,
@@ -896,6 +966,41 @@ impl IndirectBufCache {
             None
         }
     }
+}
+
+/// Compact 64-byte snapshot of the last eligible graphics `execute_indirect`
+/// (`LARP_DRAW_DIRTY_SKIP=1`). Every counter summed into `epoch_sum` and
+/// `persistent_writes_sum` is strictly monotonically non-decreasing while
+/// `list_id` is fixed, so an unchanged sum proves every constituent counter is
+/// unchanged in a single comparison.
+#[cfg(not(feature = "diagnostics"))]
+#[derive(Clone, Copy, Default)]
+struct LastDrawClean {
+    list_id: u64,
+    draw_state_gen: u64,
+    pso_raw: usize,
+    epoch_sum: u64,
+    persistent_writes_sum: u64,
+    persistent_ids: [u32; 4],
+    part: u32,
+    valid: bool,
+    indexed: bool,
+    persistent_len: u8,
+}
+
+#[cfg(not(feature = "diagnostics"))]
+const _: () = assert!(std::mem::size_of::<LastDrawClean>() == 64);
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn draw_epoch_sum(list: &HostList, seq: u64, opened: u64) -> u64 {
+    crate::descriptor::stage::moved()
+        .wrapping_add(seq)
+        .wrapping_add(list.refresh_epoch())
+        .wrapping_add(list.texture_writes())
+        .wrapping_add(list.uses_key().1)
+        .wrapping_add(opened)
+        .wrapping_add(crate::frame::current())
 }
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
@@ -1424,6 +1529,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.bump_draw_state();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -5576,11 +5682,54 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    #[inline(always)]
+    fn bump_draw_state(&mut self) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            self.last_draw.valid = false;
+        }
+    }
+
+    #[inline(always)]
+    fn invalidate_last_draw(&mut self) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.last_draw.valid = false;
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_pipeline(&mut self) -> Option<&'static HostPipeline> {
+        let p = self.pipeline;
+        if p == 0 {
+            return None;
+        }
+        if self.resolved_pipeline.0 == p
+            && let Some(hp) = self.resolved_pipeline.1
+        {
+            return Some(hp);
+        }
+        self.resolve_pipeline_slow(p)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_pipeline_slow(&mut self, p: usize) -> Option<&'static HostPipeline> {
+        let hp = crate::pipeline::resolve_ready(p as This);
+        if hp.is_some() {
+            self.resolved_pipeline = (p, hp);
+        }
+        hp
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if self.dirty {
             self.clear();
         }
         self.pipeline = pipeline as usize;
+        self.resolved_pipeline = (0, None);
+        self.bump_draw_state();
         self.dirty = true;
     }
 
@@ -5648,6 +5797,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            resolved_pipeline,
             pipeline_traces,
             host_depth_bias,
             dirty,
@@ -5691,6 +5841,10 @@ impl State {
             indirect_args_cache,
             #[cfg(not(feature = "diagnostics"))]
             indirect_count_cache,
+            #[cfg(not(feature = "diagnostics"))]
+            draw_state_gen,
+            #[cfg(not(feature = "diagnostics"))]
+            last_draw,
             cast_use_dirty,
             cast_use,
             local_drawn: _,
@@ -5764,6 +5918,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *resolved_pipeline = (0, None);
         *pipeline_traces = (0, false);
         *host_depth_bias = None;
         *dirty = false;
@@ -5822,6 +5977,8 @@ impl State {
             *root_srv_cache_mask = [0; 2];
             indirect_args_cache.list_id = 0;
             indirect_count_cache.list_id = 0;
+            *draw_state_gen = 0;
+            last_draw.valid = false;
         }
     }
 
@@ -5891,6 +6048,7 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.bump_draw_state();
         }
     }
 
@@ -5943,6 +6101,7 @@ impl State {
         } else {
             self.ff_dirty &= !FF_TOPOLOGY;
         }
+        self.bump_draw_state();
     }
 
     /// `LARP_RT_BUILD_QUEUE=compute`: whether the currently bound pipeline has
@@ -5972,6 +6131,10 @@ impl State {
         let next = pipeline as usize;
         let changed = self.pipeline != next;
         self.pipeline = next;
+        // Clear cached resolution unconditionally (even if `next == prev`) so a
+        // released title pipeline reused at the same address is never aliased.
+        self.resolved_pipeline = (0, None);
+        self.bump_draw_state();
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -5992,6 +6155,7 @@ impl State {
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
+        self.bump_draw_state();
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -6140,6 +6304,7 @@ impl State {
         if next != self.heaps {
             self.heaps = next;
             self.heap_tables = Default::default();
+            self.bump_draw_state();
         }
     }
 
@@ -6238,6 +6403,9 @@ impl State {
         }
         if mutated {
             self.table_gen[c] = self.table_gen[c].wrapping_add(1);
+            if !compute {
+                self.bump_draw_state();
+            }
         }
     }
 
@@ -6252,6 +6420,9 @@ impl State {
             self.root_srv_cache_mask[usize::from(compute)] &= !(1u8 << s);
         }
         set(self.roots(compute), slot, Root::View(address, size));
+        if !compute {
+            self.bump_draw_state();
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -6272,6 +6443,9 @@ impl State {
         }
         if c.write(offset as usize, values, fresh) {
             self.constants_gen[idx] = self.constants_gen[idx].wrapping_add(1);
+            if !compute {
+                self.bump_draw_state();
+            }
         }
     }
 
@@ -6289,6 +6463,7 @@ impl State {
         }
         if changed {
             self.input_vertex = None;
+            self.bump_draw_state();
         }
     }
 
@@ -6309,6 +6484,7 @@ impl State {
         }
         if changed {
             self.input_vertex = None;
+            self.bump_draw_state();
         }
     }
 
@@ -6317,6 +6493,7 @@ impl State {
         if self.index != next {
             self.index = next;
             self.input_index = None;
+            self.bump_draw_state();
         }
     }
 
@@ -6374,6 +6551,7 @@ impl State {
         }
         self.sync_targets_metadata();
         self.ff_dirty |= FF_TARGETS;
+        self.bump_draw_state();
     }
 
     /// Updates CPU-side `self.targets`, `self.depth`, `self.depth_state`,
@@ -6508,6 +6686,7 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         self.ff_dirty |= FF_VIEWPORTS;
+        self.bump_draw_state();
     }
 
     pub(crate) fn set_scissors(&mut self, rects: &[RECT]) {
@@ -6518,6 +6697,7 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         self.ff_dirty |= FF_SCISSORS;
+        self.bump_draw_state();
     }
 
     pub(crate) fn set_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
@@ -6533,6 +6713,7 @@ impl State {
         }
         self.blend = next;
         self.ff_dirty |= FF_BLEND;
+        self.bump_draw_state();
     }
 
     pub(crate) fn set_stencil_ref(&mut self, reference: u32) {
@@ -6542,6 +6723,7 @@ impl State {
         }
         self.stencil = Some(reference);
         self.ff_dirty |= FF_STENCIL;
+        self.bump_draw_state();
     }
 
     pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
@@ -6554,6 +6736,7 @@ impl State {
         }
         self.depth_bounds = Some(next);
         self.ff_dirty |= FF_DEPTH_BOUNDS;
+        self.bump_draw_state();
     }
 
     pub(crate) fn set_shading_rate(&mut self, base: u32, combiners: Option<[u32; 2]>) {
@@ -6569,6 +6752,7 @@ impl State {
         }
         self.shading_rate = Some(next);
         self.ff_dirty |= FF_SHADING_RATE;
+        self.bump_draw_state();
     }
 
     /// Dimensions of the currently bound render target (or depth target /
@@ -6609,6 +6793,7 @@ impl State {
         // preserves `vrs_bound` so post-cut rebinds avoid redundant compute work.
         self.vrs_bound = None;
         self.ff_dirty |= FF_SHADING_RATE_IMG;
+        self.bump_draw_state();
     }
 
     /// Flushes a dirty `RSSetShadingRateImage` before `State::bind` so any
@@ -6643,6 +6828,7 @@ impl State {
             self.host_heaps = [0; 2];
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.bump_draw_state();
             list.note_compute_stage();
         }
     }
@@ -6718,6 +6904,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.bump_draw_state();
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -6796,6 +6983,7 @@ impl State {
             dirty |= FF_SCISSORS;
         }
         self.ff_dirty |= dirty;
+        self.bump_draw_state();
     }
 
     /// The host list has none of the state the title set: mark all populated
@@ -6837,6 +7025,7 @@ impl State {
             dirty |= FF_SHADING_RATE_IMG;
         }
         self.ff_dirty |= dirty;
+        self.bump_draw_state();
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -6999,7 +7188,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
-        let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
+        let Some(p) = self.resolve_pipeline() else {
             return Prepare::Dropped;
         };
         if self.is_masked_out(p) {
@@ -7244,6 +7433,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.invalidate_last_draw();
         self.bind_inner(list, p, compute, true)
     }
 
@@ -7515,6 +7705,15 @@ impl State {
                             if !self.scratch.made.is_empty() {
                                 self.scratch.made.clear();
                             }
+                            #[cfg(not(feature = "diagnostics"))]
+                            let shared_reads: &[crate::pipeline::host::SharedTableRead] =
+                                if !compute && _stage_idx == 0 && shared_table_reads_enabled() {
+                                    &p.shared_table_reads
+                                } else {
+                                    &[]
+                                };
+                            #[cfg(feature = "diagnostics")]
+                            let shared_reads: &[crate::pipeline::host::SharedTableRead] = &[];
                             let view = self.table_lists(
                                 list,
                                 bl,
@@ -7522,6 +7721,7 @@ impl State {
                                 plan,
                                 compute,
                                 stage_stores,
+                                shared_reads,
                                 &mut made_offsets,
                                 &mut made_mask,
                                 &mut stage_counts,
@@ -7667,8 +7867,7 @@ impl State {
                 let dwords_usize = dwords as usize;
                 let idx = bind_idx;
                 if dwords_usize <= 64 {
-                    let mut stack_buf = [std::mem::MaybeUninit::<u32>::uninit(); 64];
-                    let mut written_mask = 0u64;
+                    let mut stack_buf = [0u32; 64];
                     let roots = if compute { &self.compute } else { &self.graphics };
                     let rc = &self.root_constants[idx];
                     for u in &t.host.user_data {
@@ -7707,19 +7906,9 @@ impl State {
                             }
                             _ => self.user_value(compute, u.slot, u.root, u.dword),
                         };
-                        let dst_i = u.index as usize;
-                        stack_buf[dst_i].write(val);
-                        written_mask |= 1u64 << dst_i;
+                        stack_buf[u.index as usize] = val;
                     }
-                    let full_mask = if dwords_usize == 64 { u64::MAX } else { (1u64 << dwords_usize) - 1 };
-                    let mut missing = full_mask & !written_mask;
-                    while missing != 0 {
-                        let k = missing.trailing_zeros() as usize;
-                        missing &= missing - 1;
-                        stack_buf[k].write(0);
-                    }
-                    // SAFETY: every element in `0..dwords_usize` was initialized above.
-                    let values = unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u32>(), dwords_usize) };
+                    let values = &stack_buf[..dwords_usize];
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe { self.sent.constants(list, compute, param, values) };
                 } else {
@@ -8538,11 +8727,12 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
             self.clear_rect_indirect_cache();
             list.bump_indirect_epoch();
         }
-        let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
+        let Some(p) = self.resolve_pipeline() else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             if crate::pipeline::is_skipped(self.pipeline as This) {
                 #[cfg(feature = "diagnostics")]
@@ -9418,6 +9608,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
             self.clear_rect_indirect_cache();
             list.bump_indirect_epoch();
@@ -9641,6 +9832,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         stores: bool,
+        shared_reads: &[crate::pipeline::host::SharedTableRead],
         made_offsets: &mut [u32; MADE_INLINE_SLOTS],
         made_mask: &mut u64,
         stage_counts: &mut Option<Counts>,
@@ -9660,6 +9852,7 @@ impl State {
             plan,
             compute,
             stores,
+            shared_reads,
             made_offsets,
             made_mask,
             stage_counts,
@@ -9699,6 +9892,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         stores: bool,
+        shared_reads: &[crate::pipeline::host::SharedTableRead],
         made_offsets: &mut [u32; MADE_INLINE_SLOTS],
         made_mask: &mut u64,
         stage_counts: &mut Option<Counts>,
@@ -9907,7 +10101,12 @@ impl State {
             } else {
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, stores, &mut built, stage_ctx_cache);
+                let (stand_reads, stand_stores) = if let Some(shared) = shared_reads.iter().find(|r| r.slot == slot) {
+                    (Reads { bits: &shared.named_bits, picks: reads.picks }, stores || shared.any_stores)
+                } else {
+                    (reads, stores)
+                };
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, stand_reads, stand_stores, &mut built, stage_ctx_cache);
                 let stood_placed = if stood.is_some()
                     && (!needs_slot_views || built.bytes.is_empty())
                     && table_plan.half_dwords.is_empty()
@@ -11840,6 +12039,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.invalidate_last_draw();
         if self.masked_out() {
             return;
         }
@@ -12152,6 +12352,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.invalidate_last_draw();
         if self.masked_out() {
             return;
         }
@@ -12241,6 +12442,158 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them.
+    #[cfg(not(feature = "diagnostics"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_record_last_draw_clean(
+        &mut self,
+        list: &HostList,
+        list_id: u64,
+        p: &HostPipeline,
+        pso_raw: usize,
+        indexed: bool,
+        moved_before: u64,
+        seq_before: u64,
+        refresh_before: u64,
+        tex_before: u64,
+        opened_before: u64,
+        frame_before: u64,
+    ) {
+        self.last_draw.valid = false;
+        if self.host_pipeline != pso_raw
+            || self.ff_dirty != 0
+            || self.quad_mask.is_some()
+            || !self.upload_blocks.is_empty()
+            || !self.input_copies.is_empty()
+            || self.part > u64::from(u32::MAX)
+            || (p.slots != 0 && self.input_vertex.is_none())
+            || (indexed && self.input_index.is_none())
+        {
+            return;
+        }
+        let moved_after = crate::descriptor::stage::moved();
+        let seq_after = crate::descriptor::stage::seq();
+        let refresh_after = list.refresh_epoch();
+        let tex_after = list.texture_writes();
+        let opened_after = crate::bufobj::opened();
+        let frame_after = crate::frame::current();
+        if moved_after != moved_before
+            || seq_after != seq_before
+            || refresh_after != refresh_before
+            || tex_after != tex_before
+            || opened_after != opened_before
+            || frame_after != frame_before
+        {
+            return;
+        }
+        let live_serial = self.live.serial();
+        let view_heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        let mut p_ids = [0u32; 4];
+        let mut p_len = 0usize;
+        let mut p_writes_sum = 0u64;
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if !plan.lists && !plan.table_used.is_empty() {
+                return;
+            }
+            for &(slot, _) in &stage.root_srvs {
+                if slot >= larp_shader::emit::sites::SLOT_RTAS {
+                    return;
+                }
+                if let Some(&Root::View(addr, _)) = self.graphics.get(usize::from(slot))
+                    && !crate::shadow::in_null_page(addr)
+                {
+                    let s_idx = usize::from(slot);
+                    if s_idx >= ROOT_SRV_CACHE_SLOTS
+                        || (self.root_srv_cache_mask[0] & (1u8 << s_idx)) == 0
+                    {
+                        return;
+                    }
+                    let c = self.root_srv_cache[0][s_idx];
+                    if c.list_id != list_id || c.seq != seq_after || c.opened != opened_after {
+                        return;
+                    }
+                }
+            }
+            if plan.lists {
+                let Some(heap) = view_heap else {
+                    return;
+                };
+                for tp in &plan.tables {
+                    if !tp.half_dwords.is_empty() {
+                        return;
+                    }
+                    let Some(&Root::Table(table)) = self.graphics.get(usize::from(tp.slot)) else {
+                        continue;
+                    };
+                    if heap.index(table).is_none() {
+                        return;
+                    }
+                    let Some(s) = self.table_slots[0]
+                        .get(usize::from(tp.slot))
+                        .filter(|s| s.table == table)
+                    else {
+                        return;
+                    };
+                    let (built, persistent_id) = match s.described {
+                        Described::Transient(_) => (&*s.built, None),
+                        Described::Persistent(pi) => {
+                            let Some(b) = self.persistent.get(pi) else {
+                                return;
+                            };
+                            (b, Some(pi))
+                        }
+                        Described::None => return,
+                    };
+                    if !built.made
+                        || built.list != list_id
+                        || built.part != self.part
+                        || built.live != live_serial
+                        || built.counts.moved != moved_after
+                    {
+                        return;
+                    }
+                    if built.owed != 0
+                        && (!tp.indexed.is_empty()
+                            || !tp.halves.is_empty()
+                            || built_owes_reads(built, Reads { bits: &tp.named_bits, picks: &[] }))
+                    {
+                        return;
+                    }
+                    if let Some(pi) = persistent_id
+                        && !p_ids[..p_len].contains(&pi)
+                    {
+                        if p_len >= p_ids.len() {
+                            return;
+                        }
+                        p_ids[p_len] = pi;
+                        p_len += 1;
+                        p_writes_sum = p_writes_sum.wrapping_add(built.writes);
+                    }
+                }
+            }
+        }
+        let uses_changed = list.uses_key().1;
+        let epoch_sum = moved_after
+            .wrapping_add(seq_after)
+            .wrapping_add(refresh_after)
+            .wrapping_add(tex_after)
+            .wrapping_add(uses_changed)
+            .wrapping_add(opened_after)
+            .wrapping_add(frame_after);
+        self.last_draw = LastDrawClean {
+            list_id,
+            draw_state_gen: self.draw_state_gen,
+            pso_raw,
+            epoch_sum,
+            persistent_writes_sum: p_writes_sum,
+            persistent_ids: p_ids,
+            part: self.part as u32,
+            valid: true,
+            indexed,
+            persistent_len: p_len as u8,
+        };
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -12253,7 +12606,7 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         // Single-dereference check for null / builder / skipped / pending pipeline.
-        let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
+        let Some(p) = self.resolve_pipeline() else {
             return IndirectOutcome::PipelinePending;
         };
         // (done: nothing of it exists)
@@ -12319,14 +12672,16 @@ impl State {
         // refcount bouncing); `hold_copy` guarantees both host buffers stay alive for
         // the entire command list past `ExecuteIndirect`.
         #[cfg(not(feature = "diagnostics"))]
-        let (args_buf_raw, offset, counter_raw) = {
+        let (list_id, seq, opened, indirect_missed, args_buf_raw, offset, counter_raw) = {
             let list_id = list.id();
             let seq = crate::descriptor::stage::seq();
             let opened = crate::bufobj::opened();
+            let mut indirect_missed = false;
             let (args_buf_raw, offset) =
                 if let Some(hit) = self.indirect_args_cache.hit(list_id, seq, opened, arguments, len) {
                     hit
                 } else {
+                    indirect_missed = true;
                     let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
                         why("arguments outside title buffers");
                         return IndirectOutcome::Dropped;
@@ -12357,6 +12712,7 @@ impl State {
                     if let Some(hit) = self.indirect_count_cache.hit(list_id, seq, opened, at, 4) {
                         Some(hit)
                     } else {
+                        indirect_missed = true;
                         match self.memo.find_ref(at, 4, Asker::Indirect) {
                             Some(s) => {
                                 let cacheable = s.only_held() && s.uploaded_object().is_none_or(|o| !o.lock_open());
@@ -12389,7 +12745,7 @@ impl State {
                 }
                 None => None,
             };
-            (args_buf_raw, offset, counter_raw)
+            (list_id, seq, opened, indirect_missed, args_buf_raw, offset, counter_raw)
         };
         #[cfg(feature = "diagnostics")]
         let (args_buf_raw, offset, _args_diag, counter_raw) = {
@@ -12433,7 +12789,7 @@ impl State {
         });
         // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
-        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride) = {
+        let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute) = {
             let mut ran_compute = false;
             let (owned_bounded, bounded_raw, at, exec_kind, exec_stride) = if expand_rects {
                 let list_id = list.id();
@@ -12529,11 +12885,14 @@ impl State {
             if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.bump_draw_state();
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (owned_bounded, bounded_raw, at, exec_kind, exec_stride)
+            (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute)
         };
+        #[cfg(feature = "diagnostics")]
+        let _ = ran_compute;
         let _keep_owned = owned_bounded;
         let signature_raw = if self.last_indirect_sig.2 != 0
             && self.last_indirect_sig.0 == exec_kind
@@ -12552,9 +12911,101 @@ impl State {
             raw
         };
         let ran = match exec_kind {
+            #[cfg(feature = "diagnostics")]
             DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
-            MESH => self.prepare_with_pipeline(list, p, false),
-            DISPATCH => self.bind(list, p, true),
+            #[cfg(not(feature = "diagnostics"))]
+            DRAW | INDEXED => {
+                let indexed = exec_kind == INDEXED;
+                let pso_raw = p.pso.as_raw() as usize;
+                let eligible = draw_dirty_skip_enabled()
+                    && p.simple_draw_eligible
+                    && !expand_rects
+                    && parts.is_none()
+                    && !ran_compute
+                    && self.quad_mask.is_none()
+                    && self.upload_blocks.is_empty()
+                    && !crate::cardzones::active()
+                    && !crate::hudless::wanted()
+                    && !crate::postfx::on();
+                if eligible {
+                    let (seq_now, opened_now) = if indirect_missed {
+                        (crate::descriptor::stage::seq(), crate::bufobj::opened())
+                    } else {
+                        (seq, opened)
+                    };
+                    let mut skipped = false;
+                    if self.last_draw.valid
+                        && self.last_draw.list_id == list_id
+                        && u64::from(self.last_draw.part) == self.part
+                        && self.last_draw.draw_state_gen == self.draw_state_gen
+                        && self.last_draw.pso_raw == pso_raw
+                        && self.host_pipeline == pso_raw
+                        && self.ff_dirty == 0
+                        && (!indexed || self.last_draw.indexed)
+                    {
+                        let epoch_sum = draw_epoch_sum(list, seq_now, opened_now);
+                        if epoch_sum == self.last_draw.epoch_sum {
+                            let mut p_sum = 0u64;
+                            let p_len = usize::from(self.last_draw.persistent_len);
+                            for &pi in &self.last_draw.persistent_ids[..p_len] {
+                                p_sum = p_sum.wrapping_add(crate::tablefill::writes(pi));
+                            }
+                            if p_sum == self.last_draw.persistent_writes_sum {
+                                match list.take_pass_state() {
+                                    crate::host::PASS_STATE_NONE => {
+                                        skipped = true;
+                                    }
+                                    crate::host::PASS_STATE_FULL => {
+                                        self.set_again(list);
+                                    }
+                                    crate::host::PASS_STATE_KEEP_HEAPS => {
+                                        self.set_again_after_plane_pass();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if skipped {
+                        true
+                    } else {
+                        let moved_before = crate::descriptor::stage::moved();
+                        let refresh_before = list.refresh_epoch();
+                        let tex_before = list.texture_writes();
+                        let frame_before = crate::frame::current();
+                        let ok = self.prepare_with_pipeline(list, p, indexed);
+                        if ok {
+                            self.try_record_last_draw_clean(
+                                list,
+                                list_id,
+                                p,
+                                pso_raw,
+                                indexed,
+                                moved_before,
+                                seq_now,
+                                refresh_before,
+                                tex_before,
+                                opened_now,
+                                frame_before,
+                            );
+                        } else {
+                            self.last_draw.valid = false;
+                        }
+                        ok
+                    }
+                } else {
+                    self.last_draw.valid = false;
+                    self.prepare_with_pipeline(list, p, indexed)
+                }
+            }
+            MESH => {
+                self.invalidate_last_draw();
+                self.prepare_with_pipeline(list, p, false)
+            }
+            DISPATCH => {
+                self.invalidate_last_draw();
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

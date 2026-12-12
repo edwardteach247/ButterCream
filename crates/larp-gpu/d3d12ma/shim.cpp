@@ -74,14 +74,54 @@ static const size_t TLS_INFO_SLOTS = 128;
 
 typedef int (*LarpMayGrowFn)(UINT64 block_bytes);
 
+static const int POOL_COUNT = 5;
+static const UINT64 REGULAR_SPLIT_BYTES = 512ULL << 10;
+static const UINT64 SMALL_SPLIT_BYTES = 16ULL << 10;
+
 struct Heaps {
     D3D12MA::Allocator* allocator;
-    // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
-    D3D12MA::Pool* pools[3];
+    // [0] regular non-RT/DS <= 512 KiB (or all regular non-RT/DS when !sharded),
+    // [1] regular non-RT/DS > 512 KiB,
+    // [2] RT/DS targets (MSAA allowed, optional high residency priority),
+    // [3] 4 KiB small non-RT/DS <= 16 KiB (or all 4 KiB small when !sharded),
+    // [4] 4 KiB small non-RT/DS > 16 KiB.
+    D3D12MA::Pool* pools[POOL_COUNT];
     UINT64 block;
+    bool sharded;
     SRWLOCK info_lock;
     std::unordered_map<AllocInfoKey, AllocInfoCached, AllocInfoKeyHash> info_cache;
 };
+
+static bool sharded_pools_enabled() {
+    char buf[32] = {};
+    DWORD n = GetEnvironmentVariableA("LARP_D3D12MA_SHARDS", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return true;
+    const char* s = buf;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    size_t len = 0;
+    while (s[len] != '\0') ++len;
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) --len;
+    auto eq_ci = [&](const char* lit, size_t lit_len) {
+        if (len != lit_len) return false;
+        for (size_t i = 0; i < lit_len; ++i) {
+            char c = s[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            if (c != lit[i]) return false;
+        }
+        return true;
+    };
+    return !(eq_ci("0", 1) || eq_ci("off", 3) || eq_ci("false", 5));
+}
+
+static D3D12MA::Pool* pick_pool(Heaps* heaps, bool on_small, int target, UINT64 size) {
+    if (target) {
+        return heaps->pools[2];
+    }
+    if (on_small) {
+        return heaps->pools[(heaps->sharded && size > SMALL_SPLIT_BYTES) ? 4 : 3];
+    }
+    return heaps->pools[(heaps->sharded && size > REGULAR_SPLIT_BYTES) ? 1 : 0];
+}
 
 struct AllocInfoTlsEntry {
     const Heaps* heaps;
@@ -105,20 +145,22 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    const bool sharded = sharded_pools_enabled();
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
-    for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
+    for (int i = 0; SUCCEEDED(hr) && i < POOL_COUNT; ++i) {
+        const bool is_target = (i == 2);
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        // Non-RT/DS pools ([0] and [2]) never hold MSAA textures; denying MSAA on
+        pool.HeapFlags = holds(is_target) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        // Non-RT/DS pools ([0], [1], [3], [4]) never hold MSAA textures; denying MSAA on
         // them drops D3D12 heap alignment from 4 MiB to 64 KiB, saving WDDM padding.
-        pool.Flags = (i == 1) ? D3D12MA::POOL_FLAG_NONE : D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED;
+        pool.Flags = is_target ? D3D12MA::POOL_FLAG_NONE : D3D12MA::POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED;
         pool.BlockSize = block;
-        // Keep one block warm for all three placed texture pools
-        // (regular non-RT/DS, RT/DS targets, and 4 KiB small) so transitions
-        // never stall on 0<->1 block churn.
-        pool.MinBlockCount = 1;
-        if (rtds_high_priority && i == 1) {
+        // Keep one block warm for primary pools ([0] regular <=512 KiB, [2] RT/DS targets,
+        // [3] 4 KiB <=16 KiB) so transitions never stall on 0<->1 block churn; overflow
+        // shards ([1] regular >512 KiB, [4] 4 KiB >16 KiB) start at 0 blocks.
+        pool.MinBlockCount = (i == 0 || i == 2 || i == 3) ? 1 : 0;
+        if (rtds_high_priority && is_target) {
             pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
         }
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
@@ -131,8 +173,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     }
     Heaps* out = new Heaps();
     out->allocator = made.allocator;
-    for (int i = 0; i < 3; ++i) out->pools[i] = made.pools[i];
+    for (int i = 0; i < POOL_COUNT; ++i) out->pools[i] = made.pools[i];
     out->block = block;
+    out->sharded = sharded;
     InitializeSRWLock(&out->info_lock);
     out->info_cache.reserve(2048);
     *heaps = out;
@@ -254,7 +297,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = pick_pool(heaps, on_small, target, info->SizeInBytes);
         // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
         // `STRATEGY_MIN_MEMORY` (which linearly walks `prevListIndex` under the
         // exclusive pool mutex, causing 35-51 ms `create_tex` lock-convoy hitches).
@@ -361,7 +404,7 @@ static HRESULT alloc_with(
     }
     const int target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::ALLOCATION_DESC in = {};
-    in.CustomPool = heaps->pools[on_small ? 2 : target];
+    in.CustomPool = pick_pool(heaps, on_small, target, info.SizeInBytes);
     // Use D3D12MA's default O(1) TLSF first-fit (`nextListIndex`) instead of
     // `STRATEGY_MIN_MEMORY` to eliminate exclusive pool-mutex streaming hitches.
     D3D12MA::Allocation* piece = nullptr;

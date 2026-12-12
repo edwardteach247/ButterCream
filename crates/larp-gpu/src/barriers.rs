@@ -1922,6 +1922,21 @@ impl Wait {
     }
 }
 
+/// Default ON (`LARP_EXACT_CLAMP_SYNC=0` disables): scope `clamp_before`
+/// buffer barriers to the exact producer stages/accesses that write indirect
+/// argument buffers (`COMPUTE_SHADING | COPY | CLEAR_UAV`, `UNORDERED_ACCESS |
+/// COPY_DEST`) instead of `SYNC_ALL` / `ACCESS_COMMON`.
+fn exact_clamp_sync_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_EXACT_CLAMP_SYNC").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "barriers: exact clamp_before sync/access scope (LARP_EXACT_CLAMP_SYNC)");
+        on
+    })
+}
+
 /// Records a resource-scoped `D3D12_BUFFER_BARRIER` ordering `src` (and
 /// optional distinct `count`) into `COMPUTE_SHADING | SHADER_RESOURCE` right
 /// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
@@ -1931,18 +1946,26 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
         return;
     }
     list.mark_gpu_barrier_work();
+    let (sync_before, access_before) = if exact_clamp_sync_enabled() {
+        (
+            SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV,
+            ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+        )
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
     let src_raw = src.as_raw();
     let mut barriers = [
         Buffer {
-            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
-            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            sync: [sync_before, SYNC_COMPUTE_SHADING],
+            access: [access_before, ACCESS_SHADER_RESOURCE],
             resource: src_raw,
             offset: 0,
             size: u64::MAX,
         },
         Buffer {
-            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
-            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            sync: [sync_before, SYNC_COMPUTE_SHADING],
+            access: [access_before, ACCESS_SHADER_RESOURCE],
             resource: std::ptr::null_mut(),
             offset: 0,
             size: u64::MAX,

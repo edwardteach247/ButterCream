@@ -243,6 +243,7 @@ pub struct DirectListHooks {
     pub set_cmp_uav: usize,
     pub set_gfx_uav: usize,
     pub execute_indirect: usize,
+    pub execute_indirect_gfx_va: usize,
 }
 
 /// Returns the verified vtable pointers and direct `extern "system"` entry
@@ -261,6 +262,7 @@ pub fn direct_list_hooks() -> DirectListHooks {
         set_cmp_uav: state::compute_uav as *const () as usize,
         set_gfx_uav: state::graphics_uav as *const () as usize,
         execute_indirect: execute_indirect as *const () as usize,
+        execute_indirect_gfx_va: execute_indirect_gfx_va as *const () as usize,
     }
 }
 
@@ -3183,6 +3185,59 @@ extern "system" fn execute_indirect(
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
+            "indirect execution: dropped (said once per signature)"
+        );
+    }
+}
+
+/// Direct `ExecuteIndirect` fast path for `larp-recomp::render::recomp_indirect_draw_offset`
+/// (`+0x555e800`): accepts the graphics-heap virtual `address` directly (no
+/// count buffer), skipping `crate::resource::buffer_bytes(arguments)`.
+extern "system" fn execute_indirect_gfx_va(
+    this: This,
+    signature: This,
+    max: u32,
+    address: u64,
+) {
+    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirectGfxVa");
+    count_draw();
+    let Some((stride, args)) = crate::signature::layout(signature) else {
+        return;
+    };
+    let mut outcome = crate::draw::IndirectOutcome::Dropped;
+    if let [[kind, ..]] = args {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        with_state(this, |list, s| {
+            outcome = s.execute_indirect(list, (kind, stride, max), address, None);
+            if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
+                s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
+            }
+        });
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_why(format!(
+            "indirect signature {args:?}: arguments in a buffer true, count in a buffer true"
+        ));
+    }
+    match outcome {
+        crate::draw::IndirectOutcome::Ran
+        | crate::draw::IndirectOutcome::MaskedOut
+        | crate::draw::IndirectOutcome::PipelinePending => return,
+        crate::draw::IndirectOutcome::Dropped => {}
+    }
+    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&(signature as usize)) {
+        seen.push(signature as usize);
+        tracing::warn!(
+            stride,
+            ?args,
+            max,
+            address = format_args!("{address:#x}"),
+            counted = false,
             "indirect execution: dropped (said once per signature)"
         );
     }

@@ -55,8 +55,8 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// Every creation seen in the two heaps and the misses named by them.
 #[cfg(feature = "diagnostics")]
@@ -133,6 +133,21 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "a write of the layer's",
 ];
 
+const SHADOW_NONE: u8 = 0;
+const SHADOW_CACHED: u8 = 1;
+const SHADOW_INVALIDATED: u8 = 2;
+
+/// Fast-path result of [`Object::cached_shadow_fast`] avoiding the global
+/// `BUFFERS.read()` lock on `object_written` / `object_written_at_submit`.
+pub(crate) enum CachedShadow {
+    /// No uploaded `Shadow` has been published for this object yet.
+    BeforeUse,
+    /// Live uploaded `Shadow` upgraded from the object's non-owning `Weak`.
+    Hit(Arc<crate::shadow::Shadow>),
+    /// Cache invalidated or weak expired: fall back to `BUFFERS.read()`.
+    Lookup,
+}
+
 /// A buffer object of the class (or one that left it).
 pub(crate) struct Object {
     pub(crate) start: usize,
@@ -144,6 +159,11 @@ pub(crate) struct Object {
     heap: Heap,
     /// 0 while in the class, else the [`Leave`] it left by.
     left: AtomicU8,
+    /// Direct uploaded-shadow cache state: `0 = None`, `1 = Cached`, `2 = Invalidated`.
+    shadow_state: AtomicU8,
+    /// Non-owning link to this object's uploaded `Shadow` (zero `Arc` cycle since
+    /// `Shadow::uploaded` holds `Option<Arc<Object>>`).
+    cached_shadow: Mutex<Option<Weak<crate::shadow::Shadow>>>,
     /// Write locks open on it now.
     open: AtomicU32,
     /// Write-lock closes whose upload is currently in flight (`close_begins`..`close_ends`).
@@ -198,6 +218,8 @@ impl Object {
             mem_flags,
             heap,
             left: AtomicU8::new(0),
+            shadow_state: AtomicU8::new(SHADOW_NONE),
+            cached_shadow: Mutex::new(None),
             open: AtomicU32::new(0),
             closing: AtomicU32::new(0),
             events: AtomicU64::new(0),
@@ -212,8 +234,60 @@ impl Object {
     }
 
     /// Whether it is in the class still.
+    #[inline]
     pub(crate) fn in_class(&self) -> bool {
-        self.left.load(Relaxed) == 0
+        self.left.load(Ordering::Acquire) == 0
+    }
+
+    /// Caches a non-owning `Weak` reference to this object's uploaded `Shadow`
+    /// once committed under `BUFFERS.write()`. Ignored once invalidated or out
+    /// of class so state `2` is sticky.
+    pub(crate) fn set_cached_shadow(&self, weak: Weak<crate::shadow::Shadow>) {
+        if self.shadow_state.load(Ordering::Acquire) == SHADOW_INVALIDATED || !self.in_class() {
+            return;
+        }
+        let mut slot = self.cached_shadow.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shadow_state.load(Ordering::Acquire) == SHADOW_INVALIDATED || !self.in_class() {
+            return;
+        }
+        *slot = Some(weak);
+        self.shadow_state.store(SHADOW_CACHED, Ordering::Release);
+    }
+
+    /// Permanently invalidates the direct shadow cache (when the object leaves
+    /// the class, is unregistered, or its `BUFFERS` entry is replaced/moved).
+    pub(crate) fn invalidate_cached_shadow(&self) {
+        self.shadow_state.store(SHADOW_INVALIDATED, Ordering::Release);
+        let old = {
+            let mut slot = self.cached_shadow.lock().unwrap_or_else(|e| e.into_inner());
+            self.shadow_state.store(SHADOW_INVALIDATED, Ordering::Release);
+            slot.take()
+        };
+        drop(old);
+    }
+
+    /// Fast lookup of this object's uploaded `Shadow` without taking the global
+    /// `BUFFERS.read()` lock.
+    #[inline]
+    pub(crate) fn cached_shadow_fast(&self) -> CachedShadow {
+        match self.shadow_state.load(Ordering::Acquire) {
+            SHADOW_NONE => CachedShadow::BeforeUse,
+            SHADOW_CACHED => {
+                let upgraded = {
+                    let slot = self.cached_shadow.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.shadow_state.load(Ordering::Acquire) != SHADOW_CACHED {
+                        None
+                    } else {
+                        slot.as_ref().and_then(Weak::upgrade)
+                    }
+                };
+                match upgraded {
+                    Some(shadow) => CachedShadow::Hit(shadow),
+                    None => CachedShadow::Lookup,
+                }
+            }
+            _ => CachedShadow::Lookup,
+        }
     }
 
     /// Whether a write lock on it is open now.
@@ -236,9 +310,10 @@ impl Object {
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
-        if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
+        if self.left.compare_exchange(0, why as u8, Ordering::AcqRel, Relaxed).is_err() {
             return;
         }
+        self.invalidate_cached_shadow();
         add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]

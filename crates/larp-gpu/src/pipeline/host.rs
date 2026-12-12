@@ -1013,6 +1013,73 @@ pub(crate) enum SrShift {
     WaterResolve,
 }
 
+/// Precomputed union of `TablePlan::named_bits` across stages of a multi-stage
+/// graphics pipeline that read the same root descriptor table `slot`, letting
+/// stage 0 pre-ready shared table entries in one `State::stand()` pass so
+/// subsequent stages hit `fast_placed`.
+pub(crate) struct SharedTableRead {
+    pub(crate) slot: u8,
+    pub(crate) named_bits: Vec<u64>,
+    pub(crate) any_stores: bool,
+}
+
+fn compute_shared_table_reads(stages: &[Stage]) -> Vec<SharedTableRead> {
+    if stages.len() < 2 {
+        return Vec::new();
+    }
+    let mut slots: Vec<u8> = stages
+        .iter()
+        .flat_map(|s| s.plan.tables.iter().map(|tp| tp.slot))
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut out = Vec::new();
+    for slot in slots {
+        let mut count = 0usize;
+        let mut max_words = 0usize;
+        let mut any_stores = false;
+        for s in stages {
+            if let Some(tp) = s.plan.tables.iter().find(|tp| tp.slot == slot) {
+                count += 1;
+                max_words = max_words.max(tp.named_bits.len());
+                if s.translated().stores {
+                    any_stores = true;
+                }
+            }
+        }
+        if count >= 2 {
+            let mut named_bits = vec![0u64; max_words];
+            for s in stages {
+                if let Some(tp) = s.plan.tables.iter().find(|tp| tp.slot == slot) {
+                    for (dst, &src) in named_bits.iter_mut().zip(tp.named_bits.iter()) {
+                        *dst |= src;
+                    }
+                }
+            }
+            out.push(SharedTableRead { slot, named_bits, any_stores });
+        }
+    }
+    out
+}
+
+fn compute_simple_draw_eligible(
+    compute: bool,
+    any_uav_writes: bool,
+    traces_structures: bool,
+    stages: &[Stage],
+) -> bool {
+    !compute
+        && !any_uav_writes
+        && !traces_structures
+        && stages.iter().all(|s| {
+            !s.plan.memory
+                && s.layer_constants.is_none()
+                && s.root_uavs.is_empty()
+                && s.root_cbvs.is_empty()
+                && !s.walks_listed
+        })
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
@@ -1024,12 +1091,19 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed union of `TablePlan::named_bits` for root table slots read
+    /// by at least two stages of a graphics pipeline (sorted by `slot`).
+    pub(crate) shared_table_reads: Vec<SharedTableRead>,
     /// Precomputed: whether any stage traces or reads host ray-tracing acceleration structures.
     pub(crate) traces_structures: bool,
     /// Precomputed: whether any stage can store to buffers/UAVs (`Translated::stores`).
     pub(crate) any_stores: bool,
     /// Precomputed: whether any stage can store to buffer OR image UAVs (`stores || stores_images`).
     pub(crate) any_uav_writes: bool,
+    /// Precomputed: whether this graphics pipeline qualifies for the zero-dirty
+    /// `State::execute_indirect` fast path (`LARP_DRAW_DIRTY_SKIP=1`).
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) simple_draw_eligible: bool,
     /// Precomputed: for compute pipelines whose shader consumes `USER_GROUP_BASE`,
     /// `(root_param, dword_index)` of the user-data word holding the base group.
     pub(crate) group_base: Option<(u32, u32)>,
@@ -1066,6 +1140,12 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
+// SAFETY: `HostPipeline` is immutable after construction (aside from `card_name: OnceLock`)
+// and D3D12 `ID3D12PipelineState` / `ID3D12RootSignature` COM objects are free-threaded.
+unsafe impl Send for HostPipeline {}
+// SAFETY: as above.
+unsafe impl Sync for HostPipeline {}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1078,6 +1158,14 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// Looks up the precomputed union of `named_bits` across stages sharing
+    /// root table `slot`, if at least two stages of this pipeline read `slot`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn shared_table_read(&self, slot: u8) -> Option<&SharedTableRead> {
+        self.shared_table_reads.iter().find(|r| r.slot == slot)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -1600,9 +1688,11 @@ impl HostPipeline {
                 pso,
                 root,
                 stages,
+                shared_table_reads: Vec::new(),
                 traces_structures,
                 any_stores,
                 any_uav_writes,
+                simple_draw_eligible: false,
                 group_base,
                 indirect_bound,
                 sr_shift,
@@ -1710,6 +1800,8 @@ impl HostPipeline {
             });
             let any_stores = stages.iter().any(|s| s.translated().stores);
             let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
+            let shared_table_reads = compute_shared_table_reads(&stages);
+            let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
@@ -1718,9 +1810,11 @@ impl HostPipeline {
                 pso,
                 root,
                 stages,
+                shared_table_reads,
                 traces_structures,
                 any_stores,
                 any_uav_writes,
+                simple_draw_eligible,
                 group_base: None,
                 indirect_bound: crate::indirect::BoundClass::Unread,
                 sr_shift: SrShift::None,
@@ -1904,6 +1998,8 @@ impl HostPipeline {
         });
         let any_stores = stages.iter().any(|s| s.translated().stores);
         let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
+        let shared_table_reads = compute_shared_table_reads(&stages);
+        let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
@@ -1912,9 +2008,11 @@ impl HostPipeline {
             pso,
             root,
             stages,
+            shared_table_reads,
             traces_structures,
             any_stores,
             any_uav_writes,
+            simple_draw_eligible,
             group_base: None,
             indirect_bound: crate::indirect::BoundClass::Unread,
             sr_shift: SrShift::None,
