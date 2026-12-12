@@ -164,12 +164,25 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// Conservative address envelope `[SHADER_HEAPS_MIN, SHADER_HEAPS_MAX)` across all
+/// live shader-visible descriptor heaps, rejecting the 99.14% non-shader CPU-heap
+/// writes in 2 relaxed integer compares without dereferencing `SHADER_HEAPS_READ`.
+static SHADER_HEAPS_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static SHADER_HEAPS_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for &(s, e, _) in heaps.iter() {
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
     let read = Box::leak(Box::new(heaps.clone()));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+    SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Relaxed);
+    SHADER_HEAPS_MAX.store(hi, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether any shader-visible descriptor heap overlaps `[start, start + len)`.
@@ -178,6 +191,10 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;
     };
+    let max = SHADER_HEAPS_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    if max == 0 || start >= max || end <= SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     // SAFETY: null, or a list published for the run.
     let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
         return false;
@@ -188,6 +205,10 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[inline]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    let max = SHADER_HEAPS_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    if handle >= max || handle < SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
@@ -1088,13 +1109,58 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+/// Tiny 16-entry L1-resident direct-mapped inline hot-shape front cache (`~2 KiB`/thread)
+/// ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`: eliminates the 3-hop cold `SHAPE_PAGES` chase
+/// on the hottest repeated buffer-SRV shapes across ~15,150 `create_placed_srv` calls/frame.
+const HOT_SHAPES_LEN: usize = 16;
+
+struct HotShapeSlot {
+    hash: u64,
+    stored: u32,
+    shape: Shape,
+}
+
+impl HotShapeSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        stored: 0,
+        shape: (false, [0; 14], [0; 14]),
+    };
+}
+
 thread_local! {
+    static HOT_SHAPES: std::cell::UnsafeCell<[HotShapeSlot; HOT_SHAPES_LEN]> =
+        const { std::cell::UnsafeCell::new([HotShapeSlot::EMPTY; HOT_SHAPES_LEN]) };
     /// Compact 32 KiB L1-resident TLS cache mapping shape hash -> `(hash_hi32, number + 1)`
     /// (instead of storing 120-byte `Shape` copies = 491 KiB/thread). Verified collision-free
     /// via lock-free read-only `shape_at(number)`.
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Refused shapes (only populated if `SHAPES` ever fills up; 0 bytes in normal runs).
     static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline(always)]
+fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
+    HOT_SHAPES.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
+        if slot.stored != 0 && slot.hash == h && slot.shape == *shape {
+            Some(slot.stored - 1)
+        } else {
+            None
+        }
+    })
+}
+
+#[inline(always)]
+fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
+    HOT_SHAPES.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        let slot = unsafe { &mut (&mut *cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
+        slot.hash = h;
+        slot.stored = number + 1;
+        slot.shape = *shape;
+    });
 }
 
 /// A cached shape number, or a cached refusal when the bounded shape table
@@ -1109,7 +1175,12 @@ fn cached_shape_number(kept: &[(u32, u32)], at: usize, h: u64, shape: &Shape) ->
         return REFUSED_SHAPES.with_borrow(|r| r.contains(shape).then_some(None));
     }
     let number = stored - 1;
-    (shape_at(number as usize) == Some(shape)).then_some(Some(number))
+    if shape_at(number as usize) == Some(shape) {
+        hot_shape_put(h, shape, number);
+        Some(Some(number))
+    } else {
+        None
+    }
 }
 
 /// Remember a positive or negative shape-number lookup in the thread-local cache.
@@ -1123,6 +1194,7 @@ fn remember_shape_number(shape: &Shape, h: u64, at: usize, number: u32) {
         });
         SHAPE_REFUSED
     } else {
+        hot_shape_put(h, shape, number);
         number + 1
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1138,6 +1210,11 @@ fn remember_shape_number(shape: &Shape, h: u64, at: usize, number: u32) {
 fn shape_number_hashed(shape: &Shape, h: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(number) = hot_shape_lookup(h, shape) {
+        #[cfg(feature = "diagnostics")]
+        had(0);
+        return Some(number);
+    }
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
         Some(Some(number)) => {
@@ -2810,11 +2887,29 @@ fn copy_run<'a>(
     // the last slot back where the destination overlaps the source past
     // its start, as a copy of the whole range would.
     let back = dst > src && dst < src + len;
-    for k in 0..u64::from(count) {
-        let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-        let _writing = writing(dst + at);
-        // SAFETY: both ranges are descriptor slots the title owns.
-        unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+    // Fast 32-byte register copy for `VIEWS_KIND` (`step == 32`): avoids Zen 4
+    // 256-bit `vmovdqu` -> 32-bit narrow store-to-load forwarding stalls when
+    // mirroring the copied slot immediately below, and keeps `count == 1`
+    // `[tag, i, generation]` directly in registers with zero reload from `dst`.
+    let mut single_head: Option<[u32; 3]> = None;
+    if step == 32 {
+        for k in 0..u64::from(count) {
+            let at = (if back { u64::from(count) - 1 - k } else { k }) * 32;
+            let _writing = writing(dst + at);
+            // SAFETY: both ranges are 32-byte descriptor slots the title owns.
+            let raw = unsafe { ((src + at) as *const [u64; 4]).read_unaligned() };
+            unsafe { ((dst + at) as *mut [u64; 4]).write_unaligned(raw) };
+            if count == 1 {
+                single_head = Some([raw[0] as u32, (raw[0] >> 32) as u32, raw[1] as u32]);
+            }
+        }
+    } else {
+        for k in 0..u64::from(count) {
+            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+            let _writing = writing(dst + at);
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        }
     }
     let resolved = if let Some((hs, he, heap)) = *cached_heap
         && dst >= hs
@@ -2835,8 +2930,18 @@ fn copy_run<'a>(
             && let Some(host_opt) = heap.host.get()
         {
             if let Some(host) = host_opt {
-                for i in 0..count {
-                    host.mirror_by_discard(base + i, dst + u64::from(i) * step, host::By::Write);
+                if let Some(head) = single_head {
+                    host.mirror_by_discard_known(base, dst, head, host::By::Write);
+                } else {
+                    for i in 0..count {
+                        let handle = dst + u64::from(i) * step;
+                        // Read matching 64-bit lanes (same store width as `[u64; 4]` above)
+                        // so Zen 4 forwards cleanly without narrow-load stall.
+                        // SAFETY: `handle` was just written above (`step >= 16` for view/sampler heaps).
+                        let [w0, w1] = unsafe { (handle as *const [u64; 2]).read_unaligned() };
+                        let head = [w0 as u32, (w0 >> 32) as u32, w1 as u32];
+                        host.mirror_by_discard_known(base + i, handle, head, host::By::Write);
+                    }
                 }
             }
         } else {

@@ -2575,8 +2575,34 @@ fn try_global_root_signature<'a>(
         &GLOBAL_VS
     };
     let kind = if compute { 0 } else if mesh { 1 } else { 2 };
-    let cached = slot.get_or_init(|| make_global(kind).map(|(r, b)| CachedRootSignature(r, b))).as_ref()?;
+    let cached = slot
+        .get_or_init(|| {
+            let made = make_global(kind).map(|(r, b)| CachedRootSignature(r, b));
+            if let Some(ref c) = made {
+                use windows::core::Interface;
+                GLOBAL_ROOT_RAWS[kind as usize].store(c.0.as_raw() as usize, std::sync::atomic::Ordering::Relaxed);
+            }
+            made
+        })
+        .as_ref()?;
     Some((cached.0.clone(), cached.1.clone(), bindings, super::samplers::canonical_places()))
+}
+
+/// Fast lock-free check whether `raw` is one of the 3 `'static` global root
+/// signatures (`GLOBAL_COMPUTE`, `GLOBAL_MESH`, `GLOBAL_VS`). Those live for
+/// the process lifetime so `HostList::keep(&p.root)` can be skipped safely.
+static GLOBAL_ROOT_RAWS: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+#[inline(always)]
+pub(crate) fn is_global_root_raw(raw: usize) -> bool {
+    raw != 0
+        && (GLOBAL_ROOT_RAWS[0].load(std::sync::atomic::Ordering::Relaxed) == raw
+            || GLOBAL_ROOT_RAWS[1].load(std::sync::atomic::Ordering::Relaxed) == raw
+            || GLOBAL_ROOT_RAWS[2].load(std::sync::atomic::Ordering::Relaxed) == raw)
 }
 
 fn push_user_data(
