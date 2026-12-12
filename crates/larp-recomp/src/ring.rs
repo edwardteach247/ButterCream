@@ -292,15 +292,15 @@ unsafe fn maybe_flush_retired_ring_pages(ctx: *mut u8, base: usize) {
 }
 
 /// Out-of-line slow path for replacing a non-null bound ring pointer (22.5% of
-/// calls), keeping the 77.5% null-slot overwrite path in `set_bound_ring_ptr_inner`
-/// a pure zero-push leaf function without SEH unwind tables.
+/// calls), parameterized by `ALLOW_FLUSH` so all 4 arguments fit in Win64
+/// registers (`rcx/rdx/r8/r9`) and `set_bound_ring_ptr_inner` compiles to a
+/// zero-stack leaf with a direct `jmp` tail call.
 #[inline(never)]
-unsafe fn release_old_bound_ptr_and_store(
+unsafe fn release_old_bound_ptr_and_store<const ALLOW_FLUSH: bool>(
     ctx: *mut u8,
     entry: *mut *mut u8,
     old_ptr: *mut u8,
     new_ptr: *mut u8,
-    allow_flush: u8,
 ) {
     // SAFETY: verified against `+0x0004430` (`+0xe800`) and `+0x0006b10` (`+0xdb40`).
     unsafe {
@@ -309,7 +309,7 @@ unsafe fn release_old_bound_ptr_and_store(
         let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
         let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
         let freed = release_page_users_inner(ctx, old_ptr, ring_base, page_size, records_base);
-        if (freed & allow_flush) == 1 {
+        if ALLOW_FLUSH && freed == 1 {
             maybe_flush_retired_ring_pages(ctx, base);
         }
         *entry = new_ptr;
@@ -332,7 +332,11 @@ unsafe fn set_bound_ring_ptr_inner(
             *entry = new_ptr;
             return;
         }
-        release_old_bound_ptr_and_store(ctx, entry, old_ptr, new_ptr, allow_flush);
+        if allow_flush != 0 {
+            release_old_bound_ptr_and_store::<true>(ctx, entry, old_ptr, new_ptr);
+        } else {
+            release_old_bound_ptr_and_store::<false>(ctx, entry, old_ptr, new_ptr);
+        }
     }
 }
 

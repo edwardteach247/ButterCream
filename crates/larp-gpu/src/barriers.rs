@@ -464,6 +464,7 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
 const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+const ALL_TEXTURE_ACCESS: u32 = LAYOUTS[0] | LAYOUTS[1] | LAYOUTS[2] | LAYOUTS[3] | LAYOUTS[4];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -627,6 +628,58 @@ impl Batch {
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         record(list, &self.globals, &self.buffers, &self.textures);
+    }
+}
+
+/// Flat reusable arena backing `HostList::barrier_batches`: appends barrier slices
+/// in place with zero per-call heap allocations (eliminating ~1.56M `Batch::new`
+/// `Vec` alloc/drop triplets) and only materializes `Vec<Batch>` on the rare
+/// `fold_barriers` path when a list contains nothing else.
+#[derive(Default)]
+pub(crate) struct BarrierArena {
+    globals: Vec<Global>,
+    buffers: Vec<Buffer>,
+    textures: Vec<Texture>,
+    counts: Vec<(u32, u32, u32)>,
+}
+
+// SAFETY: same invariant as `Batch` — buffer and texture pointers reference
+// free-threaded D3D12 resources held alive by `HostList` until reset.
+unsafe impl Send for BarrierArena {}
+
+impl BarrierArena {
+    pub(crate) fn push(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+        self.globals.extend_from_slice(globals);
+        self.buffers.extend_from_slice(buffers);
+        self.textures.extend_from_slice(textures);
+        self.counts.push((globals.len() as u32, buffers.len() as u32, textures.len() as u32));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.globals.clear();
+        self.buffers.clear();
+        self.textures.clear();
+        self.counts.clear();
+    }
+
+    pub(crate) fn to_batches(&mut self, take: bool) -> Vec<Batch> {
+        let mut out = Vec::with_capacity(self.counts.len());
+        let (mut gi, mut bi, mut ti) = (0usize, 0usize, 0usize);
+        for &(gn, bn, tn) in &self.counts {
+            let (gn, bn, tn) = (gn as usize, bn as usize, tn as usize);
+            out.push(Batch::new(
+                &self.globals[gi..gi + gn],
+                &self.buffers[bi..bi + bn],
+                &self.textures[ti..ti + tn],
+            ));
+            gi += gn;
+            bi += bn;
+            ti += tn;
+        }
+        if take {
+            self.clear();
+        }
+        out
     }
 }
 
@@ -886,6 +939,7 @@ impl Global {
     /// SHADER_RESOURCE and the rule for COMMON, not from the
     /// specification). Any access before (COMMON) goes with any after
     /// alone, and NO_ACCESS is no global barrier's.
+    #[inline]
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
         if before == ACCESS_COMMON || after == ACCESS_COMMON {
@@ -894,7 +948,10 @@ impl Global {
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        let textures = (before | after) & ALL_TEXTURE_ACCESS;
+        if textures == 0 {
+            return true;
+        }
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -1023,6 +1080,8 @@ pub(crate) struct Read {
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
+    /// Folded during [`Read::keep`]: whether `self.kept` contains [`FULL`].
+    has_full: bool,
     /// Kept entries given the clamp's read ([`Read::widen`]).
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
@@ -1089,6 +1148,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.buffer_copies.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
+    read.has_full = false;
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
@@ -1338,7 +1398,7 @@ impl Read {
         if self.kept.len() <= 1 {
             return;
         }
-        if self.kept.contains(&FULL) {
+        if self.has_full {
             self.kept.clear();
             self.kept.push(FULL);
             return;
@@ -1392,7 +1452,7 @@ impl Read {
         if self.buffers.is_empty() {
             return;
         }
-        if self.kept.contains(&FULL) {
+        if self.has_full {
             self.buffers.clear();
             self.buffer_copies.clear();
             return;
@@ -1498,7 +1558,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some((copy, twin_opt)) = (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -1510,14 +1570,18 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let tex_raw = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
-            }
+        let copy_ptr = std::sync::Arc::as_ptr(copy);
+        let at = if let Some(last) = self.copies.last()
+            && std::sync::Arc::as_ptr(last) == copy_ptr
+        {
+            self.copies.len() - 1
+        } else if let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr) {
+            at
+        } else {
+            self.copies.push(std::sync::Arc::clone(copy));
+            self.copies.len() - 1
         };
-        if let Some(twin) = twin {
+        if let Some(twin) = twin_opt {
             let [from, to] = r.layout;
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: emit its sync and access as a global
@@ -1533,7 +1597,7 @@ impl Read {
                     if (Global { sync: r.sync, access: r.access }).orders_indirect() {
                         self.orders_indirect = true;
                     }
-                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, &twin)) {
+                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
                         self.twin_uavs.push(twin.clone());
                     }
                 } else {
@@ -1552,12 +1616,12 @@ impl Read {
                 let seen = twin.note_barrier();
                 let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
                 if !unused {
-                    self.twins.push((true, at, twin, r.sub));
+                    self.twins.push((true, at, twin.clone(), r.sub));
                 }
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 let unused = elide && (discard || (!asked.0 && !asked.1));
                 if !unused {
-                    self.twins.push((false, at, twin, r.sub));
+                    self.twins.push((false, at, twin.clone(), r.sub));
                 }
             }
         }
@@ -1593,8 +1657,12 @@ impl Read {
         self.says.push((at, written_layout(r.layout[1])));
     }
 
+    #[inline]
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
+        if g == FULL {
+            self.has_full = true;
+        }
         self.kept.push(g);
     }
 
@@ -2366,13 +2434,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
-        // (The list holds the buffers and textures from here: `hold_copy` / `stated_batch`.)
-        read.buffers.clear();
+        // Release `Arc`-owning scratch vectors so TLS does not keep host COM
+        // resources alive between calls (`Copy`-only vectors are cleared at
+        // the start of the next `read_into`).
         read.buffer_copies.clear();
-        read.textures.clear();
         read.copies.clear();
         read.twins.clear();
-        read.aliased_clears.clear();
         read.twin_aliases.clear();
         read.twin_uavs.clear();
         read.orders_indirect

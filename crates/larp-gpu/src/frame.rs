@@ -45,24 +45,81 @@ fn even_pacing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
 }
 
-/// Hybrid sleep + yield + spin so capped framerates avoid 1-15 ms Windows
-/// `Sleep` timer jitter.
+/// Reusable per-thread Windows 10 1803+ high-resolution waitable timer
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for sub-millisecond frame pacing
+/// without burning a full CPU core in `QueryPerformanceCounter` spin loops.
+struct HiResTimer(*mut std::ffi::c_void);
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: valid handle created by `CreateWaitableTimerExW`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+fn wait_hires(dur: Duration) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    thread_local! {
+        static TIMER: HiResTimer = {
+            // SAFETY: standard Win32 high-resolution waitable timer creation.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HiResTimer(h)
+        };
+    }
+    let ticks_100ns = (dur.as_nanos() / 100) as i64;
+    if ticks_100ns <= 0 {
+        return true;
+    }
+    let due = -ticks_100ns;
+    TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: valid waitable timer handle and due-time pointer.
+        unsafe {
+            if SetWaitableTimer(t.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(t.0, INFINITE) == 0
+        }
+    })
+}
+
+/// Hybrid high-resolution waitable timer + yield + batched PAUSE spin so capped
+/// framerates avoid both Windows `Sleep` jitter and 150M+ QPC spin iterations.
 #[inline]
 fn precise_sleep(dur: Duration) {
     if dur.is_zero() {
         return;
     }
-    const SPIN_LEAD: Duration = Duration::from_micros(1500);
-    const YIELD_LEAD: Duration = Duration::from_micros(250);
+    const HIRES_SPIN_LEAD: Duration = Duration::from_micros(400);
+    const FALLBACK_SPIN_LEAD: Duration = Duration::from_micros(1500);
+    const YIELD_LEAD: Duration = Duration::from_micros(100);
     let target = Instant::now() + dur;
-    if dur > SPIN_LEAD {
-        std::thread::sleep(dur - SPIN_LEAD);
+    if dur > HIRES_SPIN_LEAD {
+        if !wait_hires(dur - HIRES_SPIN_LEAD) && dur > FALLBACK_SPIN_LEAD {
+            std::thread::sleep(dur - FALLBACK_SPIN_LEAD);
+        }
     }
     while let Some(left) = target.checked_duration_since(Instant::now()) {
         if left > YIELD_LEAD {
             std::thread::yield_now();
         } else {
-            std::hint::spin_loop();
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
         }
     }
 }

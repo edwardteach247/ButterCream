@@ -590,6 +590,90 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// Precomputed sRGB u8 -> linear IEEE-754 half-float LUT for `Texel::Rgba16f`.
+fn half_srgb_lut() -> &'static [u16; 256] {
+    static LUT: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            let lin = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+            half(lin)
+        })
+    })
+}
+
+/// Precomputed 8-bit -> 10-bit channel LUT for `Texel::Rgb10a2`.
+const TEN_LUT: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i as u32 * 1023) / 255;
+        i += 1;
+    }
+    t
+};
+
+/// SSSE3 16-pixel (48B RGB24 -> 64B RGBA32/BGRA32) row encoder using `pshufb`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn encode_rgb24_to_32_ssse3<const BGRA: bool>(row: &[[u8; 3]], out: *mut u8) {
+    use std::arch::x86_64::*;
+    let shuf0 = if BGRA {
+        _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1)
+    };
+    let shuf1 = if BGRA {
+        _mm_setr_epi8(14, 13, 12, -1, 1, 0, -1, -1, 4, 3, 2, -1, 7, 6, 5, -1)
+    } else {
+        _mm_setr_epi8(12, 13, 14, -1, -1, 0, 1, -1, 2, 3, 4, -1, 5, 6, 7, -1)
+    };
+    let shuf_p0 = if BGRA {
+        _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1)
+    };
+    let _ = shuf1;
+    let alpha = _mm_set1_epi32(0xff00_0000_u32 as i32);
+    let src = row.as_ptr().cast::<u8>();
+    let n = row.len();
+    let mut x = 0usize;
+    unsafe {
+        // Process 16 pixels (48 input bytes -> 64 output bytes) via overlapping 16B loads
+        // (`src + 3*x`, `src + 3*x + 12`, `src + 3*x + 24`, `src + 3*x + 36` — requires 52 bytes
+        // readable, so stop at `x + 16 < n` or `3*(x+12)+16 <= 3*n` => `x + 18 <= n`).
+        while x + 18 <= n {
+            let p = src.add(3 * x);
+            let q = out.add(4 * x);
+            let v0 = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128(p.cast()), shuf0), alpha);
+            let v1 = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128(p.add(12).cast()), shuf_p0), alpha);
+            let v2 = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128(p.add(24).cast()), shuf_p0), alpha);
+            let v3 = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128(p.add(36).cast()), shuf_p0), alpha);
+            _mm_storeu_si128(q.cast(), v0);
+            _mm_storeu_si128(q.add(16).cast(), v1);
+            _mm_storeu_si128(q.add(32).cast(), v2);
+            _mm_storeu_si128(q.add(48).cast(), v3);
+            x += 16;
+        }
+        while x + 6 <= n {
+            let p = src.add(3 * x);
+            let v = _mm_or_si128(_mm_shuffle_epi8(_mm_loadu_si128(p.cast()), shuf0), alpha);
+            _mm_storeu_si128(out.add(4 * x).cast(), v);
+            x += 4;
+        }
+        while x < n {
+            let [r, g, b] = *row.get_unchecked(x);
+            let px = if BGRA { [b, g, r, 255] } else { [r, g, b, 255] };
+            out.add(4 * x).cast::<[u8; 4]>().write_unaligned(px);
+            x += 1;
+        }
+    }
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
@@ -599,39 +683,63 @@ fn half(v: f32) -> u16 {
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+    let w = picture.width as usize;
+    let h = picture.height as usize;
+    match texel {
+        Texel::Rgba8 => {
+            #[cfg(target_arch = "x86_64")]
+            let use_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                let out = unsafe { to.add(y * pitch) };
+                #[cfg(target_arch = "x86_64")]
+                if use_ssse3 {
+                    unsafe { encode_rgb24_to_32_ssse3::<false>(row, out) };
+                    continue;
+                }
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, 255]) };
+                }
+            }
         }
-    };
-    for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
-        // SAFETY: inside the caller's rows.
-        let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
-            // SAFETY: as above; `x` is below the width.
-            unsafe {
-                match texel {
-                    Texel::Rgba8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
-                    }
-                    Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
-                    }
+        Texel::Bgra8 => {
+            #[cfg(target_arch = "x86_64")]
+            let use_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                let out = unsafe { to.add(y * pitch) };
+                #[cfg(target_arch = "x86_64")]
+                if use_ssse3 {
+                    unsafe { encode_rgb24_to_32_ssse3::<true>(row, out) };
+                    continue;
+                }
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, 255]) };
+                }
+            }
+        }
+        Texel::Rgb10a2 => {
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                let out = unsafe { to.add(y * pitch).cast::<u32>() };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    let v = TEN_LUT[r as usize]
+                        | (TEN_LUT[g as usize] << 10)
+                        | (TEN_LUT[b as usize] << 20)
+                        | (3 << 30);
+                    unsafe { out.add(x).write_unaligned(v) };
+                }
+            }
+        }
+        Texel::Rgba16f => {
+            let lut = half_srgb_lut();
+            let one = half(1.0);
+            for y in 0..h {
+                let row = &picture.pixels[y * w..(y + 1) * w];
+                let out = unsafe { to.add(y * pitch).cast::<[u16; 4]>() };
+                for (x, &[r, g, b]) in row.iter().enumerate() {
+                    let v = [lut[r as usize], lut[g as usize], lut[b as usize], one];
+                    unsafe { out.add(x).write_unaligned(v) };
                 }
             }
         }

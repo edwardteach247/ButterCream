@@ -1504,16 +1504,16 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(256);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
                     };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 }
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
@@ -2881,9 +2881,9 @@ const USES_LATELY: usize = HELD_LATELY;
 
 #[inline]
 fn lately_slot_for<const N: usize>(ptr: usize) -> usize {
-    const { assert!(N.is_power_of_two() && N >= 2) };
-    let mut x = (ptr as u64) >> 6;
-    x ^= x >> 3;
+    const { assert!(N.is_power_of_two() && N >= 4) };
+    let mut x = (ptr as u64) >> 4;
+    x ^= x >> 5;
     (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - N.trailing_zeros())) as usize
 }
 
@@ -2892,48 +2892,182 @@ fn lately_slot(ptr: usize) -> usize {
     lately_slot_for::<HELD_LATELY>(ptr)
 }
 
-/// 2-way set-associative lookup on an aligned 2-slot pair in a `*_lately` cache.
+/// 4-way set-associative lookup on an aligned 4-slot set (32 B, half cache line)
+/// in a `*_lately` cache (32 sets x 4 ways in the same 128-slot 1 KiB footprint).
 #[inline(always)]
 fn lately_has<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
-    let p = slot & !1;
-    cache[p].load(Ordering::Relaxed) == key || cache[p + 1].load(Ordering::Relaxed) == key
+    let p = slot & !3;
+    cache[p].load(Ordering::Relaxed) == key
+        || cache[p + 1].load(Ordering::Relaxed) == key
+        || cache[p + 2].load(Ordering::Relaxed) == key
+        || cache[p + 3].load(Ordering::Relaxed) == key
 }
 
-/// 2-way MRU insert into a `*_lately` cache pair (same 16-byte cache line).
+/// 4-way MRU insert into a `*_lately` cache set.
 #[inline(always)]
 fn lately_put<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
-    let p = slot & !1;
-    let prev = cache[p].load(Ordering::Relaxed);
-    if prev != key {
-        cache[p + 1].store(prev, Ordering::Relaxed);
-        cache[p].store(key, Ordering::Relaxed);
-    }
-}
-
-/// Evicts `key` from both ways of its `*_lately` cache pair.
-#[inline(always)]
-fn lately_evict<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
-    let p = slot & !1;
-    if cache[p].load(Ordering::Relaxed) == key {
-        cache[p].store(0, Ordering::Relaxed);
-    }
-    if cache[p + 1].load(Ordering::Relaxed) == key {
-        cache[p + 1].store(0, Ordering::Relaxed);
-    }
-}
-
-/// Evicts both `key` (read-only) and `key | 1` (UAV write) from both ways of `uses_read_lately`.
-#[inline(always)]
-fn lately_evict_both<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
-    let p = slot & !1;
-    let uav = key | 1;
+    let p = slot & !3;
     let a = cache[p].load(Ordering::Relaxed);
-    if a == key || a == uav {
-        cache[p].store(0, Ordering::Relaxed);
+    if a == key {
+        return;
     }
     let b = cache[p + 1].load(Ordering::Relaxed);
-    if b == key || b == uav {
-        cache[p + 1].store(0, Ordering::Relaxed);
+    let c = cache[p + 2].load(Ordering::Relaxed);
+    cache[p + 3].store(c, Ordering::Relaxed);
+    cache[p + 2].store(b, Ordering::Relaxed);
+    cache[p + 1].store(a, Ordering::Relaxed);
+    cache[p].store(key, Ordering::Relaxed);
+}
+
+/// Evicts `key` from all 4 ways of its `*_lately` cache set.
+#[inline(always)]
+fn lately_evict<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+    let p = slot & !3;
+    for i in 0..4 {
+        if cache[p + i].load(Ordering::Relaxed) == key {
+            cache[p + i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Evicts both `key` (read-only) and `key | 1` (UAV write) from all 4 ways of `uses_read_lately`.
+#[inline(always)]
+fn lately_evict_both<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+    let p = slot & !3;
+    let uav = key | 1;
+    for i in 0..4 {
+        let v = cache[p + i].load(Ordering::Relaxed);
+        if v == key || v == uav {
+            cache[p + i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lightweight non-poisoning mutex backed by an inline 3-state `AtomicU32` futex
+/// (`WaitOnAddress` / `WakeByAddressSingle`): uncontended lock/unlock avoids both
+/// `ntdll!AcquireSRWLockExclusive` DLL calls and `std::sync::poison::map_result`.
+struct FastMutex<T> {
+    state: std::sync::atomic::AtomicU32,
+    data: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `FastMutex` enforces mutual exclusion before exposing `&mut T`.
+unsafe impl<T: Send> Send for FastMutex<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for FastMutex<T> {}
+
+impl<T: Default> Default for FastMutex<T> {
+    fn default() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU32::new(0),
+            data: std::cell::UnsafeCell::new(T::default()),
+        }
+    }
+}
+
+struct FastMutexGuard<'a, T> {
+    lock: &'a FastMutex<T>,
+}
+
+impl<T> std::ops::Deref for FastMutexGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // SAFETY: mutual exclusion held for `'a`.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: mutual exclusion held for `'a`.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for FastMutexGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.lock.state.swap(0, Ordering::AcqRel) == 2 {
+            self.lock.wake_slow();
+        }
+    }
+}
+
+impl<T> FastMutex<T> {
+    #[inline(always)]
+    fn lock(&self) -> FastMutexGuard<'_, T> {
+        if self
+            .state
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_slow();
+        }
+        FastMutexGuard { lock: self }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut spins = 0u32;
+        loop {
+            let mut s = self.state.load(Ordering::Relaxed);
+            if s == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+            if spins < 8 {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if s != 2 {
+                match self.state.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => s = 2,
+                    Err(0) => {
+                        if self.state.compare_exchange(0, 2, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(v) => s = v,
+                }
+            }
+            if s == 2 {
+                let expected: u32 = 2;
+                // SAFETY: aligned live 4-byte futex word.
+                unsafe {
+                    let _ = crate::fence::wait_on_address(
+                        (&self.state as *const std::sync::atomic::AtomicU32).cast(),
+                        (&expected as *const u32).cast(),
+                        4,
+                        u32::MAX,
+                    );
+                }
+            }
+            if self.state.swap(2, Ordering::Acquire) == 0 {
+                return;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_slow(&self) {
+        crate::fence::wake_address_single((&self.state as *const std::sync::atomic::AtomicU32).cast());
     }
 }
 
@@ -3095,7 +3229,7 @@ pub(crate) struct HostList {
     /// `rt_boundary.lock()` on the >99% of lists that have no RT boundary.
     has_rt_boundary: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
-    deferred: Mutex<Deferred>,
+    deferred: FastMutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -3159,7 +3293,7 @@ pub(crate) struct HostList {
     synced_twin: Mutex<Option<TwinSync>>,
     has_synced_twin: std::sync::atomic::AtomicBool,
     /// Title barriers recorded while the list is still foldable into a prelude.
-    barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    barrier_batches: Mutex<crate::barriers::BarrierArena>,
     has_barriers: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
@@ -5497,6 +5631,7 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
@@ -6207,6 +6342,35 @@ struct Line {
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// Compact mirror of all `Late::Write` items currently inside `line`, paired
+    /// with their preceding `Late::Run`'s `(queue, fence)` and `mark`, so hot
+    /// `late_met` polls scan only the ~0-4 pending writes instead of 300 `Run`s.
+    pending_writes: Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>,
+}
+
+impl Line {
+    fn rebuild_pending_writes(&mut self) {
+        self.pending_writes.clear();
+        let mut flight: Option<(usize, u64)> = None;
+        for item in &self.line {
+            match item {
+                Late::Run(f) => flight = Some((f.queue, f.fence)),
+                Late::Write(at, what, n, mark) => {
+                    self.pending_writes
+                        .push((flight.map(|(q, f)| (q, f, *mark)), *at, *what, *n));
+                }
+                Late::Signal(..) => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn sync_late_met_active(&self) {
+        LATE_ACTIVE.store(
+            !self.written.is_empty() || !self.in_hand.is_empty() || !self.pending_writes.is_empty(),
+            Ordering::Release,
+        );
+    }
 }
 
 // Bottom-of-pipe writes still in flight or being landed (labels, fence
@@ -6229,6 +6393,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    pending_writes: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -7326,7 +7491,6 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     line.line.push(Late::Signal(fence, value));
-    LATE_ACTIVE.store(true, Ordering::Release);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     if crate::queue::ahead::on()
@@ -7379,8 +7543,8 @@ pub(crate) fn ahead_completed() -> [u64; 2] {
 /// the value in a way not known here (shaders, a timestamp, another
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
-/// Lock-free hint mirroring `!line.line.is_empty() || !line.in_hand.is_empty()` so
-/// hot `late_met` value-wait polls skip acquiring `LINE` mutex when no flights are active.
+/// Lock-free hint mirroring `!line.written.is_empty() || !line.in_hand.is_empty() || !line.pending_writes.is_empty()`
+/// so hot `late_met` value-wait polls skip acquiring `LINE` mutex whenever no tracked writes are pending.
 static LATE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
@@ -7388,35 +7552,36 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         return None;
     }
     let (address, bytes) = wait.place();
+    let end = address + bytes;
     {
         let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
+        if line.written.is_empty() && line.in_hand.is_empty() && line.pending_writes.is_empty() {
             return None;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed, which
-        // the card has run.)
-        // A write of a flight in the air counts from its own mark: the value
-        // of the flight's host queue fence signalled behind the list that
-        // holds it, which is the flight's own fence unless that list ends
-        // at the write.
-        let mut flight = None;
-        let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Run(f) => {
-                flight = Some((f.queue, f.fence));
-                None
-            }
-            Late::Write(at, what, n, mark) => Some((flight.map(|(q, f)| (q, f, *mark)), at, what, n)),
-            Late::Signal(..) => None,
-        }));
-        for (by, at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
+        let mut unsure = touches(&line.written, address, end);
+        // Check flights currently being landed (`in_hand`) first, then only the
+        // compact `pending_writes` list instead of walking every `Late::Run`.
+        for &(at, what, n) in &line.in_hand {
+            if at >= end || address >= at + n {
                 continue;
             }
             match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    // Apply the same predicate as for the word in guest memory.
-                    if wait.holds_for(*v) {
+                crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                    if wait.holds_for(v) {
+                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                        return Some([0; 2]);
+                    }
+                }
+                _ => unsure = true,
+            }
+        }
+        for &(by, at, what, n) in &line.pending_writes {
+            if at >= end || address >= at + n {
+                continue;
+            }
+            match what {
+                crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                    if wait.holds_for(v) {
                         LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
                         let mut after = [0; 2];
                         if let Some((queue, fence, mark)) = by {
@@ -7707,7 +7872,6 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
-    let mut fences: Vec<Option<(usize, u64)>> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7717,17 +7881,24 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                fences.clear();
-                fences.extend(line.line.iter().map(|l| match l {
-                    Late::Run(flight) => Some((flight.queue, flight.fence)),
-                    _ => None,
-                }));
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                // Short-circuit scan directly over `line.line` (O(landed) instead of
+                // cloning all 50-300+ in-flight entries on every wakeup).
+                let mut n = line.line.len();
+                let mut first_pending: Option<(usize, u64)> = None;
+                for (idx, item) in line.line.iter().enumerate() {
+                    if let Late::Run(flight) = item
+                        && flight.fence > completed[flight.queue]
+                    {
+                        n = idx;
+                        first_pending = Some((flight.queue, flight.fence));
+                        break;
+                    }
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(first_pending.unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7753,7 +7924,8 @@ fn relay_worker() {
                     Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
                     _ => None,
                 }));
-                LATE_ACTIVE.store(!line.line.is_empty() || !line.in_hand.is_empty(), Ordering::Release);
+                line.rebuild_pending_writes();
+                line.sync_late_met_active();
                 break Ok(items);
             }
         };
@@ -8438,7 +8610,7 @@ impl Host {
                 rt_boundary: Mutex::default(),
                 has_rt_wait: std::sync::atomic::AtomicBool::new(false),
                 has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
-                deferred: Mutex::default(),
+                deferred: FastMutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 pipe_ids: [const { std::sync::atomic::AtomicU32::new(0) }; PIPE_RING],
@@ -8732,12 +8904,16 @@ impl Host {
     /// Any readback objects are returned untouched to be submitted on the graphics queue
     /// in [`Self::small_and_heap_send`].
     fn early_copy_kick(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        let hitch = crate::hitch::enabled();
+        let t0 = hitch.then(std::time::Instant::now);
         let (pieces, pieces_overwrite) = crate::pieces::take_with_overwrite();
+        let t1 = hitch.then(std::time::Instant::now);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
         };
+        let t2 = hitch.then(std::time::Instant::now);
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some() || send.copy.is_slab());
@@ -8746,11 +8922,17 @@ impl Host {
         } else {
             None
         };
-        let non_pieces = up.len() + heap.as_ref().map_or(0, |(q, ..)| q.len());
-        let total = pieces.len() + non_pieces;
+        let t3 = hitch.then(std::time::Instant::now);
+        let n_pieces = pieces.len();
+        let n_up = up.len();
+        let non_pieces = n_up + heap.as_ref().map_or(0, |(q, ..)| q.len());
+        let total = n_pieces + non_pieces;
+        let mut copy_exec_us = 0u64;
+        let mut stream_exec_us = 0u64;
         if total > 0 {
             if stream_copy_queue_on() {
                 if non_pieces > 0 {
+                    let tc = hitch.then(std::time::Instant::now);
                     let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
                     for send in &up {
@@ -8790,8 +8972,12 @@ impl Host {
                     if let Some((_, _, _, copy_gen)) = &heap {
                         crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                     }
+                    if let Some(tc) = tc {
+                        copy_exec_us = tc.elapsed().as_micros() as u64;
+                    }
                 }
                 if !pieces.is_empty() {
+                    let ts = hitch.then(std::time::Instant::now);
                     crate::sparse::send(self);
                     let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
                     for c in &pieces {
@@ -8807,6 +8993,9 @@ impl Host {
                     self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite);
                     drop(piece_copies);
                     self.signal_stream_copies();
+                    if let Some(ts) = ts {
+                        stream_exec_us = ts.elapsed().as_micros() as u64;
+                    }
                 }
             } else {
                 let split_for_tiles = !pieces.is_empty()
@@ -8942,6 +9131,24 @@ impl Host {
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            }
+        }
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
+            let total_dur = t0.elapsed();
+            if total_dur.as_micros() >= 4_000 {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    frame = crate::frame::current(),
+                    total_ms = format_args!("{:.1}", total_dur.as_secs_f64() * 1000.0),
+                    pieces_take_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
+                    owned_take_ms = format_args!("{:.1}", t2.duration_since(t1).as_secs_f64() * 1000.0),
+                    heap_take_ms = format_args!("{:.1}", t3.duration_since(t2).as_secs_f64() * 1000.0),
+                    copy_exec_ms = format_args!("{:.1}", copy_exec_us as f64 / 1000.0),
+                    stream_exec_ms = format_args!("{:.1}", stream_exec_us as f64 / 1000.0),
+                    n_up,
+                    n_pieces,
+                    "early_kick_detail"
+                );
             }
         }
         owned
@@ -10720,18 +10927,24 @@ impl Host {
     /// copies every upload in event order, and takes it back.
     fn object_send(&self, number: u64, mut pre: Option<&mut PreBatch<'_>>) {
         let _zone = larp_tracy::zone!("object_send");
+        let hitch = crate::hitch::enabled();
+        let t0 = hitch.then(std::time::Instant::now);
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
             return;
         }
+        let t1 = hitch.then(std::time::Instant::now);
         self.graphics_send_mode(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some(), |t| {
             uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
         });
+        let t2 = hitch.then(std::time::Instant::now);
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = FastSet::default();
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
+        let mut subresources = 0usize;
         for u in &uploads {
+            subresources += u.copies.len();
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
@@ -10758,6 +10971,8 @@ impl Host {
             }
             crate::barriers::record_textures(list, &back);
         };
+        let batched = pre.is_some();
+        let t3 = hitch.then(std::time::Instant::now);
         if let Some(batch) = pre.as_deref_mut() {
             record_objs(batch.list());
         } else {
@@ -10780,8 +10995,10 @@ impl Host {
             keep_small(number, (lease, cmd), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
+        let t4 = hitch.then(std::time::Instant::now);
         // Until this submission has finished (it is counted started).
-        let mut hosts = Vec::with_capacity(uploads.len());
+        let n_uploads = uploads.len();
+        let mut hosts = Vec::with_capacity(n_uploads);
         let bufs: Vec<ID3D12Resource> = uploads
             .into_iter()
             .map(|u| {
@@ -10792,6 +11009,25 @@ impl Host {
         retire_unique_upload_buffers(bufs);
         if !hosts.is_empty() {
             retire_release(0, hosts);
+        }
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
+            let total = t0.elapsed();
+            if total.as_micros() >= 4_000 {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    frame = crate::frame::current(),
+                    total_ms = format_args!("{:.1}", total.as_secs_f64() * 1000.0),
+                    take_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
+                    mode_ms = format_args!("{:.1}", t2.duration_since(t1).as_secs_f64() * 1000.0),
+                    bracket_ms = format_args!("{:.1}", t3.duration_since(t2).as_secs_f64() * 1000.0),
+                    exec_ms = format_args!("{:.1}", t4.duration_since(t3).as_secs_f64() * 1000.0),
+                    retire_ms = format_args!("{:.1}", t4.elapsed().as_secs_f64() * 1000.0),
+                    uploads = n_uploads,
+                    subresources,
+                    batched,
+                    "object_send_detail"
+                );
+            }
         }
     }
 
@@ -11029,6 +11265,15 @@ impl Host {
                     declare(shadow, *address, *len);
                 }
             }
+        }
+        // Fast-exit before scanning in-flight compute flights (`self.flights`,
+        // which otherwise flattens ~5,900 `HeapPassSpans` pointers into a fresh
+        // `FastSet<usize>` on every submission only to discard it when empty).
+        if declared.is_empty()
+            && !crate::shadow::has_card_dirty()
+            && CARD_COPIES.with(|c| c.borrow().is_empty())
+        {
+            return None;
         }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
@@ -12007,7 +12252,7 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
-                ..
+                pending_writes,
             } = &mut *line;
             if !landed.is_empty() {
                 let at = std::time::Instant::now();
@@ -12016,7 +12261,6 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
-            LATE_ACTIVE.store(!items.is_empty(), Ordering::Release);
             // What is still in the air, from the flights that are (coalesced in place, 0 allocs).
             written.clear();
             by_copy.clear();
@@ -12038,6 +12282,7 @@ impl Host {
                 }
             }
             coalesce_ranges_in_place(written);
+            LATE_ACTIVE.store(!written.is_empty() || !pending_writes.is_empty(), Ordering::Release);
             coalesce_copy_ranges_in_place(by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
@@ -12783,7 +13028,7 @@ impl Host {
         let effects = flight_effects(&sent, &lists, &order);
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            let Line { line: items, written, by_copy, lists: flying, in_hand, pending_writes, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -12805,10 +13050,12 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
+            let flight_q = sent.queue;
+            let flight_f = sent.fence;
             items.push(Late::Run(Flight {
                 number: sent.number,
-                queue: sent.queue,
-                fence: sent.fence,
+                queue: flight_q,
+                fence: flight_f,
                 lists,
                 order,
                 card: sent.card,
@@ -12820,8 +13067,14 @@ impl Host {
                 sent_at: sent.sent_at,
                 effects,
             }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            LATE_ACTIVE.store(true, Ordering::Release);
+            for (at, what, bytes, mark) in sent.writes {
+                items.push(Late::Write(at, what, bytes, mark));
+                pending_writes.push((Some((flight_q, flight_f, mark)), at, what, bytes));
+            }
+            LATE_ACTIVE.store(
+                !written.is_empty() || !in_hand.is_empty() || !pending_writes.is_empty(),
+                Ordering::Release,
+            );
             *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -12870,7 +13123,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+            let Line { line: items, written, by_copy, lists: flying, in_hand, pending_writes, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -12893,10 +13146,12 @@ impl Host {
             in_air_changed(written, by_copy);
             *flying += 1;
             let effects = flight_effects(&sent, &[], &[]);
+            let flight_q = sent.queue;
+            let flight_f = sent.fence;
             items.push(Late::Run(Flight {
                 number,
-                queue: sent.queue,
-                fence: sent.fence,
+                queue: flight_q,
+                fence: flight_f,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -12908,8 +13163,14 @@ impl Host {
                 sent_at: sent.sent_at,
                 effects,
             }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            LATE_ACTIVE.store(true, Ordering::Release);
+            for (at, what, bytes, mark) in sent.writes {
+                items.push(Late::Write(at, what, bytes, mark));
+                pending_writes.push((Some((flight_q, flight_f, mark)), at, what, bytes));
+            }
+            LATE_ACTIVE.store(
+                !written.is_empty() || !in_hand.is_empty() || !pending_writes.is_empty(),
+                Ordering::Release,
+            );
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -13074,7 +13335,12 @@ impl Host {
         // Kick off already-queued geometry `pieces` (with any required tile
         // mappings), buffer-object / taken-buffer, and fed-heap DMA on the copy
         // queue immediately so PCIe transfers overlap with submission preparation.
-        let early_readbacks = if crate::perf_flags::opt_copy_batch() {
+        // Skip for `present_copy` (`own`) and empty no-GPU-work submissions so
+        // they never fire redundant `ExecuteCommandLists` into a congested WDDM queue.
+        let early_readbacks = if crate::perf_flags::opt_copy_batch()
+            && !own
+            && runs.iter().any(|r| r.has_gpu_work())
+        {
             self.early_copy_kick(this_submission)
         } else {
             Vec::new()
@@ -13085,10 +13351,19 @@ impl Host {
         // on the graphics queue, eliminating 1-4 separate Reset/Close + WDDM submits.
         let mut pre_lists: Option<PreBatch<'_>> =
             (late && queue == crate::queues::GRAPHICS).then(|| PreBatch::new(self, this_submission));
-        // Uploads into title texture objects at the title's events
-        // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
-        self.object_send(this_submission, pre_lists.as_mut());
+        // Uploads into title texture objects at the title's events (`crate::texevents`,
+        // video planes): skip for `present_copy` (`own`) and for compute submissions
+        // that bind neither a view heap nor named textures (so they stay batched into
+        // the next `GRAPHICS` `PreBatch` instead of issuing a standalone `GRAPHICS`
+        // `ExecuteCommandLists` + cross-queue wait).
+        let need_object_send = !own
+            && (queue == crate::queues::GRAPHICS
+                || runs.iter().any(|r| {
+                    r.has_named.load(Ordering::Relaxed) || r.bound_view_heap.load(Ordering::Relaxed) != 0
+                }));
+        if need_object_send {
+            self.object_send(this_submission, pre_lists.as_mut());
+        }
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t_begin0, t_begin1, t_begin2, t_begin3) {
             let total = t0.elapsed();
             if total.as_micros() >= 4_000 {
@@ -14363,14 +14638,15 @@ impl HostList {
         self._alive.used();
         *self.id.get_mut() = fresh_id();
         {
-            let deferred = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
+            let deferred = self.deferred.get_mut();
             let n_copies = deferred.copies_held.len();
             if n_copies > 0 {
                 if n_copies <= 16 {
                     for &k in deferred.copies_held.keys() {
-                        let p = lately_slot(k) & !1;
-                        *self.held_lately[p].get_mut() = 0;
-                        *self.held_lately[p + 1].get_mut() = 0;
+                        let p = lately_slot(k) & !3;
+                        for i in 0..4 {
+                            *self.held_lately[p + i].get_mut() = 0;
+                        }
                     }
                 } else {
                     for held in &mut self.held_lately {
@@ -14382,9 +14658,10 @@ impl HostList {
             if n_kept > 0 {
                 if n_kept <= 16 {
                     for &k in &deferred.kept_ids {
-                        let p = lately_slot(k) & !1;
-                        *self.kept_lately[p].get_mut() = 0;
-                        *self.kept_lately[p + 1].get_mut() = 0;
+                        let p = lately_slot(k) & !3;
+                        for i in 0..4 {
+                            *self.kept_lately[p + i].get_mut() = 0;
+                        }
                     }
                 } else {
                     for kept in &mut self.kept_lately {
@@ -14402,9 +14679,10 @@ impl HostList {
             let named = self.named.get_mut().unwrap_or_else(|e| e.into_inner());
             if named.len() <= 16 {
                 for &k in named.keys() {
-                    let p = lately_slot_for::<USES_LATELY>(k) & !1;
-                    *self.uses_read_lately[p].get_mut() = 0;
-                    *self.uses_read_lately[p + 1].get_mut() = 0;
+                    let p = lately_slot_for::<USES_LATELY>(k) & !3;
+                    for i in 0..4 {
+                        *self.uses_read_lately[p + i].get_mut() = 0;
+                    }
                 }
             } else {
                 for read in &mut self.uses_read_lately {
@@ -15674,7 +15952,7 @@ impl HostList {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, buffers, textures));
+                .push(globals, buffers, textures);
             self.has_barriers.store(true, Ordering::Relaxed);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
@@ -15712,7 +15990,7 @@ impl HostList {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
-            return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
+            return Some(batches.to_batches(take));
         }
         None
     }
@@ -15769,8 +16047,9 @@ impl HostList {
         resolve_pipe_names(&ids[..count])
     }
 
-    fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
-        self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline(always)]
+    fn deferred(&self) -> FastMutexGuard<'_, Deferred> {
+        self.deferred.lock()
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -16732,6 +17011,21 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// Combines [`HostList::first`] and [`HostList::hold`] under a single
+    /// `deferred` lock when `id` is not already in `kept_lately`.
+    #[inline]
+    pub(crate) fn hold_if_first(&self, id: usize, make: impl FnOnce() -> Box<dyn std::any::Any + Send>) {
+        let slot = lately_slot(id);
+        if lately_has(&self.kept_lately, slot, id) {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(id) {
+            deferred.held.push(make());
+        }
+        lately_put(&self.kept_lately, slot, id);
     }
 
     pub(crate) fn use_staged_directory(&self, directory: &std::sync::Arc<crate::memory::StagedDirectory>) {

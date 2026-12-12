@@ -1313,14 +1313,63 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
+/// Compact snapshot of a live top-level acceleration structure (TLAS) stored in
+/// [`TOP_CACHE`] so `rt::structure()` on render threads never binary-searches
+/// the 2,000+ entry `MAP` `BTreeMap` or contends with BLAS updates on `MAP.write()`.
+struct TopCached {
+    gpu: u64,
+    resource: ID3D12Resource,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    range: Option<Arc<Range>>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for TopCached {}
+// SAFETY: as above.
+unsafe impl Sync for TopCached {}
+
+static TOP_CACHE: std::sync::RwLock<Vec<(u64, TopCached)>> = std::sync::RwLock::new(Vec::new());
+
+fn top_cache_put(at: u64, s: &Structure) {
+    let entry = TopCached {
+        gpu: s.gpu,
+        resource: s.resource.clone(),
+        span: s.span.clone(),
+        holds: s.holds.clone(),
+        ranges: s.ranges.clone(),
+        range: s.range.clone(),
+    };
+    let mut tops = TOP_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = tops.iter_mut().find(|(k, _)| *k == at) {
+        slot.1 = entry;
+    } else {
+        tops.push((at, entry));
+    }
+}
+
+fn top_cache_remove(at: u64) {
+    let mut tops = TOP_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = tops.iter().position(|(k, _)| *k == at) {
+        tops.swap_remove(idx);
+    }
+}
+
 /// Maps `s` at `at`, returning any replaced structure so callers can drop it
 /// OUTSIDE `MAP.write()` (avoiding nested `POOL`/`SPARSE`/`SLABS`/`DECODE_SLABS` locks).
 #[must_use]
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
+    let is_top = s.top;
+    if is_top {
+        top_cache_put(at, &s);
+    }
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
+    if !is_top && old.as_ref().is_some_and(|o| o.top) {
+        top_cache_remove(at);
+    }
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
@@ -1330,8 +1379,12 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
-    if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Release);
+    if let Some(ref s) = old {
+        if s.top {
+            top_cache_remove(at);
+        } else {
+            BOTTOMS.fetch_add(1, Ordering::Release);
+        }
     }
     old
 }
@@ -1393,7 +1446,7 @@ where
 /// per-TLAS subsetting so an infrequently rebuilt TLAS never pins unloaded
 /// bottom levels from other districts in VRAM.
 struct LiveEntry {
-    buffer: ID3D12Resource,
+    buffer_idx: u32,
     lease: Option<Arc<Lease>>,
     span: Option<Arc<Span>>,
     range: Option<Arc<Range>>,
@@ -1461,6 +1514,9 @@ struct Live {
     /// all TLAS builds while `BOTTOMS` is unchanged without per-snapshot buffer
     /// creation or PCIe binary-search reads.
     gpu: Option<LiveGpu>,
+    /// Deduplicated slab/block buffers referenced by `entries` (built once in `live()`
+    /// via `FastMap` so `full_holds` clones ~50 buffers directly instead of O(N*M) scanning).
+    unique_buffers: Vec<ID3D12Resource>,
     entries: Vec<LiveEntry>,
     full: OnceLock<(Arc<Holds>, Arc<Vec<Arc<Range>>>)>,
 }
@@ -1506,20 +1562,11 @@ static SUBSET_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [hit,
 impl Live {
     fn full_holds(&self) -> (Arc<Holds>, Arc<Vec<Arc<Range>>>) {
         let (h, r) = self.full.get_or_init(|| {
-            // Almost all ~1,700 live entries share ~10-15 `Slab` buffers: dedup raw
-            // pointers *before* cloning COM `ID3D12Resource`s to eliminate ~1,685
-            // AddRef/Release calls plus quicksort/dedup overhead (`58.7M` PGO counts).
-            let mut buffers = Vec::with_capacity(16);
-            let mut seen_bufs: Vec<usize> = Vec::with_capacity(16);
+            let buffers = self.unique_buffers.clone();
             let mut leases = Vec::new();
             let mut spans = Vec::new();
-            let mut ranges = Vec::new();
+            let mut ranges = Vec::with_capacity(self.entries.len());
             for e in &self.entries {
-                let raw = e.buffer.as_raw() as usize;
-                if !seen_bufs.contains(&raw) {
-                    seen_bufs.push(raw);
-                    buffers.push(e.buffer.clone());
-                }
                 if let Some(l) = &e.lease {
                     leases.push(l.clone());
                 }
@@ -1551,17 +1598,20 @@ impl Live {
             SUBSET_STATS[0].fetch_add(1, Ordering::Relaxed);
             SUBSET_STATS[3].fetch_add(indices.len() as u64, Ordering::Relaxed);
         }
+        let n_unique = self.unique_buffers.len();
+        let mut seen_bits = vec![0u64; n_unique.div_ceil(64)];
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(8);
-        let mut seen_bufs: Vec<usize> = Vec::with_capacity(8);
         let mut leases = Vec::new();
         let mut spans = Vec::new();
         let mut ranges = Vec::with_capacity(indices.len());
         for idx in indices {
             let e = &self.entries[idx];
-            let raw = e.buffer.as_raw() as usize;
-            if !seen_bufs.contains(&raw) {
-                seen_bufs.push(raw);
-                buffers.push(e.buffer.clone());
+            let bidx = e.buffer_idx as usize;
+            let word = bidx >> 6;
+            let bit = 1u64 << (bidx & 63);
+            if seen_bits[word] & bit == 0 {
+                seen_bits[word] |= bit;
+                buffers.push(self.unique_buffers[bidx].clone());
             }
             if let Some(l) = &e.lease {
                 leases.push(l.clone());
@@ -1650,7 +1700,7 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, entries) = {
+    let (at, table, offsets, unique_buffers, entries) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1661,6 +1711,8 @@ fn live() -> Arc<Live> {
         let count = m.as_ref().map_or(0, BTreeMap::len);
         let mut table = Vec::with_capacity(count * 2);
         let mut offsets = Vec::with_capacity(count);
+        let mut unique_buffers: Vec<ID3D12Resource> = Vec::with_capacity(64);
+        let mut buf_index: crate::host::FastMap<usize, u32> = crate::host::FastMap::default();
         let mut entries = Vec::with_capacity(count);
         if let Some(m) = m.as_ref() {
             for (&address, s) in m {
@@ -1669,15 +1721,21 @@ fn live() -> Arc<Live> {
                 }
                 table.extend_from_slice(&[address, s.gpu]);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                let raw = s.resource.as_raw() as usize;
+                let buffer_idx = *buf_index.entry(raw).or_insert_with(|| {
+                    let idx = unique_buffers.len() as u32;
+                    unique_buffers.push(s.resource.clone());
+                    idx
+                });
                 entries.push(LiveEntry {
-                    buffer: s.resource.clone(),
+                    buffer_idx,
                     lease: s.lease.clone(),
                     span: s.span.clone(),
                     range: s.range.clone(),
                 });
             }
         }
-        (at, table, offsets, entries)
+        (at, table, offsets, unique_buffers, entries)
     };
     // (in the order of the title addresses: the map's)
     let gpu = upload_live_tables(&table, &offsets);
@@ -1685,6 +1743,7 @@ fn live() -> Arc<Live> {
         table,
         offsets,
         gpu,
+        unique_buffers,
         entries,
         full: OnceLock::new(),
     });
@@ -1827,30 +1886,27 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
-    {
-        list.keep(&s.resource);
-        keep_span(list, &s.span);
-        if let Some(holds) = &s.holds {
-            keep_holds(list, holds);
-        }
-        if let Some(r) = &s.ranges
-            && list.first(Arc::as_ptr(r) as usize)
-        {
-            list.hold(Box::new(r.clone()));
-        }
-        let array = match &s.range {
-            Some(r) => {
-                if list.first(Arc::as_ptr(r) as usize) {
-                    list.hold(Box::new(r.clone()));
-                }
-                pool + r.at
+    if let Some(title) = title {
+        let tops = TOP_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = tops.iter().find(|(k, _)| *k == title) {
+            list.keep(&s.resource);
+            keep_span(list, &s.span);
+            if let Some(holds) = &s.holds {
+                keep_holds(list, holds);
             }
-            None => pool,
-        };
-        count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+            if let Some(r) = &s.ranges {
+                list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
+            }
+            let array = match &s.range {
+                Some(r) => {
+                    list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
+                    pool + r.at
+                }
+                None => pool,
+            };
+            count(hash, P_BOUND_HOST);
+            return Some((s.gpu, array));
+        }
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);

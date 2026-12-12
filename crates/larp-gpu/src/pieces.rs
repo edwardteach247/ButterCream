@@ -265,13 +265,32 @@ impl Piece {
     }
 }
 
+/// Indexed free-run allocator for a large piece buffer: O(log N) best-fit
+/// allocation via `by_size` + O(log N) neighbour coalescing via `by_offset`.
+struct FreeRuns {
+    by_offset: BTreeMap<u32, u32>,
+    by_size: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl FreeRuns {
+    fn new_full(units: u32) -> Self {
+        let mut by_offset = BTreeMap::new();
+        let mut by_size = std::collections::BTreeSet::new();
+        if units > 0 {
+            by_offset.insert(0, units);
+            by_size.insert((units, 0));
+        }
+        Self { by_offset, by_size }
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units: first unit → units, apart, indexed by size.
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -632,30 +651,37 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
+/// `n` units from the smallest free run that has them (O(log N) best-fit).
+fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
+    let &(len, first) = free.by_size.range((n, 0)..).next()?;
+    free.by_size.remove(&(len, first));
+    free.by_offset.remove(&first);
     if len > n {
-        free.insert(first + n, len - n);
+        let rem_first = first + n;
+        let rem_len = len - n;
+        free.by_offset.insert(rem_first, rem_len);
+        free.by_size.insert((rem_len, rem_first));
     }
     Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
+fn give(free: &mut FreeRuns, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.by_offset.range(..first).next_back()
         && a + len == first
     {
-        free.remove(&a);
+        free.by_offset.remove(&a);
+        free.by_size.remove(&(len, a));
         first = a;
         n += len;
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
+    if let Some(&len) = free.by_offset.get(&(first + n)) {
+        free.by_offset.remove(&(first + n));
+        free.by_size.remove(&(len, first + n));
         n += len;
     }
-    free.insert(first, n);
+    free.by_offset.insert(first, n);
+    free.by_size.insert((n, first));
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -844,7 +870,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
             }
             let free = if large {
-                let mut f = BTreeMap::from([(0u32, UNITS)]);
+                let mut f = FreeRuns::new_full(UNITS);
                 let _ = take_units(&mut f, n);
                 Some(f)
             } else {

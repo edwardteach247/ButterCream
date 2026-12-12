@@ -154,6 +154,7 @@ fn let_go(at: *mut u8, size: usize) {
     system_free(at);
 }
 
+#[inline]
 fn direct(layout: &Layout) -> bool {
     layout.size() >= BIG && layout.align() <= GRANULE && on()
 }
@@ -192,6 +193,7 @@ unsafe fn backing_realloc(at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
     unsafe { System.realloc(at, layout, size) }
 }
 
+#[inline]
 pub(crate) unsafe fn alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     if direct(&layout) {
         return make(layout.size(), zeroed);
@@ -200,6 +202,7 @@ pub(crate) unsafe fn alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     unsafe { backing_alloc(layout, zeroed) }
 }
 
+#[inline]
 pub(crate) unsafe fn dealloc(at: *mut u8, layout: Layout) {
     if direct(&layout) {
         let_go(at, layout.size());

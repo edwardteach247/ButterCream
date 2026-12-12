@@ -478,10 +478,123 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// Dynamic resolution of `WaitOnAddress` / `WakeByAddressAll` from
+/// `api-ms-win-core-synch-l1-2-0.dll` so tight-spinning title `IsComplete()`
+/// loops yield cleanly and wake immediately when `Lane::flush()` publishes.
+#[cfg(windows)]
+mod wait_addr {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+
+    type WaitOnAddressFn = unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+    type WakeByAddressAllFn = unsafe extern "system" fn(*const c_void);
+
+    struct Fns {
+        wait: Option<WaitOnAddressFn>,
+        wake_all: Option<WakeByAddressAllFn>,
+    }
+    // SAFETY: function pointers in a loaded system DLL are process-global and immutable.
+    unsafe impl Sync for Fns {}
+    unsafe impl Send for Fns {}
+
+    fn fns() -> &'static Fns {
+        static FNS: OnceLock<Fns> = OnceLock::new();
+        FNS.get_or_init(|| unsafe {
+            let dll = c"api-ms-win-core-synch-l1-2-0.dll".as_ptr().cast::<u8>();
+            let mut h = GetModuleHandleA(dll);
+            if h.is_null() {
+                h = LoadLibraryA(dll);
+            }
+            if h.is_null() {
+                return Fns { wait: None, wake_all: None };
+            }
+            let wait = GetProcAddress(h, c"WaitOnAddress".as_ptr().cast::<u8>())
+                .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(p));
+            let wake_all = GetProcAddress(h, c"WakeByAddressAll".as_ptr().cast::<u8>())
+                .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, WakeByAddressAllFn>(p));
+            Fns { wait, wake_all }
+        })
+    }
+
+    #[inline]
+    pub(super) fn wait(addr: *const c_void, undesired: *const c_void, size: usize, timeout_ms: u32) -> bool {
+        if let Some(f) = fns().wait {
+            // SAFETY: caller passes valid readable pointers of `size` bytes.
+            unsafe { f(addr, undesired, size, timeout_ms) != 0 }
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake_all(addr: *const c_void) {
+        if let Some(f) = fns().wake_all {
+            // SAFETY: valid address pointer.
+            unsafe { f(addr) };
+        }
+    }
+}
+
+/// The title polls this (entry 0, a tight spin or `Sleep(1)` loop) and never
+/// reads the result itself. Detects tight spin-polls on the same `(this, index)`
+/// within 20,000 TSC cycles (~4 us) and backs off via `PAUSE` -> `SwitchToThread`
+/// -> `WaitOnAddress(1 ms)` (woken immediately by `Lane::flush()`), eliminating
+/// ~300M wasted spin iterations without adding latency to once-per-frame checks.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    // SAFETY: an array we created and the title still holds.
+    let entries = &unsafe { &*this }.state.entries;
+    let Some(entry) = entries.get(index as usize) else {
+        return true;
+    };
+    if entry.load(Ordering::Acquire) != E_PENDING {
+        return true;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        thread_local! {
+            static POLL_STREAK: std::cell::Cell<(usize, u32, u64, u32)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+        }
+        // SAFETY: `rdtsc` is always available on x86-64.
+        let now_tsc = unsafe { std::arch::x86_64::_rdtsc() };
+        let key = this as usize;
+        let streak = POLL_STREAK.with(|c| {
+            let (prev_key, prev_idx, prev_tsc, prev_streak) = c.get();
+            let next = if prev_key == key
+                && prev_idx == index
+                && now_tsc.wrapping_sub(prev_tsc) < 20_000
+            {
+                prev_streak.saturating_add(1)
+            } else {
+                1
+            };
+            c.set((key, index, now_tsc, next));
+            next
+        });
+        if streak >= 24 {
+            let pending = E_PENDING;
+            let _ = wait_addr::wait(
+                (entry as *const AtomicI32).cast::<c_void>(),
+                std::ptr::from_ref(&pending).cast::<c_void>(),
+                std::mem::size_of::<i32>(),
+                1,
+            );
+            // Refresh timestamp after waking so a subsequent poll still recognizes tight polling.
+            let after_tsc = unsafe { std::arch::x86_64::_rdtsc() };
+            POLL_STREAK.with(|c| c.set((key, index, after_tsc, streak)));
+            return entry.load(Ordering::Acquire) != E_PENDING;
+        } else if streak >= 16 {
+            // SAFETY: Win32 thread yield.
+            unsafe { windows_sys::Win32::System::Threading::SwitchToThread() };
+            return entry.load(Ordering::Acquire) != E_PENDING;
+        } else if streak >= 4 {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            return entry.load(Ordering::Acquire) != E_PENDING;
+        }
+    }
+    false
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -1060,9 +1173,10 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let entry = status.entry();
+            entry.store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(windows)]
+            wait_addr::wake_all((entry as *const AtomicI32).cast::<c_void>());
             stats::status_written(status.submitted);
         }
     }

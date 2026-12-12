@@ -66,10 +66,10 @@ unsafe fn spatial_radius_cull_avx512(
     center: [f32; 3],
 ) -> u32 {
     use std::arch::x86_64::{
-        _CMP_LE_OQ, _MM_HINT_T0, _mm_prefetch, _mm512_add_epi32, _mm512_cmp_ps_mask,
-        _mm512_cmpgt_epi32_mask, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_storeu_epi32,
-        _mm512_mask_storeu_ps, _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps,
-        _mm512_mul_ps, _mm512_set_epi32, _mm512_set1_epi32, _mm512_set1_ps, _mm512_sub_ps,
+        _CMP_LE_OQ, _mm512_add_epi32, _mm512_cmp_ps_mask, _mm512_cmpgt_epi32_mask,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_storeu_epi32, _mm512_mask_storeu_ps,
+        _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps, _mm512_mul_ps, _mm512_set_epi32,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_sub_ps,
     };
 
     let xs = grid.xs;
@@ -87,16 +87,10 @@ unsafe fn spatial_radius_cull_avx512(
     let full_chunks = ((count.max(0) as u32) >> 3).min(end_chunk);
     let full_end_off = (full_chunks as usize) << 3;
 
-    // 2x16 = 32-entity unrolled interior loop with lazy `v_idx` construction
-    // (computed only in the 13.6% hit path) and explicit L1 prefetching at +128.
+    // 2x16 = 32-entity unrolled interior loop: fused `(mask0 | mask1) != 0` check
+    // cuts branches in half on the 86.4% culled majority and drops redundant SW prefetches
+    // (HW L1/L2 stream prefetcher already tracks all 4 sequential SoA arrays).
     while elem_off + 32 <= full_end_off {
-        unsafe {
-            _mm_prefetch(xs.add(elem_off + 128).cast(), _MM_HINT_T0);
-            _mm_prefetch(ys.add(elem_off + 128).cast(), _MM_HINT_T0);
-            _mm_prefetch(zs.add(elem_off + 128).cast(), _MM_HINT_T0);
-            _mm_prefetch(r_sq_ptr.add(elem_off + 128).cast(), _MM_HINT_T0);
-        }
-
         let vx0 = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
         let vy0 = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
         let vz0 = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
@@ -119,38 +113,40 @@ unsafe fn spatial_radius_cull_avx512(
         let d2_1 = _mm512_fmadd_ps(dz1, dz1, _mm512_fmadd_ps(dy1, dy1, _mm512_mul_ps(dx1, dx1)));
         let mask1 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_1, vr1);
 
-        if mask0 != 0 {
-            let n = mask0.count_ones();
-            let store_mask = ((1u32 << n) - 1) as u16;
-            let v_idx0 = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
-            let comp_idx = _mm512_maskz_compress_epi32(mask0, v_idx0);
-            let comp_d2 = _mm512_maskz_compress_ps(mask0, d2_0);
-            unsafe {
-                _mm512_mask_storeu_epi32(
-                    out_indices.add(out_pos as usize).cast(),
-                    store_mask,
-                    comp_idx,
-                );
-                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+        if (mask0 | mask1) != 0 {
+            if mask0 != 0 {
+                let n = mask0.count_ones();
+                let store_mask = ((1u32 << n) - 1) as u16;
+                let v_idx0 = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
+                let comp_idx = _mm512_maskz_compress_epi32(mask0, v_idx0);
+                let comp_d2 = _mm512_maskz_compress_ps(mask0, d2_0);
+                unsafe {
+                    _mm512_mask_storeu_epi32(
+                        out_indices.add(out_pos as usize).cast(),
+                        store_mask,
+                        comp_idx,
+                    );
+                    _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+                }
+                out_pos = out_pos.wrapping_add(n);
             }
-            out_pos = out_pos.wrapping_add(n);
-        }
 
-        if mask1 != 0 {
-            let n = mask1.count_ones();
-            let store_mask = ((1u32 << n) - 1) as u16;
-            let v_idx1 = _mm512_add_epi32(_mm512_set1_epi32((elem_off + 16) as i32), lane_iota);
-            let comp_idx = _mm512_maskz_compress_epi32(mask1, v_idx1);
-            let comp_d2 = _mm512_maskz_compress_ps(mask1, d2_1);
-            unsafe {
-                _mm512_mask_storeu_epi32(
-                    out_indices.add(out_pos as usize).cast(),
-                    store_mask,
-                    comp_idx,
-                );
-                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+            if mask1 != 0 {
+                let n = mask1.count_ones();
+                let store_mask = ((1u32 << n) - 1) as u16;
+                let v_idx1 = _mm512_add_epi32(_mm512_set1_epi32((elem_off + 16) as i32), lane_iota);
+                let comp_idx = _mm512_maskz_compress_epi32(mask1, v_idx1);
+                let comp_d2 = _mm512_maskz_compress_ps(mask1, d2_1);
+                unsafe {
+                    _mm512_mask_storeu_epi32(
+                        out_indices.add(out_pos as usize).cast(),
+                        store_mask,
+                        comp_idx,
+                    );
+                    _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+                }
+                out_pos = out_pos.wrapping_add(n);
             }
-            out_pos = out_pos.wrapping_add(n);
         }
 
         elem_off += 32;
@@ -351,6 +347,33 @@ unsafe fn spatial_radius_cull_scalar(
     out_pos
 }
 
+/// Direct AVX-512F detour entry installed at load time on AVX-512 hosts
+/// (eliminates per-call runtime feature checks and wrapper frame overhead).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+pub unsafe extern "win64" fn recomp_spatial_radius_cull_avx512(
+    out_indices: *mut u32,
+    out_dist_sq: *mut f32,
+    dst_base_idx: u32,
+    grid: *const SpatialGrid,
+    start_chunk: u32,
+    end_chunk: u32,
+    center: *const [f32; 3],
+) -> u32 {
+    if start_chunk >= end_chunk {
+        return dst_base_idx;
+    }
+    // SAFETY: ABI and pointer validity match `vic_SpatialRadiusCullAvx2` (`+0x54c03e0`).
+    unsafe {
+        let g = &*grid;
+        if g.count <= 0 {
+            return dst_base_idx;
+        }
+        spatial_radius_cull_avx512(out_indices, out_dist_sq, dst_base_idx, g, start_chunk, end_chunk, *center)
+    }
+}
+
 /// Replacement for `vic_SpatialRadiusCullAvx2` (`+0x54c03e0`).
 pub extern "win64" fn recomp_spatial_radius_cull(
     out_indices: *mut u32,
@@ -507,12 +530,24 @@ pub extern "win64" fn recomp_advance_spatial_grid_iter(iter: *mut u8) {
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
+    let cull_entry = {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            recomp_spatial_radius_cull_avx512 as *const () as usize
+        } else {
+            recomp_spatial_radius_cull as *const () as usize
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            recomp_spatial_radius_cull as *const () as usize
+        }
+    };
     let targets = [
         FunctionTarget {
             name: "vic_SpatialRadiusCullAvx2",
             offset: SPATIAL_RADIUS_CULL_RVA,
             prologue: SPATIAL_RADIUS_CULL_PROLOGUE,
-            replacement: recomp_spatial_radius_cull as *const () as usize,
+            replacement: cull_entry,
         },
         FunctionTarget {
             name: "CULL_AdvanceSpatialGridIterator",

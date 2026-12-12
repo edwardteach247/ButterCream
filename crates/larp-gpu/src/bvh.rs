@@ -80,9 +80,12 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
             static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let read_ok = RECORDS.with_borrow_mut(|records| {
-            records.resize(rec_len, 0);
-            if crate::host::read_title_known((ib + 12) as *const u8, records) {
-                for r in records.chunks_exact(16) {
+            if records.len() < rec_len {
+                records.resize(rec_len, 0);
+            }
+            let slice = &mut records[..rec_len];
+            if crate::host::read_title_known((ib + 12) as *const u8, slice) {
+                for r in slice.chunks_exact(16) {
                     let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
                     let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
                     furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
