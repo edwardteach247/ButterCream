@@ -1437,76 +1437,125 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+enum LegacyBarrierHost<T, H> {
+    Null,
+    Owned(This, H),
+    Twin(This, T),
+}
+
+/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
+/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
+/// only if every non-null resource on the barrier resolves (`#4011`).
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut hold_twin: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
+                hold_twin(twin);
+                ptr
+            }
+        }
+    };
+    match b.kind {
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, std::ptr::null()) as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                ..*b
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(
+    list: &crate::host::HostList,
     b: &Barrier,
     transitions: &mut Vec<crate::barriers::Transition>,
 ) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
-    match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                transitions.push(crate::barriers::Transition {
-                    resource: b.first as usize,
-                    sub: subresource,
-                    before,
-                    after: b.last as u32,
-                });
-            }
-            None
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                match crate::resource::twin_peek(b.first) {
-                    Some(twin) => {
-                        let (asked_colour, asked_plane) = twin.uav_asked();
-                        if asked_colour {
-                            twin.colour.texture.as_raw().cast_const().cast()
-                        } else if asked_plane
-                            && let Some(plane) = &twin.plane
-                        {
-                            plane.texture.as_raw().cast_const().cast()
-                        } else if crate::perf_flags::opt_twin_elide() {
-                            return None;
-                        } else {
-                            twin.colour.texture.as_raw().cast_const().cast()
-                        }
-                    }
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            transitions.push(crate::barriers::Transition {
+                resource: b.first as usize,
+                sub: subresource,
+                before,
+                after: b.last as u32,
+            });
+        }
+        return None;
     }
+    // Retain owned textures and depth colour/plane twins on `list` until reset
+    // so legacy aliasing/UAV barriers never reference a host resource released
+    // before GPU execution (`#4011`).
+    let resolve = |r: This, prefer_twin: bool| -> Option<
+        LegacyBarrierHost<
+            std::sync::Arc<crate::resource::Twin>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        >,
+    > {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            let (asked_colour, asked_plane) = twin.uav_asked();
+            let ptr = if asked_colour {
+                twin.colour.texture.as_raw().cast_const().cast()
+            } else if asked_plane
+                && let Some(plane) = &twin.plane
+            {
+                plane.texture.as_raw().cast_const().cast()
+            } else if crate::perf_flags::opt_twin_elide() {
+                return None;
+            } else {
+                twin.colour.texture.as_raw().cast_const().cast()
+            };
+            return Some(LegacyBarrierHost::Twin(ptr, twin));
+        }
+        if copy.rest().is_some() {
+            Some(LegacyBarrierHost::Owned(
+                copy.texture.as_raw().cast_const().cast(),
+                copy,
+            ))
+        } else {
+            Some(LegacyBarrierHost::Null)
+        }
+    };
+    resolve_legacy_barrier(
+        b,
+        resolve,
+        |twin| list.holds_twin(&twin),
+        |copy| list.hold(Box::new(copy)),
+    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1535,7 +1584,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             transitions.clear();
             let host: Vec<Barrier> = barriers
                 .iter()
-                .filter_map(|b| host_barrier(b, transitions))
+                .filter_map(|b| host_barrier(list, b, transitions))
                 .collect();
             if !transitions.is_empty() {
                 crate::barriers::title_transitions(list, transitions);
@@ -2897,11 +2946,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        crate::gametaa::dispatching(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        crate::gametaa::dispatching(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -3011,7 +3062,7 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
+            if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
         });
@@ -3024,7 +3075,9 @@ extern "system" fn execute_indirect(
         ));
     }
     match outcome {
-        crate::draw::IndirectOutcome::Ran | crate::draw::IndirectOutcome::PipelinePending => return,
+        crate::draw::IndirectOutcome::Ran
+        | crate::draw::IndirectOutcome::MaskedOut
+        | crate::draw::IndirectOutcome::PipelinePending => return,
         crate::draw::IndirectOutcome::Dropped => {}
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

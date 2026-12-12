@@ -13127,6 +13127,7 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             sendprep::sent(queue, fence, runs);
+            crate::copyback::signalled(this_submission, queue, fence);
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
@@ -18743,6 +18744,41 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The window the swap chain presents into, or null before there is one (`#2205`).
+pub fn presentation_hwnd() -> *mut std::ffi::c_void {
+    SHOWN_IN.load(Ordering::Acquire) as *mut _
+}
+
+/// Retire a presentation window on `WM_NCDESTROY`, before the next Present (`#2205`).
+pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
+    clear_if_shown(&SHOWN_IN, HWND(hwnd));
+}
+
+fn clear_if_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: HWND) {
+    let _ = shown.compare_exchange(hwnd.0 as usize, 0, Ordering::Release, Ordering::Relaxed);
+}
+
+/// Whether a close request targets the swap chain's window (`#2205`).
+pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
+    matches_title_window(HWND(hwnd), &SHOWN_IN, title_window)
+}
+
+fn matches_title_window(
+    hwnd: HWND,
+    shown: &std::sync::atomic::AtomicUsize,
+    startup_window: impl FnOnce() -> Option<HWND>,
+) -> bool {
+    let recorded = || {
+        let raw = shown.load(Ordering::Acquire);
+        (raw != 0).then_some(HWND(raw as *mut _))
+    };
+    let target = recorded().or_else(|| {
+        let candidate = startup_window();
+        recorded().or(candidate)
+    });
+    target == Some(hwnd)
+}
+
 /// Handle of the window the swap chain presents into, if created.
 pub(crate) fn window_hwnd() -> Option<HWND> {
     let raw = SHOWN_IN.load(Ordering::Acquire);
@@ -18805,14 +18841,14 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    crate::profile::presented();
-    if result.0 == 0 {
-        return;
+/// The result of a swap chain's Present, and whether it took the picture (`#5120`):
+/// only `S_OK` does. Every other result (including `DXGI_STATUS_OCCLUDED`) is
+/// not a shown picture and is not counted in overlay/FG presents.
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    if took_present(result) {
+        crate::overlay::perf::presented();
+        crate::profile::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -18824,6 +18860,12 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+    false
+}
+
+/// Whether a Present with this result took the picture (`#5120`).
+fn took_present(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
 }
 
 /// What a list notes as its last use of a texture for every use that
@@ -18924,12 +18966,63 @@ impl Host {
             .map(|d| d.VendorId)
     }
 
+    /// Whether host queue `queue`'s fence has reached `value`, waited for at
+    /// most `most` (none: a look): `crate::copyback`'s exposure reads.
+    pub(crate) fn card_reached(&self, queue: usize, value: u64, most: std::time::Duration) -> bool {
+        thread_local! {
+            // SAFETY: a plain event of our own, kept for the thread's life so D3D12
+            // never signals a closed handle after a timed-out wait.
+            static EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+        }
+        let fence = &self.fences[queue.min(1)];
+        // SAFETY: plain fence query; treat `u64::MAX` (device removed) as not reached.
+        let reached = || {
+            let cur = unsafe { fence.GetCompletedValue() };
+            cur != u64::MAX && cur >= value
+        };
+        if reached() {
+            return true;
+        }
+        if most.is_zero() {
+            return false;
+        }
+        let until = std::time::Instant::now() + most;
+        EVENT.with(|event| {
+            let Some(event) = *event else { return false };
+            // SAFETY: our fence and this thread's event.
+            if unsafe { fence.SetEventOnCompletion(value, event) }.is_err() {
+                return false;
+            }
+            // The event may have been set by an earlier wait's value, so re-check
+            // the fence after each wake.
+            loop {
+                if reached() {
+                    return true;
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                // SAFETY: this thread's event.
+                unsafe { WaitForSingleObject(event, left.as_millis().clamp(1, 1000) as u32) };
+            }
+        })
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+    }
+
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    pub(crate) fn is_intel(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == crate::vendor::INTEL)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -19893,6 +19986,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_NCDESTROY {
+        window_destroyed(hwnd.0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
@@ -20055,6 +20151,27 @@ impl Drop for PerMonitorDpiAwareness {
     }
 }
 
+/// Borderless window style (`#4195`): strips the overlapped frame, and under
+/// Wine/Proton also sets `WS_POPUP` so Wayland/KWin/Hyprland compositors treat
+/// it as a true borderless fullscreen surface without altering native Windows
+/// DWM Direct/Composed Flip style bits.
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    let stripped = style & !frame;
+    if wine {
+        stripped | (WS_POPUP.0 as isize)
+    } else {
+        stripped
+    }
+}
+
+/// Restored windowed style (`#4195`): preserves live `WS_VISIBLE` so exiting
+/// borderless never hides a visible window.
+fn restored_style(saved: isize, current: isize) -> isize {
+    let visible = WS_VISIBLE.0 as isize;
+    (saved & !visible) | (current & visible)
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -20065,7 +20182,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn.
@@ -20091,9 +20209,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Opt-in 1px-short Composed Flip borderless (`LARP_BORDERLESS_SHORT=1`) for 240 Hz+ DSC displays.
@@ -20614,5 +20731,45 @@ mod blackwell_and_waterfall_tests {
             zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
             [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
         );
+    }
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        use windows::core::HRESULT;
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took_present(refused));
+            assert!(!presented(refused));
+        }
+        assert!(took_present(HRESULT(0)));
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
+    }
+
+    #[test]
+    fn borderless_and_restored_styles_handle_wine_and_visibility() {
+        let initial = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
+        let wine = borderless_style(initial, true);
+        assert_eq!(wine & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+        assert_ne!(wine & (WS_VISIBLE.0 as isize), 0);
+        let native = borderless_style(initial, false);
+        assert_eq!(native & (WS_POPUP.0 as isize), 0);
+        let restored = restored_style(WS_OVERLAPPEDWINDOW.0 as isize, (WS_POPUP | WS_VISIBLE).0 as isize);
+        assert_ne!(restored & (WS_VISIBLE.0 as isize), 0);
+    }
+
+    #[test]
+    fn close_target_tracks_presentation_window_and_ignores_late_destroy() {
+        use std::sync::atomic::AtomicUsize;
+        let old = HWND(std::ptr::without_provenance_mut(1));
+        let new = HWND(std::ptr::without_provenance_mut(2));
+        let shown = AtomicUsize::new(old.0 as usize);
+        clear_if_shown(&shown, old);
+        assert!(matches_title_window(new, &shown, || Some(new)));
+        assert!(!matches_title_window(old, &shown, || Some(new)));
+        shown.store(new.0 as usize, Ordering::Release);
+        clear_if_shown(&shown, old);
+        assert!(matches_title_window(new, &shown, || None));
     }
 }

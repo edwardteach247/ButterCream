@@ -417,11 +417,27 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     // `<hash>.<stage>.hdr.dxil`: native HDR tone-mapping replacement (`crate::tonemap`),
     // superseding the plain `.dxil` only when HDR tone mapping is asked for at startup.
     let tonemap = crate::tonemap::wanted();
+    // On by default (`DropItLikeItsHot` #257 / larp-frontier RC7): `LARP_HDR_PQ_REBUILD=0` skips it.
+    let pq_rebuild = !std::env::var("LARP_HDR_PQ_REBUILD")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let hdr = name.ends_with(".hdr.dxil");
         if hdr && !tonemap {
             continue;
+        }
+        if !rebuilt_pq_taken(name, pq_rebuild) {
+            tracing::info!(
+                file = %path.display(),
+                "shader replacement: rebuilt PQ output HDR tone mapping left out (LARP_HDR_PQ_REBUILD=0)"
+            );
+            continue;
+        }
+        if hdr && REBUILT_PQ_OUTPUT.iter().any(|h| name.starts_with(h)) {
+            tracing::info!(
+                file = %path.display(),
+                "shader replacement: rebuilt PQ output HDR tone mapping taken (LARP_HDR_PQ_REBUILD)"
+            );
         }
         match load(&path) {
             Ok((key, file)) => {
@@ -542,6 +558,15 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+/// Rebuilt `PS_BlitHDRACES` PQ output hash (`76cf21306691cd0c`, larp-frontier RC7 /
+/// `DropItLikeItsHot` #257): loaded alongside `6c948c6e56430fb7` when HDR tone mapping is on,
+/// unless `LARP_HDR_PQ_REBUILD=0`.
+const REBUILT_PQ_OUTPUT: [&str; 1] = ["76cf21306691cd0c."];
+
+fn rebuilt_pq_taken(name: &str, switch: bool) -> bool {
+    switch || !(name.ends_with(".hdr.dxil") && REBUILT_PQ_OUTPUT.iter().any(|h| name.starts_with(h)))
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:

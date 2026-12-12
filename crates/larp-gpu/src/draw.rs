@@ -2819,6 +2819,29 @@ fn heap_pass_async_enabled() -> bool {
     })
 }
 
+/// `LARP_VIEW_PASS_CATCHUP` (default ON; `0`/`off` disables; `DropItLikeItsHot`
+/// `viewpass.rs` adapted onto `LARP_HEAP_PASS_ASYNC`): catches up mid-frame
+/// buffer descriptor writes after the frame's async heap pass claimed its stamp,
+/// eliminating 1-frame stale bone/vertex views (ped T-pose / missing weapons).
+fn view_pass_catchup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_VIEW_PASS_CATCHUP").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        if !on {
+            tracing::info!("LARP_VIEW_PASS_CATCHUP=0: mid-frame heap buffer catch-up disabled");
+        }
+        on
+    })
+}
+
+/// Persistent per-heap buffer view mirror state shared between `run_heap_pass_core`
+/// and `State::heap_catch_up`.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::Mutex::new(None);
+
 static ASYNC_HEAP_CLAIMED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_HEAP_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_HEAP_PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2827,6 +2850,9 @@ struct AsyncHeapState {
     queue: std::collections::VecDeque<(usize, u64, u64)>,
     completed: u64,
     pending_refresh: Option<(u64, u64, std::sync::Arc<crate::host::HeapPassSpans>)>,
+    /// Last active shader-visible view heap (one owned ref held across frames
+    /// for submit-thread `heap_catch_up` without dangling-pointer hazards).
+    last_heap: usize,
 }
 
 struct AsyncHeapWorker {
@@ -2844,6 +2870,7 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                 queue: std::collections::VecDeque::new(),
                 completed: 0,
                 pending_refresh: None,
+                last_heap: 0,
             }),
             work_cond: std::sync::Condvar::new(),
             done_cond: std::sync::Condvar::new(),
@@ -2902,23 +2929,43 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
     }
     if ASYNC_HEAP_COMPLETED.load(Ordering::Acquire) >= need_stamp
         && !ASYNC_HEAP_PENDING_REFRESH.load(Ordering::Acquire)
+        && (!view_pass_catchup_enabled() || !crate::descriptor::host::any_buffer_changes())
     {
         return;
     }
     let Some(worker) = ASYNC_HEAP_WORKER.get().and_then(|w| *w) else {
         return;
     };
-    let pending = {
+    let (pending, catchup_heap) = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.completed < need_stamp {
             st = worker.done_cond.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         let taken = st.pending_refresh.take();
         ASYNC_HEAP_PENDING_REFRESH.store(false, Ordering::Release);
-        taken
+        let heap = if view_pass_catchup_enabled()
+            && st.last_heap != 0
+            && crate::descriptor::host::any_buffer_changes()
+        {
+            crate::object::add_ref(st.last_heap as This);
+            st.last_heap
+        } else {
+            0
+        };
+        (taken, heap)
     };
     if let Some((_, frame, spans)) = pending {
         apply_heap_pass_refresh(target, &spans, frame);
+    }
+    if catchup_heap != 0 {
+        let heap_this = catchup_heap as This;
+        let heap = crate::descriptor::heap(heap_this);
+        if let Some(host) = heap.host()
+            && host.has_buffer_changes()
+        {
+            State::heap_catch_up(heap, host, target, true);
+        }
+        crate::descriptor::release_heap(heap_this);
     }
 }
 
@@ -2979,8 +3026,7 @@ fn run_heap_pass_core(
     let started = std::time::Instant::now();
     // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
-    static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
     let picks = kept
         .get_or_insert_with(Default::default)
         .entry(std::ptr::from_ref(host) as usize)
@@ -4845,17 +4891,25 @@ impl State {
         let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
+}
 
-    /// A draw with the bound pipeline whose quad sample mask enables no pixel
-    /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
-    fn masked_out(&mut self) -> bool {
+/// Outcome of [`State::prepare_for`]: ready with the resolved host pipeline,
+/// skipped because its quad sample mask enables no pixel (`MaskedOut` returns
+/// without counting a drop or notifying occlusion queries, `#1642`), or dropped.
+#[derive(Clone, Copy)]
+enum Prepare {
+    Ready(&'static HostPipeline),
+    MaskedOut,
+    Dropped,
+}
+
+impl State {
+    /// Whether a draw with resolved pipeline `p` has a quad sample mask that
+    /// enables no pixel and a first stage that stores nothing.
+    fn is_masked_out(&mut self, p: &HostPipeline) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
@@ -4864,6 +4918,19 @@ impl State {
             self.quad_used();
         }
         out
+    }
+
+    /// Warm fast-path check for [`State::is_masked_out`] without blocking or
+    /// queuing a cold pipeline (`#1642`). Cold pipelines are re-checked in
+    /// `prepare_for` / `execute_indirect` immediately after `resolve_ready`.
+    fn masked_out(&mut self) -> bool {
+        if self.quad_mask.is_none() {
+            return false;
+        }
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        self.is_masked_out(p)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -5767,20 +5834,42 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; returns the bound
-    /// `&HostPipeline` if the draw can run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<&'static HostPipeline> {
+    /// Brings the host list up to date for a draw; returns [`Prepare::Ready`]
+    /// with the bound `&HostPipeline` if the draw can run on the host.
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Prepare {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
-        let p = crate::pipeline::resolve_ready(self.pipeline as This)?;
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+        let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
+            return Prepare::Dropped;
+        };
+        if self.is_masked_out(p) {
+            return Prepare::MaskedOut;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return None;
+            return Prepare::Dropped;
         }
-        self.prepare_with_pipeline(list, p, indexed).then_some(p)
+        let mut need_ib = indexed;
+        if indexed && !mesh && self.topology == RECTANGLES {
+            match p.rects {
+                crate::pipeline::host::RectMode::None => {
+                    once!("rectangles: indexed ones not drawn");
+                    return Prepare::Dropped;
+                }
+                crate::pipeline::host::RectMode::ExpandTriangles => {
+                    need_ib = false;
+                }
+                crate::pipeline::host::RectMode::GeometryShader => {}
+            }
+        }
+        if self.prepare_with_pipeline(list, p, need_ib) {
+            Prepare::Ready(p)
+        } else {
+            Prepare::Dropped
+        }
     }
 
     /// Runs graphics draw preparation using an already-validated `&HostPipeline`,
@@ -6856,10 +6945,22 @@ impl State {
                 && ASYNC_HEAP_CLAIMED.fetch_max(stamp, Ordering::AcqRel) < stamp
             {
                 crate::object::add_ref(heap_this);
-                let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.queue.push_back((heap_this as usize, stamp, frame));
-                drop(st);
+                let old_last = {
+                    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.queue.push_back((heap_this as usize, stamp, frame));
+                    if st.last_heap != heap_this as usize {
+                        crate::object::add_ref(heap_this);
+                        std::mem::replace(&mut st.last_heap, heap_this as usize)
+                    } else {
+                        0
+                    }
+                };
+                if old_last != 0 {
+                    crate::descriptor::release_heap(old_last as This);
+                }
                 worker.work_cond.notify_one();
+            } else if view_pass_catchup_enabled() && host.has_buffer_changes() {
+                Self::heap_catch_up(heap, host, list, false);
             }
             return Some(gpu);
         }
@@ -6867,6 +6968,9 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+            if view_pass_catchup_enabled() && host.has_buffer_changes() {
+                Self::heap_catch_up(heap, host, list, false);
+            }
             return Some(gpu);
         };
         let (spans, slots_len, started, t_collect, t_pool, t_mirror, all) = run_heap_pass_core(heap, host, frame);
@@ -6874,6 +6978,55 @@ impl State {
         pass.finish();
         record_heap_pass_stats(frame, slots_len, &spans, started, t_collect, t_pool, t_mirror, all);
         Some(gpu)
+    }
+
+    /// `LARP_VIEW_PASS_CATCHUP` (`DropItLikeItsHot` `viewpass.rs` adapted onto
+    /// `LARP_HEAP_PASS_ASYNC`): mirrors only buffer view slots written since the
+    /// last sweep/catch-up, records them in [`HEAP_PICKS`], and requests their
+    /// shadow refreshes on `list`. Non-blocking (`wait == false`) on recording
+    /// threads so workers never convoy-stall behind `larp-heap-pass`.
+    pub(crate) fn heap_catch_up(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        list: &HostList,
+        wait: bool,
+    ) -> Option<usize> {
+        let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
+        let mut kept = if wait {
+            HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match HEAP_PICKS.try_lock() {
+                Ok(kept) => kept,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        };
+        let picks = kept.as_mut()?.get_mut(&(std::ptr::from_ref(host) as usize))?;
+        if picks.passes == 0 {
+            return None;
+        }
+        let mut slots = host.buffer_changes();
+        if slots.is_empty() {
+            return Some(0);
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut asks = Vec::with_capacity(slots.len());
+        {
+            let _retire_batch = crate::descriptor::host::batch_retire_guard();
+            for &index in &slots {
+                let now = mirror_heap_slot(heap, host, index);
+                if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                    asks.push((shadow.clone(), *from, *to));
+                }
+                picks.replace(index, now);
+            }
+        }
+        drop(kept);
+        for (shadow, from, to) in asks {
+            shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        Some(slots.len())
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -7070,6 +7223,9 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if let Some(trace) = crate::rrspec::trace_of(p) {
+            crate::rrspec::traced(trace, &self.table_views(p, true));
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -7104,6 +7260,11 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        // Upscaler off: frame generation and sharpening from the game's TAA pass.
+        if crate::gametaa::follows(p) {
+            let views = self.table_views(p, true);
+            crate::gametaa::after_resolve(list, self, &views);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7126,13 +7287,9 @@ impl State {
         crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
     }
 
-    /// The views the tables of `p`'s stages name, as the title's records
-    /// have them now: each table's entries the stage names and those it
-    /// picks by a root constant (a range of several views is named by its
-    /// first; a view the program reaches by a heap index it computes is not
-    /// here).
-    #[cfg(feature = "diagnostics")]
-    fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
+    /// Collects the views named by `p`'s root descriptor tables (used on-demand
+    /// by `crate::gametaa`, `crate::rrspec`, and diagnostics `crate::passrec`).
+    fn table_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::descriptor::TableView> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
         for stage in &p.stages {
@@ -7155,12 +7312,30 @@ impl State {
                 entries.dedup();
                 for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
                     if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
-                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
+                        out.push(crate::descriptor::TableView {
+                            stage: stage.shader.stage,
+                            slot: table_plan.slot,
+                            entry: k,
+                            view,
+                        });
                     }
                 }
             }
         }
         out
+    }
+
+    /// The views the tables of `p`'s stages name, as the title's records
+    /// have them now: each table's entries the stage names and those it
+    /// picks by a root constant (a range of several views is named by its
+    /// first; a view the program reaches by a heap index it computes is not
+    /// here).
+    #[cfg(feature = "diagnostics")]
+    fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
+        self.table_views(p, compute)
+            .into_iter()
+            .map(|v| crate::passrec::Named { stage: v.stage, slot: v.slot, entry: v.entry, view: v.view })
+            .collect()
     }
 
     /// Before a draw in a frame whose targets are dumped: the grid of
@@ -7908,7 +8083,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ready = self.prepare_for(list, false, true);
+        let ready = match self.prepare_for(list, false, true) {
+            Prepare::MaskedOut => return,
+            Prepare::Ready(p) => Some(p),
+            Prepare::Dropped => None,
+        };
         let ran = ready.is_some();
         if let Some(p) = ready {
             #[cfg(feature = "diagnostics")]
@@ -9929,7 +10108,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -9966,7 +10145,7 @@ impl State {
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return;
         };
         if p.compute || p.mesh {
@@ -9988,16 +10167,17 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
-        }
-        let prepared = self.prepare(list, false);
+        let prepared = match self.prepare(list, false) {
+            Prepare::MaskedOut => return,
+            Prepare::Ready(p) => Some(p),
+            Prepare::Dropped => None,
+        };
         let ready = prepared.is_some();
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
         let rect_mode = prepared.map_or(crate::pipeline::host::RectMode::None, |p| p.rects);
-        let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let cpu_rects = ready && self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
         let ran = ready && (!cpu_rects || self.rectangles(list, vertices, first));
         if cpu_rects {
@@ -10005,6 +10185,9 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, vertices == 3 && instances == 1);
+            }
             let writes_uav = !precise_gfx_uav_stage() || prepared.is_none_or(|p| p.any_uav_writes);
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
@@ -10069,7 +10252,7 @@ impl State {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
+        crate::query::drawn(list, ran, || match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
             Some(p) if ran => format!(
                 "{}; {} colour targets, depth target {}",
                 if p.state.is_empty() { "no state" } else { &p.state },
@@ -10081,8 +10264,9 @@ impl State {
     }
 
     /// How the bound pipeline completes `RECTANGLES` (`HostPipeline::rects`).
+    #[allow(dead_code)]
     fn rect_mode(&self) -> crate::pipeline::host::RectMode {
-        crate::pipeline::host_pipeline(self.pipeline as This)
+        crate::pipeline::peek_host_pipeline(self.pipeline as This)
             .map_or(crate::pipeline::host::RectMode::None, |p| p.rects)
     }
 
@@ -10296,20 +10480,18 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        // Indexed rectangles are drawn by the rectangle geometry stage or
-        // expanded directly for zero-GS vertex replacements (which take no VB/IB).
-        let rect_mode = self.rect_mode();
-        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
-        let lost = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
-        if lost {
-            once!("rectangles: indexed ones not drawn");
-        }
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
-        }
-        let prepared = if !lost { self.prepare(list, !expand_rects) } else { None };
+        let prepared = match self.prepare(list, true) {
+            Prepare::MaskedOut => return,
+            Prepare::Ready(p) => Some(p),
+            Prepare::Dropped => None,
+        };
         let ran = prepared.is_some();
         if let Some(p) = prepared {
+            let expand_rects =
+                self.topology == RECTANGLES && p.rects == crate::pipeline::host::RectMode::ExpandTriangles;
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, false);
+            }
             let writes_uav = !precise_gfx_uav_stage() || p.any_uav_writes;
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -10371,6 +10553,7 @@ impl State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndirectOutcome {
     Ran,
+    MaskedOut,
     PipelinePending,
     Dropped,
 }
@@ -10398,8 +10581,8 @@ impl State {
             return IndirectOutcome::PipelinePending;
         };
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return IndirectOutcome::Ran;
+        if kind != DISPATCH && self.is_masked_out(p) {
+            return IndirectOutcome::MaskedOut;
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
@@ -10620,6 +10803,11 @@ impl State {
         if !ran {
             why("prepare failed");
             return IndirectOutcome::Dropped;
+        }
+        if kind == DISPATCH
+            && let Some(trace) = crate::rrspec::trace_of(p)
+        {
+            crate::rrspec::traced(trace, &self.table_views(p, true));
         }
         if matches!(kind, DISPATCH | MESH) || p.any_stores {
             list.bump_indirect_epoch();

@@ -624,12 +624,12 @@ fn interleave(a: u8, b: u8) -> u8 {
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
-/// block into the dictionary.
-fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
+/// block into the dictionary (`None` if `r` points past the dictionary, `#3235`).
+fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> Option<&'a T> {
     match r {
-        0 => zero,
-        r if r <= i => &history[(i - r) % HISTORY],
-        r => &dictionary[r - i - 1],
+        0 => Some(zero),
+        r if r <= i => Some(&history[(i - r) % HISTORY]),
+        r => dictionary.get(r - i - 1),
     }
 }
 
@@ -673,8 +673,12 @@ fn plain<'a>(
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ep;
+        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -939,7 +943,9 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -962,7 +968,9 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1236,7 +1244,9 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1260,7 +1270,9 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,

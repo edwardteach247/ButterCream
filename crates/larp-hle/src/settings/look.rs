@@ -80,7 +80,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "fov", "+vehicle_auto_center"]),
             ("look.section.pad", &["+prompts", "key_icons", "+ds_triggers"]),
         ],
     ),
@@ -96,7 +96,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "fsr4_int8"]),
-            ("look.section.detail", &["taa", "texture_detail", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
+            ("look.section.detail", &["taa", "texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
         ],
     ),
     (

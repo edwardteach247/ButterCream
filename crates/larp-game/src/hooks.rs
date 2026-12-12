@@ -1314,6 +1314,12 @@ pub struct Hooks {
     /// Ultra RT 2.0 (`DropItLikeItsHot` PR #282 / sov87): Q3 NaN + full-res direct SR +
     /// `sr_destroy` double-free guards, decoupled Q3 ScreenProbes, GI High+, and denoiser clarity.
     pub rt_clarity: Option<RtClarity>,
+    /// Live crowd/traffic population density getters (`larp_hle::population`, `larpcity` #2563 / `vodka`).
+    pub population: Option<Population>,
+    /// Global camera vertical FOV scale (`larp_hle::fov`, `GimzzyLarp`).
+    pub camera_frame: Option<CameraFrame>,
+    /// Spatial audio virtual-device fallback (`larp_hle::spatial_fallback`, `DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).
+    pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1343,6 +1349,9 @@ pub struct Weather {
     pub update_overtime: Function,
     pub weather_clock_save: Function,
     pub weather_clock_load: Function,
+    /// Universal Rain Fix byte check (`old`; nothing written, `new` empty):
+    /// first bytes of the force-weather routine referencing `script_trans_prev`/`next`.
+    pub rain_check: Load,
     pub calls: WeatherCalls,
     pub globals: WeatherGlobals,
     pub story_stages: [(u32, u32, u32); 5],
@@ -1401,6 +1410,9 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// Weather types table count (`u32`) and record array (`0x38` bytes each), for `LARP_RAIN_FIX`.
+    pub weather_type_count: usize,
+    pub weather_types_ptr: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1470,6 +1482,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+        // mov [rip + 0x087D5432], ecx; mov [rip + 0x087D5430], edx; vmovss [rip + 0x087D542C], xmm2
+        rain_check: Load {
+            rva: 0x237_0DB0,
+            old: &[
+                0x89, 0x0D, 0x32, 0x54, 0x7D, 0x08, 0x89, 0x15, 0x30, 0x54, 0x7D, 0x08, 0xC5, 0xFA, 0x11, 0x15, 0x2C,
+                0x54, 0x7D, 0x08,
+            ],
+            new: &[],
+        },
         calls: WeatherCalls {
             lock_mutex: 0x000_4B40,
             unlock_mutex: 0x4D9_DAB0,
@@ -1520,6 +1541,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            weather_type_count: 0xAB4_5E80,
+            weather_types_ptr: 0xAB4_5EB8,
         },
         story_stages: [
             (0x9817_5B29, 3, 0),
@@ -2303,7 +2326,82 @@ const HOOKS: &[Hooks] = &[Hooks {
         rtgi_iters: 0x6B4_DE20,
         rtgi_batch: 0x6B4_DE24,
     }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning density multiplier in xmm0).
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning scenario density multiplier in xmm0).
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning road vehicle density multiplier in xmm0).
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32] (leaf returning parked vehicle density multiplier in xmm0).
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
+    camera_frame: Some(CameraFrame {
+        // push r15, r14, rsi, rdi, rbx.
+        set: Function {
+            rva: 0x87_4E80,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        fov: 0x50,
+    }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
 }];
+
+/// Population density getter functions in the title executable (`larp_hle::population`).
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    pub ped_desired_scale: Function,
+    pub ped_density: Function,
+    pub ped_scenario_density: Function,
+    pub vehicle_density: Function,
+    pub vehicle_parked_density: Function,
+}
+
+/// The title's viewport setup from a camera frame (`apps/larp` `hooks::camera_fov`).
+#[derive(Debug, Clone, Copy)]
+pub struct CameraFrame {
+    pub set: Function,
+    /// Offset in the frame struct of vertical FOV (degrees, f32).
+    pub fov: usize,
+}
+
+/// The title's spatial audio endpoint initializer (`larp_hle::spatial_fallback`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    pub init: Function,
+    pub force_stereo_rva: usize,
+}
 
 /// Ultra RT 2.0: the Ultra row's QNaN + full-res direct SR + `SR_Destroy` guards,
 /// decoupled Q3 ScreenProbes density, clean GI High+, and RT denoiser clarity
@@ -2432,5 +2530,16 @@ mod tests {
         for at in [r.sr_tile_buf_a, r.sr_tile_view_a, r.sr_tile_buf_b, r.sr_tile_view_b] {
             assert_eq!(at % 8, 0, "{at:#x} not on 8 bytes");
         }
+        let w = h.weather.expect("1.0.2.1 weather entry");
+        let c = w.rain_check;
+        assert!(c.new.is_empty());
+        let at = |i: usize, len: usize| {
+            let disp = i32::from_le_bytes(c.old[i + len - 4..i + len].try_into().unwrap()) as isize;
+            (c.rva + i + len).wrapping_add_signed(disp)
+        };
+        assert_eq!(at(0, 6), w.globals.script_trans_prev);
+        assert_eq!(at(6, 6), w.globals.script_trans_next);
+        assert!(w.globals.weather_type_count < w.globals.weather_types_ptr);
+        assert!(w.globals.weather_types_ptr < w.globals.over_type_idx);
     }
 }

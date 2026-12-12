@@ -197,7 +197,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
+            // Follow symlinks/junctions on save version folders (`c230027`).
+            if entry.path().is_dir() { committed.push(n); }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -447,7 +448,7 @@ impl Provider {
 fn remaining(root: &Path) -> u64 {
     QUOTA
         .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root))
+        .min(storage::disk_free(root).unwrap_or(0))
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -518,7 +519,7 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
+        let free = storage::disk_free(root).unwrap_or(0);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
         }
@@ -977,7 +978,7 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<30> = Methods([
+static VTABLE: Methods<41> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -1008,6 +1009,17 @@ static VTABLE: Methods<30> = Methods([
     missing::<27> as *const (),        // 0xd8 submit (blocking)
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
+    missing::<30> as *const (),
+    missing::<31> as *const (),
+    missing::<32> as *const (),
+    missing::<33> as *const (),
+    missing::<34> as *const (),
+    missing::<35> as *const (),
+    missing::<36> as *const (),
+    missing::<37> as *const (),
+    missing::<38> as *const (),
+    missing::<39> as *const (),
+    missing::<40> as *const (),
 ]);
 
 #[cfg(test)]

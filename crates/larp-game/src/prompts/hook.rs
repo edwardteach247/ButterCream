@@ -208,6 +208,7 @@ fn encode_mode(mode: PromptMode) -> u8 {
         PromptMode::Fixed(Style::Xbox) => 1,
         PromptMode::Fixed(Style::KeyCaps) => 2,
         PromptMode::Fixed(Style::PlayStation) => 3,
+        PromptMode::Fixed(Style::Nintendo) => 4,
     }
 }
 
@@ -216,6 +217,7 @@ fn decode_mode(raw: u8) -> PromptMode {
         1 => PromptMode::Fixed(Style::Xbox),
         2 => PromptMode::Fixed(Style::KeyCaps),
         3 => PromptMode::Fixed(Style::PlayStation),
+        4 => PromptMode::Fixed(Style::Nintendo),
         _ => PromptMode::Auto,
     }
 }

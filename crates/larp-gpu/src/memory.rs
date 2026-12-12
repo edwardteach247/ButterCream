@@ -448,17 +448,13 @@ impl Memory {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
+                for (page, off) in whole_copy_fills(first, len, |page| self.copy_number(page) != 0) {
+                    self.fill(
+                        page,
+                        CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                        off,
+                    );
+                    pages.push(page as u32);
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
@@ -472,10 +468,23 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(shadow.base(), |s| s.0);
         if self.copy_number(page) == 0 {
+            let off = match direct_fill_offset(offset) {
+                Ok(off) => off,
+                Err(fault) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            offset,
+                            "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
+                        )
+                    });
+                    return Err(fault);
+                }
+            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
+                off,
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
@@ -1156,4 +1165,44 @@ mod tests {
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
     }
+
+    #[test]
+    fn directory_offsets_fit_or_stay_unmapped() {
+        assert_eq!(directory_offset(0), Some(0));
+        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(directory_offset(1 << 32), None);
+        assert_eq!(directory_offset(u64::MAX), None);
+        let fills = whole_copy_fills(0, (1 << 32) + PAGE, |_| false);
+        assert!(fills.contains(&(0, 0)));
+        assert!(fills.contains(&((1 << 16) - 1, 0xffff_0000)));
+        assert!(!fills.iter().any(|&(page, _)| page == 1 << 16));
+        assert_eq!(direct_fill_offset(0), Ok(0));
+        assert_eq!(direct_fill_offset(1 << 32), Err("past the directory's 32-bit offsets"));
+    }
+}
+
+/// A directory offset that fits the entry's 32 bits, or `None` past 4 GiB (`#4974`).
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
+/// Direct-address directory offset, or the fault when past 32 bits.
+fn direct_fill_offset(offset: u64) -> Result<u32, &'static str> {
+    directory_offset(offset).ok_or("past the directory's 32-bit offsets")
+}
+
+/// `(page, offset)` pairs filling a whole copy `[first, first + len)` whose
+/// offsets fit 32 bits and leave the final sentinel entry empty.
+fn whole_copy_fills(first: u64, len: u64, has_copy: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
+    let mut fills = Vec::new();
+    let mut at = first.next_multiple_of(PAGE);
+    while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+        if !has_copy(at / PAGE)
+            && let Some(off) = directory_offset(at - first)
+        {
+            fills.push((at / PAGE, off));
+        }
+        at += PAGE;
+    }
+    fills
 }

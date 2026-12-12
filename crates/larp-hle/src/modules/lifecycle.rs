@@ -281,12 +281,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu, Task Manager
-    // "End task" sending standalone WM_CLOSE); a console title never sees one.
-    if (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
-        || message == wm::WM_CLOSE
-    {
-        end_title("window closed", Box::new(|| {}));
+    // Both direct `WM_CLOSE` (`Process.CloseMainWindow`, `taskkill` without
+    // `/F`) and system close commands can arrive for any hooked window. Only
+    // a close addressed to the title's presentation window ends the title (`#2205`).
+    let close_target = is_close_request(message, wparam) && larp_gpu::is_title_window(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -321,10 +321,26 @@ extern "system" fn window_proc(
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
+            larp_gpu::window_destroyed(hwnd);
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+/// Whether `message` is a direct close or a masked system close command (`#2205`).
+fn is_close_request(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+/// How a close asked of the window is logged when sent to the title's primary window.
+fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
+        _ => None,
     }
 }
 

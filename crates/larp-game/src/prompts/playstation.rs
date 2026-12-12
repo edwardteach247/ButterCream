@@ -86,7 +86,7 @@ const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
+pub(super) enum Symbol {
     Cross,
     Circle,
     Square,
@@ -95,9 +95,13 @@ enum Symbol {
 
 /// What an icon becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Redraw {
+pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
+    /// Replace a face letter, retaining its original disc (Nintendo B/A/Y/X).
+    FaceLabel(&'static str),
+    /// A labelled round button (Switch Plus/Minus).
+    Button(&'static str),
     /// The back shape becomes a tag in the frame's colour and the front
     /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
@@ -608,6 +612,18 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
+        Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::Button(text) => {
+            let center = middle(frame);
+            let half = across * 0.30;
+            let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
+            let mut bodies = vec![
+                gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
+                drawn(&lettering(text, glyphs, room)?.concat())?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Stick(text) => {
             let [x, y] = CELL_MIDDLE;
             let disc = stick_disc.unwrap_or(across);
@@ -737,7 +753,23 @@ pub(crate) fn bodies(
     icons: &[(u32, Vec<u16>)],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<ShapeBody>, Refusal> {
-    let glyphs: HashMap<char, Glyph> = "LR123"
+    bodies_as(movie, icons, glyph, "LR123", "PlayStation", redraw)
+}
+
+/// Shared frame-preserving geometry for controller labels and symbols.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the symbols")
+)]
+pub(super) fn bodies_as(
+    movie: &Movie,
+    icons: &[(u32, Vec<u16>)],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    characters: &str,
+    style: &str,
+    map_redraw: fn(&'static [PadControl]) -> Option<Redraw>,
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let glyphs: HashMap<char, Glyph> = characters
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
@@ -755,17 +787,16 @@ pub(crate) fn bodies(
     let bodies: Vec<ShapeBody> = icons
         .iter()
         .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
+            let redraw = map_redraw(controls(*number)?)?;
             let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(movie, shape)).map(|(_, rgba)| rgba);
             tracing::debug!(
                 icon = number,
+                style,
                 ?redraw,
                 shapes = shapes.len(),
                 back = ?colour(shapes.first()),
                 front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
+                "prompts: controller icon"
             );
             redrawn(movie, redraw, shapes, &glyphs, stick_disc)
         })
@@ -790,7 +821,7 @@ pub(crate) fn playstation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use larp_core::pad::PadControl;
     use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
@@ -846,7 +877,7 @@ mod tests {
     /// The fixture icons drawn like the title's: a frame filling the
     /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
     /// are its two letters, the left one first.
-    fn title_like() -> Vec<u8> {
+    pub(crate) fn title_like() -> Vec<u8> {
         let fixture = icon_movie(&known_icons());
         let movie = Movie::parse(&fixture).unwrap();
         let bodies: Vec<_> = known_icons()

@@ -247,7 +247,21 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
+    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
+}
+
+fn parse_stall_s(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
+}
+
+/// Dump thread stacks at both the first stall report (e.g. 20 s) and second
+/// (`#5891`); [`stacks`] itself stays once per run.
+fn stack_reason(said: u32) -> Option<&'static str> {
+    match said {
+        1 => Some("no frame for a while"),
+        2 => Some("still no frame"),
+        _ => None,
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -263,7 +277,7 @@ pub(crate) fn start() {
             let mut since = std::time::Instant::now();
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
+            let mut said = 0u32;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -277,8 +291,8 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if let Some(reason) = stack_reason(said) {
+                        stacks(reason);
                     }
                 }
             }

@@ -165,6 +165,9 @@ pub fn run(
             Some("playstation" | "ps" | "dualsense") => {
                 Some((PromptMode::Fixed(Style::PlayStation), Style::PlayStation))
             }
+            Some("nintendo" | "switch") => {
+                Some((PromptMode::Fixed(Style::Nintendo), Style::Nintendo))
+            }
             Some("keys" | "keycaps" | "keyboard" | "kb") => {
                 Some((PromptMode::Fixed(Style::KeyCaps), Style::KeyCaps))
             }
@@ -197,7 +200,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if res == (3440, 1440) {
+        if !larp_game::settings::title_lists(res.0, res.1) {
             let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -239,13 +242,22 @@ pub fn run(
     // Opt-in RtBvhHeap expansion (P6D: LARP_RT_BVH_HEAP_MB=501..=1536, default OFF).
     // SAFETY: mapped image; single-threaded before title entry.
     unsafe { larp_loader::rt_bvh_heap::apply_asked(image.base(), image.info().size_of_image as usize) };
+    // Tree 3D far-LOD distance lockstep (default ON; LARP_TREE_LOD_SYNC=0 disables).
+    // SAFETY: mapped image; single-threaded before title entry.
+    #[cfg(windows)]
+    unsafe { larp_loader::detail::install_tree_lod_sync(&hash, image.base(), image.info().size_of_image as usize) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::tintfix::install(&hash, image.base());
     crate::effects::install(image.base(), image.info().size_of_image as usize);
+    // Zero-shader-recompile runtime toggles for vignette/film grain/lens flares (defaults ON).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -271,8 +283,10 @@ pub fn run(
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::camera_fov(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::weather::install(&hash, image.base());
+    crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -289,9 +303,22 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Pause menu Exit Game clean shutdown (opt-in: `exit_game = on` or `LARP_EXIT_GAME=1`).
+    // Shared script-event dispatcher, native pause-menu `<Settings> PC` entry (#2530),
+    // and opt-in pause-menu Exit Game clean shutdown (`exit_game = on` or `LARP_EXIT_GAME=1`).
+    if build.is_some() {
+        // SAFETY: mapped build 1.0.2.1 image, no title thread runs yet.
+        match unsafe { larp_hle::scriptevents::install(&image) } {
+            Ok(()) => {
+                // SAFETY: mapped build 1.0.2.1 image, shared dispatcher installed.
+                if let Err(why) = unsafe { larp_hle::settings::pause::install(&image) } {
+                    tracing::warn!(why, "pause menu: `<Settings> PC` entry not installed");
+                }
+            }
+            Err(why) => tracing::warn!(why, "script events: shared dispatcher not installed"),
+        }
+    }
     // SAFETY: mapped title image, no title thread runs yet.
-    unsafe { larp_hle::exitgame::install(&hash, image.base()) };
+    unsafe { larp_hle::exitgame::install(&hash, &image) };
     // YMM-safe 16-bit record-set overflow guard (`LARP_RECSET_GUARD`, default ON).
     // SAFETY: mapped title image; no title thread runs yet; bytes checked before patching.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, build.is_some()) };

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static MFG_LOADED: AtomicBool = AtomicBool::new(false);
 
+#[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
     MFG_LOADED.load(Ordering::Relaxed)
 }
@@ -117,13 +118,17 @@ pub fn load_mods() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
+        // A plugin host here (ViceHook.dll, for Kerosene) loads this folder's .asi plugins itself:
+        // loading them too would run each twice (`04-jaxe`).
+        let host_owns_asi = dir.join("ViceHook.dll").is_file();
         let mut found: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
                 p.is_file()
                     && p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
+                        ext.eq_ignore_ascii_case("dll")
+                            || (ext.eq_ignore_ascii_case("asi") && !host_owns_asi)
                     })
             })
             .collect();

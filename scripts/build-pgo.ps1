@@ -25,6 +25,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $sep = [char]0x1f
+$prevDxc = [Environment]::GetEnvironmentVariable('DXC', 'Process')
+[Environment]::SetEnvironmentVariable('DXC', $null, 'Process')
+$remapFlags = @(
+    "--remap-path-prefix=$($env:USERPROFILE)=~",
+    "--remap-path-prefix=$repoRoot=/src"
+)
 
 Push-Location -LiteralPath $repoRoot
 try {
@@ -50,7 +56,7 @@ try {
         Remove-Item -Path $merged -ErrorAction SilentlyContinue
 
         Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=false, cgu=16)...'
-        $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '--cfg', 'larp_pgo_gen') -join $sep)
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
         & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
 
@@ -96,12 +102,12 @@ try {
     }
 
     Write-Host "[build-pgo] Stage 2: building final Fat-LTO + LLVM PGO release binary using $merged..."
-    $env:CARGO_ENCODED_RUSTFLAGS = (@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3') -join $sep)
+    $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
     & cargo build --release -p larp
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
 
     if ($AlsoBuildDiagAndTracy) {
-        [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
         Write-Host '[build-pgo] Building Fat-LTO diag binary...'
         & cargo build --profile diag -p larp --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw "diag build failed (exit $LASTEXITCODE)." }
@@ -114,5 +120,6 @@ try {
     Write-Host '[build-pgo] Done!'
 } finally {
     [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('DXC', $prevDxc, 'Process')
     Pop-Location
 }

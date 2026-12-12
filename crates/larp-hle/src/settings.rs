@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub mod pause;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -145,6 +146,8 @@ impl Opt {
 struct State {
     path: PathBuf,
     file: file::File,
+    /// The file read at the start (or was not there): the menu's changes may be written to it (`03-gimzzy` `e64c728`).
+    writable: bool,
     opts: Vec<Opt>,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
@@ -341,6 +344,39 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
         }
         Target::FirstPersonFov => text.trim().parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
+        Target::Fov => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| v / 100.0).filter(|v| (0.1..=3.0).contains(v))
+            } else {
+                trimmed.parse::<f64>().ok().and_then(|v| {
+                    let s = if v > 10.0 { v / 100.0 } else { v };
+                    (0.1..=3.0).contains(&s).then_some(s)
+                })
+            }
+        }
+        Target::DrawScale => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| v / 100.0).filter(|v| (0.20..=1.50).contains(v))
+            } else {
+                trimmed.parse::<f64>().ok().and_then(|v| {
+                    let s = if v > 10.0 { v / 100.0 } else { v };
+                    (0.20..=1.50).contains(&s).then_some(s)
+                })
+            }
+        }
+        Target::CrowdDensity | Target::TrafficDensity => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| v / 100.0).filter(|v| (0.0..=1.50).contains(v))
+            } else {
+                trimmed.parse::<f64>().ok().and_then(|v| {
+                    let s = if v > 10.0 { v / 100.0 } else { v };
+                    (0.0..=1.50).contains(&s).then_some(s)
+                })
+            }
+        }
         Target::DsTriggerStrength => text
             .trim()
             .trim_end_matches('%')
@@ -621,6 +657,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value.map(|v| v as f32)),
+        Target::Fov => crate::fov::set(value.unwrap_or(1.0) as f32),
+        Target::DrawScale => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ExitGame => crate::exitgame::set(value == Some(1.0)),
         Target::DsTriggerStrength => {
             crate::modules::gameinput::set_ds_trigger_strength(value.unwrap_or(100.0).round() as u8);
@@ -697,9 +737,13 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::Fov
+        | Target::DrawScale
         | Target::ExitGame
         | Target::DsTriggerStrength
         | Target::FrameCap
@@ -792,8 +836,19 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    // False when the file is there but did not read: the menu then writes nothing over it.
+    let mut writable = true;
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let (text, exact) = file::decode(&bytes);
+            if !exact {
+                tracing::warn!(
+                    "settings: {} is not UTF-8 or UTF-16; read with its other characters replaced",
+                    path.display()
+                );
+            }
+            text
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
@@ -810,9 +865,10 @@ pub fn load(path: PathBuf) {
         }
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used and the menu does not write it",
                 path.display()
             );
+            writable = false;
             String::new()
         }
     };
@@ -921,6 +977,7 @@ pub fn load(path: PathBuf) {
     *state() = Some(State {
         path,
         file,
+        writable,
         opts,
         menu: menu::Menu::default(),
         manager: None,
@@ -1103,6 +1160,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlocker
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::Fov
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::ExitGame
             | Target::DsTriggerStrength
             | Target::FrameCap
@@ -1179,6 +1240,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlocker
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::Fov
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::ExitGame
             | Target::DsTriggerStrength
             | Target::FrameCap
@@ -1226,6 +1291,71 @@ fn effective_block_value(
     None
 }
 
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    if std::env::var_os("LARP_BENCH").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("LARP_DRAW_SCALE").is_none_or(|v| v.is_empty())
+    {
+        return None;
+    }
+    opts.iter()
+        .find(|o| o.def.target == Target::DrawScale)
+        .and_then(Opt::written)
+}
+
+/// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`, and inverse
+/// `small_cull_threshold` for `< 1.0`) from their captured base `o.title`, or restores
+/// `o.title` when `scale` is `None` (`larpcity` #2563 / `vodka`).
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = match scale {
+            None => base,
+            Some(s) => match o.def.key {
+                "lod_scale" => {
+                    if base > 0.0 {
+                        (base * s).clamp(0.15, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "grass_lod" => {
+                    if base > 0.0 {
+                        (base * s).clamp(0.10, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "small_cull_threshold" => {
+                    if s < 1.0 {
+                        if base > 0.0 {
+                            (base / s).min(4.0)
+                        } else {
+                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                        }
+                    } else {
+                        base
+                    }
+                }
+                _ => base,
+            },
+        };
+        // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
+        unsafe { put(block, o.def.target, val) };
+    }
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -1233,6 +1363,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1246,7 +1377,12 @@ pub unsafe fn applying(block: *mut u8) {
             keep_taa,
         ) {
             None => {
-                o.title = Some(was);
+                if first
+                    || o.title.is_none()
+                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                {
+                    o.title = Some(was);
+                }
                 if o.def.env == Some("LARP_FRAME_RATE") {
                     larp_gpu::reflex::set_frame_cap(was);
                 }
@@ -1259,15 +1395,15 @@ pub unsafe fn applying(block: *mut u8) {
             }
             Some(v) => {
                 // SAFETY: the caller supplies the complete writable settings block.
-    unsafe { apply_motion_blur_floor(block) };
-    if first {
+                unsafe { apply_motion_blur_floor(block) };
+                if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 // SAFETY: the caller supplies the complete writable settings block.
-    unsafe { apply_motion_blur_floor(block) };
-    if first {
+                unsafe { apply_motion_blur_floor(block) };
+                if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
                         o.def.key,
@@ -1285,6 +1421,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     // SAFETY: the caller supplies the complete writable settings block.
@@ -1365,12 +1508,19 @@ pub unsafe fn asking(manager: usize) {
     let gfx_changed = GFX_DIRTY.swap(false, Ordering::AcqRel);
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else if o.def.target.in_block()
             && let Some(title) = o.title
             && let Some(v) = effective_block_value(
                 o.def.key,
@@ -1386,8 +1536,16 @@ pub unsafe fn asking(manager: usize) {
                 larp_gpu::frame::set_cap_fps(v.round() as u32);
                 larp_gpu::reflex::set_frame_cap(v);
             }
+            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                recalc_draw_scale = true;
+            }
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     if rt_changed || gfx_changed {
         for o in &s.opts {

@@ -106,6 +106,12 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The presents counted so far (`#5120`).
+#[cfg(test)]
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// Additional frames presented by Streamline / Skodar frame generation on a single present.
 pub(crate) fn presented_more(count: u64) {
     if count != 0 {

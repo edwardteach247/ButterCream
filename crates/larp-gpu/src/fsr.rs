@@ -188,6 +188,43 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// `2^10`: the title's exposure writer subtracts 10.0 EV before `v_exp_f32`,
+/// so `colour_p50 * exposure.r` stays near `2^-10` (`PengVIn #1378` / `08-victory-xmem`).
+const TITLE_EXPOSURE_EV_OFFSET: f32 = 1024.0;
+
+/// FidelityFX's `ComputeAutoExposureFromLavg` aims `(colour / pre_exposure) * exposure` at `1 / 9.6`.
+const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
+
+/// Scale on `pre_exposure` for the title's 1x1 exposure texture: restores the
+/// exposed colour to FSR's range while its final multiply keeps output brightness.
+const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
+
+fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
+    if !has_exposure_texture {
+        return title_pre_exposure;
+    }
+    let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {
+        title_pre_exposure
+    } else {
+        1.0
+    };
+    base * TITLE_EXPOSURE_PRE_SCALE
+}
+
+#[cfg(test)]
+mod pre_exposure_tests {
+    use super::{TITLE_EXPOSURE_PRE_SCALE, effective_pre_exposure};
+
+    #[test]
+    fn fsr_pre_exposure_scales_only_when_exposure_texture_is_bound() {
+        assert_eq!(effective_pre_exposure(1.0, false), 1.0);
+        assert!((effective_pre_exposure(1.0, true) - TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
+        assert!((effective_pre_exposure(2.0, true) - 2.0 * TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
+        assert!((effective_pre_exposure(0.0, true) - TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
+        assert!((effective_pre_exposure(f32::NAN, true) - TITLE_EXPOSURE_PRE_SCALE).abs() < 1e-7);
+    }
+}
+
 /// The runtime's messages, the first 50.
 unsafe extern "C" fn message(kind: u32, text: *const u16) {
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -396,6 +433,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if runtime.library == ffx::Library::Amd {
+                d.pre_exposure = effective_pre_exposure(d.pre_exposure, host[3].is_some());
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.

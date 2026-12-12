@@ -378,6 +378,8 @@ struct Pad {
     sony: Option<super::playstation::Sony>,
     /// Whether this pad should display PlayStation button prompts (Sony VID/PID or SDL PS3/PS4/PS5 type).
     is_playstation: bool,
+    /// Whether this pad is a Nintendo Switch Pro / paired Joy-Con (`SDL_GamepadType` 7 or 10).
+    is_nintendo: bool,
     /// Last DualSense adaptive trigger effect sent through `SDL_SendGamepadEffect`.
     ds_triggers: super::playstation::Triggers,
     /// Last DualSense lightbar color sent through `SDL_SetGamepadLED`.
@@ -561,12 +563,13 @@ impl Thread<'_> {
                 }
                 _ => None,
             };
-            // SDL_GamepadType: PS3 = 3, PS4 = 4, PS5 = 5 (covers third-party licensed PlayStation pads too).
-            let is_playstation = sony.is_some()
-                || self.api.get_gamepad_type.is_some_and(|type_fn| {
-                    // SAFETY: open gamepad.
-                    matches!(unsafe { type_fn(gamepad) }, 3 | 4 | 5)
-                });
+            // SDL_GamepadType: PS3 = 3, PS4 = 4, PS5 = 5; Switch Pro = 7, Joy-Con Pair = 10.
+            let gamepad_type = self.api.get_gamepad_type.map(|type_fn| {
+                // SAFETY: open gamepad.
+                unsafe { type_fn(gamepad) }
+            });
+            let is_playstation = sony.is_some() || matches!(gamepad_type, Some(3 | 4 | 5));
+            let is_nintendo = !is_playstation && matches!(gamepad_type, Some(7 | 10));
             let trigger_rumble = sony != Some(super::playstation::Sony::DualSense)
                 && match (self.api.get_gamepad_properties, self.api.get_boolean_property) {
                     (Some(props_fn), Some(bool_fn)) => {
@@ -581,6 +584,7 @@ impl Thread<'_> {
                 slot,
                 ?sony,
                 is_playstation,
+                is_nintendo,
                 trigger_rumble,
                 "host pads: connected: {name}"
             );
@@ -595,6 +599,7 @@ impl Thread<'_> {
                 trigger_rumble,
                 sony,
                 is_playstation,
+                is_nintendo,
                 ds_triggers: super::playstation::Triggers::default(),
                 ds_lightbar: None,
             });
@@ -607,6 +612,8 @@ impl Thread<'_> {
         }
         let kind = if self.pads.iter().flatten().any(|p| p.is_playstation) {
             ConnectedPad::PlayStation
+        } else if self.pads.iter().flatten().any(|p| p.is_nintendo) {
+            ConnectedPad::Nintendo
         } else if self.pads.iter().any(Option::is_some) {
             ConnectedPad::Xbox
         } else {

@@ -8,6 +8,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// Decodes UTF-8 (with optional BOM) or UTF-16 LE/BE (with BOM) log files
+/// such as PowerShell `Tee-Object` / redirected launcher logs.
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(rest).into_owned()
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut out = input.to_owned();
     if let Ok(user) = std::env::var("USERNAME") {
@@ -108,7 +129,8 @@ pub fn run() -> Result<()> {
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut add_file = |zip_name: String, path: &Path| {
-        if let Ok(text) = fs::read_to_string(path) {
+        if let Ok(bytes) = fs::read(path) {
+            let text = decode_text(&bytes);
             let clean = sanitize_text(&text);
             entries.push((zip_name, clean.into_bytes()));
         }
@@ -175,4 +197,17 @@ pub fn run() -> Result<()> {
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
     println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_text_handles_utf8_and_utf16_boms() {
+        assert_eq!(decode_text(b"\xEF\xBB\xBFhello"), "hello");
+        assert_eq!(decode_text(b"\xFF\xFEh\x00i\x00"), "hi");
+        assert_eq!(decode_text(b"\xFE\xFF\x00h\x00i"), "hi");
+        assert_eq!(decode_text(b"plain"), "plain");
+    }
 }

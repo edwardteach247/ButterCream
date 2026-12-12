@@ -11,6 +11,7 @@
 //! often states the reason. Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -138,6 +139,75 @@ const FATAL: [i32; 6] = [
     EXCEPTION_STACK_OVERFLOW,
     EXCEPTION_BREAKPOINT,
 ];
+
+/// Faulting places that are given a full first-chance report only a few times (`04-jaxe`).
+const REPORT_SITES: usize = 32;
+/// Full reports each place gets as it happens; after them only a line at each power of ten.
+const FULL_REPORTS: u32 = 3;
+
+/// Lock-free first-chance fault rate limiter so a mod probing memory under its
+/// own SEH handler cannot stall the thread with 35-line reports per probe.
+struct Repeats {
+    at: [AtomicUsize; REPORT_SITES],
+    seen: [AtomicU32; REPORT_SITES],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Full,
+    Count(u32),
+    Nothing,
+}
+
+impl Repeats {
+    const fn new() -> Self {
+        Repeats {
+            at: [const { AtomicUsize::new(0) }; REPORT_SITES],
+            seen: [const { AtomicU32::new(0) }; REPORT_SITES],
+        }
+    }
+
+    fn note(&self, at: usize) -> Verdict {
+        if at == 0 {
+            return Verdict::Full;
+        }
+        for i in 0..REPORT_SITES {
+            let mut have = self.at[i].load(Relaxed);
+            if have == 0 {
+                have = self.at[i]
+                    .compare_exchange(0, at, Relaxed, Relaxed)
+                    .map_or_else(|other| other, |_| at);
+            }
+            if have == at {
+                let n = self.seen[i].fetch_add(1, Relaxed).saturating_add(1);
+                return if n <= FULL_REPORTS {
+                    Verdict::Full
+                } else if n >= 10 && is_power_of_ten(n) {
+                    Verdict::Count(n)
+                } else {
+                    Verdict::Nothing
+                };
+            }
+        }
+        Verdict::Full
+    }
+}
+
+fn fault_key(code: i32, at: usize, data: usize) -> usize {
+    let mut key = at as u64;
+    key = key.rotate_left(21) ^ u64::from(code as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    key = key.rotate_left(21) ^ (data as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (key | 1) as usize
+}
+
+fn is_power_of_ten(mut n: u32) -> bool {
+    while n >= 10 && n.is_multiple_of(10) {
+        n /= 10;
+    }
+    n == 1
+}
+
+static REPEATS: Repeats = Repeats::new();
 
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
@@ -441,9 +511,26 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+    let (code, at, data) = unsafe {
+        let record = &*(*info).ExceptionRecord;
+        let data = if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
+            record.ExceptionInformation[1]
+        } else {
+            0
+        };
+        (record.ExceptionCode, record.ExceptionAddress as usize, data)
+    };
+    if FATAL.contains(&code) {
+        match REPEATS.note(fault_key(code, at, data)) {
+            // SAFETY: as above.
+            Verdict::Full => unsafe { report("first-chance exception", info, false) },
+            Verdict::Count(n) => eprintln!(
+                "larp: first-chance exception {:#010x} at {} again: {n} times so far (the full report is said {FULL_REPORTS} times for one fault at one place)",
+                code as u32,
+                locate(at)
+            ),
+            Verdict::Nothing => {}
+        }
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();

@@ -3367,6 +3367,133 @@ pub fn rt_clarity(blake3_hex: &str, base: usize) {
     }
 }
 
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+/// Detours the title's population density getters so crowd/traffic sliders adjust live (`larpcity` #2563 / `vodka`).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        larp_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: verified prologues in mapped image `base` before title execution starts.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_ok = crowd_specs.iter().all(|&(n, f, h, s)| place(n, f, h, s));
+    let traffic_ok = traffic_specs.iter().all(|&(n, f, h, s)| place(n, f, h, s));
+    if !crowd_ok {
+        tracing::warn!("hook: crowd population hooks incomplete; crowd_density stays at 1.0");
+    }
+    if !traffic_ok {
+        tracing::warn!("hook: traffic population hooks incomplete; traffic_density stays at 1.0");
+    }
+    larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+static CAMERA_FRAME_SET: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_FRAME_FOV: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn camera_frame_set(viewport: usize, frame: usize) -> usize {
+    // SAFETY: stored trampoline with matching signature.
+    let original: extern "system" fn(usize, usize) -> usize =
+        unsafe { std::mem::transmute(CAMERA_FRAME_SET.load(Ordering::Acquire)) };
+    if frame == 0 {
+        return original(viewport, frame);
+    }
+    let at = (frame + CAMERA_FRAME_FOV.load(Ordering::Relaxed)) as *mut f32;
+    // SAFETY: live camera frame struct with verified FOV offset.
+    let was = unsafe { at.read_unaligned() };
+    let Some(now) = larp_hle::fov::scaled(was) else {
+        return original(viewport, frame);
+    };
+    // SAFETY: temporarily scales FOV during viewport setup and restores original.
+    unsafe { at.write_unaligned(now) };
+    let result = original(viewport, frame);
+    // SAFETY: restores original FOV so nothing accumulates frame to frame.
+    unsafe { at.write_unaligned(was) };
+    result
+}
+
+/// Detours viewport camera-frame setup for global `fov` (`LARP_FOV`, `GimzzyLarp`).
+pub fn camera_fov(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.camera_frame) else {
+        tracing::warn!("hook: none for this build (camera frame): fov option does nothing");
+        return;
+    };
+    CAMERA_FRAME_FOV.store(p.fov, Ordering::Release);
+    let f = &p.set;
+    // SAFETY: verified prologue in mapped image `base` before title runs.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_frame_set as *const () as usize, &CAMERA_FRAME_SET) } {
+        Ok(()) => tracing::debug!("hook: camera frame at title+{:#x} (LARP_FOV)", f.rva),
+        Err(e) => tracing::warn!("hook: camera frame at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Installs the spatial audio virtual-device fallback detour (`DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init) else {
+        return;
+    };
+    // SAFETY: verified prologue in mapped image `base` before title runs.
+    match unsafe { larp_hle::spatial_fallback::install(base, &spec) } {
+        Ok(()) => tracing::debug!("hook: spatial audio fallback at title+{:#x}", spec.init.rva),
+        Err(e) => tracing::warn!("hook: spatial audio fallback at title+{:#x} not placed: {e}", spec.init.rva),
+    }
+}
+
 #[cfg(test)]
 mod fence_wait_tests {
     use super::fence_reached;

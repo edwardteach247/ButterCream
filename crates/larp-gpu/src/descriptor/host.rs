@@ -275,6 +275,16 @@ fn retire_slot_resource(old: ID3D12Resource) {
 /// Eliminates all mutex acquisition and `Vec::push` traffic on the 460k/sec
 /// `create_placed_srv` write path while keeping `drain()` O(dirty_words) and
 /// naturally sorted in ascending slot order.
+/// Lock-free hint set whenever any buffer descriptor slot is dirtied and cleared
+/// before draining, so `wait_async_heap_pass_for_submit` can skip the catch-up
+/// lock in 1 atomic read when no mid-frame buffer views were written.
+static ANY_BUFFER_CHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn any_buffer_changes() -> bool {
+    ANY_BUFFER_CHANGES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 struct ChangedSlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     summary: Box<[std::sync::atomic::AtomicU64]>,
@@ -311,10 +321,21 @@ impl ChangedSlots {
         if summary_word.load(SeqCst) & sbit == 0 {
             summary_word.fetch_or(sbit, SeqCst);
         }
+        if !ANY_BUFFER_CHANGES.load(std::sync::atomic::Ordering::Relaxed) {
+            ANY_BUFFER_CHANGES.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.summary
+            .iter()
+            .any(|w| w.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     fn drain(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::SeqCst;
+        ANY_BUFFER_CHANGES.store(false, SeqCst);
         let mut out = Vec::new();
         for (sw, summary_word) in self.summary.iter().enumerate() {
             if summary_word.load(SeqCst) == 0 {
@@ -1346,6 +1367,39 @@ pub(crate) mod drawstat {
     }
 }
 
+/// The slots a search for a free run of `n` looks at, in order: from `next` to
+/// the end of the ring, then from the start up to `n - 1` slots past `next`,
+/// so a free run that lies across `next` is found too (`#5930`). From
+/// `next == 0` the first part is the whole ring and there is nothing before
+/// `next` to come back for.
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
+/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
+/// slots), searched from `next` ([`search_order`]). A run does not wrap past
+/// the end of the ring.
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let len = taken.len();
+    if n == 0 || n > len {
+        return None;
+    }
+    let (mut run, mut last) = (0, usize::MAX);
+    for at in search_order(len, next, n) {
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1378,29 +1432,18 @@ impl HostHeap {
                 }
             }
         }
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // From `next` to the end, then back to `n - 1` slots past `next` (`#5930`):
+        // a free run lying across `next` is found too, and a run never wraps past the end.
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if failures == 1 || failures.is_multiple_of(1024) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1677,6 +1720,13 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Lock-free check for whether any buffer view slot has changed since the
+    /// last [`HostHeap::buffer_changes`] drain (`LARP_VIEW_PASS_CATCHUP`).
+    #[inline]
+    pub(crate) fn has_buffer_changes(&self) -> bool {
+        self.changed.has_any()
     }
 
     /// The title slots whose buffer view was written, or went, since the
