@@ -156,10 +156,10 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// A texture's layout in console memory, as the console's layout library
-/// gives it (`larp-hle`'s `xg` serves the same): the description's
+/// A texture's layout description in console memory, as the console's layout
+/// library gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+fn texture_desc(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,7 +180,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +190,11 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+}
+
+/// The console layout of a texture description, if supported.
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture::Texture::new(&texture_desc(desc)?).ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -199,18 +203,19 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
+        && let Some(td) = texture_desc(desc)
+        && let Ok((tex_size, tex_alignment)) = texture::Texture::footprint(&td)
     {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
         // The title keeps these sizes in its texture tables, and its streaming
         // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
+        let alignment = desc.alignment.max(tex_alignment);
         if !alignment.is_power_of_two() {
             return None;
         }
         return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
+            size: tex_size.checked_next_multiple_of(alignment)?,
             alignment,
         });
     }

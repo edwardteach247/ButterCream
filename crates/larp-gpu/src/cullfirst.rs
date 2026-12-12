@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 /// in `_Wrapped` in the container), as DILIH reads it.
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
-    let at = container.windows(END.len()).position(|w| w == END)?;
+    let at = memchr::memmem::find(container, END)?;
     let start = container[..at]
         .iter()
         .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))

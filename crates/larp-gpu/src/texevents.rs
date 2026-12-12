@@ -519,8 +519,8 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Undrained off-thread early-prewarmed textures (`make_early`) bounded to prevent
 /// unbounded streaming bursts from spiking VRAM ahead of drains (`larpcity/larp` #3092).
-const EARLY_MAX_COUNT: u64 = 512;
-const EARLY_MAX_BYTES: u64 = 64 << 20;
+const EARLY_MAX_COUNT: u64 = 1024;
+const EARLY_MAX_BYTES: u64 = 128 << 20;
 static EARLY_UNDRAINED_COUNT: AtomicU64 = AtomicU64::new(0);
 static EARLY_UNDRAINED_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -2312,7 +2312,8 @@ impl Held {
     }
 }
 
-static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
+static HELD: Mutex<crate::host::FastMap<u64, Held>> =
+    Mutex::new(crate::host::FastMap::with_hasher(crate::host::FastHash::new()));
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -2320,7 +2321,7 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
+fn held() -> std::sync::MutexGuard<'static, crate::host::FastMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3007,7 +3008,8 @@ struct Freed {
 
 /// By title slot. Lock order: the registry's lock, and [`HELD`]'s and
 /// [`LINGER`]'s, before this one; none of the layer's is taken under it.
-static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+static FREED: Mutex<crate::host::FastMap<u64, Freed>> =
+    Mutex::new(crate::host::FastMap::with_hasher(crate::host::FastHash::new()));
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics, since the last line: the most submissions and frames a
@@ -3015,7 +3017,7 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
+fn freed() -> std::sync::MutexGuard<'static, crate::host::FastMap<u64, Freed>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
 }
 

@@ -172,9 +172,26 @@ impl Marks {
     }
 }
 
-fn keep_clwb() -> bool {
+static KEEP_CLWB_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn keep_clwb_init() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    let on = *KEEP.get_or_init(|| {
+        std::env::var("LARP_KEEP_CLWB").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    });
+    KEEP_CLWB_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+#[inline(always)]
+fn keep_clwb() -> bool {
+    match KEEP_CLWB_CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => keep_clwb_init(),
+    }
 }
 
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
@@ -197,9 +214,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             heapfeed::written(address, len, Event::WriteBack);
         }
         let f = &t.frame_heaps;
+        let bases_ptr = (image + f.base) as *const usize;
         for (i, &heap) in f.written_back.iter().enumerate() {
             // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+            let base = unsafe { bases_ptr.add(heap).read() };
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }

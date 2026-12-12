@@ -109,6 +109,10 @@ static HEAP: RwLock<Heap> = RwLock::new(Heap {
     sizes: [0; 2],
 });
 
+/// Bumped under `HEAP.write()` on every `heap_free` so per-voice cached
+/// `HeapSlice`s never retain freed backings or alias reallocated APU addresses.
+static HEAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn heap_read() -> RwLockReadGuard<'static, Heap> {
     HEAP.read().unwrap_or_else(|e| e.into_inner())
 }
@@ -231,6 +235,7 @@ fn heap_free(ptr: *mut u8) {
         };
         heap.by_apu.remove(&block.apu);
         heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
+        HEAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         block
     };
     // Dropped outside `HEAP`; deallocation runs only once all retained
@@ -295,6 +300,11 @@ struct HeapSlice {
     len: usize,
 }
 
+// SAFETY: `Backing` is `Send + Sync` and `ptr` points inside `_backing`.
+unsafe impl Send for HeapSlice {}
+// SAFETY: as above.
+unsafe impl Sync for HeapSlice {}
+
 impl HeapSlice {
     fn as_bytes(&self) -> &[u8] {
         // SAFETY: `self._backing` keeps `[self.ptr, self.ptr + self.len)` live
@@ -324,17 +334,27 @@ impl HeapSlice {
 
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all, keeping the backing allocation alive until the returned handle drops.
-fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
+fn heap_slice_with_gen(apu: u32, len: usize) -> Option<(HeapSlice, u64)> {
     let heap = heap_read();
+    let heap_gen = HEAP_GEN.load(std::sync::atomic::Ordering::Relaxed);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     let offset = (apu - start) as usize;
-    heap_range_fits(block.size, offset, len).then(|| HeapSlice {
-        _backing: Arc::clone(&block.backing),
-        // SAFETY: `heap_range_fits` guarantees `offset <= block.size <= layout.size()`.
-        ptr: unsafe { block.backing.ptr.add(offset) },
-        len,
+    heap_range_fits(block.size, offset, len).then(|| {
+        (
+            HeapSlice {
+                _backing: Arc::clone(&block.backing),
+                // SAFETY: `heap_range_fits` guarantees `offset <= block.size <= layout.size()`.
+                ptr: unsafe { block.backing.ptr.add(offset) },
+                len,
+            },
+            heap_gen,
+        )
     })
+}
+
+fn heap_slice(apu: u32, len: usize) -> Option<HeapSlice> {
+    heap_slice_with_gen(apu, len).map(|(slice, _)| slice)
 }
 
 pub extern "system" fn ApuAlloc(
@@ -721,7 +741,7 @@ fn resume_carry(
     context: ContextWords,
     channels: usize,
     rate: u32,
-    spare: Option<Box<xma::Decoder>>,
+    spare: &mut Option<Box<xma::Decoder>>,
 ) -> Option<Box<xma::Decoder>> {
     let address = context.get(8);
     if address == 0 {
@@ -733,20 +753,29 @@ fn resume_carry(
     let key = carry_mark(&buf, channels)?;
     bytes.write_at(0, &[0u8; 4]);
     let carry = lock(&CARRIES).kept.remove(&key)?;
-    let mut decoder = match spare {
+    let mut decoder = match spare.take() {
         Some(mut d) => {
             d.reconfigure(channels, rate);
             d
         }
         None => Box::new(xma::Decoder::new(channels, rate)),
     };
-    decoder.resume(&carry).then_some(decoder)
+    if decoder.resume(&carry) {
+        Some(decoder)
+    } else {
+        *spare = Some(decoder);
+        None
+    }
 }
 
 struct Voice {
     decoder: Option<Box<xma::Decoder>>,
     /// Pooled decoder box kept ready for lazy `reconfigure` on first frame.
     spare_decoder: Option<Box<xma::Decoder>>,
+    /// Cached resolved APU `HeapSlice` for this voice's output ring `(addr, len, heap_gen, slice)`.
+    ring_cache: Option<(u32, usize, u64, HeapSlice)>,
+    /// Cached resolved APU `HeapSlice`s for input buffers 0 and 1 `(addr, len, heap_gen, slice)`.
+    input_cache: [Option<(u32, usize, u64, HeapSlice)>; 2],
     pcm: VecDeque<i16>,
     /// Reusable per-frame PCM scratch buffer (avoids per-frame heap alloc).
     frame: Vec<i16>,
@@ -898,15 +927,27 @@ impl Context {
         self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
     }
 
-    /// Snapshots all 16 context words while the caller holds `Slot::ring`.
+    /// Snapshots the 10 active context words (`0..10`) while holding `Slot::ring`.
+    #[inline]
     fn snapshot(self, _ring: &MutexGuard<'_, Taken>) -> ContextWords {
-        ContextWords(std::array::from_fn(|word| self.get(word)))
+        ContextWords([
+            self.get(0),
+            self.get(1),
+            self.get(2),
+            self.get(3),
+            self.get(4),
+            self.get(5),
+            self.get(6),
+            self.get(7),
+            self.get(8),
+            self.get(9),
+        ])
     }
 }
 
-/// A worker's private view of the shared context words, captured under `ring`.
+/// A worker's private view of the 10 shared context words, captured under `ring`.
 #[derive(Clone, Copy)]
-struct ContextWords([u32; 16]);
+struct ContextWords([u32; 10]);
 
 impl ContextWords {
     fn get(&self, word: usize) -> u32 {
@@ -994,7 +1035,7 @@ impl Xma {
             "XMA voice enabled"
         );
         #[cfg(feature = "diagnostics")]
-        dump_input(index, words);
+        dump_input(index, context, words);
         let (pcm, frame, raw, mut spare_decoder) = match voice.take() {
             Some(old) => {
                 let (mut pcm, mut frame, mut raw) = (old.pcm, old.frame, old.raw);
@@ -1006,13 +1047,15 @@ impl Xma {
             None => take_buffers(),
         };
         // Going on from the context before it, if that one kept its carry.
-        let decoder = resume_carry(words, words.channels(), words.rate(), spare_decoder.take());
+        let decoder = resume_carry(words, words.channels(), words.rate(), &mut spare_decoder);
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         *voice = Some(Voice {
             decoder,
             spare_decoder,
+            ring_cache: None,
+            input_cache: [None, None],
             pcm,
             frame,
             raw,
@@ -1094,11 +1137,7 @@ impl Xma {
                 && let Some(voice) = &mut *voice
             {
                 let mut words = context.snapshot(&taken);
-                let ring_size = words.field(0, 22, 5);
-                let ring_slice = (ring_size > 0)
-                    .then(|| heap_slice(words.get(7), ring_size as usize * BLOCK_BYTES))
-                    .flatten();
-                while let Some(write) = fill_block_in(words, voice, ring_slice.as_ref()) {
+                while let Some(write) = fill_block(words, voice) {
                     let full = publish(context, write);
                     words.set_field(0, 27, 5, write);
                     if full {
@@ -1221,10 +1260,6 @@ fn step_output_address(base: u32, write: u32) -> Option<u32> {
 }
 
 fn fill_block(context: ContextWords, voice: &mut Voice) -> Option<u32> {
-    fill_block_in(context, voice, None)
-}
-
-fn fill_block_in(context: ContextWords, voice: &mut Voice, ring_slice: Option<&HeapSlice>) -> Option<u32> {
     let size = context.field(0, 22, 5);
     if size == 0
         || context.field(1, 31, 1) == 0
@@ -1236,11 +1271,21 @@ fn fill_block_in(context: ContextWords, voice: &mut Voice, ring_slice: Option<&H
     // The write block is the title's too: taken modulo the ring before
     // the first write, which would otherwise land past the ring's end.
     let write = context.field(0, 27, 5) % size;
+    let ring_addr = context.get(7);
+    let ring_bytes = size as usize * BLOCK_BYTES;
+    let heap_gen = HEAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let cache_hit = matches!(
+        &voice.ring_cache,
+        Some((a, l, g, _)) if *a == ring_addr && *l == ring_bytes && *g == heap_gen
+    );
+    if !cache_hit {
+        voice.ring_cache = heap_slice_with_gen(ring_addr, ring_bytes).map(|(s, g)| (ring_addr, ring_bytes, g, s));
+    }
     let owned_slice;
-    let (out, base_off) = if let Some(ring) = ring_slice {
+    let (out, base_off) = if let Some((_, _, _, ring)) = voice.ring_cache.as_ref() {
         (ring, write as usize * BLOCK_BYTES)
     } else {
-        let address = step_output_address(context.get(7), write)?;
+        let address = step_output_address(ring_addr, write)?;
         owned_slice = heap_slice(address, BLOCK_BYTES)?;
         (&owned_slice, 0)
     };
@@ -1368,18 +1413,31 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let head = voice.head.take();
-    let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let aligned = address & !0x7ff;
+    let byte_len = packets as usize * xma::PACKET_BYTES;
+    let slot_idx = current as usize;
+    let heap_gen = HEAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let hit = matches!(
+        &voice.input_cache[slot_idx],
+        Some((a, l, g, _)) if *a == aligned && *l == byte_len && *g == heap_gen
+    );
+    if !hit {
+        voice.input_cache[slot_idx] =
+            heap_slice_with_gen(aligned, byte_len).map(|(s, g)| (aligned, byte_len, g, s));
+    }
+    let Some(cached_input) = voice.input_cache[slot_idx].take() else {
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let data = data_slice.as_bytes();
+    let data = cached_input.3.as_bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if let Some(head) = head
         && head.input != current
         && at < 32
         && decode_across(context, voice, current, data, head)
     {
+        voice.input_cache[slot_idx] = Some(cached_input);
         voice.frame_cursor = xma::PacketCursor::default();
         return true;
     }
@@ -1400,9 +1458,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 input: current,
             });
         }
+        voice.input_cache[slot_idx] = Some(cached_input);
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    voice.input_cache[slot_idx] = Some(cached_input);
     let decoder = voice.decoder.get_or_insert_with(|| match voice.spare_decoder.take() {
         Some(mut d) => {
             d.reconfigure(channels, context.rate());
@@ -1499,7 +1559,7 @@ fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u
 /// and input buffer 0 (`.xma`) of the first 32 voices enabled, to test
 /// the decoder on a title's streams outside the title.
 #[cfg(feature = "diagnostics")]
-fn dump_input(index: u32, context: ContextWords) {
+fn dump_input(index: u32, live: Context, context: ContextWords) {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some(dir) = std::env::var_os("LARP_XMA_DUMP") else {
         return;
@@ -1509,7 +1569,7 @@ fn dump_input(index: u32, context: ContextWords) {
         return;
     }
     let dir = std::path::PathBuf::from(dir);
-    let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
+    let words: Vec<u8> = (0..16).flat_map(|w| live.get(w).to_le_bytes()).collect();
     let input = heap_slice(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
@@ -2320,6 +2380,8 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             spare_decoder: None,
+            ring_cache: None,
+            input_cache: [None, None],
             pcm: VecDeque::new(),
             frame: Vec::new(),
             raw: Vec::new(),
@@ -2357,11 +2419,11 @@ mod tests {
         following.set(1, 3 << 27);
         following.set(8, overlap_apu);
         let follow_words = following.snapshot(&lock(&ring));
-        assert!(resume_carry(follow_words, 1, follow_words.rate(), None).is_some());
-        assert!(resume_carry(follow_words, 1, follow_words.rate(), None).is_none(), "gone on from once");
+        assert!(resume_carry(follow_words, 1, follow_words.rate(), &mut None).is_some());
+        assert!(resume_carry(follow_words, 1, follow_words.rate(), &mut None).is_none(), "gone on from once");
         // A context of other channels does not take it.
         assert!(save_carry(context.snapshot(&lock(&ring)), voice.decoder.as_ref().unwrap()));
-        assert!(resume_carry(follow_words, 2, 48_000, None).is_none());
+        assert!(resume_carry(follow_words, 2, 48_000, &mut None).is_none());
 
         // Copying the 16-byte marker to another overlap buffer preserves the carry.
         let (mut copy, mut copy_apu) = (std::ptr::null_mut(), 0);
@@ -2370,7 +2432,7 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(overlap.cast::<u8>(), copy.cast::<u8>(), 0x100) };
         following.set(8, copy_apu);
         let copy_words = following.snapshot(&lock(&ring));
-        assert!(resume_carry(copy_words, 1, copy_words.rate(), None).is_some(), "went on from the copy");
+        assert!(resume_carry(copy_words, 1, copy_words.rate(), &mut None).is_some(), "went on from the copy");
         ApuFree(input);
         ApuFree(overlap);
         ApuFree(copy);
@@ -2404,13 +2466,13 @@ mod tests {
         assert_eq!(lock(&CARRIES).kept.len(), CARRIES_KEPT);
 
         let kept_before = lock(&CARRIES).kept.len();
-        assert!(resume_carry(ctx_a, 1, 48_000, None).is_none(), "evicted");
+        assert!(resume_carry(ctx_a, 1, 48_000, &mut None).is_none(), "evicted");
         // SAFETY: the buffer just allocated.
         let tag = unsafe { std::slice::from_raw_parts(a.cast::<u8>(), 4) };
         assert_eq!(tag, [0; 4], "stale marker cleared");
         assert_eq!(lock(&CARRIES).kept.len(), kept_before, "no other carry removed");
-        assert!(resume_carry(ctx_b, 1, 48_000, None).is_some());
-        assert!(resume_carry(ctx_b, 1, 48_000, None).is_none());
+        assert!(resume_carry(ctx_b, 1, 48_000, &mut None).is_some());
+        assert!(resume_carry(ctx_b, 1, 48_000, &mut None).is_none());
         lock(&CARRIES).kept.clear();
         ApuFree(a);
         ApuFree(b);
@@ -2433,7 +2495,7 @@ mod tests {
 
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
         assert!(lock(&CARRIES).kept.is_empty());
-        assert!(resume_carry(ctx, 1, 48_000, None).is_none());
+        assert!(resume_carry(ctx, 1, 48_000, &mut None).is_none());
         ApuFree(buffer);
     }
 
@@ -2467,6 +2529,8 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             spare_decoder: None,
+            ring_cache: None,
+            input_cache: [None, None],
             pcm: VecDeque::new(),
             frame: Vec::new(),
             raw: Vec::new(),
@@ -2605,6 +2669,8 @@ mod tests {
         Voice {
             decoder: None,
             spare_decoder: None,
+            ring_cache: None,
+            input_cache: [None, None],
             pcm: (1..=samples as i16).collect(),
             frame: Vec::new(),
             raw: Vec::new(),

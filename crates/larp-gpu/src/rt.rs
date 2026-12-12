@@ -369,22 +369,32 @@ impl Drop for Range {
     }
 }
 
-/// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
-/// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+/// Free runs of a range of bytes, taken best-fit-by-size (tie-broken by lowest offset):
+/// `by_offset` coalesces adjacent freed runs in O(log N) and `by_size` serves `take(len)`
+/// in O(log N) instead of linear-scanning every free run (`43.1M` PGO steps -> `<1M`).
+struct Runs {
+    by_offset: BTreeMap<u64, u64>,
+    by_size: std::collections::BTreeSet<(u64, u64)>,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs {
+            by_offset: BTreeMap::from([(0, len)]),
+            by_size: std::collections::BTreeSet::from([(len, 0)]),
+        }
     }
 
-    /// The first free run of `len` bytes.
+    /// A free run of at least `len` bytes (smallest sufficient run, lowest offset on ties).
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        let &(free, at) = self.by_size.range((len, 0)..).next()?;
+        self.by_size.remove(&(free, at));
+        self.by_offset.remove(&at);
         if free > len {
-            self.0.insert(at + len, free - len);
+            let rem = free - len;
+            self.by_offset.insert(at + len, rem);
+            self.by_size.insert((rem, at + len));
         }
         Some(at)
     }
@@ -392,17 +402,20 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.by_offset.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.by_offset.remove(&before);
+            self.by_size.remove(&(l, before));
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.by_offset.remove(&(at + len)) {
+            self.by_size.remove(&(l, at + len));
             n += l;
         }
-        self.0.insert(from, n);
+        self.by_offset.insert(from, n);
+        self.by_size.insert((n, from));
     }
 }
 
@@ -1493,12 +1506,20 @@ static SUBSET_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [hit,
 impl Live {
     fn full_holds(&self) -> (Arc<Holds>, Arc<Vec<Arc<Range>>>) {
         let (h, r) = self.full.get_or_init(|| {
-            let mut buffers = Vec::with_capacity(self.entries.len());
+            // Almost all ~1,700 live entries share ~10-15 `Slab` buffers: dedup raw
+            // pointers *before* cloning COM `ID3D12Resource`s to eliminate ~1,685
+            // AddRef/Release calls plus quicksort/dedup overhead (`58.7M` PGO counts).
+            let mut buffers = Vec::with_capacity(16);
+            let mut seen_bufs: Vec<usize> = Vec::with_capacity(16);
             let mut leases = Vec::new();
             let mut spans = Vec::new();
             let mut ranges = Vec::new();
             for e in &self.entries {
-                buffers.push(e.buffer.clone());
+                let raw = e.buffer.as_raw() as usize;
+                if !seen_bufs.contains(&raw) {
+                    seen_bufs.push(raw);
+                    buffers.push(e.buffer.clone());
+                }
                 if let Some(l) = &e.lease {
                     leases.push(l.clone());
                 }
@@ -1509,8 +1530,6 @@ impl Live {
                     ranges.push(r.clone());
                 }
             }
-            buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-            buffers.dedup_by_key(|r| r.as_raw() as usize);
             (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges))
         });
         (h.clone(), r.clone())
@@ -1639,7 +1658,7 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let count = m.as_ref().map_or(0, BTreeMap::len);
         let mut table = Vec::with_capacity(count * 2);
         let mut offsets = Vec::with_capacity(count);
         let mut entries = Vec::with_capacity(count);
@@ -2949,6 +2968,32 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     };
     let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
     let mut jobs = Vec::with_capacity(count as usize);
+    // Pre-fetch standing-structure metadata for update jobs (`flags & 0x20`) under
+    // ONE short `map_read()` scope so `MAP` is NEVER held across `job_from_header`
+    // (calls `map()` on refusal), `placed` (takes title arena locks), `title_scratch`
+    // (calls `map()` on refusal), or `record` (`MAP.write()` — self-deadlock!).
+    type Standing = (u64, ID3D12Resource, Option<Arc<Span>>, bool);
+    let any_update = raw_descs.iter().any(|w| u64_w(w, 0) != 0 && (w[3] & 0x20) != 0);
+    let mut standing_infos: Vec<Option<Standing>> = if any_update {
+        let guard = map_read();
+        raw_descs
+            .iter()
+            .map(|w| {
+                let dest = u64_w(w, 0);
+                if dest == 0 || (w[3] & 0x20) == 0 {
+                    return None;
+                }
+                let top = w[2] == 0;
+                guard
+                    .as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .filter(|s| s.top == top && s.updatable)
+                    .map(|s| (s.size, s.resource.clone(), s.span.clone(), s.lease.is_none()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (i, w) in raw_descs.iter().enumerate() {
         let dest = u64_w(w, 0);
         if dest == 0 {
@@ -2965,15 +3010,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. When the standing structure already lives in
             // a title-allocated block (`lease.is_none()`), reuse its `resource` + `span` directly
             // to skip ~614/frame title BVH arena lock calls + `BLOCKS` + `sparse.span()`.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| {
-                    map_read()
-                        .as_ref()
-                        .and_then(|m| m.get(&dest))
-                        .filter(|s| s.top == job.top && s.updatable)
-                        .map(|s| (s.size, s.resource.clone(), s.span.clone(), s.lease.is_none()))
-                })
-                .flatten();
+            let standing = if job.flags & 0x20 != 0 {
+                standing_infos.get_mut(i).and_then(Option::take)
+            } else {
+                None
+            };
             let (block, span, need) = match standing {
                 Some((size, resource, span, true)) => (resource, span, size),
                 Some((size, _, _, false)) => {
@@ -4848,13 +4889,16 @@ fn record_jobs(
                 gone(m, job.dest);
                 continue;
             };
+            // Single `m.get(&job.dest)` lookup for all standing-structure queries
+            // (replaces 6 redundant BTree traversals per BLAS update).
+            let existing = if updating || !job.top { m.get(&job.dest) } else { None };
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
             // larger than its range.
             if let Some((_, spanned)) = &job.span {
                 let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
+                let writes = if updating { existing.map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
@@ -4887,7 +4931,7 @@ fn record_jobs(
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
-                None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
+                None if updating => existing.map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
@@ -4918,8 +4962,7 @@ fn record_jobs(
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = m
-                    .get(&job.dest)
+                let own = existing
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
@@ -4962,13 +5005,13 @@ fn record_jobs(
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
-            if updating && m.get(&job.dest).is_some_and(Structure::resized) {
+            if updating && existing.is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+                if updating { (existing.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             let decoded = job_decoded[k].clone().or_else(|| {
-                if updating { m.get(&job.dest).and_then(|s| s.decoded.clone()) } else { None }
+                if updating { existing.and_then(|s| s.decoded.clone()) } else { None }
             });
             let slim_wait = if rehydrate && slim::slim().compact {
                 lease

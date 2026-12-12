@@ -374,46 +374,114 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
         LAST_COPY_FENCE.store(fence_val, Ordering::Release);
     }
 }
-/// 64-way address-striped locks (64 KiB granularity) serializing concurrent
-/// direct ReBAR writes to overlapping addresses (preserving the ordering
-/// contract between `material_binding` and `material_param_set` / setters).
+/// 64-way cache-line-padded address-striped spinlocks (64 KiB granularity)
+/// serializing concurrent direct ReBAR writes to overlapping addresses without
+/// false sharing or `ntdll!AcquireSRWLockExclusive` DLL overhead. Unlocking via
+/// `swap(false, AcqRel)` (`xchg` on x86-64) atomically releases the stripe AND
+/// drains local WC line-fill buffers before any other thread acquires the stripe.
 const DIRECT_STRIPE_SHIFT: usize = 16;
 const DIRECT_STRIPES: usize = 64;
-static DIRECT_LOCKS: [Mutex<()>; DIRECT_STRIPES] = [const { Mutex::new(()) }; DIRECT_STRIPES];
 
-#[allow(dead_code)]
-enum DirectStripeGuard {
-    One(std::sync::MutexGuard<'static, ()>),
-    Many(Vec<std::sync::MutexGuard<'static, ()>>),
+#[repr(align(64))]
+struct StripeSpinLock(AtomicBool);
+
+impl StripeSpinLock {
+    #[inline(always)]
+    fn lock(&self) {
+        if self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut spins = 0u32;
+        loop {
+            while self.0.load(Ordering::Relaxed) {
+                spins = spins.wrapping_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            if self
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn unlock(&self) {
+        // On x86-64, `xchg` (`swap(_, AcqRel)`) carries an implicit `LOCK` prefix
+        // that drains this core's WC line-fill buffers to PCIe/VRAM before handing
+        // off the stripe, making an explicit `_mm_sfence()` redundant.
+        #[cfg(target_arch = "x86_64")]
+        let _ = self.0.swap(false, Ordering::AcqRel);
+        #[cfg(not(target_arch = "x86_64"))]
+        self.0.store(false, Ordering::Release);
+    }
 }
 
+static DIRECT_LOCKS: [StripeSpinLock; DIRECT_STRIPES] =
+    [const { StripeSpinLock(AtomicBool::new(false)) }; DIRECT_STRIPES];
+
+struct DirectStripeGuard {
+    single: usize,
+    many: Vec<usize>,
+}
+
+impl Drop for DirectStripeGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.single != usize::MAX {
+            DIRECT_LOCKS[self.single].unlock();
+        } else {
+            for &s in &self.many {
+                DIRECT_LOCKS[s].unlock();
+            }
+        }
+    }
+}
+
+#[inline(always)]
 fn lock_direct_stripes(from: usize, to: usize) -> DirectStripeGuard {
     let first = from >> DIRECT_STRIPE_SHIFT;
     let last = to.saturating_sub(1) >> DIRECT_STRIPE_SHIFT;
     if first == last {
-        return DirectStripeGuard::One(
-            DIRECT_LOCKS[first & (DIRECT_STRIPES - 1)]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        let idx = first & (DIRECT_STRIPES - 1);
+        DIRECT_LOCKS[idx].lock();
+        return DirectStripeGuard { single: idx, many: Vec::new() };
     }
+    lock_direct_stripes_many(first, last)
+}
+
+#[cold]
+#[inline(never)]
+fn lock_direct_stripes_many(first: usize, last: usize) -> DirectStripeGuard {
     if last - first + 1 >= DIRECT_STRIPES {
-        return DirectStripeGuard::Many(
-            DIRECT_LOCKS
-                .iter()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect(),
-        );
+        let many: Vec<usize> = (0..DIRECT_STRIPES).collect();
+        for &s in &many {
+            DIRECT_LOCKS[s].lock();
+        }
+        return DirectStripeGuard { single: usize::MAX, many };
     }
     let mut stripes: Vec<usize> = (first..=last).map(|s| s & (DIRECT_STRIPES - 1)).collect();
     stripes.sort_unstable();
     stripes.dedup();
-    DirectStripeGuard::Many(
-        stripes
-            .into_iter()
-            .map(|s| DIRECT_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
-            .collect(),
-    )
+    for &s in &stripes {
+        DIRECT_LOCKS[s].lock();
+    }
+    DirectStripeGuard { single: usize::MAX, many: stripes }
 }
 
 /// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
@@ -747,7 +815,7 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
 }
 
 /// The fed heap's `[start, end)` title address range once its card buffer is made.
-#[inline]
+#[inline(always)]
 pub(crate) fn range() -> Option<(u64, u64)> {
     let end = RANGE[1].load(Ordering::Acquire);
     (end != 0).then(|| (RANGE[0].load(Ordering::Relaxed), end))
@@ -841,11 +909,6 @@ pub fn written(address: usize, len: usize, event: Event) {
                     if !own.iter().any(|&(a, b)| a < to && b > from) {
                         let dst = (direct + (from - start)) as *mut u8;
                         take(from, dst, to - from);
-                        #[cfg(target_arch = "x86_64")]
-                        // SAFETY: architectural WC store fence on the writing core
-                        // so partial WC line-fill buffers reach PCIe/VRAM before any
-                        // other core submits GPU commands.
-                        unsafe { std::arch::x86_64::_mm_sfence() };
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (to - from) as u64);
                     } else {
@@ -857,11 +920,6 @@ pub fn written(address: usize, len: usize, event: Event) {
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
-                        }
-                        #[cfg(target_arch = "x86_64")]
-                        if kept > 0 {
-                            // SAFETY: architectural WC store fence on the writing core.
-                            unsafe { std::arch::x86_64::_mm_sfence() };
                         }
                         let passed = to - from;
                         if kept < passed {

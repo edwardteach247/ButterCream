@@ -137,8 +137,11 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 static DEALT: AtomicUsize = AtomicUsize::new(0);
 
 /// How long each list took, by its key: microseconds, smoothed over the rows.
-static KEYS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-static MICROS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// Sized to 2048 slots (<10% load factor) so linear probing averages ~1.05 steps
+/// instead of ~5.0 under `RING_LOCK`.
+const KEY_TABLE_LEN: usize = 2048;
+static KEYS: [AtomicU64; KEY_TABLE_LEN] = [const { AtomicU64::new(0) }; KEY_TABLE_LEN];
+static MICROS: [AtomicU32; KEY_TABLE_LEN] = [const { AtomicU32::new(0) }; KEY_TABLE_LEN];
 
 thread_local! {
     /// The task a thread is running: where its run returns to, its key, when
@@ -149,20 +152,25 @@ thread_local! {
 }
 
 /// Where `key` is kept, taking a free place for it if it has none (`take`).
+#[inline]
 fn place(key: u64, take: bool) -> Option<usize> {
-    let mut i = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
-    for _ in 0..KEYS.len() {
-        match KEYS[i].load(Relaxed) {
-            k if k == key => return Some(i),
-            0 if take => match KEYS[i].compare_exchange(0, key, Relaxed, Relaxed) {
+    let mut i = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize;
+    for _ in 0..KEY_TABLE_LEN {
+        let cur = KEYS[i].load(Relaxed);
+        if cur == key {
+            return Some(i);
+        }
+        if cur == 0 {
+            if !take {
+                return None;
+            }
+            match KEYS[i].compare_exchange(0, key, Relaxed, Relaxed) {
                 Ok(_) => return Some(i),
                 Err(k) if k == key => return Some(i),
                 Err(_) => {}
-            },
-            0 => return None,
-            _ => {}
+            }
         }
-        i = (i + 1) % KEYS.len();
+        i = (i + 1) & (KEY_TABLE_LEN - 1);
     }
     None
 }
@@ -181,67 +189,26 @@ fn learn(key: u64, micros: u32) {
     }
 }
 
-/// The order the ring's tasks are taken in: the longest first among those
-/// numbered fewer than `reach` above the lowest one left. `ring`: how long
-/// each takes, the task, its number among the row's tasks, in the ring's
-/// order. Writes the ordered tasks into `out[..ring.len()]` with zero heap
-/// allocations (`ring.len() <= RING_LEN`) and returns whether the task order
-/// changed from `ring`.
-fn in_reach_into(ring: &[(u32, u64, usize)], reach: usize, out: &mut [(u32, u64, usize)]) -> bool {
+/// Compact 16-byte task descriptor used on the hot `order_locked` stack path.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RingTask {
+    task: u64,
+    took: u32,
+    number: u32,
+}
+
+/// General O(N log N) reach-constrained ordering for `n <= RING_LEN (128)`.
+/// Kept out-of-line so its stack arrays never trigger `__chkstk` on the fast path.
+#[cold]
+#[inline(never)]
+fn in_reach_general(ring: &[RingTask], reach: usize, out: &mut [std::mem::MaybeUninit<RingTask>; RING_LEN]) -> bool {
     let n = ring.len();
-    if n <= 1 {
-        if n == 1 {
-            out[0] = ring[0];
-        }
-        return false;
-    }
-    debug_assert!(n <= RING_LEN);
-
-    let mut min_num = usize::MAX;
-    let mut max_num = 0usize;
-    let mut non_increasing = true;
-    let mut prev_took = u32::MAX;
-    for &(t, _, num) in ring {
-        if num < min_num {
-            min_num = num;
-        }
-        if num > max_num {
-            max_num = num;
-        }
-        if t > prev_took {
-            non_increasing = false;
-        }
-        prev_took = t;
-    }
-
-    // Fast path: every task is within `reach` of the minimum — exact stable sort by took descending.
-    if max_num.saturating_sub(min_num) < reach {
-        if non_increasing {
-            return false;
-        }
-        // Stable insertion sort on stack slice (nearly-sorted in the common 1-new-task case).
-        out[..n].copy_from_slice(ring);
-        for i in 1..n {
-            let cur = out[i];
-            let mut j = i;
-            while j > 0 && out[j - 1].0 < cur.0 {
-                out[j] = out[j - 1];
-                j -= 1;
-            }
-            out[j] = cur;
-        }
-        return (0..n).any(|i| out[i].1 != ring[i].1);
-    }
-
-    // General O(N log N) zero-allocation path for `n <= RING_LEN (128)`:
-    // Maintain indices sorted by `number` ascending so `lowest` and newly-in-reach
-    // candidates advance monotonically, and pick max `(took, Reverse(orig_idx))`
-    // via a stack-allocated binary max-heap.
     let mut by_num = [0u8; RING_LEN];
     for (i, slot) in by_num.iter_mut().enumerate().take(n) {
         *slot = i as u8;
     }
-    by_num[..n].sort_unstable_by_key(|&idx| (ring[idx as usize].2, idx));
+    by_num[..n].sort_unstable_by_key(|&idx| (ring[idx as usize].number, idx));
 
     let mut alive: u128 = if n == 128 { u128::MAX } else { (1u128 << n) - 1 };
     let mut low_pos = 0usize;
@@ -257,14 +224,14 @@ fn in_reach_into(ring: &[(u32, u64, usize)], reach: usize, out: &mut [(u32, u64,
         while low_pos < n && (alive & (1u128 << by_num[low_pos])) == 0 {
             low_pos += 1;
         }
-        let limit = ring[by_num[low_pos] as usize].2.saturating_add(reach);
+        let limit = (ring[by_num[low_pos] as usize].number as usize).saturating_add(reach);
         while hi_pos < n {
             let idx = by_num[hi_pos] as usize;
-            if ring[idx].2 >= limit {
+            if (ring[idx].number as usize) >= limit {
                 break;
             }
             hi_pos += 1;
-            let key = (u64::from(ring[idx].0) << 32) | u64::from(u32::MAX - idx as u32);
+            let key = (u64::from(ring[idx].took) << 32) | u64::from(u32::MAX - idx as u32);
             let mut cur = heap_len;
             heap[cur] = key;
             heap_len += 1;
@@ -300,22 +267,75 @@ fn in_reach_into(ring: &[(u32, u64, usize)], reach: usize, out: &mut [(u32, u64,
         let orig_idx = (u32::MAX - top as u32) as usize;
         alive &= !(1u128 << orig_idx);
         let chosen = ring[orig_idx];
-        out[step] = chosen;
-        if chosen.1 != ring[step].1 {
+        out[step].write(chosen);
+        if chosen.task != ring[step].task {
             changed = true;
         }
     }
     changed
 }
 
+/// Cold ring writeback helper for the reach-constrained general path.
+///
+/// # Safety
+/// `ring` is the title's ring buffer under `RING_LOCK`, `places[..n]` are valid
+/// indices `< RING_LEN`, and `tasks[..n]` are initialized.
+#[cold]
+#[inline(never)]
+unsafe fn order_general_writeback(
+    tasks: &[RingTask],
+    places: &[u8],
+    ring: *mut u64,
+) {
+    let mut ordered = [const { std::mem::MaybeUninit::<RingTask>::uninit() }; RING_LEN];
+    if in_reach_general(tasks, REACH, &mut ordered) {
+        for i in 0..tasks.len() {
+            // SAFETY: `in_reach_general` initialized `ordered[0..tasks.len()]` and `places[i] < RING_LEN`.
+            unsafe { ring.add(places[i] as usize).write(ordered[i].assume_init_ref().task) };
+        }
+    }
+}
+
 #[cfg(test)]
 fn in_reach(ring: &[(u32, u64, usize)], reach: usize) -> Vec<(u32, u64, usize)> {
-    let mut out = [(0u32, 0u64, 0usize); RING_LEN];
-    let changed = in_reach_into(ring, reach, &mut out);
+    let n = ring.len();
+    if n <= 1 {
+        return ring.to_vec();
+    }
+    let mut tasks: Vec<RingTask> = ring
+        .iter()
+        .map(|&(took, task, number)| RingTask {
+            task,
+            took,
+            number: number as u32,
+        })
+        .collect();
+    let min_num = tasks.iter().map(|t| t.number as usize).min().unwrap_or(0);
+    let max_num = tasks.iter().map(|t| t.number as usize).max().unwrap_or(0);
+    if max_num.saturating_sub(min_num) < reach {
+        for i in 1..n {
+            let cur = tasks[i];
+            let mut j = i;
+            while j > 0 && tasks[j - 1].took < cur.took {
+                tasks[j] = tasks[j - 1];
+                j -= 1;
+            }
+            tasks[j] = cur;
+        }
+        return tasks.into_iter().map(|t| (t.took, t.task, t.number as usize)).collect();
+    }
+    let mut out = [const { std::mem::MaybeUninit::<RingTask>::uninit() }; RING_LEN];
+    let changed = in_reach_general(&tasks, reach, &mut out);
     if !changed {
         ring.to_vec()
     } else {
-        out[..ring.len()].to_vec()
+        (0..n)
+            .map(|i| {
+                // SAFETY: `in_reach_general` initialized `out[0..n]`.
+                let t = unsafe { out[i].assume_init() };
+                (t.took, t.task, t.number as usize)
+            })
+            .collect()
     }
 }
 
@@ -343,10 +363,12 @@ unsafe fn key_of(base: usize, task: u64) -> u64 {
 }
 
 /// Puts the tasks still in the ring in order, the longest first, under the
-/// ring's lock.
+/// ring's lock. Kept as a tiny leaf wrapper so the common `count <= 1` path
+/// never touches stack space or calls `__chkstk`.
 ///
 /// # Safety
 /// On the render thread, in its row, holding no lock of the ring.
+#[inline]
 unsafe fn order() {
     let base = BASE.load(Relaxed);
     // Lock-free early exit: only the render thread pushes to the ring while
@@ -355,6 +377,12 @@ unsafe fn order() {
     if unsafe { read::<u32>(base + COUNT) } <= 1 {
         return;
     }
+    // SAFETY: caller's promise.
+    unsafe { order_locked(base) };
+}
+
+#[inline(never)]
+unsafe fn order_locked(base: usize) {
     type Locking = unsafe extern "system" fn(usize) -> u64;
     // SAFETY: the title's lock and unlock, as its own code calls them with
     // the ring's lock.
@@ -368,25 +396,55 @@ unsafe fn order() {
         if count > 1 {
             let ring = (base + RING) as *mut u64;
             let taken = read::<u32>(base + TAKEN) as usize;
-            let mut places = [0usize; RING_LEN];
-            let mut tasks = [(0u32, 0u64, 0usize); RING_LEN];
+            let mut places = [const { std::mem::MaybeUninit::<u8>::uninit() }; RING_LEN];
+            let mut tasks = [const { std::mem::MaybeUninit::<RingTask>::uninit() }; RING_LEN];
             let mut n = 0usize;
+            let mut min_num = u32::MAX;
+            let mut max_num = 0u32;
+            let mut non_increasing = true;
+            let mut prev_took = u32::MAX;
             for k in 1..=count {
                 let at = (taken + k) & (RING_LEN - 1);
                 let task = ring.add(at).read();
                 if task != 0 {
-                    places[n] = at;
-                    let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
-                    tasks[n] = (took(key_of(base, task)), task, number);
+                    places[n].write(at as u8);
+                    let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
+                    let t = took(key_of(base, task));
+                    if number < min_num {
+                        min_num = number;
+                    }
+                    if number > max_num {
+                        max_num = number;
+                    }
+                    if t > prev_took {
+                        non_increasing = false;
+                    }
+                    prev_took = t;
+                    tasks[n].write(RingTask { task, took: t, number });
                     n += 1;
                 }
             }
             if n > 1 {
-                let mut ordered = [(0u32, 0u64, 0usize); RING_LEN];
-                if in_reach_into(&tasks[..n], REACH, &mut ordered) {
-                    for i in 0..n {
-                        ring.add(places[i]).write(ordered[i].1);
+                // SAFETY: `places[0..n]` and `tasks[0..n]` were all initialized above.
+                let places = std::slice::from_raw_parts(places.as_ptr().cast::<u8>(), n);
+                let tasks = std::slice::from_raw_parts_mut(tasks.as_mut_ptr().cast::<RingTask>(), n);
+                if (max_num.saturating_sub(min_num) as usize) < REACH {
+                    if !non_increasing {
+                        for i in 1..n {
+                            let cur = tasks[i];
+                            let mut j = i;
+                            while j > 0 && tasks[j - 1].took < cur.took {
+                                tasks[j] = tasks[j - 1];
+                                j -= 1;
+                            }
+                            tasks[j] = cur;
+                        }
+                        for i in 0..n {
+                            ring.add(places[i] as usize).write(tasks[i].task);
+                        }
                     }
+                } else {
+                    order_general_writeback(tasks, places, ring);
                 }
             }
         }

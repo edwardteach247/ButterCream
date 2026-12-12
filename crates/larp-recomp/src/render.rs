@@ -389,6 +389,35 @@ const CLEAR_SLOTS_COUNT: usize = (CLEAR_SLOTS_END - CLEAR_SLOTS_START) / 8; // 2
 const _: () = assert!(CLEAR_SLOTS_COUNT.is_multiple_of(8));
 
 #[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn drain_slots_block_avx512<F: FnMut(*mut u8, usize)>(
+    ctx: *mut u8,
+    p: *mut usize,
+    vecs: usize,
+    release: &mut F,
+) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_test_epi64_mask};
+    for v_idx in 0..vecs {
+        let off = v_idx * 8;
+        let v = unsafe { _mm512_loadu_si512(p.add(off) as *const __m512i) };
+        let mut mask = _mm512_test_epi64_mask(v, v);
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slot_ptr = unsafe { p.add(off + k) };
+            let val = unsafe { slot_ptr.read() };
+            if val != 0 {
+                release(ctx, val);
+                unsafe { slot_ptr.write(0) };
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn clear_slots_avx512_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut release: F) {
@@ -396,43 +425,33 @@ unsafe fn clear_slots_avx512_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut re
 
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
-    while i + 32 <= CLEAR_SLOTS_COUNT {
+    // Unroll 8 ZMMs (64 pointers = 512 bytes/iter); 95.8% of blocks are all-zero,
+    // so outlining the non-zero drain keeps the scan loop compact (~12 instructions).
+    while i + 64 <= CLEAR_SLOTS_COUNT {
         let p = unsafe { base_ptr.add(i) };
         let v0 = unsafe { _mm512_loadu_si512(p as *const __m512i) };
         let v1 = unsafe { _mm512_loadu_si512(p.add(8) as *const __m512i) };
         let v2 = unsafe { _mm512_loadu_si512(p.add(16) as *const __m512i) };
         let v3 = unsafe { _mm512_loadu_si512(p.add(24) as *const __m512i) };
-        let any = _mm512_or_si512(_mm512_or_si512(v0, v1), _mm512_or_si512(v2, v3));
+        let v4 = unsafe { _mm512_loadu_si512(p.add(32) as *const __m512i) };
+        let v5 = unsafe { _mm512_loadu_si512(p.add(40) as *const __m512i) };
+        let v6 = unsafe { _mm512_loadu_si512(p.add(48) as *const __m512i) };
+        let v7 = unsafe { _mm512_loadu_si512(p.add(56) as *const __m512i) };
+        let a01 = _mm512_or_si512(v0, v1);
+        let a23 = _mm512_or_si512(v2, v3);
+        let a45 = _mm512_or_si512(v4, v5);
+        let a67 = _mm512_or_si512(v6, v7);
+        let any = _mm512_or_si512(_mm512_or_si512(a01, a23), _mm512_or_si512(a45, a67));
         if _mm512_test_epi64_mask(any, any) != 0 {
-            for (off, v) in [(0usize, v0), (8, v1), (16, v2), (24, v3)] {
-                let mut mask = _mm512_test_epi64_mask(v, v);
-                while mask != 0 {
-                    let k = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let slot_ptr = unsafe { p.add(off + k) };
-                    let val = unsafe { slot_ptr.read() };
-                    if val != 0 {
-                        release(ctx, val);
-                        unsafe { slot_ptr.write(0) };
-                    }
-                }
-            }
+            unsafe { drain_slots_block_avx512(ctx, p, 8, &mut release) };
         }
-        i += 32;
+        i += 64;
     }
     while i < CLEAR_SLOTS_COUNT {
         let p = unsafe { base_ptr.add(i) };
         let v = unsafe { _mm512_loadu_si512(p as *const __m512i) };
-        let mut mask = _mm512_test_epi64_mask(v, v);
-        while mask != 0 {
-            let k = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let slot_ptr = unsafe { p.add(k) };
-            let val = unsafe { slot_ptr.read() };
-            if val != 0 {
-                release(ctx, val);
-                unsafe { slot_ptr.write(0) };
-            }
+        if _mm512_test_epi64_mask(v, v) != 0 {
+            unsafe { drain_slots_block_avx512(ctx, p, 1, &mut release) };
         }
         i += 8;
     }

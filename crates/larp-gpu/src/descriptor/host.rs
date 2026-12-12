@@ -2332,6 +2332,45 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
+        if index < self.count {
+            let reg_word = (index as usize) >> 6;
+            let reg_bit = 1u64 << (index & 63);
+            let was_reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+            if !was_reg_tex {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+                if tag != VIEW_TAG {
+                    if prev_made == 0
+                        && self
+                            .is_buffer
+                            .get(reg_word)
+                            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit == 0)
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        drawstat::add(drawstat::LOOKED, 1);
+                        return None;
+                    }
+                } else {
+                    let key = u64::from(generation) << 32 | u64::from(i);
+                    if key != 0 && prev_made == key {
+                        if let Some(view) = view_at(i, generation) {
+                            #[cfg(feature = "diagnostics")]
+                            drawstat::add(drawstat::LOOKED, 1);
+                            let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
+                            let watched = if view.is_buffer() {
+                                buffer_copy_watched(&view)
+                            } else {
+                                None
+                            };
+                            return Some((entry, watched));
+                        }
+                    }
+                }
+            }
+        }
         let mut hint = None;
         let mut entry = None;
         let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true, None)?;
@@ -3788,11 +3827,13 @@ pub(super) enum NotFed {
 /// handle. The views the title makes at every draw are the raw ones of a
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
-#[inline]
+#[inline(always)]
 pub(super) fn fed_bytes_with_stride(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32, u32), NotFed> {
     // D3D12_SHADER_RESOURCE_VIEW_DESC::Anonymous.Buffer layout:
     // [0]=Format, [4..6]=FirstElement, [6]=NumElements, [7]=StructureByteStride, [8]=Flags.
-    let format = crate::resource::pc_format(desc[0]);
+    // `resource::pc_format` only remaps console depth formats 118..=120 -> 45..=47, so
+    // `R32_TYPELESS` (39) and `UNKNOWN` (0) compare identically on raw `desc[0]`.
+    let format = desc[0];
     let stride = desc[7];
     let flags = desc[8] as i32;
     // As `buffer_srv_on` tells the untyped views it makes raw (`raw_window`).

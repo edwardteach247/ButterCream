@@ -21,11 +21,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ord
 
 use super::View;
 
-/// Whether `LARP_VIEW_SHAPES` is active (default ON; `0`/`off`/`false` disables).
-#[inline]
-pub(super) fn on() -> bool {
+static ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn on_init() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let enabled = *ON.get_or_init(|| {
         let enabled = match std::env::var("LARP_VIEW_SHAPES").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Ok("0" | "off" | "false" | "no") => false,
             _ => true,
@@ -38,7 +40,19 @@ pub(super) fn on() -> bool {
             );
         }
         enabled
-    })
+    });
+    ON_CACHE.store(if enabled { 2 } else { 1 }, Release);
+    enabled
+}
+
+/// Whether `LARP_VIEW_SHAPES` is active (default ON; `0`/`off`/`false` disables).
+#[inline(always)]
+pub(super) fn on() -> bool {
+    match ON_CACHE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => on_init(),
+    }
 }
 
 /// Reserved shape number for ring-named records (never assigned by `Views::shape` when on).

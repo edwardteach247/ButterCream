@@ -1078,24 +1078,39 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
 pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.write_u64(tail);
         }
     }
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
         let h = (self.0 ^ x ^ (x >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 = h ^ (h >> 29);
     }
+    #[inline(always)]
     fn write_usize(&mut self, x: usize) {
         self.write_u64(x as u64);
     }
+    #[inline(always)]
     fn write_u32(&mut self, x: u32) {
         self.write_u64(u64::from(x));
     }
+    #[inline(always)]
     fn write_u8(&mut self, x: u8) {
         self.write_u64(u64::from(x));
     }
@@ -1804,6 +1819,7 @@ impl SharedSet {
 #[derive(Clone, Copy)]
 pub(crate) struct StageLookupCtx {
     pub(crate) moved: u64,
+    frame_now: u64,
     heap_base: u32,
     heap_slots: u32,
     pub(crate) placed_active: bool,
@@ -1817,8 +1833,9 @@ pub(crate) struct StageLookupCtx {
 impl StageLookupCtx {
     #[inline(always)]
     pub(crate) fn capture(moved_val: u64) -> Self {
+        let frame_now = crate::frame::current();
         let tls = if stage_tls_cache_enabled() {
-            let bucket = crate::frame::current() & STAGE_TLS_FRAME_MASK;
+            let bucket = frame_now & STAGE_TLS_FRAME_MASK;
             STAGE_TLS.with(|slot| {
                 let cache = slot.get_mut();
                 cache.sync_epoch(moved_val, bucket);
@@ -1833,6 +1850,7 @@ impl StageLookupCtx {
         };
         Self {
             moved: moved_val,
+            frame_now,
             heap_base,
             heap_slots,
             placed_active: super::bound::placed_active(),
@@ -2140,17 +2158,10 @@ impl StageTlsBox {
     }
 }
 
-impl Drop for StageTlsBox {
-    fn drop(&mut self) {
-        let ptr = *self.0.get_mut();
-        if !ptr.is_null() {
-            // SAFETY: allocated by `StageTlsCache::new_boxed` via `Box::into_raw`.
-            drop(unsafe { Box::from_raw(ptr) });
-            *self.0.get_mut() = std::ptr::null_mut();
-        }
-    }
-}
-
+// Intentionally no `Drop` impl: without a TLS destructor, Rust's `const`
+// `thread_local!` compiles to a direct `%gs:` read with zero destructor
+// registration/state-machine overhead in `StageLookupCtx::capture`. The fixed
+// pool of worker threads lives until process exit.
 thread_local! {
     static STAGE_TLS: StageTlsBox = const { StageTlsBox::new() };
 }
@@ -2601,14 +2612,16 @@ pub(crate) fn read_staged_ctx<R>(
                     _ => ReadStaged::Miss,
                 };
             }
-            read_staged_placed_entry_ctx(r, word, ctx, is_ready)
+            // `r.carried[3] == ENTRY` was already handled above, so `read_staged_placed_entry_ctx`
+            // would immediately return `ReadStaged::Miss`.
+            ReadStaged::Miss
         }
         MIP => read_staged_placed_entry_ctx(r, word, ctx, is_ready),
         _ => ReadStaged::Miss,
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_staged_placed_entry_ctx<R>(
     r: &Record,
     word: u32,
@@ -2648,7 +2661,7 @@ fn read_staged_placed_entry_ctx<R>(
         return ReadStaged::Ready(ready, texture);
     }
     if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-        touch(&e.used, now());
+        touch(&e.used, ctx.frame_now);
         ctx.tls_put_kept(words, word, texture, kept);
         return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
@@ -2734,7 +2747,7 @@ pub(crate) fn quick_or_take_ctx<R>(
                         }
                     }
                     if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                        touch(&e.used, now());
+                        touch(&e.used, ctx.frame_now);
                         ctx.tls_put_kept(words, index, texture, kept);
                         return QuickOrTake::Taken(Got::Staged(Taken {
                             shows: Shows::Kept(kept),
@@ -2760,7 +2773,8 @@ pub(crate) fn quick_or_take_ctx<R>(
                 // `carried(r)` guarantees `position != ENTRY`, so skip `carried_entry`.
                 QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)))
             } else {
-                take_entry_with_quick_ctx(r, ctx, on_quick)
+                // `r.carried[3] != ENTRY`, so skip `take_entry_with_quick_ctx`.
+                QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)))
             };
             match got {
                 QuickOrTake::Quick(q, res) => QuickOrTake::Quick(q, res),
@@ -2777,7 +2791,7 @@ pub(crate) fn quick_or_take_ctx<R>(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn take_entry_with_quick_ctx<R>(
     r: &Record,
     ctx: StageLookupCtx,
@@ -2826,7 +2840,7 @@ fn take_entry_with_quick_ctx<R>(
             }
         }
         if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-            touch(&e.used, now());
+            touch(&e.used, ctx.frame_now);
             ctx.tls_put_kept(words, index, texture, kept);
             return QuickOrTake::Taken(Got::Staged(Taken {
                 shows: Shows::Kept(kept),
@@ -3392,6 +3406,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// `(resource, desc)` without constructing `View::Placed` or running `range()`,
 /// and returns `(carried_words, precomputed_stride_and_kind)` so the caller's
 /// host-slot mirror avoids re-parsing the descriptor.
+#[inline]
 pub(crate) fn carry_placed_buffer_srv(
     resource: &[u32; 14],
     desc: &[u32; 16],
@@ -3399,25 +3414,81 @@ pub(crate) fn carry_placed_buffer_srv(
     generation: u32,
 ) -> ([u32; 5], Option<u32>) {
     let kind = generation >> KIND_SHIFT;
-    let guard = super::bound::guard();
-    if kind != PLACED && (kind != 0 || guard == super::bound::Guard::Off) {
-        return ([0; 5], None);
-    }
-    if let Ok((at, len, stride_val)) = super::host::fed_bytes_with_stride(resource, desc)
-        && !crate::pieces::holds(at, 1)
-    {
-        if kind == PLACED || guard == super::bound::Guard::On {
-            ways::add(Way::Bytes);
-            if kind == 0 {
-                super::bound::add(super::bound::C::GuardBytes);
-            }
-            return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val));
+    let guard = if kind == PLACED {
+        super::bound::Guard::On
+    } else if kind == 0 {
+        let g = super::bound::guard();
+        if g == super::bound::Guard::Off {
+            return ([0; 5], None);
         }
-        super::bound::add(super::bound::C::GuardBytesWould);
-        return ([0; 5], Some(stride_val));
+        g
+    } else {
+        return ([0; 5], None);
+    };
+    let way = match super::host::fed_bytes_with_stride(resource, desc) {
+        Ok((at, len, stride_val)) => {
+            if !crate::pieces::holds(at, 1) {
+                if kind == PLACED || guard == super::bound::Guard::On {
+                    ways::add(Way::Bytes);
+                    if kind == 0 {
+                        super::bound::add(super::bound::C::GuardBytes);
+                    }
+                    return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val));
+                }
+                super::bound::add(super::bound::C::GuardBytesWould);
+                return ([0; 5], Some(stride_val));
+            }
+            // Pieces address inside fed range (rare): handle directly below.
+            Way::Outside
+        }
+        Err(super::host::NotFed::Typed) => Way::Typed,
+        Err(super::host::NotFed::Outside) => Way::Outside,
+    };
+    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    let len = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+    let range = (address, address.saturating_add(len.max(1)));
+    if crate::pieces::holds(range.0, 1) {
+        if kind == 0 {
+            return ([0; 5], None);
+        }
+        count(N::NamedPieces);
+        let r = Record { i, generation, carried: [0; 5] };
+        let carried = match named(u64::from(generation) << 32 | u64::from(i), range.0) {
+            Some((entry, at)) => entry_words(&r, entry, at),
+            None => [0; 5],
+        };
+        return (carried, None);
     }
-    let view = View::Placed(false, *resource, *desc);
-    (carry(&view, i, generation), None)
+    ways::add(way);
+    let Some(heap) = heap() else { return ([0; 5], None) };
+    let words = with_mine(|m| {
+        m.refresh_heap();
+        if !within(&m.heap, range.0, range.1) {
+            return None;
+        }
+        m.begin_frame();
+        let Ok((framed, position)) = m.frame(heap, View::Placed(false, *resource, *desc), range) else {
+            return None;
+        };
+        count(N::Carried);
+        #[cfg(feature = "diagnostics")]
+        count(N::CarriedClass + memory_class(&m.heap, range));
+        let r = Record { i, generation, carried: [0; 5] };
+        Some(carried_words(
+            &r,
+            &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
+        ))
+    });
+    let carried = match words {
+        Some(words) => {
+            if kind == 0 {
+                super::bound::add(super::bound::C::GuardFramed);
+            }
+            words
+        }
+        None => [0; 5],
+    };
+    (carried, None)
 }
 
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
@@ -3437,10 +3508,17 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         };
     }
     let kind = generation >> KIND_SHIFT;
-    let guard = super::bound::guard();
-    if kind != PLACED && (kind != 0 || guard == super::bound::Guard::Off) {
+    let guard = if kind == PLACED {
+        super::bound::Guard::On
+    } else if kind == 0 {
+        let g = super::bound::guard();
+        if g == super::bound::Guard::Off {
+            return [0; 5];
+        }
+        g
+    } else {
         return [0; 5];
-    }
+    };
     let Some(range) = range(view) else { return [0; 5] };
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
@@ -3700,6 +3778,7 @@ pub(crate) fn forgot(i: u32, generation: u32) {
 /// own. It keeps one for each kind of view a shader declares (shader and
 /// unordered views of 1D, 2D, cube or 2D array, and 3D textures and of
 /// buffers), and its tables show them where a pass binds nothing.
+#[inline(always)]
 pub(crate) fn of_nothing(view: &View) -> bool {
     matches!(view, View::Shader(0, _) | View::Unordered(0, ..))
 }

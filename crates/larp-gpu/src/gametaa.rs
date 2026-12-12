@@ -18,7 +18,7 @@ use crate::object::This;
 /// Identifies the title's temporal resolve shader by its name inside the container.
 pub(crate) fn is_resolve(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_TAA2_Resolve";
-    container.windows(NAME.len()).any(|w| w == NAME)
+    memchr::memmem::find(container, NAME).is_some()
 }
 
 thread_local! {

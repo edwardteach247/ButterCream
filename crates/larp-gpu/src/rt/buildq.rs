@@ -23,9 +23,13 @@ pub(crate) const COMPUTE: u8 = 1;
 /// queue so they overlap with graphics work between the build call and the first
 /// trace/TLAS/copy reader. Default ON (`compute`) when late submissions are active;
 /// set `0`/`off` to force inline on the title queue.
-pub(crate) fn mode() -> u8 {
+static MODE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+#[cold]
+#[inline(never)]
+fn mode_init() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let m = *MODE.get_or_init(|| {
         let text = std::env::var("LARP_RT_BUILD_QUEUE").unwrap_or_default();
         let trimmed = text.trim();
         let m = match trimmed.to_ascii_lowercase().as_str() {
@@ -46,7 +50,15 @@ pub(crate) fn mode() -> u8 {
             tracing::info!("LARP_RT_BUILD_QUEUE=compute: movable BLAS builds routed to a dedicated compute queue (default ON; 0/off disables)");
         }
         m
-    })
+    });
+    MODE_CACHE.store(m, Ordering::Release);
+    m
+}
+
+#[inline(always)]
+pub(crate) fn mode() -> u8 {
+    let m = MODE_CACHE.load(Ordering::Relaxed);
+    if m != u8::MAX { m } else { mode_init() }
 }
 
 /// Must-be-zero safety guard indices.

@@ -214,11 +214,18 @@ pub(crate) fn note_frame_draws(draws: u64) {
     }
 }
 
+#[inline(always)]
 fn outstanding() -> Option<(u64, [u64; 2])> {
     let v = RELEASED.load(Acquire);
     if v == 0 {
         return None;
     }
+    outstanding_slow(v)
+}
+
+#[cold]
+#[inline(never)]
+fn outstanding_slow(v: u64) -> Option<(u64, [u64; 2])> {
     match present_value() {
         Some(now) if reached(now, v) => {
             let _ = RELEASED.compare_exchange(v, 0, Release, Relaxed);
@@ -426,9 +433,13 @@ fn try_release(value: u64, take: bool) -> bool {
 /// True while a frame-ahead early release is currently in flight (GPU has not
 /// yet completed the released frame). Matches the exact guard used by
 /// [`copy_barrier`].
-#[inline]
+#[inline(always)]
 pub(crate) fn is_outstanding() -> bool {
-    outstanding().is_some()
+    let v = RELEASED.load(Acquire);
+    if v == 0 {
+        return false;
+    }
+    outstanding_slow(v).is_some()
 }
 
 pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {

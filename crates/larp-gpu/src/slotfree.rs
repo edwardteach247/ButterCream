@@ -163,9 +163,12 @@ fn drain_locked(
         w.stamp = started.max(1);
         q.unstamped += 1;
     }
+    /// Cap non-emergency returns per submission so a post-`CardWait` burst drains
+    /// across 2-3 submissions instead of spiking a single `Place::Begin`.
+    const MAX_PER_DRAIN: usize = 512;
     while let Some(w) = q.items.front() {
         let over = q.items.len() > LIMIT;
-        if !over && (w.stamp == 0 || finished < w.stamp) {
+        if !over && (ready.len() >= MAX_PER_DRAIN || w.stamp == 0 || finished < w.stamp) {
             break;
         }
         early += u64::from(over && (w.stamp == 0 || finished < w.stamp));

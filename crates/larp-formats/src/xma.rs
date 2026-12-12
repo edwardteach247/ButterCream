@@ -114,7 +114,21 @@ impl Cursor<'_> {
         Some(bit as u32)
     }
 
+    #[inline]
     fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        let in_packet = self.pos % PACKET_BITS;
+        if in_packet != 0 && in_packet + (n as usize) <= PACKET_BITS && n <= 24 {
+            let byte_off = self.pos >> 3;
+            let bit_off = (self.pos & 7) as u32;
+            if let Some(chunk) = self.data.get(byte_off..byte_off + 4) {
+                let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                self.pos += n as usize;
+                return Some((raw << bit_off) >> (32 - n));
+            }
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
@@ -503,6 +517,7 @@ fn next_frame_indexed(
 
 // Bitstream reading inside a frame.
 
+#[derive(Clone, Copy)]
 struct Bits<'a> {
     data: &'a [u8],
     end: usize,
@@ -538,12 +553,28 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     fn ensure32(&mut self) {
         if self.avail < 32 {
-            self.refill32();
+            self.refill();
         }
     }
 
     #[inline(always)]
-    fn refill32(&mut self) {
+    fn refill(&mut self) {
+        if self.byte_pos + 8 <= self.data.len() {
+            // SAFETY: `byte_pos + 8 <= data.len()` verified above.
+            let raw = u64::from_be_bytes(unsafe {
+                self.data.as_ptr().add(self.byte_pos).cast::<[u8; 8]>().read_unaligned()
+            });
+            // Pull 4..=8 whole bytes into `cache`, leaving `avail` in 57..=64 and
+            // keeping the bottom `64 - new_avail` bits strictly zero.
+            let take_bytes = ((64 - self.avail) >> 3) as usize;
+            let take_bits = (take_bytes as u32) << 3;
+            let shift_dn = 64 - take_bits;
+            let shift_up = 64 - self.avail - take_bits;
+            self.cache |= (raw >> shift_dn) << shift_up;
+            self.byte_pos += take_bytes;
+            self.avail += take_bits;
+            return;
+        }
         let word = if self.byte_pos + 4 <= self.data.len() {
             // SAFETY: `byte_pos + 4 <= data.len()` verified above.
             let bytes = unsafe { self.data.as_ptr().add(self.byte_pos).cast::<[u8; 4]>().read_unaligned() };
@@ -812,31 +843,44 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         }
     };
     #[cfg(target_arch = "x86_64")]
-    if m >= 8
-        && m.is_multiple_of(8)
+    if m >= 16
+        && m.is_multiple_of(16)
         && !xma_force_f64()
         && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
-        #[repr(C, align(32))]
-        struct AlignedUninitF32(std::mem::MaybeUninit<[f32; FRAME_SAMPLES]>);
+        // Ping-pong scratch `[re_a, im_a, re_b, im_b]` for zero-scatter Stockham FFT.
+        #[repr(C, align(64))]
+        struct AlignedUninitF32(std::mem::MaybeUninit<[f32; FRAME_SAMPLES * 2]>);
         let mut stack = AlignedUninitF32(std::mem::MaybeUninit::uninit());
         let mut heap: Vec<f32> = Vec::new();
-        let (re_ptr, im_ptr) = if 2 * m <= FRAME_SAMPLES {
-            let p = stack.0.as_mut_ptr().cast::<f32>();
-            // SAFETY: `2 * m <= FRAME_SAMPLES`; step 1 initializes all `0..m` of both.
-            (p, unsafe { p.add(m) })
+        let base = if 4 * m <= FRAME_SAMPLES * 2 {
+            stack.0.as_mut_ptr().cast::<f32>()
         } else {
-            heap.resize(2 * m, 0f32);
-            let p = heap.as_mut_ptr();
-            (p, unsafe { p.add(m) })
+            heap.resize(4 * m, 0f32);
+            heap.as_mut_ptr()
         };
-        // SAFETY: AVX2+FMA verified at runtime; `m >= 8` multiple of 8; buffers sized for `n = 2*m`.
-        unsafe {
-            imdct_half_avx2_f32(input, out, scale, rotations, re_ptr, im_ptr);
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F + FMA verified at runtime; `m >= 16` multiple of 16; `base` holds `4 * m` f32s.
+            unsafe {
+                imdct_half_avx512_f32(input, out, scale, rotations, base);
+            }
+        } else {
+            // SAFETY: AVX2 + FMA verified at runtime; `m >= 16` multiple of 16; `base` holds `4 * m` f32s.
+            unsafe {
+                imdct_half_avx2_f32(input, out, scale, rotations, base);
+            }
         }
         return;
     }
+    imdct_half_f64_or_scalar(input, out, scale, rotations);
+}
+
+#[cold]
+#[inline(never)]
+fn imdct_half_f64_or_scalar(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations) {
+    let n = input.len();
+    let m = n / 2;
     let mut stack = AlignedScratch([0f64; FRAME_SAMPLES]);
     let mut heap = Vec::new();
     let (re, im) = if m <= stack.0.len() / 2 {
@@ -876,8 +920,254 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     }
 }
 
-/// 8-wide AVX2+FMA `f32` IMDCT (2x SIMD lane width and half L1/register footprint
-/// vs 4-wide `f64`, <1e-5 error relative to 16-bit PCM quantization).
+/// 16-wide AVX-512F+FMA zero-scatter Stockham `f32` IMDCT (eliminates bit-reversal
+/// scalar scatter completely; 100% vector loads/stores from pre-rotation to post-rotation).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn imdct_half_avx512_f32(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    base: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let n = input.len();
+    let m = n / 2;
+    let pre_re = rotations.pre_re_f32.as_ptr();
+    let pre_im = rotations.pre_im_f32.as_ptr();
+    let in_ptr = input.as_ptr();
+    unsafe {
+        let mut src_r = base;
+        let mut src_i = base.add(m);
+        let mut dst_r = base.add(2 * m);
+        let mut dst_i = base.add(3 * m);
+
+        // 1. Pre-rotation (16-wide AVX-512F+FMA) written sequentially (zero scatter!).
+        let even_idx = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+        let odd_rev_idx = _mm512_set_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        let mut k = 0usize;
+        while k < m {
+            let lo0 = _mm512_loadu_ps(in_ptr.add(2 * k));
+            let lo1 = _mm512_loadu_ps(in_ptr.add(2 * k + 16));
+            let a = _mm512_permutex2var_ps(lo0, even_idx, lo1);
+
+            let hi0 = _mm512_loadu_ps(in_ptr.add(n - 2 * k - 32));
+            let hi1 = _mm512_loadu_ps(in_ptr.add(n - 2 * k - 16));
+            let b = _mm512_permutex2var_ps(hi0, odd_rev_idx, hi1);
+
+            let c = _mm512_loadu_ps(pre_re.add(k));
+            let s = _mm512_loadu_ps(pre_im.add(k));
+            _mm512_storeu_ps(src_r.add(k), _mm512_fmsub_ps(a, c, _mm512_mul_ps(b, s)));
+            _mm512_storeu_ps(src_i.add(k), _mm512_fmadd_ps(a, s, _mm512_mul_ps(b, c)));
+            k += 16;
+        }
+
+        // 2. Stockham auto-sort DIT FFT (`s = 1, 2, 4, 8, 16..m/2`): no bit reversal needed!
+        let half_m = m / 2;
+        // s = 1: twiddle is (1, 0), interleave 1-float chunks via `vpermt2ps`.
+        {
+            let ilo = _mm512_set_epi32(23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
+            let ihi = _mm512_set_epi32(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8);
+            let mut j = 0usize;
+            while j < half_m {
+                let ar = _mm512_loadu_ps(src_r.add(j));
+                let ai = _mm512_loadu_ps(src_i.add(j));
+                let br = _mm512_loadu_ps(src_r.add(half_m + j));
+                let bi = _mm512_loadu_ps(src_i.add(half_m + j));
+                let sr = _mm512_add_ps(ar, br);
+                let dr = _mm512_sub_ps(ar, br);
+                let si = _mm512_add_ps(ai, bi);
+                let di = _mm512_sub_ps(ai, bi);
+                _mm512_storeu_ps(dst_r.add(2 * j), _mm512_permutex2var_ps(sr, ilo, dr));
+                _mm512_storeu_ps(dst_r.add(2 * j + 16), _mm512_permutex2var_ps(sr, ihi, dr));
+                _mm512_storeu_ps(dst_i.add(2 * j), _mm512_permutex2var_ps(si, ilo, di));
+                _mm512_storeu_ps(dst_i.add(2 * j + 16), _mm512_permutex2var_ps(si, ihi, di));
+                j += 16;
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+        }
+
+        // s = 2: 2-element twiddles `[w0, w1]` repeated, interleave 2-float chunks.
+        {
+            let c0 = *rotations.twiddle_re_f32.as_ptr().add(1);
+            let c1 = *rotations.twiddle_re_f32.as_ptr().add(2);
+            let s0 = *rotations.twiddle_im_f32.as_ptr().add(1);
+            let s1 = *rotations.twiddle_im_f32.as_ptr().add(2);
+            let cr = _mm512_set_ps(c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0, c1, c0);
+            let ci = _mm512_set_ps(s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0, s1, s0);
+            let ilo = _mm512_set_epi32(23, 22, 7, 6, 21, 20, 5, 4, 19, 18, 3, 2, 17, 16, 1, 0);
+            let ihi = _mm512_set_epi32(31, 30, 15, 14, 29, 28, 13, 12, 27, 26, 11, 10, 25, 24, 9, 8);
+            let mut off = 0usize;
+            while off < half_m {
+                let ar = _mm512_loadu_ps(src_r.add(off));
+                let ai = _mm512_loadu_ps(src_i.add(off));
+                let br = _mm512_loadu_ps(src_r.add(half_m + off));
+                let bi = _mm512_loadu_ps(src_i.add(half_m + off));
+                let tr = _mm512_fmsub_ps(br, cr, _mm512_mul_ps(bi, ci));
+                let ti = _mm512_fmadd_ps(br, ci, _mm512_mul_ps(bi, cr));
+                let sr = _mm512_add_ps(ar, tr);
+                let dr = _mm512_sub_ps(ar, tr);
+                let si = _mm512_add_ps(ai, ti);
+                let di = _mm512_sub_ps(ai, ti);
+                _mm512_storeu_ps(dst_r.add(2 * off), _mm512_permutex2var_ps(sr, ilo, dr));
+                _mm512_storeu_ps(dst_r.add(2 * off + 16), _mm512_permutex2var_ps(sr, ihi, dr));
+                _mm512_storeu_ps(dst_i.add(2 * off), _mm512_permutex2var_ps(si, ilo, di));
+                _mm512_storeu_ps(dst_i.add(2 * off + 16), _mm512_permutex2var_ps(si, ihi, di));
+                off += 16;
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+        }
+
+        // s = 4: 4-element twiddles repeated 4x, interleave 4-float chunks.
+        {
+            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
+            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
+            let cr = _mm512_broadcast_f32x4(cr4);
+            let ci = _mm512_broadcast_f32x4(ci4);
+            let ilo = _mm512_set_epi32(23, 22, 21, 20, 7, 6, 5, 4, 19, 18, 17, 16, 3, 2, 1, 0);
+            let ihi = _mm512_set_epi32(31, 30, 29, 28, 15, 14, 13, 12, 27, 26, 25, 24, 11, 10, 9, 8);
+            let mut off = 0usize;
+            while off < half_m {
+                let ar = _mm512_loadu_ps(src_r.add(off));
+                let ai = _mm512_loadu_ps(src_i.add(off));
+                let br = _mm512_loadu_ps(src_r.add(half_m + off));
+                let bi = _mm512_loadu_ps(src_i.add(half_m + off));
+                let tr = _mm512_fmsub_ps(br, cr, _mm512_mul_ps(bi, ci));
+                let ti = _mm512_fmadd_ps(br, ci, _mm512_mul_ps(bi, cr));
+                let sr = _mm512_add_ps(ar, tr);
+                let dr = _mm512_sub_ps(ar, tr);
+                let si = _mm512_add_ps(ai, ti);
+                let di = _mm512_sub_ps(ai, ti);
+                _mm512_storeu_ps(dst_r.add(2 * off), _mm512_permutex2var_ps(sr, ilo, dr));
+                _mm512_storeu_ps(dst_r.add(2 * off + 16), _mm512_permutex2var_ps(sr, ihi, dr));
+                _mm512_storeu_ps(dst_i.add(2 * off), _mm512_permutex2var_ps(si, ilo, di));
+                _mm512_storeu_ps(dst_i.add(2 * off + 16), _mm512_permutex2var_ps(si, ihi, di));
+                off += 16;
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+        }
+
+        // s = 8: 8-element twiddles repeated 2x, interleave 8-float halves.
+        {
+            let cr8 = _mm256_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(7));
+            let ci8 = _mm256_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(7));
+            let cr = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(cr8), cr8);
+            let ci = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(ci8), ci8);
+            let ilo = _mm512_set_epi32(23, 22, 21, 20, 19, 18, 17, 16, 7, 6, 5, 4, 3, 2, 1, 0);
+            let ihi = _mm512_set_epi32(31, 30, 29, 28, 27, 26, 25, 24, 15, 14, 13, 12, 11, 10, 9, 8);
+            let mut off = 0usize;
+            while off < half_m {
+                let ar = _mm512_loadu_ps(src_r.add(off));
+                let ai = _mm512_loadu_ps(src_i.add(off));
+                let br = _mm512_loadu_ps(src_r.add(half_m + off));
+                let bi = _mm512_loadu_ps(src_i.add(half_m + off));
+                let tr = _mm512_fmsub_ps(br, cr, _mm512_mul_ps(bi, ci));
+                let ti = _mm512_fmadd_ps(br, ci, _mm512_mul_ps(bi, cr));
+                let sr = _mm512_add_ps(ar, tr);
+                let dr = _mm512_sub_ps(ar, tr);
+                let si = _mm512_add_ps(ai, ti);
+                let di = _mm512_sub_ps(ai, ti);
+                _mm512_storeu_ps(dst_r.add(2 * off), _mm512_permutex2var_ps(sr, ilo, dr));
+                _mm512_storeu_ps(dst_r.add(2 * off + 16), _mm512_permutex2var_ps(sr, ihi, dr));
+                _mm512_storeu_ps(dst_i.add(2 * off), _mm512_permutex2var_ps(si, ilo, di));
+                _mm512_storeu_ps(dst_i.add(2 * off + 16), _mm512_permutex2var_ps(si, ihi, di));
+                off += 16;
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+        }
+
+        // s >= 16: pure contiguous 16-wide butterflies with zero shuffles!
+        let mut s = 16usize;
+        while s <= half_m {
+            let q = half_m / s;
+            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s - 1);
+            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s - 1);
+            for j in 0..q {
+                let src_a = j * s;
+                let src_b = half_m + src_a;
+                let dst_a = 2 * j * s;
+                let dst_b = dst_a + s;
+                let mut k = 0usize;
+                while k < s {
+                    let ar = _mm512_loadu_ps(src_r.add(src_a + k));
+                    let ai = _mm512_loadu_ps(src_i.add(src_a + k));
+                    let br = _mm512_loadu_ps(src_r.add(src_b + k));
+                    let bi = _mm512_loadu_ps(src_i.add(src_b + k));
+                    let cr = _mm512_loadu_ps(wr_base.add(k));
+                    let ci = _mm512_loadu_ps(wi_base.add(k));
+                    let tr = _mm512_fmsub_ps(br, cr, _mm512_mul_ps(bi, ci));
+                    let ti = _mm512_fmadd_ps(br, ci, _mm512_mul_ps(bi, cr));
+                    _mm512_storeu_ps(dst_r.add(dst_a + k), _mm512_add_ps(ar, tr));
+                    _mm512_storeu_ps(dst_i.add(dst_a + k), _mm512_add_ps(ai, ti));
+                    _mm512_storeu_ps(dst_r.add(dst_b + k), _mm512_sub_ps(ar, tr));
+                    _mm512_storeu_ps(dst_i.add(dst_b + k), _mm512_sub_ps(ai, ti));
+                    k += 16;
+                }
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+            s <<= 1;
+        }
+
+        // 3. Post-rotation (16-wide AVX-512F+FMA with contiguous symmetric 512-bit stores).
+        let post_re = rotations.post_re_f32.as_ptr();
+        let post_im = rotations.post_im_f32.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let vscale = _mm512_set1_ps(scale);
+        let neg_scale = _mm512_set1_ps(-scale);
+        let rev_idx = _mm512_set_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let ilo = _mm512_set_epi32(23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
+        let ihi = _mm512_set_epi32(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8);
+        if m >= 32 {
+            let mut k = 0usize;
+            while k < half_m {
+                let k2 = m - 16 - k;
+                let vr0 = _mm512_loadu_ps(src_r.add(k));
+                let vi0 = _mm512_loadu_ps(src_i.add(k));
+                let c0 = _mm512_loadu_ps(post_re.add(k));
+                let s0 = _mm512_loadu_ps(post_im.add(k));
+                let wr0 = _mm512_mul_ps(_mm512_fmsub_ps(vr0, c0, _mm512_mul_ps(vi0, s0)), vscale);
+                let wi0 = _mm512_mul_ps(_mm512_fmadd_ps(vr0, s0, _mm512_mul_ps(vi0, c0)), neg_scale);
+
+                let vr1 = _mm512_loadu_ps(src_r.add(k2));
+                let vi1 = _mm512_loadu_ps(src_i.add(k2));
+                let c1 = _mm512_loadu_ps(post_re.add(k2));
+                let s1 = _mm512_loadu_ps(post_im.add(k2));
+                let wr1 = _mm512_mul_ps(_mm512_fmsub_ps(vr1, c1, _mm512_mul_ps(vi1, s1)), vscale);
+                let wi1 = _mm512_mul_ps(_mm512_fmadd_ps(vr1, s1, _mm512_mul_ps(vi1, c1)), neg_scale);
+
+                let wr1_rev = _mm512_permutexvar_ps(rev_idx, wr1);
+                _mm512_storeu_ps(out_ptr.add(2 * k), _mm512_permutex2var_ps(wi0, ilo, wr1_rev));
+                _mm512_storeu_ps(out_ptr.add(2 * k + 16), _mm512_permutex2var_ps(wi0, ihi, wr1_rev));
+
+                let wr0_rev = _mm512_permutexvar_ps(rev_idx, wr0);
+                _mm512_storeu_ps(out_ptr.add(2 * k2), _mm512_permutex2var_ps(wi1, ilo, wr0_rev));
+                _mm512_storeu_ps(out_ptr.add(2 * k2 + 16), _mm512_permutex2var_ps(wi1, ihi, wr0_rev));
+
+                k += 16;
+            }
+        } else {
+            // m == 16 (n == 32): single symmetric 16-element pair.
+            let vr = _mm512_loadu_ps(src_r);
+            let vi = _mm512_loadu_ps(src_i);
+            let c = _mm512_loadu_ps(post_re);
+            let s = _mm512_loadu_ps(post_im);
+            let wr = _mm512_mul_ps(_mm512_fmsub_ps(vr, c, _mm512_mul_ps(vi, s)), vscale);
+            let wi = _mm512_mul_ps(_mm512_fmadd_ps(vr, s, _mm512_mul_ps(vi, c)), neg_scale);
+            let wr_rev = _mm512_permutexvar_ps(rev_idx, wr);
+            _mm512_storeu_ps(out_ptr, _mm512_permutex2var_ps(wi, ilo, wr_rev));
+            _mm512_storeu_ps(out_ptr.add(16), _mm512_permutex2var_ps(wi, ihi, wr_rev));
+        }
+    }
+}
+
+/// 8-wide AVX2+FMA zero-scatter Stockham `f32` IMDCT (2x SIMD lane width and half
+/// L1/register footprint vs 4-wide `f64`, zero bit-reversal scatter).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn imdct_half_avx2_f32(
@@ -885,20 +1175,23 @@ unsafe fn imdct_half_avx2_f32(
     out: &mut [f32],
     scale: f32,
     rotations: &Rotations,
-    re_ptr: *mut f32,
-    im_ptr: *mut f32,
+    base: *mut f32,
 ) {
     use std::arch::x86_64::*;
     let n = input.len();
     let m = n / 2;
     let pre_re = rotations.pre_re_f32.as_ptr();
     let pre_im = rotations.pre_im_f32.as_ptr();
-    let rev = rotations.reversed.as_ptr();
     let in_ptr = input.as_ptr();
     unsafe {
-        // 1. Pre-rotation (8-wide AVX2+FMA) with bit-reversed scatter.
+        let mut src_r = base;
+        let mut src_i = base.add(m);
+        let mut dst_r = base.add(2 * m);
+        let mut dst_i = base.add(3 * m);
+
+        // 1. Pre-rotation (8-wide AVX2+FMA) stored sequentially (zero scatter!).
         let mut k = 0usize;
-        while k + 8 <= m {
+        while k < m {
             let lo0 = _mm256_loadu_ps(in_ptr.add(2 * k));
             let lo1 = _mm256_loadu_ps(in_ptr.add(2 * k + 8));
             let evens = _mm256_shuffle_ps(lo0, lo1, 0x88);
@@ -911,41 +1204,40 @@ unsafe fn imdct_half_avx2_f32(
 
             let c = _mm256_loadu_ps(pre_re.add(k));
             let s = _mm256_loadu_ps(pre_im.add(k));
-            let vr = _mm256_fmsub_ps(a, c, _mm256_mul_ps(b, s));
-            let vi = _mm256_fmadd_ps(a, s, _mm256_mul_ps(b, c));
-            let mut rbuf = [0f32; 8];
-            let mut ibuf = [0f32; 8];
-            _mm256_storeu_ps(rbuf.as_mut_ptr(), vr);
-            _mm256_storeu_ps(ibuf.as_mut_ptr(), vi);
-            for j in 0..8 {
-                let t = *rev.add(k + j) as usize;
-                *re_ptr.add(t) = rbuf[j];
-                *im_ptr.add(t) = ibuf[j];
-            }
+            _mm256_storeu_ps(src_r.add(k), _mm256_fmsub_ps(a, c, _mm256_mul_ps(b, s)));
+            _mm256_storeu_ps(src_i.add(k), _mm256_fmadd_ps(a, s, _mm256_mul_ps(b, c)));
             k += 8;
         }
 
-        // 2. Stage len=2 (half=1): twiddle is (1, 0), 4 butterflies per AVX2 vector.
+        // 2. Stockham auto-sort DIT FFT (`s = 1, 2, 4, 8..m/2`).
+        let half_m = m / 2;
+        // s = 1: interleave 1-float elements.
         {
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let r = _mm256_loadu_ps(re_ptr.add(i));
-                let ii = _mm256_loadu_ps(im_ptr.add(i));
-                let ar = _mm256_moveldup_ps(r);
-                let br = _mm256_movehdup_ps(r);
-                let ai = _mm256_moveldup_ps(ii);
-                let bi = _mm256_movehdup_ps(ii);
+            let mut j = 0usize;
+            while j < half_m {
+                let ar = _mm256_loadu_ps(src_r.add(j));
+                let ai = _mm256_loadu_ps(src_i.add(j));
+                let br = _mm256_loadu_ps(src_r.add(half_m + j));
+                let bi = _mm256_loadu_ps(src_i.add(half_m + j));
                 let sr = _mm256_add_ps(ar, br);
                 let dr = _mm256_sub_ps(ar, br);
                 let si = _mm256_add_ps(ai, bi);
                 let di = _mm256_sub_ps(ai, bi);
-                _mm256_storeu_ps(re_ptr.add(i), _mm256_blend_ps(sr, dr, 0xAA));
-                _mm256_storeu_ps(im_ptr.add(i), _mm256_blend_ps(si, di, 0xAA));
-                i += 8;
+                let rlo = _mm256_unpacklo_ps(sr, dr);
+                let rhi = _mm256_unpackhi_ps(sr, dr);
+                let ilo = _mm256_unpacklo_ps(si, di);
+                let ihi = _mm256_unpackhi_ps(si, di);
+                _mm256_storeu_ps(dst_r.add(2 * j), _mm256_permute2f128_ps(rlo, rhi, 0x20));
+                _mm256_storeu_ps(dst_r.add(2 * j + 8), _mm256_permute2f128_ps(rlo, rhi, 0x31));
+                _mm256_storeu_ps(dst_i.add(2 * j), _mm256_permute2f128_ps(ilo, ihi, 0x20));
+                _mm256_storeu_ps(dst_i.add(2 * j + 8), _mm256_permute2f128_ps(ilo, ihi, 0x31));
+                j += 8;
             }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
         }
 
-        // 3. Stage len=4 (half=2): 2 blocks of 4 per AVX2 vector.
+        // s = 2: interleave 2-float (64-bit) chunks.
         {
             let c0 = *rotations.twiddle_re_f32.as_ptr().add(1);
             let c1 = *rotations.twiddle_re_f32.as_ptr().add(2);
@@ -953,143 +1245,137 @@ unsafe fn imdct_half_avx2_f32(
             let s1 = *rotations.twiddle_im_f32.as_ptr().add(2);
             let cr = _mm256_set_ps(c1, c0, c1, c0, c1, c0, c1, c0);
             let ci = _mm256_set_ps(s1, s0, s1, s0, s1, s0, s1, s0);
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let r = _mm256_loadu_ps(re_ptr.add(i));
-                let ii = _mm256_loadu_ps(im_ptr.add(i));
-                let ar = _mm256_shuffle_ps(r, r, 0x44);
-                let br = _mm256_shuffle_ps(r, r, 0xEE);
-                let ai = _mm256_shuffle_ps(ii, ii, 0x44);
-                let bi = _mm256_shuffle_ps(ii, ii, 0xEE);
+            let mut off = 0usize;
+            while off < half_m {
+                let ar = _mm256_loadu_ps(src_r.add(off));
+                let ai = _mm256_loadu_ps(src_i.add(off));
+                let br = _mm256_loadu_ps(src_r.add(half_m + off));
+                let bi = _mm256_loadu_ps(src_i.add(half_m + off));
+                let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                let sr = _mm256_castps_pd(_mm256_add_ps(ar, tr));
+                let dr = _mm256_castps_pd(_mm256_sub_ps(ar, tr));
+                let si = _mm256_castps_pd(_mm256_add_ps(ai, ti));
+                let di = _mm256_castps_pd(_mm256_sub_ps(ai, ti));
+                let rlo = _mm256_castpd_ps(_mm256_unpacklo_pd(sr, dr));
+                let rhi = _mm256_castpd_ps(_mm256_unpackhi_pd(sr, dr));
+                let ilo = _mm256_castpd_ps(_mm256_unpacklo_pd(si, di));
+                let ihi = _mm256_castpd_ps(_mm256_unpackhi_pd(si, di));
+                _mm256_storeu_ps(dst_r.add(2 * off), _mm256_permute2f128_ps(rlo, rhi, 0x20));
+                _mm256_storeu_ps(dst_r.add(2 * off + 8), _mm256_permute2f128_ps(rlo, rhi, 0x31));
+                _mm256_storeu_ps(dst_i.add(2 * off), _mm256_permute2f128_ps(ilo, ihi, 0x20));
+                _mm256_storeu_ps(dst_i.add(2 * off + 8), _mm256_permute2f128_ps(ilo, ihi, 0x31));
+                off += 8;
+            }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+        }
+
+        // s = 4: interleave 4-float (128-bit) halves.
+        {
+            let cr4 = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
+            let ci4 = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
+            let cr = _mm256_set_m128(cr4, cr4);
+            let ci = _mm256_set_m128(ci4, ci4);
+            let mut off = 0usize;
+            while off < half_m {
+                let ar = _mm256_loadu_ps(src_r.add(off));
+                let ai = _mm256_loadu_ps(src_i.add(off));
+                let br = _mm256_loadu_ps(src_r.add(half_m + off));
+                let bi = _mm256_loadu_ps(src_i.add(half_m + off));
                 let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
                 let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
                 let sr = _mm256_add_ps(ar, tr);
                 let dr = _mm256_sub_ps(ar, tr);
                 let si = _mm256_add_ps(ai, ti);
                 let di = _mm256_sub_ps(ai, ti);
-                _mm256_storeu_ps(re_ptr.add(i), _mm256_blend_ps(sr, dr, 0xCC));
-                _mm256_storeu_ps(im_ptr.add(i), _mm256_blend_ps(si, di, 0xCC));
-                i += 8;
+                _mm256_storeu_ps(dst_r.add(2 * off), _mm256_permute2f128_ps(sr, dr, 0x20));
+                _mm256_storeu_ps(dst_r.add(2 * off + 8), _mm256_permute2f128_ps(sr, dr, 0x31));
+                _mm256_storeu_ps(dst_i.add(2 * off), _mm256_permute2f128_ps(si, di, 0x20));
+                _mm256_storeu_ps(dst_i.add(2 * off + 8), _mm256_permute2f128_ps(si, di, 0x31));
+                off += 8;
             }
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
         }
 
-        // 4. Stage len=8 (half=4): 4-wide SSE+FMA per 8-element block.
-        {
-            let cr = _mm_loadu_ps(rotations.twiddle_re_f32.as_ptr().add(3));
-            let ci = _mm_loadu_ps(rotations.twiddle_im_f32.as_ptr().add(3));
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let ar = _mm_loadu_ps(re_ptr.add(i));
-                let br = _mm_loadu_ps(re_ptr.add(i + 4));
-                let ai = _mm_loadu_ps(im_ptr.add(i));
-                let bi = _mm_loadu_ps(im_ptr.add(i + 4));
-                let tr = _mm_fmsub_ps(br, cr, _mm_mul_ps(bi, ci));
-                let ti = _mm_fmadd_ps(br, ci, _mm_mul_ps(bi, cr));
-                _mm_storeu_ps(re_ptr.add(i), _mm_add_ps(ar, tr));
-                _mm_storeu_ps(im_ptr.add(i), _mm_add_ps(ai, ti));
-                _mm_storeu_ps(re_ptr.add(i + 4), _mm_sub_ps(ar, tr));
-                _mm_storeu_ps(im_ptr.add(i + 4), _mm_sub_ps(ai, ti));
-                i += 8;
-            }
-        }
-
-        // 5. Stages len >= 16 (half >= 8): 8-wide AVX2+FMA butterflies.
-        let mut len = 16usize;
-        while len <= m {
-            let half = len / 2;
-            let wr_base = rotations.twiddle_re_f32.as_ptr().add(half - 1);
-            let wi_base = rotations.twiddle_im_f32.as_ptr().add(half - 1);
-            let mut start = 0usize;
-            while start < m {
-                let mut j = 0usize;
-                while j < half {
-                    let ar = _mm256_loadu_ps(re_ptr.add(start + j));
-                    let ai = _mm256_loadu_ps(im_ptr.add(start + j));
-                    let br = _mm256_loadu_ps(re_ptr.add(start + half + j));
-                    let bi = _mm256_loadu_ps(im_ptr.add(start + half + j));
-                    let cr = _mm256_loadu_ps(wr_base.add(j));
-                    let ci = _mm256_loadu_ps(wi_base.add(j));
+        // s >= 8: pure contiguous 8-wide butterflies with zero shuffles!
+        let mut s = 8usize;
+        while s <= half_m {
+            let q = half_m / s;
+            let wr_base = rotations.twiddle_re_f32.as_ptr().add(s - 1);
+            let wi_base = rotations.twiddle_im_f32.as_ptr().add(s - 1);
+            for j in 0..q {
+                let src_a = j * s;
+                let src_b = half_m + src_a;
+                let dst_a = 2 * j * s;
+                let dst_b = dst_a + s;
+                let mut k = 0usize;
+                while k < s {
+                    let ar = _mm256_loadu_ps(src_r.add(src_a + k));
+                    let ai = _mm256_loadu_ps(src_i.add(src_a + k));
+                    let br = _mm256_loadu_ps(src_r.add(src_b + k));
+                    let bi = _mm256_loadu_ps(src_i.add(src_b + k));
+                    let cr = _mm256_loadu_ps(wr_base.add(k));
+                    let ci = _mm256_loadu_ps(wi_base.add(k));
                     let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
                     let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
-                    _mm256_storeu_ps(re_ptr.add(start + j), _mm256_add_ps(ar, tr));
-                    _mm256_storeu_ps(im_ptr.add(start + j), _mm256_add_ps(ai, ti));
-                    _mm256_storeu_ps(re_ptr.add(start + half + j), _mm256_sub_ps(ar, tr));
-                    _mm256_storeu_ps(im_ptr.add(start + half + j), _mm256_sub_ps(ai, ti));
-                    j += 8;
+                    _mm256_storeu_ps(dst_r.add(dst_a + k), _mm256_add_ps(ar, tr));
+                    _mm256_storeu_ps(dst_i.add(dst_a + k), _mm256_add_ps(ai, ti));
+                    _mm256_storeu_ps(dst_r.add(dst_b + k), _mm256_sub_ps(ar, tr));
+                    _mm256_storeu_ps(dst_i.add(dst_b + k), _mm256_sub_ps(ai, ti));
+                    k += 8;
                 }
-                start += len;
             }
-            len <<= 1;
+            std::mem::swap(&mut src_r, &mut dst_r);
+            std::mem::swap(&mut src_i, &mut dst_i);
+            s <<= 1;
         }
 
-        // 6. Post-rotation (8-wide AVX2+FMA with contiguous symmetric vector stores).
+        // 3. Post-rotation (8-wide AVX2+FMA with contiguous symmetric vector stores).
         let post_re = rotations.post_re_f32.as_ptr();
         let post_im = rotations.post_im_f32.as_ptr();
         let out_ptr = out.as_mut_ptr();
         let vscale = _mm256_set1_ps(scale);
         let neg_zero = _mm256_set1_ps(-0.0);
-        if m >= 16 && m.is_multiple_of(16) {
-            let rev_idx = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-            let half_m = m / 2;
-            let mut k = 0usize;
-            while k < half_m {
-                let k2 = m - 8 - k;
+        let rev_idx = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let mut k = 0usize;
+        while k < half_m {
+            let k2 = m - 8 - k;
 
-                let vr0 = _mm256_loadu_ps(re_ptr.add(k));
-                let vi0 = _mm256_loadu_ps(im_ptr.add(k));
-                let c0 = _mm256_loadu_ps(post_re.add(k));
-                let s0 = _mm256_loadu_ps(post_im.add(k));
-                let wr0 = _mm256_mul_ps(_mm256_fmsub_ps(vr0, c0, _mm256_mul_ps(vi0, s0)), vscale);
-                let wi0 = _mm256_xor_ps(
-                    _mm256_mul_ps(_mm256_fmadd_ps(vr0, s0, _mm256_mul_ps(vi0, c0)), vscale),
-                    neg_zero,
-                );
+            let vr0 = _mm256_loadu_ps(src_r.add(k));
+            let vi0 = _mm256_loadu_ps(src_i.add(k));
+            let c0 = _mm256_loadu_ps(post_re.add(k));
+            let s0 = _mm256_loadu_ps(post_im.add(k));
+            let wr0 = _mm256_mul_ps(_mm256_fmsub_ps(vr0, c0, _mm256_mul_ps(vi0, s0)), vscale);
+            let wi0 = _mm256_xor_ps(
+                _mm256_mul_ps(_mm256_fmadd_ps(vr0, s0, _mm256_mul_ps(vi0, c0)), vscale),
+                neg_zero,
+            );
 
-                let vr1 = _mm256_loadu_ps(re_ptr.add(k2));
-                let vi1 = _mm256_loadu_ps(im_ptr.add(k2));
-                let c1 = _mm256_loadu_ps(post_re.add(k2));
-                let s1 = _mm256_loadu_ps(post_im.add(k2));
-                let wr1 = _mm256_mul_ps(_mm256_fmsub_ps(vr1, c1, _mm256_mul_ps(vi1, s1)), vscale);
-                let wi1 = _mm256_xor_ps(
-                    _mm256_mul_ps(_mm256_fmadd_ps(vr1, s1, _mm256_mul_ps(vi1, c1)), vscale),
-                    neg_zero,
-                );
+            let vr1 = _mm256_loadu_ps(src_r.add(k2));
+            let vi1 = _mm256_loadu_ps(src_i.add(k2));
+            let c1 = _mm256_loadu_ps(post_re.add(k2));
+            let s1 = _mm256_loadu_ps(post_im.add(k2));
+            let wr1 = _mm256_mul_ps(_mm256_fmsub_ps(vr1, c1, _mm256_mul_ps(vi1, s1)), vscale);
+            let wi1 = _mm256_xor_ps(
+                _mm256_mul_ps(_mm256_fmadd_ps(vr1, s1, _mm256_mul_ps(vi1, c1)), vscale),
+                neg_zero,
+            );
 
-                // Even indices `2*(k+j)` receive `wi0`, odd indices `2*(k+j)+1` receive `wr1` reversed.
-                let wr1_rev = _mm256_permutevar8x32_ps(wr1, rev_idx);
-                let lo_a = _mm256_unpacklo_ps(wi0, wr1_rev);
-                let hi_a = _mm256_unpackhi_ps(wi0, wr1_rev);
-                _mm256_storeu_ps(out_ptr.add(2 * k), _mm256_permute2f128_ps(lo_a, hi_a, 0x20));
-                _mm256_storeu_ps(out_ptr.add(2 * k + 8), _mm256_permute2f128_ps(lo_a, hi_a, 0x31));
+            let wr1_rev = _mm256_permutevar8x32_ps(wr1, rev_idx);
+            let lo_a = _mm256_unpacklo_ps(wi0, wr1_rev);
+            let hi_a = _mm256_unpackhi_ps(wi0, wr1_rev);
+            _mm256_storeu_ps(out_ptr.add(2 * k), _mm256_permute2f128_ps(lo_a, hi_a, 0x20));
+            _mm256_storeu_ps(out_ptr.add(2 * k + 8), _mm256_permute2f128_ps(lo_a, hi_a, 0x31));
 
-                // Symmetrically, `2*(k2+j)` receive `wi1` and `2*(k2+j)+1` receive `wr0` reversed.
-                let wr0_rev = _mm256_permutevar8x32_ps(wr0, rev_idx);
-                let lo_b = _mm256_unpacklo_ps(wi1, wr0_rev);
-                let hi_b = _mm256_unpackhi_ps(wi1, wr0_rev);
-                _mm256_storeu_ps(out_ptr.add(2 * k2), _mm256_permute2f128_ps(lo_b, hi_b, 0x20));
-                _mm256_storeu_ps(out_ptr.add(2 * k2 + 8), _mm256_permute2f128_ps(lo_b, hi_b, 0x31));
+            let wr0_rev = _mm256_permutevar8x32_ps(wr0, rev_idx);
+            let lo_b = _mm256_unpacklo_ps(wi1, wr0_rev);
+            let hi_b = _mm256_unpackhi_ps(wi1, wr0_rev);
+            _mm256_storeu_ps(out_ptr.add(2 * k2), _mm256_permute2f128_ps(lo_b, hi_b, 0x20));
+            _mm256_storeu_ps(out_ptr.add(2 * k2 + 8), _mm256_permute2f128_ps(lo_b, hi_b, 0x31));
 
-                k += 8;
-            }
-        } else {
-            let mut k = 0usize;
-            while k + 8 <= m {
-                let vr = _mm256_loadu_ps(re_ptr.add(k));
-                let vi = _mm256_loadu_ps(im_ptr.add(k));
-                let c = _mm256_loadu_ps(post_re.add(k));
-                let s = _mm256_loadu_ps(post_im.add(k));
-                let wr = _mm256_mul_ps(_mm256_fmsub_ps(vr, c, _mm256_mul_ps(vi, s)), vscale);
-                let wi = _mm256_xor_ps(_mm256_mul_ps(_mm256_fmadd_ps(vr, s, _mm256_mul_ps(vi, c)), vscale), neg_zero);
-                let mut wr_arr = [0f32; 8];
-                let mut wi_arr = [0f32; 8];
-                _mm256_storeu_ps(wr_arr.as_mut_ptr(), wr);
-                _mm256_storeu_ps(wi_arr.as_mut_ptr(), wi);
-                for j in 0..8 {
-                    *out_ptr.add(n - 1 - 2 * (k + j)) = wr_arr[j];
-                    *out_ptr.add(2 * (k + j)) = wi_arr[j];
-                }
-                k += 8;
-            }
+            k += 8;
         }
     }
 }
@@ -1097,6 +1383,8 @@ unsafe fn imdct_half_avx2_f32(
 /// 4-wide AVX `f64` IMDCT (strictly IEEE-754 mul+add/sub, no FMA, so bit-identical
 /// to the scalar `f64` reference across every subframe size and input).
 #[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
 #[target_feature(enable = "avx")]
 unsafe fn imdct_half_avx(
     input: &[f32],
@@ -1851,7 +2139,8 @@ impl Decoder {
         Ok(())
     }
 
-    fn coefficients(&mut self, b: &mut Bits, c: usize) -> Result<usize, Error> {
+    fn coefficients(&mut self, bits: &mut Bits, c: usize) -> Result<usize, Error> {
+        let mut b = *bits;
         let codes = codes();
         let table = b.bit() as usize;
         let (run, level): (&[u16], &[f32]) = if table == 1 {
@@ -1867,15 +2156,15 @@ impl Decoder {
         let mut max_nz = 0usize;
         while (self.transmit_num_vec_coeffs || !rl_mode) && cur + 3 < ch.num_vec_coeffs {
             let mut vals = [0u32; 4];
-            let idx = codes.vec4.read(b);
+            let idx = codes.vec4.read(&mut b);
             if idx < 0 {
                 for i in (0..4).step_by(2) {
-                    let idx = codes.vec2.read(b);
+                    let idx = codes.vec2.read(&mut b);
                     if idx < 0 {
                         for v in &mut vals[i..i + 2] {
-                            let mut x = codes.vec1.read(b) as u32;
+                            let mut x = codes.vec1.read(&mut b) as u32;
                             if x as usize == VEC1.len() - 1 {
-                                x += large_value(b);
+                                x += large_value(&mut b);
                             }
                             *v = x;
                         }
@@ -1905,17 +2194,19 @@ impl Decoder {
                 }
                 cur += 1;
             }
-            if b.overread() {
-                return Err(Error("vector coefficients"));
-            }
+        }
+        if b.overread() {
+            *bits = b;
+            return Err(Error("vector coefficients"));
         }
         if cur < subframe_len {
             zero_f32(&mut ch.coeffs[cur..subframe_len]);
             // `ff_wma_run_level_decode`, version 1.
             let mask = subframe_len - 1;
             let mut offset = cur;
+            let coef_vlc = &codes.coef[table];
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let code = coef_vlc.read(&mut b);
                 if code > 1 {
                     offset += run[code as usize] as usize;
                     let negative = !b.bit();
@@ -1926,7 +2217,7 @@ impl Decoder {
                 } else if code == 1 {
                     break;
                 } else {
-                    let value = large_value(b) as i32;
+                    let value = large_value(&mut b) as i32;
                     if b.bit() {
                         if b.bit() {
                             if b.bit() {
@@ -1946,40 +2237,81 @@ impl Decoder {
                         max_nz = max_nz.max(idx + 1);
                     }
                 }
-                if b.overread() {
-                    return Err(Error("run level coefficients"));
-                }
                 offset += 1;
             }
+            if b.overread() {
+                *bits = b;
+                return Err(Error("run level coefficients"));
+            }
         }
+        *bits = b;
         Ok(max_nz)
     }
 
     fn scale_factors(&mut self, b: &mut Bits) -> Result<(), Error> {
         let codes = codes();
+        let num_bands = self.num_bands;
+        let table_idx = self.table_idx;
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = &self.sfb.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
-            let target = 1 - ch.scale_factor_idx;
+            let src_idx = ch.scale_factor_idx;
+            let target = 1 - src_idx;
+            let same_table = ch.table_idx == table_idx;
+            let update = ch.cur_subframe == 0 || b.bit();
+            if !update && ch.reuse_sf && same_table {
+                // Fast path: reuse existing scale factors & max_scale_factor in place!
+                ch.scale_factors = src_idx;
+                continue;
+            }
             ch.scale_factors = target;
             if ch.reuse_sf {
-                let from = ch.saved_scale_factors[ch.scale_factor_idx];
-                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(sf_offsets).take(self.num_bands) {
-                    *sf = from[offset];
+                let (s0, s1) = ch.saved_scale_factors.split_at_mut(1);
+                let (src, dst) = if src_idx == 0 {
+                    (&s0[0], &mut s1[0])
+                } else {
+                    (&s1[0], &mut s0[0])
+                };
+                if same_table {
+                    dst[..num_bands].copy_from_slice(&src[..num_bands]);
+                } else {
+                    let sf_offsets = &self.sfb.sf_offsets[table_idx][ch.table_idx];
+                    let mut max_sf = i32::MIN;
+                    for band in 0..num_bands {
+                        let v = src[sf_offsets[band]];
+                        dst[band] = v;
+                        if v > max_sf {
+                            max_sf = v;
+                        }
+                    }
+                    if !update {
+                        ch.max_scale_factor = if num_bands > 0 { max_sf } else { 0 };
+                        continue;
+                    }
                 }
             }
-            if ch.cur_subframe == 0 || b.bit() {
+            if update {
                 if !ch.reuse_sf {
                     ch.scale_factor_step = b.read(2) as i32 + 1;
                     let mut val = 45 / ch.scale_factor_step;
-                    for band in 0..self.num_bands {
+                    let mut max_sf = i32::MIN;
+                    let dst = &mut ch.saved_scale_factors[target];
+                    for band in 0..num_bands {
                         val += codes.scale.read(b);
-                        ch.saved_scale_factors[target][band] = val;
+                        dst[band] = val;
+                        if val > max_sf {
+                            max_sf = val;
+                        }
                     }
+                    ch.scale_factor_idx = target;
+                    ch.table_idx = table_idx;
+                    ch.reuse_sf = true;
+                    ch.max_scale_factor = if num_bands > 0 { max_sf } else { 0 };
+                    continue;
                 } else {
+                    let dst = &mut ch.saved_scale_factors[target];
                     let mut band = 0;
-                    while band < self.num_bands {
+                    while band < num_bands {
                         let idx = codes.scale_rl.read(b);
                         let (skip, val, negative) = match idx {
                             0 => {
@@ -1994,18 +2326,18 @@ impl Decoder {
                             ),
                         };
                         band += skip as usize;
-                        if band >= self.num_bands {
+                        if band >= num_bands {
                             return Err(Error("scale factor run"));
                         }
-                        ch.saved_scale_factors[target][band] += if negative { -val } else { val };
+                        dst[band] += if negative { -val } else { val };
                         band += 1;
                     }
+                    ch.scale_factor_idx = target;
+                    ch.table_idx = table_idx;
+                    ch.reuse_sf = true;
                 }
-                ch.scale_factor_idx = target;
-                ch.table_idx = self.table_idx;
-                ch.reuse_sf = true;
             }
-            let sf = &ch.saved_scale_factors[ch.scale_factors][..self.num_bands];
+            let sf = &ch.saved_scale_factors[ch.scale_factors][..num_bands];
             ch.max_scale_factor = sf.iter().copied().max().unwrap_or(0);
         }
         Ok(())
@@ -2150,21 +2482,21 @@ impl Decoder {
                     zero_f32(&mut ch.out[at..at + subframe_len]);
                     continue;
                 }
-                let sf = ch.saved_scale_factors[ch.scale_factors];
+                let sf = &ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
                     let start = sfb[band];
                     if start >= nz {
                         break;
                     }
-                    let end = sfb[band + 1].min(nz);
+                    // Every `sfb` boundary is 4-aligned and `coeffs[nz..subframe_len]` is +0.0,
+                    // so scaling the full 4-aligned band keeps trailing zeros exact with zero tail.
+                    let end = sfb[band + 1];
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
                     let quant = quants
                         .get((exp - QUANT_MIN) as usize)
                         .copied()
                         .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
-                    for c in &mut ch.coeffs[start..end] {
-                        *c *= quant;
-                    }
+                    scale_coeffs_aligned4(&mut ch.coeffs[start..end], quant);
                 }
                 imdct_half(&ch.coeffs[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
             }
@@ -2208,19 +2540,94 @@ impl Decoder {
             if start >= max_nz {
                 break;
             }
-            let end = sfb[band + 1].min(max_nz);
+            let end = sfb[band + 1];
             if self.transform_band[band] {
-                for y in start..end {
-                    let (l, r) = (a.coeffs[y], b.coeffs[y]);
-                    (a.coeffs[y], b.coeffs[y]) = (l - r, l + r);
-                }
+                stereo_butterfly_aligned4(&mut a.coeffs[start..end], &mut b.coeffs[start..end]);
             } else {
-                for y in start..end {
-                    a.coeffs[y] *= 181.0 / 128.0;
-                    b.coeffs[y] *= 181.0 / 128.0;
-                }
+                const GAIN: f32 = 181.0 / 128.0;
+                scale_coeffs_aligned4(&mut a.coeffs[start..end], GAIN);
+                scale_coeffs_aligned4(&mut b.coeffs[start..end], GAIN);
             }
         }
+    }
+}
+
+/// Scales a 4-aligned coefficient band by `gain` using 8-wide AVX2 / 4-wide SSE.
+#[inline(always)]
+fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let n = coeffs.len();
+        let ptr = coeffs.as_mut_ptr();
+        let mut i = 0usize;
+        #[cfg(target_feature = "avx2")]
+        unsafe {
+            let vg8 = _mm256_set1_ps(gain);
+            while i + 8 <= n {
+                let p = ptr.add(i);
+                _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vg8));
+                i += 8;
+            }
+        }
+        unsafe {
+            let vg4 = _mm_set1_ps(gain);
+            while i + 4 <= n {
+                let p = ptr.add(i);
+                _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
+                i += 4;
+            }
+        }
+        for c in &mut coeffs[i..] {
+            *c *= gain;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for c in coeffs {
+        *c *= gain;
+    }
+}
+
+/// Stereo `(l, r) -> (l - r, l + r)` on a 4-aligned band using 8-wide AVX2 / 4-wide SSE.
+#[inline(always)]
+fn stereo_butterfly_aligned4(a: &mut [f32], b: &mut [f32]) {
+    let n = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let pa = a.as_mut_ptr();
+        let pb = b.as_mut_ptr();
+        let mut i = 0usize;
+        #[cfg(target_feature = "avx2")]
+        unsafe {
+            while i + 8 <= n {
+                let l = _mm256_loadu_ps(pa.add(i));
+                let r = _mm256_loadu_ps(pb.add(i));
+                _mm256_storeu_ps(pa.add(i), _mm256_sub_ps(l, r));
+                _mm256_storeu_ps(pb.add(i), _mm256_add_ps(l, r));
+                i += 8;
+            }
+        }
+        unsafe {
+            while i + 4 <= n {
+                let l = _mm_loadu_ps(pa.add(i));
+                let r = _mm_loadu_ps(pb.add(i));
+                _mm_storeu_ps(pa.add(i), _mm_sub_ps(l, r));
+                _mm_storeu_ps(pb.add(i), _mm_add_ps(l, r));
+                i += 4;
+            }
+        }
+        for y in i..n {
+            let (l, r) = (a[y], b[y]);
+            (a[y], b[y]) = (l - r, l + r);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for y in 0..n {
+        let (l, r) = (a[y], b[y]);
+        (a[y], b[y]) = (l - r, l + r);
     }
 }
 
@@ -2351,6 +2758,15 @@ unsafe fn write_mono_i16_avx2(src: &[f32], dst: &mut [i16]) {
         let hi = _mm256_set1_ps(32767.0);
         let n = src.len().min(dst.len());
         let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), scale), lo), hi);
+            let v1 = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i + 8)), scale), lo), hi);
+            let i0 = _mm256_cvtps_epi32(v0);
+            let i1 = _mm256_cvtps_epi32(v1);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), packed);
+            i += 16;
+        }
         while i + 8 <= n {
             let v = _mm256_mul_ps(_mm256_loadu_ps(src.as_ptr().add(i)), scale);
             let c = _mm256_min_ps(_mm256_max_ps(v, lo), hi);
@@ -2378,6 +2794,21 @@ unsafe fn write_stereo_i16_avx2(left: &[f32], right: &[f32], dst: &mut [i16]) {
         let hi = _mm256_set1_ps(32767.0);
         let n = left.len().min(right.len()).min(dst.len() / 2);
         let mut i = 0usize;
+        while i + 16 <= n {
+            let l0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(left.as_ptr().add(i)), scale), lo), hi));
+            let l1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(left.as_ptr().add(i + 8)), scale), lo), hi));
+            let r0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(right.as_ptr().add(i)), scale), lo), hi));
+            let r1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(right.as_ptr().add(i + 8)), scale), lo), hi));
+            let pl = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(l0, l1));
+            let pr = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(r0, r1));
+            let ilo = _mm256_unpacklo_epi16(pl, pr);
+            let ihi = _mm256_unpackhi_epi16(pl, pr);
+            let out0 = _mm256_permute2x128_si256::<0x20>(ilo, ihi);
+            let out1 = _mm256_permute2x128_si256::<0x31>(ilo, ihi);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), out0);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i + 16).cast(), out1);
+            i += 16;
+        }
         while i + 8 <= n {
             let vl = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(left.as_ptr().add(i)), scale), lo), hi);
             let vr = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(right.as_ptr().add(i)), scale), lo), hi);
@@ -3323,16 +3754,26 @@ mod tests {
             let mut im64 = vec![0f64; m];
             // SAFETY: AVX is guaranteed whenever AVX2 is present.
             unsafe { imdct_half_avx(&input, &mut out_f64, scale, &rot, &mut re64, &mut im64) };
-            let mut re32 = vec![0f32; m];
-            let mut im32 = vec![0f32; m];
-            // SAFETY: AVX2+FMA checked above.
-            unsafe { imdct_half_avx2_f32(&input, &mut out_f32, scale, &rot, re32.as_mut_ptr(), im32.as_mut_ptr()) };
+            let mut scratch32 = vec![0f32; 4 * m];
+            // SAFETY: AVX2+FMA checked above; `scratch32` holds `4 * m` f32s.
+            unsafe { imdct_half_avx2_f32(&input, &mut out_f32, scale, &rot, scratch32.as_mut_ptr()) };
             let max_err = out_f64
                 .iter()
                 .zip(&out_f32)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
-            assert!(max_err < 1e-4, "n={n}: max_err={max_err}");
+            assert!(max_err < 1e-4, "avx2 n={n}: max_err={max_err}");
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let mut out_512 = vec![0f32; n];
+                // SAFETY: AVX-512F+FMA checked above; `scratch32` holds `4 * m` f32s.
+                unsafe { imdct_half_avx512_f32(&input, &mut out_512, scale, &rot, scratch32.as_mut_ptr()) };
+                let max_err_512 = out_f64
+                    .iter()
+                    .zip(&out_512)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(max_err_512 < 1e-4, "avx512 n={n}: max_err={max_err_512}");
+            }
         }
     }
 }

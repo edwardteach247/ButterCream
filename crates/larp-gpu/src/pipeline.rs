@@ -1019,19 +1019,23 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[inline]
+#[inline(always)]
 fn has_skip_pipelines() -> bool {
     // 0 = uninitialized, 1 = none (common fast path), 2 = configured.
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     match STATE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let any = !parse_skip_hashes(&std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default()).is_empty();
-            STATE.store(if any { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            any
-        }
+        _ => has_skip_pipelines_init(&STATE),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn has_skip_pipelines_init(state: &std::sync::atomic::AtomicU8) -> bool {
+    let any = !parse_skip_hashes(&std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default()).is_empty();
+    state.store(if any { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+    any
 }
 
 #[inline]

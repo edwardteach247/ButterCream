@@ -169,6 +169,9 @@ static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `BTreeMap` traversal.
 const OWNED_POOL_INLINE: usize = 8;
 static OWNED_SEQ: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic generation bumped under `OWNED.write()` on every mutation of
+/// `OWNED` (`take`, `untake`, `own`) to validate per-thread slow-path caches.
+static OWNED_GEN: AtomicU64 = AtomicU64::new(0);
 static OWNED_POOL_COUNT: AtomicUsize = AtomicUsize::new(0); // `usize::MAX` => overflow
 static OWNED_POOL_SPANS: [(AtomicUsize, AtomicUsize); OWNED_POOL_INLINE] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; OWNED_POOL_INLINE];
@@ -770,10 +773,83 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
     owned_slow(at, end)
 }
 
+const OWNED_TLS_SLOTS: usize = 8;
+const OWNED_KIND_OWNED: u8 = 1;
+const OWNED_KIND_TOUCHES_OWNED: u8 = 2;
+const OWNED_KIND_TOUCHES_TAKEN: u8 = 3;
+const OWNED_KIND_IN_TAKEN: u8 = 4;
+
+struct OwnedTlsCache {
+    epoch: u64,
+    next: usize,
+    slots: [(u8, bool, usize, usize); OWNED_TLS_SLOTS],
+}
+
+impl OwnedTlsCache {
+    const fn new() -> Self {
+        Self {
+            epoch: u64::MAX,
+            next: 0,
+            slots: [(0, false, 0, 0); OWNED_TLS_SLOTS],
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread 8-entry cache for `OWNED` slow-path queries (positive WC
+    /// taken hits and co-resident 64 KiB page neighbors), invalidated lock-free
+    /// by `OWNED_GEN`.
+    static OWNED_TLS: std::cell::UnsafeCell<OwnedTlsCache> = const {
+        std::cell::UnsafeCell::new(OwnedTlsCache::new())
+    };
+}
+
+#[inline]
+fn owned_tls_lookup(kind: u8, at: usize, end: usize) -> Option<bool> {
+    let g = OWNED_GEN.load(Acquire);
+    OWNED_TLS.with(|cell| {
+        // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
+        let c = unsafe { &*cell.get() };
+        if c.epoch != g {
+            return None;
+        }
+        for &(k, res, s, e) in &c.slots {
+            if k == kind && s == at && e == end {
+                return Some(res);
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn owned_tls_store(g: u64, kind: u8, at: usize, end: usize, res: bool) {
+    OWNED_TLS.with(|cell| {
+        // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
+        let c = unsafe { &mut *cell.get() };
+        if c.epoch != g {
+            c.epoch = g;
+            c.next = 0;
+            c.slots = [(0, false, 0, 0); OWNED_TLS_SLOTS];
+        }
+        let idx = c.next & (OWNED_TLS_SLOTS - 1);
+        c.slots[idx] = (kind, res, at, end);
+        c.next = c.next.wrapping_add(1);
+    });
+}
+
 #[cold]
 #[inline(never)]
 fn owned_slow(at: usize, end: usize) -> bool {
-    owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
+    if let Some(hit) = owned_tls_lookup(OWNED_KIND_OWNED, at, end) {
+        return hit;
+    }
+    let map = owned_map();
+    let g = OWNED_GEN.load(Relaxed);
+    let res = map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0);
+    drop(map);
+    owned_tls_store(g, OWNED_KIND_OWNED, at, end, res);
+    res
 }
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
@@ -798,7 +874,15 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn touches_owned_slow(at: usize, end: usize) -> bool {
-    meeting(&owned_map(), at, end).next().is_some()
+    if let Some(hit) = owned_tls_lookup(OWNED_KIND_TOUCHES_OWNED, at, end) {
+        return hit;
+    }
+    let map = owned_map();
+    let g = OWNED_GEN.load(Relaxed);
+    let res = meeting(&map, at, end).next().is_some();
+    drop(map);
+    owned_tls_store(g, OWNED_KIND_TOUCHES_OWNED, at, end, res);
+    res
 }
 
 /// Whether any of `[at, at + len)` lies in a taken buffer
@@ -820,7 +904,15 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn touches_taken_slow(at: usize, end: usize) -> bool {
-    meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
+    if let Some(hit) = owned_tls_lookup(OWNED_KIND_TOUCHES_TAKEN, at, end) {
+        return hit;
+    }
+    let map = owned_map();
+    let g = OWNED_GEN.load(Relaxed);
+    let res = meeting(&map, at, end).any(|r| r.2 == Owner::Taken);
+    drop(map);
+    owned_tls_store(g, OWNED_KIND_TOUCHES_TAKEN, at, end, res);
+    res
 }
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
@@ -840,7 +932,15 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn in_taken_slow(at: usize, end: usize) -> bool {
-    owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
+    if let Some(hit) = owned_tls_lookup(OWNED_KIND_IN_TAKEN, at, end) {
+        return hit;
+    }
+    let map = owned_map();
+    let g = OWNED_GEN.load(Relaxed);
+    let res = map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken);
+    drop(map);
+    owned_tls_store(g, OWNED_KIND_IN_TAKEN, at, end, res);
+    res
 }
 
 /// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`,
@@ -975,6 +1075,7 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
     ANY_OWNED.store(true, Release);
     ANY_TAKEN.store(true, Release);
+    OWNED_GEN.fetch_add(1, Release);
     true
 }
 
@@ -998,6 +1099,7 @@ pub(crate) fn untake(start: usize) -> bool {
     if left == 0 {
         ANY_TAKEN.store(false, Release);
     }
+    OWNED_GEN.fetch_add(1, Release);
     true
 }
 
@@ -1311,6 +1413,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     }
     owned_publish_pools(&owned);
     ANY_OWNED.store(!owned.is_empty(), Release);
+    OWNED_GEN.fetch_add(1, Release);
 }
 
 /// The title reserved `[base, base + len)` with these arguments of
@@ -1329,11 +1432,24 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect, title_placed);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    let end = base.saturating_add(len);
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+        let old_had_exec = (r.protect & GPU_EXECUTE_READ) != 0;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
-        rebuild_exec_read_cache(&regions);
+        if (protect & GPU_EXECUTE_READ) != 0
+            || old_had_exec
+            || regions
+                .iter()
+                .any(|o| (o.protect & GPU_EXECUTE_READ) != 0 && o.base < end && o.base.saturating_add(o.len) > base)
+        {
+            rebuild_exec_read_cache(&regions);
+        }
         return;
     }
+    let affects_exec = (protect & GPU_EXECUTE_READ) != 0
+        || regions
+            .iter()
+            .any(|o| (o.protect & GPU_EXECUTE_READ) != 0 && o.base < end && o.base.saturating_add(o.len) > base);
     regions.push(Region {
         base,
         len,
@@ -1342,7 +1458,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         protect,
         counts: [const { AtomicU64::new(0) }; COUNTS],
     });
-    rebuild_exec_read_cache(&regions);
+    if affects_exec {
+        rebuild_exec_read_cache(&regions);
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {

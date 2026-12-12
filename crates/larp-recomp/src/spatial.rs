@@ -66,10 +66,10 @@ unsafe fn spatial_radius_cull_avx512(
     center: [f32; 3],
 ) -> u32 {
     use std::arch::x86_64::{
-        _CMP_LE_OQ, _mm512_add_epi32, _mm512_cmp_ps_mask, _mm512_cmpgt_epi32_mask,
-        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_storeu_epi32, _mm512_mask_storeu_ps,
-        _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps, _mm512_mul_ps, _mm512_set_epi32,
-        _mm512_set1_epi32, _mm512_set1_ps, _mm512_sub_ps,
+        _CMP_LE_OQ, _MM_HINT_T0, _mm_prefetch, _mm512_add_epi32, _mm512_cmp_ps_mask,
+        _mm512_cmpgt_epi32_mask, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_mask_storeu_epi32,
+        _mm512_mask_storeu_ps, _mm512_maskz_compress_epi32, _mm512_maskz_compress_ps,
+        _mm512_mul_ps, _mm512_set_epi32, _mm512_set1_epi32, _mm512_set1_ps, _mm512_sub_ps,
     };
 
     let xs = grid.xs;
@@ -81,19 +81,82 @@ unsafe fn spatial_radius_cull_avx512(
     let cx = _mm512_set1_ps(center[0]);
     let cy = _mm512_set1_ps(center[1]);
     let cz = _mm512_set1_ps(center[2]);
-    let step16 = _mm512_set1_epi32(16);
+    let lane_iota = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
 
-    let mut chunk = start_chunk;
     let mut elem_off = (start_chunk as usize) << 3;
-    let mut v_idx = _mm512_add_epi32(
-        _mm512_set1_epi32((start_chunk.wrapping_mul(8)) as i32),
-        _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
-    );
+    let full_chunks = ((count.max(0) as u32) >> 3).min(end_chunk);
+    let full_end_off = (full_chunks as usize) << 3;
 
-    // Interior 16-entity loop: all 16 lanes are strictly `< count`, skipping `m_cnt`
-    // and using register VPCOMPRESS + masked store (avoids Zen 4 microcoded compressstoreu).
-    let full_chunks = ((count as u32) >> 3).min(end_chunk);
-    while full_chunks.saturating_sub(chunk) >= 2 {
+    // 2x16 = 32-entity unrolled interior loop with lazy `v_idx` construction
+    // (computed only in the 13.6% hit path) and explicit L1 prefetching at +128.
+    while elem_off + 32 <= full_end_off {
+        unsafe {
+            _mm_prefetch(xs.add(elem_off + 128).cast(), _MM_HINT_T0);
+            _mm_prefetch(ys.add(elem_off + 128).cast(), _MM_HINT_T0);
+            _mm_prefetch(zs.add(elem_off + 128).cast(), _MM_HINT_T0);
+            _mm_prefetch(r_sq_ptr.add(elem_off + 128).cast(), _MM_HINT_T0);
+        }
+
+        let vx0 = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
+        let vy0 = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
+        let vz0 = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
+        let vr0 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off)) };
+
+        let vx1 = unsafe { _mm512_loadu_ps(xs.add(elem_off + 16)) };
+        let vy1 = unsafe { _mm512_loadu_ps(ys.add(elem_off + 16)) };
+        let vz1 = unsafe { _mm512_loadu_ps(zs.add(elem_off + 16)) };
+        let vr1 = unsafe { _mm512_loadu_ps(r_sq_ptr.add(elem_off + 16)) };
+
+        let dx0 = _mm512_sub_ps(vx0, cx);
+        let dy0 = _mm512_sub_ps(vy0, cy);
+        let dz0 = _mm512_sub_ps(vz0, cz);
+        let d2_0 = _mm512_fmadd_ps(dz0, dz0, _mm512_fmadd_ps(dy0, dy0, _mm512_mul_ps(dx0, dx0)));
+        let mask0 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_0, vr0);
+
+        let dx1 = _mm512_sub_ps(vx1, cx);
+        let dy1 = _mm512_sub_ps(vy1, cy);
+        let dz1 = _mm512_sub_ps(vz1, cz);
+        let d2_1 = _mm512_fmadd_ps(dz1, dz1, _mm512_fmadd_ps(dy1, dy1, _mm512_mul_ps(dx1, dx1)));
+        let mask1 = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2_1, vr1);
+
+        if mask0 != 0 {
+            let n = mask0.count_ones();
+            let store_mask = ((1u32 << n) - 1) as u16;
+            let v_idx0 = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
+            let comp_idx = _mm512_maskz_compress_epi32(mask0, v_idx0);
+            let comp_d2 = _mm512_maskz_compress_ps(mask0, d2_0);
+            unsafe {
+                _mm512_mask_storeu_epi32(
+                    out_indices.add(out_pos as usize).cast(),
+                    store_mask,
+                    comp_idx,
+                );
+                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+            }
+            out_pos = out_pos.wrapping_add(n);
+        }
+
+        if mask1 != 0 {
+            let n = mask1.count_ones();
+            let store_mask = ((1u32 << n) - 1) as u16;
+            let v_idx1 = _mm512_add_epi32(_mm512_set1_epi32((elem_off + 16) as i32), lane_iota);
+            let comp_idx = _mm512_maskz_compress_epi32(mask1, v_idx1);
+            let comp_d2 = _mm512_maskz_compress_ps(mask1, d2_1);
+            unsafe {
+                _mm512_mask_storeu_epi32(
+                    out_indices.add(out_pos as usize).cast(),
+                    store_mask,
+                    comp_idx,
+                );
+                _mm512_mask_storeu_ps(out_dist_sq.add(out_pos as usize), store_mask, comp_d2);
+            }
+            out_pos = out_pos.wrapping_add(n);
+        }
+
+        elem_off += 32;
+    }
+
+    if elem_off + 16 <= full_end_off {
         let vx = unsafe { _mm512_loadu_ps(xs.add(elem_off)) };
         let vy = unsafe { _mm512_loadu_ps(ys.add(elem_off)) };
         let vz = unsafe { _mm512_loadu_ps(zs.add(elem_off)) };
@@ -102,13 +165,13 @@ unsafe fn spatial_radius_cull_avx512(
         let dx = _mm512_sub_ps(vx, cx);
         let dy = _mm512_sub_ps(vy, cy);
         let dz = _mm512_sub_ps(vz, cz);
-
         let d2 = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
         let mask = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(d2, vr);
 
         if mask != 0 {
             let n = mask.count_ones();
             let store_mask = ((1u32 << n) - 1) as u16;
+            let v_idx = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
             let comp_idx = _mm512_maskz_compress_epi32(mask, v_idx);
             let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
             unsafe {
@@ -122,10 +185,12 @@ unsafe fn spatial_radius_cull_avx512(
             out_pos = out_pos.wrapping_add(n);
         }
 
-        chunk += 2;
         elem_off += 16;
-        v_idx = _mm512_add_epi32(v_idx, step16);
     }
+
+    let mut chunk = (elem_off >> 3) as u32;
+    let step16 = _mm512_set1_epi32(16);
+    let mut v_idx = _mm512_add_epi32(_mm512_set1_epi32(elem_off as i32), lane_iota);
 
     // Boundary 16-entity loop when remaining chunks straddle `count`.
     let v_count = _mm512_set1_epi32(count);

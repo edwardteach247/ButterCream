@@ -534,12 +534,32 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
         let res = f(m);
-        let evicted = std::mem::take(&mut m.store.evicted);
-        let evicted_hosted = std::mem::take(&mut m.store.evicted_hosted);
-        let evicted_records = std::mem::take(&mut m.evicted_records);
-        let evicted_resources = std::mem::take(&mut m.store.evicted_resources);
-        let released_handles = std::mem::take(&mut m.released_handles);
-        let prewarm_hosted = std::mem::take(&mut m.prewarm_hosted);
+        let evicted = if m.store.evicted.is_empty() { Vec::new() } else { std::mem::take(&mut m.store.evicted) };
+        let evicted_hosted = if m.store.evicted_hosted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.store.evicted_hosted)
+        };
+        let evicted_records = if m.evicted_records.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.evicted_records)
+        };
+        let evicted_resources = if m.store.evicted_resources.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.store.evicted_resources)
+        };
+        let released_handles = if m.released_handles.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.released_handles)
+        };
+        let prewarm_hosted = if m.prewarm_hosted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.prewarm_hosted)
+        };
         (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted)
     };
     if !prewarm_hosted.is_empty() {

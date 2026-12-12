@@ -322,7 +322,7 @@ pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostLis
 /// that only mutate `State` without touching `HostList` or checking RT cuts.
 #[inline]
 fn with_state_only(this: This, f: impl FnOnce(&mut crate::draw::State)) {
-    if this.is_null() || crate::host::host().is_none() {
+    if this.is_null() || !crate::host::host_is_ready() {
         return;
     }
     // SAFETY: the title passes one of our lists.

@@ -192,7 +192,7 @@ pub fn not_reserved(len: usize) {
 }
 
 /// Whether `[at, at + len)` starts in the range of pieces' addresses.
-#[inline]
+#[inline(always)]
 pub fn holds(at: u64, len: u64) -> bool {
     let _ = len;
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
