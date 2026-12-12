@@ -1789,6 +1789,34 @@ impl HostHeap {
         }
     }
 
+    /// V2 Loop 2C (`LARP_COPY_RUN_FAST`, default ON; `0`/`off`/`false` disables):
+    /// lock-free fast-return in `make_from_with` (`mirror_by_discard`) for
+    /// null-to-null writes and live same-key `TABLE` (`kind == 0`) copies,
+    /// avoiding `make_ahead` + `fetch_ahead` + `VIEWS.lock()` + `stripe.lock()`.
+    #[inline(always)]
+    fn copy_run_fast_enabled() -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        let s = STATE.load(Relaxed);
+        if s != 0 {
+            return s == 2;
+        }
+        #[cold]
+        fn init() -> bool {
+            static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *INIT.get_or_init(|| {
+                let on = !std::env::var("LARP_COPY_RUN_FAST")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+                tracing::info!(on, "descriptor: lock-free mirror_by_discard fast path (LARP_COPY_RUN_FAST)");
+                on
+            });
+            STATE.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        init()
+    }
+
     #[inline]
     fn try_fast_fed_buf_mirror(
         &self,
@@ -2558,8 +2586,8 @@ impl HostHeap {
             return None;
         }
         // Lock-free fast-return for `mirror_by_discard` (`CopyDescriptors` / write
-        // callers): if this non-registry slot already holds the exact permanent inline
-        // key published with `Release` after completion, skip `stripe.lock()`.
+        // callers): skip `make_ahead` + `fetch_ahead` + `stripe.lock()` when this
+        // non-registry slot already holds the exact live key (or is null-to-null).
         if !need_view && !again && !for_draw {
             let reg_word = (index as usize) >> 6;
             let reg_bit = 1u64 << (index & 63);
@@ -2569,14 +2597,20 @@ impl HostHeap {
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
             if !was_reg_tex {
                 let [tag, i, generation] = super::read_record::<3>(handle);
+                let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
                 if tag == VIEW_TAG {
                     let key = u64::from(generation) << 32 | u64::from(i);
                     if key != 0
-                        && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
-                        && super::key_never_expires(i, generation)
+                        && prev == key
+                        && (super::key_never_expires(i, generation)
+                            || (Self::copy_run_fast_enabled()
+                                && (generation >> super::KIND_SHIFT) == 0
+                                && super::stage::table_entry_live(i, generation)))
                     {
                         return None;
                     }
+                } else if prev == 0 && Self::copy_run_fast_enabled() {
+                    return None;
                 }
             }
         }

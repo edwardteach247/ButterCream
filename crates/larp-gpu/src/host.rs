@@ -13955,6 +13955,7 @@ impl HostList {
     #[inline]
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        #[cfg(not(feature = "diagnostics"))]
         const UNORDERED_ACCESS: u32 = 0x8;
         let write = wanted & WRITE_STATES != 0;
         self.note_gpu_commands(|| !write);
@@ -14388,6 +14389,45 @@ impl HostList {
         }
         self.mark_gpu_work();
         // SAFETY: open command list and live placed resources held by `self.twins`.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+    }
+
+    /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`): emits resource-scoped legacy
+    /// `D3D12_RESOURCE_BARRIER_TYPE_UAV` barriers on depth twins' `colour` (and
+    /// optional `plane`) textures instead of a global `ANY_ACCESS` barrier.
+    /// Both `twin.colour` and `twin.plane` rest in `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`.
+    pub(crate) fn twin_uavs(&self, twins: &[std::sync::Arc<crate::resource::Twin>]) {
+        if twins.is_empty() {
+            return;
+        }
+        let mut barriers = Vec::with_capacity(twins.len() * 2);
+        for twin in twins {
+            self.holds_twin(twin);
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer; `self.holds_twin` keeps it live until list reset.
+                        pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                    }),
+                },
+            });
+            if let Some(plane) = &twin.plane {
+                barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed pointer; `self.holds_twin` keeps `plane` live until list reset.
+                            pResource: unsafe { std::mem::transmute_copy(&plane.texture) },
+                        }),
+                    },
+                });
+            }
+        }
+        self.mark_gpu_barrier_work();
+        // SAFETY: open command list and live resources in `UNORDERED_ACCESS` held by `self.twins`.
         unsafe { self.list.ResourceBarrier(&barriers) };
     }
 

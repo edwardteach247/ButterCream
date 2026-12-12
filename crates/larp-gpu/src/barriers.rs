@@ -171,6 +171,21 @@ pub(crate) fn scoped_indirect_widen_enabled() -> bool {
     })
 }
 
+/// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`, default ON; `0`/`off`/`false` disables):
+/// replace global (often `ANY_ACCESS`-widened) barriers on depth-twin UAV transitions
+/// with resource-scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV` barriers directly on
+/// `twin.colour` and optional `twin.plane` (`kept as global barriers` -> `0.0/f`).
+fn scoped_twin_barrier_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SCOPED_TWIN_BARRIER").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "barriers: resource-scoped depth-twin UAV barriers (LARP_SCOPED_TWIN_BARRIER)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn stage_state_after_compute(mut st: u8) -> u8 {
     // A compute dispatch scheduled after a GFX->CS barrier means a subsequent
@@ -944,6 +959,9 @@ pub(crate) struct Read {
     /// are entering `UNORDERED_ACCESS` in this barrier call: emit a D3D12
     /// `ALIASING` barrier before `twin_in` / subsequent compute shaders.
     twin_aliases: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// V2 Loop 2A: depth twins touching `UNORDERED_ACCESS` in this barrier call
+    /// that receive resource-scoped `UAV` barriers instead of a global barrier.
+    twin_uavs: Vec<std::sync::Arc<crate::resource::Twin>>,
     /// Scratch texture barriers emitted after aliased RT clears, reused across
     /// `title_groups` calls on this thread (avoids a heap allocation per call).
     post_clear_barriers: Vec<Texture>,
@@ -978,6 +996,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twins.clear();
     read.aliased_clears.clear();
     read.twin_aliases.clear();
+    read.twin_uavs.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -1311,7 +1330,19 @@ impl Read {
             // never touch the twin and are fully ordered by the host depth
             // texture barrier below (avoiding spurious ANY_ACCESS global stalls).
             if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS || !scoped_multi_barriers() {
-                self.take(Global { sync: r.sync, access: r.access });
+                if scoped_twin_barrier_enabled()
+                    && scoped_multi_barriers()
+                    && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
+                {
+                    if (Global { sync: r.sync, access: r.access }).orders_indirect() {
+                        self.orders_indirect = true;
+                    }
+                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, &twin)) {
+                        self.twin_uavs.push(twin.clone());
+                    }
+                } else {
+                    self.take(Global { sync: r.sync, access: r.access });
+                }
             }
             // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
             // explicitly discarded by the title, so copying them is a no-op.
@@ -1916,11 +1947,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        if !read.twin_uavs.is_empty() {
+            list.twin_uavs(&read.twin_uavs);
+        }
         let pure_global = read.buffers.is_empty()
             && read.textures.is_empty()
             && read.twins.is_empty()
             && !do_clears
-            && read.twin_aliases.is_empty();
+            && read.twin_aliases.is_empty()
+            && read.twin_uavs.is_empty();
         if pure_global && dedup_global_barriers_enabled() && !read.kept.is_empty() {
             if let Some(prev) = list.last_global_barrier() {
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
@@ -1929,7 +1964,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() && !do_clears && read.twin_aliases.is_empty() {
+            if read.twins.is_empty() && !do_clears && read.twin_aliases.is_empty() && read.twin_uavs.is_empty() {
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
             } else {
                 list.mark_gpu_barrier_work();
@@ -1969,6 +2004,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.aliased_clears.clear();
         read.twin_aliases.clear();
+        read.twin_uavs.clear();
         read.orders_indirect
     })
 }
