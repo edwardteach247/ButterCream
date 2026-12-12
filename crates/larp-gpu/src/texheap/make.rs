@@ -234,6 +234,27 @@ impl Park {
     }
 }
 
+#[inline]
+fn com_refcount(texture: &ID3D12Resource) -> u32 {
+    // SAFETY: live COM object; AddRef + Release probe leaves refcount unchanged.
+    unsafe {
+        let raw = texture.as_raw();
+        let vtable = texture.vtable();
+        (vtable.base__.base__.base__.base__.AddRef)(raw);
+        (vtable.base__.base__.base__.base__.Release)(raw)
+    }
+}
+
+#[inline]
+fn valid_park_state(state: D3D12_RESOURCE_STATES) -> bool {
+    let rest = D3D12_RESOURCE_STATES(
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+    );
+    // `Hosted::for_loaded` (`KIND_LOADED`) rests in `SHADER_READ | COPY_SOURCE` (`0x8C0`).
+    let rest_loaded = D3D12_RESOURCE_STATES(rest.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+    state == D3D12_RESOURCE_STATE_COPY_DEST || state == rest || state == rest_loaded
+}
+
 /// Parks a dropped mip-handle texture by shape (`None`), or hands it back (`Some`) for normal retirement.
 pub(crate) fn park(
     kind: u8,
@@ -256,7 +277,16 @@ pub(crate) fn park(
     if bytes == 0 || bytes > max_item || bytes > cap {
         return Some(texture);
     }
+    // Verify exclusive ownership (`refs == 1`) and valid rest state BEFORE parking:
+    // if a descriptor slot / `HostList` / `RETIRED_RELEASE` still holds an external
+    // COM clone, retire cleanly instead of parking a shared resource.
+    if !valid_park_state(state) || com_refcount(&texture) != 1 {
+        return Some(texture);
+    }
     let k = key(desc);
+    // Stamp with `submissions().0` (which includes pending `SUBMIT_LANE` runs) so a
+    // parked texture can never be reused ahead of an unsubmitted list referencing it.
+    let started = crate::host::submissions().0;
     let mut evicted = Vec::new();
     {
         let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,7 +296,7 @@ pub(crate) fn park(
         park.by
             .entry(k)
             .or_default()
-            .push_back(Parked { seq, texture, bytes, started: crate::host::started(), state });
+            .push_back(Parked { seq, texture, bytes, started, state });
         park.order.insert(seq, k);
         park.bytes += bytes;
         while park.bytes > cap {
@@ -323,25 +353,14 @@ pub(crate) fn take(
         PARKED_BYTES.store(park.bytes, Relaxed);
         p
     };
-    // SAFETY: live COM object; AddRef + Release probe leaves refcount unchanged.
-    let refs = unsafe {
-        let raw = p.texture.as_raw();
-        let vtable = p.texture.vtable();
-        (vtable.base__.base__.base__.base__.AddRef)(raw);
-        (vtable.base__.base__.base__.base__.Release)(raw)
-    };
+    let refs = com_refcount(&p.texture);
     // SAFETY: plain GetDesc query on live resource.
     let made = unsafe { p.texture.GetDesc() };
-    let rest = D3D12_RESOURCE_STATES(
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
-    );
-    // `Hosted::for_loaded` (`KIND_LOADED`) rests in `SHADER_READ | COPY_SOURCE` (`0x8C0`).
-    let rest_loaded = D3D12_RESOURCE_STATES(rest.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
     let failed = if refs != 1 {
         Some(0usize)
     } else if key(&made) != k {
         Some(1usize)
-    } else if p.state != D3D12_RESOURCE_STATE_COPY_DEST && p.state != rest && p.state != rest_loaded {
+    } else if !valid_park_state(p.state) {
         Some(2usize)
     } else {
         None

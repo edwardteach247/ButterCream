@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -602,9 +602,19 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// Lock-free flag set whenever any urgent `Op::Shows` may reside in `OPS`
+/// (`object_asked` -> `mark_urgent` or pushing an already-urgent `Shows`),
+/// allowing `take_paced()` to skip the O(N) reverse `rposition` scan in O(1)
+/// during normal streaming bursts.
+static HAS_URGENT_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let start = queued.len();
+    queued.extend(ops);
+    if queued[start..].iter().any(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent())) {
+        HAS_URGENT_OPS.store(true, Ordering::Release);
+    }
 }
 
 /// Max queued mip ops drained per submission during active gameplay
@@ -687,7 +697,9 @@ static PACED_FRAME_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// What waits for the submission about to start, in order (unbounded).
 #[allow(dead_code)]
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_URGENT_OPS.store(false, Ordering::Release);
+    std::mem::take(&mut *queued)
 }
 
 /// Paced FIFO drain of queued mip ops for [`Host::mips_send`]: unbounded during
@@ -712,12 +724,16 @@ pub(crate) fn take_paced() -> Vec<Op> {
     // Normal loaded handles already defer visibility safely through
     // `texevents::hold` and serve `level_image` from `Loading::unsent`, so only
     // loaded handles explicitly wrapped in a title resource object (`object_at`
-    // -> `Hosted::mark_urgent`) bypass pacing. Previously checking `is_loaded()`
-    // allowed one loaded texture at index 4000 to dump an entire 4000-op burst.
-    let last_urgent_end = queued
-        .iter()
-        .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()))
-        .map_or(0, |i| i + 1);
+    // -> `Hosted::mark_urgent`) bypass pacing. Skip the O(N) reverse scan when
+    // no urgent op has been marked since the last urgent drain.
+    let last_urgent_end = if HAS_URGENT_OPS.swap(false, Ordering::AcqRel) {
+        queued
+            .iter()
+            .rposition(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()))
+            .map_or(0, |i| i + 1)
+    } else {
+        0
+    };
     let cut = choose_paced_cut(
         queued.len(),
         |i| matches!(queued[i], Op::Shows { .. }),
@@ -726,6 +742,9 @@ pub(crate) fn take_paced() -> Vec<Op> {
         sub_budget,
         frame_budget,
     );
+    if last_urgent_end > cut {
+        HAS_URGENT_OPS.store(true, Ordering::Release);
+    }
     if cut == 0 {
         return Vec::new();
     }
@@ -1821,11 +1840,15 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
+    let urgent = hosted.is_urgent();
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if urgent {
+        HAS_URGENT_OPS.store(true, Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2097,12 +2120,21 @@ impl Store {
             }
         }
         while freed < need {
-            let Some((&since, _)) = self.kept.first_key_value() else { break };
-            if protect && passes < max_passes && self.maybe_pass_over(since, now) {
-                passes += 1;
-                continue;
+            let Some((_, name)) = self.kept.pop_first() else { break };
+            if protect && passes < max_passes {
+                let bytes = self.by_name.get(&name).map_or(0, |s| s.bytes);
+                if self.again.pass_over((name.path, name.index, name.first), bytes, now) {
+                    self.tick += 1;
+                    let fresh = self.tick;
+                    self.kept.insert(fresh, name);
+                    if let Some(s) = self.by_name.get_mut(&name) {
+                        s.since = fresh;
+                    }
+                    passes += 1;
+                    continue;
+                }
             }
-            let Some(bytes) = self.drop_at(since, frame, protect, now) else { break };
+            let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
             freed += bytes;
         }
         freed
@@ -2128,6 +2160,10 @@ impl Store {
 
     fn drop_at(&mut self, since: u64, frame: u64, record_again: bool, now: u64) -> Option<u64> {
         let name = self.kept.remove(&since)?;
+        self.drop_removed(name, frame, record_again, now)
+    }
+
+    fn drop_removed(&mut self, name: Name, frame: u64, record_again: bool, now: u64) -> Option<u64> {
         KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
         let bytes = s.bytes;
@@ -2147,10 +2183,10 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (&since, _) = self.kept.first_key_value()?;
+        let (_, name) = self.kept.pop_first()?;
         let protect = keptagain::on();
         let now = if protect { keptagain::now_ms() } else { 0 };
-        self.drop_at(since, frame, protect, now)
+        self.drop_removed(name, frame, protect, now)
     }
 }
 
@@ -2532,9 +2568,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
+            let urgent = hosted.is_urgent();
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if urgent {
+                HAS_URGENT_OPS.store(true, Ordering::Release);
+            }
         }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -2577,8 +2617,9 @@ pub(crate) enum AtHandle {
     /// A mip handle, or one not known: success with no object, as before.
     Mip,
     /// A loaded handle: an object whose texture is this one, in this
-    /// resting state (a host resource state).
-    Loaded(ID3D12Resource, u32),
+    /// resting state (a host resource state), pinning `Hosted` alive until
+    /// `HostTexture` itself drops so `texheap::make::park` sees `refs == 1`.
+    Loaded(ID3D12Resource, u32, std::sync::Arc<crate::texevents::Hosted>),
     /// Refused (said).
     Refused,
 }
@@ -2644,6 +2685,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             l.objects += 1;
         }
         hosted.mark_urgent();
+        HAS_URGENT_OPS.store(true, Ordering::Release);
         Ok(hosted)
     });
     let hosted = match hosted {
@@ -2664,7 +2706,8 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 }
             });
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            let rest = hosted.rest().0 as u32;
+            AtHandle::Loaded(texture.clone(), rest, hosted)
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));

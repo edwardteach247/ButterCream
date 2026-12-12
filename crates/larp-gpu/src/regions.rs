@@ -753,6 +753,27 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32, 
     COMMITTED.add(base, len);
 }
 
+/// Whether all of `[at, at + len)` is memory the GPU owns, and whether any of
+/// `[at, at + len)` is memory the GPU owns, computed in one seqlock snapshot +
+/// interval lookup (`draw::table_constants`).
+#[inline]
+pub(crate) fn ownership(at: usize, len: usize) -> (bool, bool) {
+    if !ANY_OWNED.load(Acquire) {
+        return (false, false);
+    }
+    let end = at.saturating_add(len.max(1));
+    let snap = owned_snapshot();
+    for &(s, e) in &snap.pools[..snap.pool_count] {
+        if s < end && at < e {
+            return (s <= at && end <= e, true);
+        }
+    }
+    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
+        return (false, false);
+    }
+    ownership_slow(at, end)
+}
+
 /// Whether all of `[at, at + len)` is memory the GPU owns;
 /// a `len` of 0 asks about the byte at `at`.
 #[inline]
@@ -773,16 +794,17 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
     owned_slow(at, end)
 }
 
-const OWNED_TLS_SLOTS: usize = 8;
-const OWNED_KIND_OWNED: u8 = 1;
-const OWNED_KIND_TOUCHES_OWNED: u8 = 2;
-const OWNED_KIND_TOUCHES_TAKEN: u8 = 3;
-const OWNED_KIND_IN_TAKEN: u8 = 4;
+const OWNED_TLS_SLOTS: usize = 16;
+const OWNED_ENTRY_EMPTY: u8 = 0;
+/// Unowned gap `[start, end)` containing no `OWNED` entry at all.
+const OWNED_ENTRY_GAP: u8 = 1;
+/// Contiguous `OWNED` entry `[start, end)` (`owner == 0` Pool, `1` Taken).
+const OWNED_ENTRY_SPAN: u8 = 2;
 
 struct OwnedTlsCache {
     epoch: u64,
     next: usize,
-    slots: [(u8, bool, usize, usize); OWNED_TLS_SLOTS],
+    slots: [(u8, u8, usize, usize); OWNED_TLS_SLOTS],
 }
 
 impl OwnedTlsCache {
@@ -790,14 +812,14 @@ impl OwnedTlsCache {
         Self {
             epoch: u64::MAX,
             next: 0,
-            slots: [(0, false, 0, 0); OWNED_TLS_SLOTS],
+            slots: [(OWNED_ENTRY_EMPTY, 0, 0, 0); OWNED_TLS_SLOTS],
         }
     }
 }
 
 thread_local! {
-    /// Per-thread 8-entry cache for `OWNED` slow-path queries (positive WC
-    /// taken hits and co-resident 64 KiB page neighbors), invalidated lock-free
+    /// Per-thread 16-entry interval cache for `OWNED` slow-path queries (caching
+    /// both whole owned spans and maximal unowned gaps), invalidated lock-free
     /// by `OWNED_GEN`.
     static OWNED_TLS: std::cell::UnsafeCell<OwnedTlsCache> = const {
         std::cell::UnsafeCell::new(OwnedTlsCache::new())
@@ -805,7 +827,28 @@ thread_local! {
 }
 
 #[inline]
-fn owned_tls_lookup(kind: u8, at: usize, end: usize) -> Option<bool> {
+fn owned_tls_store(g: u64, kind: u8, owner: u8, start: usize, end: usize) {
+    OWNED_TLS.with(|cell| {
+        // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
+        let c = unsafe { &mut *cell.get() };
+        if c.epoch != g {
+            c.epoch = g;
+            c.next = 0;
+            c.slots = [(OWNED_ENTRY_EMPTY, 0, 0, 0); OWNED_TLS_SLOTS];
+        }
+        for &(k, _, s, e) in &c.slots {
+            if k == kind && s == start && e == end {
+                return;
+            }
+        }
+        let idx = c.next & (OWNED_TLS_SLOTS - 1);
+        c.slots[idx] = (kind, owner, start, end);
+        c.next = c.next.wrapping_add(1);
+    });
+}
+
+#[inline]
+fn owned_tls_ownership(at: usize, end: usize) -> Option<(bool, bool)> {
     let g = OWNED_GEN.load(Acquire);
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
@@ -813,9 +856,11 @@ fn owned_tls_lookup(kind: u8, at: usize, end: usize) -> Option<bool> {
         if c.epoch != g {
             return None;
         }
-        for &(k, res, s, e) in &c.slots {
-            if k == kind && s == at && e == end {
-                return Some(res);
+        for &(k, _, s, e) in &c.slots {
+            match k {
+                OWNED_ENTRY_GAP if s <= at && end <= e => return Some((false, false)),
+                OWNED_ENTRY_SPAN if s < end && at < e => return Some((s <= at && end <= e, true)),
+                _ => {}
             }
         }
         None
@@ -823,33 +868,84 @@ fn owned_tls_lookup(kind: u8, at: usize, end: usize) -> Option<bool> {
 }
 
 #[inline]
-fn owned_tls_store(g: u64, kind: u8, at: usize, end: usize, res: bool) {
+fn owned_tls_touches_taken(at: usize, end: usize) -> Option<bool> {
+    let g = OWNED_GEN.load(Acquire);
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
-        let c = unsafe { &mut *cell.get() };
+        let c = unsafe { &*cell.get() };
         if c.epoch != g {
-            c.epoch = g;
-            c.next = 0;
-            c.slots = [(0, false, 0, 0); OWNED_TLS_SLOTS];
+            return None;
         }
-        let idx = c.next & (OWNED_TLS_SLOTS - 1);
-        c.slots[idx] = (kind, res, at, end);
-        c.next = c.next.wrapping_add(1);
-    });
+        for &(k, owner, s, e) in &c.slots {
+            match k {
+                OWNED_ENTRY_GAP if s <= at && end <= e => return Some(false),
+                OWNED_ENTRY_SPAN if owner == 1 && s < end && at < e => return Some(true),
+                OWNED_ENTRY_SPAN if owner == 0 && s <= at && end <= e => return Some(false),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn owned_tls_in_taken(at: usize, end: usize) -> Option<bool> {
+    let g = OWNED_GEN.load(Acquire);
+    OWNED_TLS.with(|cell| {
+        // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
+        let c = unsafe { &*cell.get() };
+        if c.epoch != g {
+            return None;
+        }
+        for &(k, owner, s, e) in &c.slots {
+            match k {
+                OWNED_ENTRY_GAP if s <= at && end <= e => return Some(false),
+                OWNED_ENTRY_SPAN if s < end && at < e => return Some(owner == 1 && s <= at && end <= e),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn owner_tag(owner: Owner) -> u8 {
+    u8::from(owner == Owner::Taken)
+}
+
+#[cold]
+#[inline(never)]
+fn ownership_slow(at: usize, end: usize) -> (bool, bool) {
+    if let Some(hit) = owned_tls_ownership(at, end) {
+        return hit;
+    }
+    let map = owned_map();
+    let g = OWNED_GEN.load(Relaxed);
+    let prev = map.range(..=at).next_back();
+    if let Some((&s, &(e, o))) = prev
+        && e > at
+    {
+        let res = (end <= e, true);
+        drop(map);
+        owned_tls_store(g, OWNED_ENTRY_SPAN, owner_tag(o), s, e);
+        return res;
+    }
+    let gap_lo = prev.map_or(0, |(_, &(e, _))| e);
+    let next = map.range(at..).next();
+    let (res, entry) = match next {
+        Some((&ns, &(ne, no))) if ns < end => ((false, true), (OWNED_ENTRY_SPAN, owner_tag(no), ns, ne)),
+        Some((&ns, _)) => ((false, false), (OWNED_ENTRY_GAP, 0, gap_lo, ns)),
+        None => ((false, false), (OWNED_ENTRY_GAP, 0, gap_lo, usize::MAX)),
+    };
+    drop(map);
+    owned_tls_store(g, entry.0, entry.1, entry.2, entry.3);
+    res
 }
 
 #[cold]
 #[inline(never)]
 fn owned_slow(at: usize, end: usize) -> bool {
-    if let Some(hit) = owned_tls_lookup(OWNED_KIND_OWNED, at, end) {
-        return hit;
-    }
-    let map = owned_map();
-    let g = OWNED_GEN.load(Relaxed);
-    let res = map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0);
-    drop(map);
-    owned_tls_store(g, OWNED_KIND_OWNED, at, end, res);
-    res
+    ownership_slow(at, end).0
 }
 
 /// Whether any of `[at, at + len)` is memory the GPU owns.
@@ -874,15 +970,7 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn touches_owned_slow(at: usize, end: usize) -> bool {
-    if let Some(hit) = owned_tls_lookup(OWNED_KIND_TOUCHES_OWNED, at, end) {
-        return hit;
-    }
-    let map = owned_map();
-    let g = OWNED_GEN.load(Relaxed);
-    let res = meeting(&map, at, end).next().is_some();
-    drop(map);
-    owned_tls_store(g, OWNED_KIND_TOUCHES_OWNED, at, end, res);
-    res
+    ownership_slow(at, end).1
 }
 
 /// Whether any of `[at, at + len)` lies in a taken buffer
@@ -904,15 +992,40 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn touches_taken_slow(at: usize, end: usize) -> bool {
-    if let Some(hit) = owned_tls_lookup(OWNED_KIND_TOUCHES_TAKEN, at, end) {
+    if let Some(hit) = owned_tls_touches_taken(at, end) {
         return hit;
     }
     let map = owned_map();
     let g = OWNED_GEN.load(Relaxed);
-    let res = meeting(&map, at, end).any(|r| r.2 == Owner::Taken);
+    let mut found_taken: Option<(usize, usize)> = None;
+    let mut any_owned = false;
+    let mut covering_pool: Option<(usize, usize)> = None;
+    for (s, e, o) in meeting(&map, at, end) {
+        any_owned = true;
+        if o == Owner::Taken {
+            found_taken = Some((s, e));
+            break;
+        }
+        if s <= at && end <= e {
+            covering_pool = Some((s, e));
+        }
+    }
+    let cache_entry = if let Some((s, e)) = found_taken {
+        Some((OWNED_ENTRY_SPAN, 1u8, s, e))
+    } else if let Some((s, e)) = covering_pool {
+        Some((OWNED_ENTRY_SPAN, 0u8, s, e))
+    } else if !any_owned {
+        let gap_lo = map.range(..=at).next_back().map_or(0, |(_, &(e, _))| e);
+        let gap_hi = map.range(at..).next().map_or(usize::MAX, |(&s, _)| s);
+        Some((OWNED_ENTRY_GAP, 0u8, gap_lo, gap_hi))
+    } else {
+        None
+    };
     drop(map);
-    owned_tls_store(g, OWNED_KIND_TOUCHES_TAKEN, at, end, res);
-    res
+    if let Some((k, o, s, e)) = cache_entry {
+        owned_tls_store(g, k, o, s, e);
+    }
+    found_taken.is_some()
 }
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
@@ -932,15 +1045,30 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 #[cold]
 #[inline(never)]
 fn in_taken_slow(at: usize, end: usize) -> bool {
-    if let Some(hit) = owned_tls_lookup(OWNED_KIND_IN_TAKEN, at, end) {
+    if let Some(hit) = owned_tls_in_taken(at, end) {
         return hit;
     }
     let map = owned_map();
     let g = OWNED_GEN.load(Relaxed);
-    let res = map.range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken);
+    let prev = map.range(..=at).next_back();
+    if let Some((&s, &(e, o))) = prev
+        && e > at
+    {
+        let res = end <= e && o == Owner::Taken;
+        drop(map);
+        owned_tls_store(g, OWNED_ENTRY_SPAN, owner_tag(o), s, e);
+        return res;
+    }
+    let gap_lo = prev.map_or(0, |(_, &(e, _))| e);
+    let next = map.range(at..).next();
+    let entry = match next {
+        Some((&ns, &(ne, no))) if ns < end => (OWNED_ENTRY_SPAN, owner_tag(no), ns, ne),
+        Some((&ns, _)) => (OWNED_ENTRY_GAP, 0, gap_lo, ns),
+        None => (OWNED_ENTRY_GAP, 0, gap_lo, usize::MAX),
+    };
     drop(map);
-    owned_tls_store(g, OWNED_KIND_IN_TAKEN, at, end, res);
-    res
+    owned_tls_store(g, entry.0, entry.1, entry.2, entry.3);
+    false
 }
 
 /// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`,

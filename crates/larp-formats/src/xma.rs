@@ -559,22 +559,6 @@ impl<'a> Bits<'a> {
 
     #[inline(always)]
     fn refill(&mut self) {
-        if self.byte_pos + 8 <= self.data.len() {
-            // SAFETY: `byte_pos + 8 <= data.len()` verified above.
-            let raw = u64::from_be_bytes(unsafe {
-                self.data.as_ptr().add(self.byte_pos).cast::<[u8; 8]>().read_unaligned()
-            });
-            // Pull 4..=8 whole bytes into `cache`, leaving `avail` in 57..=64 and
-            // keeping the bottom `64 - new_avail` bits strictly zero.
-            let take_bytes = ((64 - self.avail) >> 3) as usize;
-            let take_bits = (take_bytes as u32) << 3;
-            let shift_dn = 64 - take_bits;
-            let shift_up = 64 - self.avail - take_bits;
-            self.cache |= (raw >> shift_dn) << shift_up;
-            self.byte_pos += take_bytes;
-            self.avail += take_bits;
-            return;
-        }
         let word = if self.byte_pos + 4 <= self.data.len() {
             // SAFETY: `byte_pos + 4 <= data.len()` verified above.
             let bytes = unsafe { self.data.as_ptr().add(self.byte_pos).cast::<[u8; 4]>().read_unaligned() };
@@ -764,7 +748,51 @@ impl Vlc {
         bits.avail -= len;
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
+
+    /// Specialized run-level coefficient decode for `codes.coef`: one `ensure32()`
+    /// covers both the VLC (<= 22 bits) and the following sign bit (total <= 23 <= 32),
+    /// returning `(sym, sign_mask)` where `sym == 0` is escape, `sym == 1` is EOB,
+    /// and `sym > 1` packs `(run << 8) | (level << 1)` with `sign_mask` ready to OR
+    /// into the `f32` bit pattern (`0` positive, `0x8000_0000` negative).
+    #[inline(always)]
+    fn read_coef(&self, bits: &mut Bits) -> (u32, u32) {
+        bits.ensure32();
+        let v = (bits.cache >> 32) as u32;
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
+        }
+        let len = e >> 24;
+        bits.cache <<= len;
+        bits.avail -= len;
+        let sym = ((e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS) as u32;
+        if sym > 1 {
+            let sign_mask = ((!bits.cache >> 32) as u32) & 0x8000_0000;
+            bits.cache <<= 1;
+            bits.avail -= 1;
+            (sym, sign_mask)
+        } else {
+            (sym, 0)
+        }
+    }
 }
+
+/// Precomputed IEEE-754 `f32` bit patterns for integer levels `0..=63` so the
+/// run-level hot loop avoids both secondary level-table indexing and int-to-float
+/// conversion (`f32::from_bits(COEF_LEVEL_BITS[level] | sign_mask)`).
+const COEF_LEVEL_BITS: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        t[i] = (i as f32).to_bits();
+        i += 1;
+    }
+    t
+};
 
 struct Codes {
     scale: Vlc,
@@ -781,12 +809,31 @@ fn codes() -> &'static Codes {
         let pairs = |t: &'static [(u16, u8)], offset: i32| {
             Vlc::new(t.iter().map(move |&(s, l)| (s as i32 + offset, l)))
         };
+        let pack_coef = |s: u16, run: &[u16], level: &[f32]| -> i32 {
+            if s <= 1 {
+                i32::from(s)
+            } else {
+                let r = i32::from(run[s as usize]);
+                let lv = level[s as usize] as i32;
+                debug_assert!((1..64).contains(&lv));
+                (r << 8) | (lv << 1)
+            }
+        };
         Codes {
             scale: pairs(&SCALE, -60),
             scale_rl: pairs(&SCALE_RL, 0),
             coef: [
-                Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l))),
-                pairs(&COEF1, 0),
+                Vlc::new(
+                    COEF0_SYMS
+                        .iter()
+                        .zip(COEF0_LENS)
+                        .map(|(&s, l)| (pack_coef(s, &COEF0_RUN, &COEF0_LEVEL), l)),
+                ),
+                Vlc::new(
+                    COEF1
+                        .iter()
+                        .map(|&(s, l)| (pack_coef(s, &COEF1_RUN, &COEF1_LEVEL), l)),
+                ),
             ],
             vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
             vec2: pairs(&VEC2, -1),
@@ -2143,11 +2190,6 @@ impl Decoder {
         let mut b = *bits;
         let codes = codes();
         let table = b.bit() as usize;
-        let (run, level): (&[u16], &[f32]) = if table == 1 {
-            (&COEF1_RUN, &COEF1_LEVEL)
-        } else {
-            (&COEF0_RUN, &COEF0_LEVEL)
-        };
         let subframe_len = self.subframe_len;
         let ch = &mut self.ch[c];
         let mut rl_mode = false;
@@ -2183,8 +2225,11 @@ impl Decoder {
             }
             for v in vals {
                 if v != 0 {
-                    let negative = !b.bit();
-                    ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
+                    b.ensure32();
+                    let sign_mask = ((!b.cache >> 32) as u32) & 0x8000_0000;
+                    b.cache <<= 1;
+                    b.avail -= 1;
+                    ch.coeffs[cur] = f32::from_bits((v as f32).to_bits() | sign_mask);
                     num_zeros = 0;
                     max_nz = cur + 1;
                 } else {
@@ -2201,20 +2246,19 @@ impl Decoder {
         }
         if cur < subframe_len {
             zero_f32(&mut ch.coeffs[cur..subframe_len]);
-            // `ff_wma_run_level_decode`, version 1.
+            // `ff_wma_run_level_decode`, version 1 (fused VLC + sign + packed run/level).
             let mask = subframe_len - 1;
             let mut offset = cur;
             let coef_vlc = &codes.coef[table];
             while offset < subframe_len {
-                let code = coef_vlc.read(&mut b);
-                if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                let (sym, sign_mask) = coef_vlc.read_coef(&mut b);
+                if sym > 1 {
+                    offset += (sym >> 8) as usize;
+                    let level_bits = COEF_LEVEL_BITS[((sym & 0xff) >> 1) as usize];
                     let idx = offset & mask;
-                    ch.coeffs[idx] = if negative { -v } else { v };
+                    ch.coeffs[idx] = f32::from_bits(level_bits | sign_mask);
                     max_nz = max_nz.max(idx + 1);
-                } else if code == 1 {
+                } else if sym == 1 {
                     break;
                 } else {
                     let value = large_value(&mut b) as i32;
@@ -2657,6 +2701,30 @@ fn windows() -> &'static [Window; 3] {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn window_overlap_avx512(left: *mut f32, right: *mut f32, w_left: *const f32, w_right_rev: *const f32, len: usize) {
+    use std::arch::x86_64::*;
+    let rev_idx = _mm512_set_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let mut k = 0usize;
+    while k < len {
+        let r_off = len - 16 - k;
+        // SAFETY: `len` is a multiple of 16 (`64`, `128`, or `256`), all pointers valid for `len`.
+        unsafe {
+            let s0 = _mm512_loadu_ps(left.add(k));
+            let s1 = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(right.add(r_off)));
+            let wi = _mm512_loadu_ps(w_left.add(k));
+            let wj = _mm512_loadu_ps(w_right_rev.add(k));
+            let new_l = _mm512_fmsub_ps(s0, wj, _mm512_mul_ps(s1, wi));
+            let new_r_rev = _mm512_fmadd_ps(s0, wi, _mm512_mul_ps(s1, wj));
+            _mm512_storeu_ps(left.add(k), new_l);
+            _mm512_storeu_ps(right.add(r_off), _mm512_permutexvar_ps(rev_idx, new_r_rev));
+        }
+        k += 16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn window_overlap_avx2(left: *mut f32, right: *mut f32, w_left: *const f32, w_right_rev: *const f32, len: usize) {
     use std::arch::x86_64::*;
@@ -2684,6 +2752,24 @@ unsafe fn window_overlap_avx2(left: *mut f32, right: *mut f32, w_left: *const f3
 fn window_overlap(block: &mut [f32], window: &Window) {
     let len = block.len() / 2;
     let (left, right) = block.split_at_mut(len);
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16
+        && len.is_multiple_of(16)
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: AVX-512F+FMA verified; all slices have length `len` (multiple of 16).
+        unsafe {
+            window_overlap_avx512(
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                window.w_left.as_ptr(),
+                window.w_right_rev.as_ptr(),
+                len,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if len >= 8
         && len.is_multiple_of(8)
@@ -2735,6 +2821,17 @@ fn write_mono_i16(src: &[f32], dst: &mut [i16]) {
 #[inline]
 fn write_stereo_i16(left: &[f32], right: &[f32], dst: &mut [i16]) {
     #[cfg(target_arch = "x86_64")]
+    if left.len() >= 16
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+    {
+        // SAFETY: AVX-512F+BW verified; `left.len() == right.len()`, `dst.len() == 2 * left.len()`.
+        unsafe {
+            write_stereo_i16_avx512(left, right, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if left.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 verified; `left.len() == right.len()`, `dst.len() == 2 * left.len()`.
         unsafe {
@@ -2745,6 +2842,45 @@ fn write_stereo_i16(left: &[f32], right: &[f32], dst: &mut [i16]) {
     for (pair, (&l, &r)) in dst.chunks_exact_mut(2).zip(left.iter().zip(right)) {
         pair[0] = to_i16(l);
         pair[1] = to_i16(r);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn write_stereo_i16_avx512(left: &[f32], right: &[f32], dst: &mut [i16]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let scale = _mm512_set1_ps(32768.0);
+        let lo = _mm512_set1_ps(-32768.0);
+        let hi = _mm512_set1_ps(32767.0);
+        // Interleave 16-bit `(L[i], R[i])` across 512 bits: `packs` gives
+        // `[L0..L3, R0..R3, L4..L7, R4..R7, L8..L11, R8..R11, L12..L15, R12..R15]`,
+        // then `vpermw` gathers `(L0,R0, L1,R1, ..., L15,R15)` in 1 instruction.
+        let perm = _mm512_set_epi16(
+            31, 27, 30, 26, 29, 25, 28, 24,
+            23, 19, 22, 18, 21, 17, 20, 16,
+            15, 11, 14, 10, 13, 9, 12, 8,
+            7, 3, 6, 2, 5, 1, 4, 0,
+        );
+        let n = left.len().min(right.len()).min(dst.len() / 2);
+        let lp = left.as_ptr();
+        let rp = right.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let vl = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(lp.add(i)), scale), lo), hi));
+            let vr = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_loadu_ps(rp.add(i)), scale), lo), hi));
+            let packed = _mm512_packs_epi32(vl, vr);
+            let interleaved = _mm512_permutexvar_epi16(perm, packed);
+            _mm512_storeu_si512(dp.add(2 * i).cast(), interleaved);
+            i += 16;
+        }
+        while i < n {
+            *dp.add(2 * i) = to_i16(*lp.add(i));
+            *dp.add(2 * i + 1) = to_i16(*rp.add(i));
+            i += 1;
+        }
     }
 }
 

@@ -1356,6 +1356,10 @@ pub(crate) struct HostTexture {
     /// Allows `HostList::uses` to skip locking `deferred.wrote` on the 99.5% of write
     /// textures that the CPU never reads back (`LARP_UAV_USES_FAST=1`).
     copyback_tracked: std::sync::atomic::AtomicBool,
+    /// Pins a loaded handle's `Hosted` alive until after `self.texture` drops
+    /// (declared AFTER `texture` so `ID3D12Resource::drop` releases its COM ref
+    /// first, letting `Hosted::drop` -> `texheap::make::park` observe `refs == 1`).
+    _hosted: Option<std::sync::Arc<crate::texevents::Hosted>>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2230,6 +2234,7 @@ impl HostTexture {
             aliased: false,
             rest: None,
             copyback_tracked: std::sync::atomic::AtomicBool::new(false),
+            _hosted: None,
         }
     }
 
@@ -2273,11 +2278,16 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+    fn at_handle(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        rest: u32,
+        hosted: std::sync::Arc<crate::texevents::Hosted>,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
+        own._hosted = Some(hosted);
         own
     }
 
@@ -2465,6 +2475,16 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted_ref(this, true).map(|(host, _)| host.clone())
+}
+
+/// A title texture's host copy and twin, borrowed without cloning `Arc`s.
+/// Made now if this is its first use; asking counts as a use.
+#[inline]
+pub(crate) fn host_side_ref<'a>(this: This) -> Option<&'a Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted_ref(this, true)
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -3218,7 +3238,7 @@ pub(crate) extern "system" fn create_at_address(
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+    let (texture, rest, hosted_tex) = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3227,7 +3247,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
             return S_OK;
         }
         crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        crate::mips::AtHandle::Loaded(texture, rest, hosted) => (texture, rest, hosted),
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -3238,7 +3258,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest, hosted_tex));
     let _ = resource.host.made.set((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)

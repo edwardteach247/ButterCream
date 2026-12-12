@@ -536,12 +536,114 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
+/// AVX-512F 128-byte/iter (`2 × 64B`) vector accumulator for [`fast_hash256`]:
+/// uses 8 independent 64-bit lanes per ZMM (`2` ZMM accumulators = 16 parallel 64-bit
+/// `vpmuludq` + rotate lanes) and folds cleanly to 256 bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn fast_hash256_avx512(bytes: &[u8]) -> [u8; 32] {
+    use std::arch::x86_64::*;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    let len = bytes.len() as u64;
+    let mut a = _mm512_set_epi64(
+        (K3 ^ len.wrapping_mul(K1)) as i64,
+        (K2 ^ len.wrapping_mul(K0)) as i64,
+        (K1 ^ len.wrapping_mul(K3)) as i64,
+        (K0 ^ len.wrapping_mul(K2)) as i64,
+        (K3 ^ len.wrapping_mul(K0)) as i64,
+        (K2 ^ len.wrapping_mul(K3)) as i64,
+        (K1 ^ len.wrapping_mul(K2)) as i64,
+        (K0 ^ len.wrapping_mul(K1)) as i64,
+    );
+    let mut b = _mm512_set_epi64(
+        (K0 ^ len.wrapping_mul(K3)) as i64,
+        (K3 ^ len.wrapping_mul(K2)) as i64,
+        (K2 ^ len.wrapping_mul(K1)) as i64,
+        (K1 ^ len.wrapping_mul(K0)) as i64,
+        (K1 ^ len.wrapping_mul(K1)) as i64,
+        (K0 ^ len.wrapping_mul(K0)) as i64,
+        (K3 ^ len.wrapping_mul(K3)) as i64,
+        (K2 ^ len.wrapping_mul(K2)) as i64,
+    );
+    let mul_a = _mm512_set_epi64(
+        K0 as i64, K3 as i64, K2 as i64, K1 as i64,
+        K1 as i64, K2 as i64, K3 as i64, K0 as i64,
+    );
+    let mul_b = _mm512_set_epi64(
+        K2 as i64, K1 as i64, K0 as i64, K3 as i64,
+        K3 as i64, K0 as i64, K1 as i64, K2 as i64,
+    );
+    let ptr = bytes.as_ptr();
+    let n = bytes.len();
+    let mut i = 0usize;
+    unsafe {
+        while i + 128 <= n {
+            let v0 = _mm512_loadu_si512(ptr.add(i).cast());
+            let v1 = _mm512_loadu_si512(ptr.add(i + 64).cast());
+            let xa = _mm512_xor_si512(a, v0);
+            let xb = _mm512_xor_si512(b, v1);
+            // Mix low/high 32-bit halves via single-cycle `vpmuludq` + `vprolq`.
+            let xa_hi = _mm512_srli_epi64::<32>(xa);
+            let xb_hi = _mm512_srli_epi64::<32>(xb);
+            a = _mm512_rol_epi64::<29>(_mm512_add_epi64(_mm512_mul_epu32(xa, mul_a), _mm512_mul_epu32(xa_hi, mul_b)));
+            b = _mm512_rol_epi64::<31>(_mm512_add_epi64(_mm512_mul_epu32(xb, mul_b), _mm512_mul_epu32(xb_hi, mul_a)));
+            i += 128;
+        }
+        while i + 64 <= n {
+            let v0 = _mm512_loadu_si512(ptr.add(i).cast());
+            let xa = _mm512_xor_si512(a, v0);
+            let xa_hi = _mm512_srli_epi64::<32>(xa);
+            a = _mm512_rol_epi64::<29>(_mm512_add_epi64(_mm512_mul_epu32(xa, mul_a), _mm512_mul_epu32(xa_hi, mul_b)));
+            i += 64;
+        }
+        let mut tail = [0u8; 64];
+        let rem = n - i;
+        if rem > 0 {
+            std::ptr::copy_nonoverlapping(ptr.add(i), tail.as_mut_ptr(), rem);
+        }
+        let vt = _mm512_loadu_si512(tail.as_ptr().cast());
+        let xb = _mm512_xor_si512(b, vt);
+        let xb_hi = _mm512_srli_epi64::<32>(xb);
+        b = _mm512_rol_epi64::<31>(_mm512_add_epi64(_mm512_mul_epu32(xb, mul_b), _mm512_mul_epu32(xb_hi, mul_a)));
+
+        let mut acc_a = [0u64; 8];
+        let mut acc_b = [0u64; 8];
+        _mm512_storeu_si512(acc_a.as_mut_ptr().cast(), a);
+        _mm512_storeu_si512(acc_b.as_mut_ptr().cast(), b);
+        let mut h0 = (acc_a[0] ^ acc_a[4].rotate_left(17) ^ acc_b[0].rotate_left(23)).wrapping_mul(K1);
+        let mut h1 = (acc_a[1] ^ acc_a[5].rotate_left(19) ^ acc_b[1].rotate_left(29)).wrapping_mul(K2);
+        let mut h2 = (acc_a[2] ^ acc_a[6].rotate_left(23) ^ acc_b[2].rotate_left(17)).wrapping_mul(K3);
+        let mut h3 = (acc_a[3] ^ acc_a[7].rotate_left(29) ^ acc_b[3].rotate_left(19)).wrapping_mul(K0);
+        h0 = (h0 ^ acc_b[4] ^ h2.rotate_left(17)).wrapping_mul(K1);
+        h1 = (h1 ^ acc_b[5] ^ h3.rotate_left(23)).wrapping_mul(K2);
+        h2 = (h2 ^ acc_b[6] ^ h0.rotate_left(19)).wrapping_mul(K3);
+        h3 = (h3 ^ acc_b[7] ^ h1.rotate_left(29)).wrapping_mul(K0);
+        h0 ^= h0 >> 30;
+        h1 ^= h1 >> 30;
+        h2 ^= h2 >> 30;
+        h3 ^= h3 >> 30;
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out[16..24].copy_from_slice(&h2.to_le_bytes());
+        out[24..32].copy_from_slice(&h3.to_le_bytes());
+        out
+    }
+}
+
 /// Fast 256-bit non-cryptographic content fingerprint for internal readback
-/// dirty checks (4 independent 64-bit splitmix/wyhash lanes processing 32 bytes
-/// per iteration, ~15× faster than cryptographic `blake3` while preserving
-/// 256-bit collision resistance across title readback comparisons).
+/// dirty checks (AVX-512 128B/iter fast path on Zen 4/5; 4-lane scalar fallback).
 #[inline]
 fn fast_hash256(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F checked at runtime.
+        return unsafe { fast_hash256_avx512(bytes) };
+    }
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
     const K2: u64 = 0x94D0_49BB_1331_11EB;
@@ -587,6 +689,14 @@ fn fast_hash256(bytes: &[u8]) -> [u8; 32] {
 
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+    // Fast zero-copy path for plain committed RW heaps (write-combined / coherent):
+    // avoids copying ~5.7 GB of readback pages through TLS `SCRATCH`.
+    if rb.len > 0 && crate::regions::in_committed_heap(rb.start, rb.len) {
+        // SAFETY: `in_committed_heap` verified `[rb.start, rb.start + rb.len)` lies in a
+        // committed `PAGE_READWRITE` non-guarded title heap; readback holds `alive` / seqlock.
+        let slice = unsafe { std::slice::from_raw_parts(rb.start as *const u8, rb.len) };
+        return Some(fast_hash256(slice));
+    }
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }

@@ -268,15 +268,22 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
 /// Rewrites each `mov r64, gs:[0x58]` in `code` in place to
 /// `mov r64, gs:[disp32]` (same 9 bytes: zero calls, zero thunks).
 fn patch_direct(code: &mut [u8], disp32: u32) -> usize {
+    if code.len() < LOAD_LEN {
+        return 0;
+    }
     let disp = disp32.to_le_bytes();
+    let limit = code.len() - LOAD_LEN + 1;
     let mut count = 0;
     let mut i = 0;
-    while i + LOAD_LEN <= code.len() {
+    while i < limit {
+        let Some(rel) = memchr::memchr(0x65, &code[i..limit]) else {
+            break;
+        };
+        i += rel;
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
         let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
+        if (rex == 0x48 || rex == 0x4C)
             && c[2] == 0x8B
             && c[3] & 0xC7 == 0x04
             && c[4..] == [0x25, 0x58, 0, 0, 0]
@@ -295,25 +302,32 @@ fn patch_direct(code: &mut [u8], disp32: u32) -> usize {
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
 fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+    if code.len() < LOAD_LEN {
+        return 0;
+    }
+    let limit = code.len() - LOAD_LEN + 1;
     let mut count = 0;
     let mut i = 0;
-    while i + LOAD_LEN <= code.len() {
+    while i < limit {
+        let Some(rel) = memchr::memchr(0x65, &code[i..limit]) else {
+            break;
+        };
+        i += rel;
         let c = &code[i..i + LOAD_LEN];
         let rex = c[1];
         let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
         // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
+        if (rex == 0x48 || rex == 0x4C)
             && c[2] == 0x8B
             && c[3] & 0xC7 == 0x04
             && c[4..] == [0x25, 0x58, 0, 0, 0]
             && reg != 4
         {
-            let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            let rel_call = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&(rel_call as i32).to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;

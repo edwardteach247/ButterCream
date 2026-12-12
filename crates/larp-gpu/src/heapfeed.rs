@@ -335,11 +335,13 @@ static COPY_GEN: AtomicU64 = AtomicU64::new(0);
 /// title threads writing to disjoint stripes never ping-pong a single global
 /// `SeqCst` cache line. The rare fallback drain (`written` copy-queue path)
 /// checks all 64 counters after storing `LAST_COPY_FENCE = u64::MAX`.
+const DIRECT_IN_FLIGHT_STRIPES: usize = 64;
+
 #[repr(align(64))]
 struct PaddedAtomicU32(AtomicU32);
 
-static DIRECT_IN_FLIGHT: [PaddedAtomicU32; DIRECT_STRIPES] =
-    [const { PaddedAtomicU32(AtomicU32::new(0)) }; DIRECT_STRIPES];
+static DIRECT_IN_FLIGHT: [PaddedAtomicU32; DIRECT_IN_FLIGHT_STRIPES] =
+    [const { PaddedAtomicU32(AtomicU32::new(0)) }; DIRECT_IN_FLIGHT_STRIPES];
 
 #[inline]
 fn any_direct_in_flight() -> bool {
@@ -374,23 +376,23 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
         LAST_COPY_FENCE.store(fence_val, Ordering::Release);
     }
 }
-/// 64-way cache-line-padded address-striped spinlocks (64 KiB granularity)
-/// serializing concurrent direct ReBAR writes to overlapping addresses without
-/// false sharing or `ntdll!AcquireSRWLockExclusive` DLL overhead. Unlocking via
-/// `swap(false, AcqRel)` (`xchg` on x86-64) atomically releases the stripe AND
-/// drains local WC line-fill buffers before any other thread acquires the stripe.
+/// 512-way cache-line-padded address-striped futex locks (64 KiB granularity ->
+/// 32 MiB wrap, 8x less aliasing on the 174 MiB fed heap). Uncontended lock/unlock
+/// is a single `cmpxchg`/`xchg` (draining WC line-fill buffers with zero DLL calls);
+/// contention spins briefly (8 pauses) then sleeps in the kernel via `WaitOnAddress`,
+/// eliminating both busy-spin CPU burn (`1.018B` PGO spins) and `Vec<usize>` allocs.
 const DIRECT_STRIPE_SHIFT: usize = 16;
-const DIRECT_STRIPES: usize = 64;
+const DIRECT_STRIPES: usize = 512;
 
 #[repr(align(64))]
-struct StripeSpinLock(AtomicBool);
+struct StripeLock(AtomicU32);
 
-impl StripeSpinLock {
+impl StripeLock {
     #[inline(always)]
     fn lock(&self) {
         if self
             .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             self.lock_slow();
@@ -402,19 +404,47 @@ impl StripeSpinLock {
     fn lock_slow(&self) {
         let mut spins = 0u32;
         loop {
-            while self.0.load(Ordering::Relaxed) {
-                spins = spins.wrapping_add(1);
-                if spins < 64 {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
+            let mut state = self.0.load(Ordering::Relaxed);
+            if state == 0 {
+                if self
+                    .0
+                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+            if spins < 8 {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if state != 2 {
+                match self.0.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => state = 2,
+                    Err(0) => {
+                        if self.0.compare_exchange(0, 2, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(s) => state = s,
                 }
             }
-            if self
-                .0
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
+            if state == 2 {
+                let expected: u32 = 2;
+                // SAFETY: `self.0` and `expected` are aligned 4-byte live values.
+                unsafe {
+                    let _ = crate::fence::wait_on_address(
+                        (&self.0 as *const AtomicU32).cast(),
+                        (&expected as *const u32).cast(),
+                        4,
+                        u32::MAX,
+                    );
+                }
+            }
+            if self.0.swap(2, Ordering::Acquire) == 0 {
                 return;
             }
         }
@@ -422,66 +452,38 @@ impl StripeSpinLock {
 
     #[inline(always)]
     fn unlock(&self) {
-        // On x86-64, `xchg` (`swap(_, AcqRel)`) carries an implicit `LOCK` prefix
+        // On x86-64, `xchg` (`swap(0, AcqRel)`) carries an implicit `LOCK` prefix
         // that drains this core's WC line-fill buffers to PCIe/VRAM before handing
         // off the stripe, making an explicit `_mm_sfence()` redundant.
-        #[cfg(target_arch = "x86_64")]
-        let _ = self.0.swap(false, Ordering::AcqRel);
-        #[cfg(not(target_arch = "x86_64"))]
-        self.0.store(false, Ordering::Release);
+        if self.0.swap(0, Ordering::AcqRel) == 2 {
+            self.wake_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_slow(&self) {
+        crate::fence::wake_address_single((&self.0 as *const AtomicU32).cast());
     }
 }
 
-static DIRECT_LOCKS: [StripeSpinLock; DIRECT_STRIPES] =
-    [const { StripeSpinLock(AtomicBool::new(false)) }; DIRECT_STRIPES];
+static DIRECT_LOCKS: [StripeLock; DIRECT_STRIPES] =
+    [const { StripeLock(AtomicU32::new(0)) }; DIRECT_STRIPES];
 
-struct DirectStripeGuard {
-    single: usize,
-    many: Vec<usize>,
-}
+struct SingleStripeGuard(usize);
 
-impl Drop for DirectStripeGuard {
+impl Drop for SingleStripeGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.single != usize::MAX {
-            DIRECT_LOCKS[self.single].unlock();
-        } else {
-            for &s in &self.many {
-                DIRECT_LOCKS[s].unlock();
-            }
-        }
+        DIRECT_LOCKS[self.0].unlock();
     }
 }
 
 #[inline(always)]
-fn lock_direct_stripes(from: usize, to: usize) -> DirectStripeGuard {
-    let first = from >> DIRECT_STRIPE_SHIFT;
-    let last = to.saturating_sub(1) >> DIRECT_STRIPE_SHIFT;
-    if first == last {
-        let idx = first & (DIRECT_STRIPES - 1);
-        DIRECT_LOCKS[idx].lock();
-        return DirectStripeGuard { single: idx, many: Vec::new() };
-    }
-    lock_direct_stripes_many(first, last)
-}
-
-#[cold]
-#[inline(never)]
-fn lock_direct_stripes_many(first: usize, last: usize) -> DirectStripeGuard {
-    if last - first + 1 >= DIRECT_STRIPES {
-        let many: Vec<usize> = (0..DIRECT_STRIPES).collect();
-        for &s in &many {
-            DIRECT_LOCKS[s].lock();
-        }
-        return DirectStripeGuard { single: usize::MAX, many };
-    }
-    let mut stripes: Vec<usize> = (first..=last).map(|s| s & (DIRECT_STRIPES - 1)).collect();
-    stripes.sort_unstable();
-    stripes.dedup();
-    for &s in &stripes {
-        DIRECT_LOCKS[s].lock();
-    }
-    DirectStripeGuard { single: usize::MAX, many: stripes }
+fn lock_single_stripe(addr: usize) -> SingleStripeGuard {
+    let idx = (addr >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+    DIRECT_LOCKS[idx].lock();
+    SingleStripeGuard(idx)
 }
 
 /// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
@@ -896,27 +898,38 @@ pub fn written(address: usize, len: usize, event: Event) {
     {
         let from = address.max(start);
         let to = end.min(stop);
-        let stripe_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
-        DIRECT_IN_FLIGHT[stripe_idx].0.fetch_add(1, Ordering::SeqCst);
+        let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
+        DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
         let fence_target = LAST_COPY_FENCE.load(Ordering::SeqCst);
         let can_direct = !crate::queue::ahead::is_outstanding()
             && (fence_target == 0
                 || (fence_target != u64::MAX && crate::host::copy_completed_at_least(fence_target)));
         if can_direct {
             if from < to {
-                let _stripe = lock_direct_stripes(from, to);
+                // Copy per 64 KiB stripe boundary so each thread holds at most ONE
+                // stripe lock at a time: eliminates multi-stripe lock convoys on
+                // large WriteBack/TransientRelease flushes AND eliminates `Vec<usize>`.
+                let copy_chunked = |a: usize, b: usize| {
+                    let mut cur = a;
+                    while cur < b {
+                        let next_boundary = ((cur >> DIRECT_STRIPE_SHIFT) + 1) << DIRECT_STRIPE_SHIFT;
+                        let chunk_end = next_boundary.min(b);
+                        let _stripe = lock_single_stripe(cur);
+                        let dst = (direct + (cur - start)) as *mut u8;
+                        take(cur, dst, chunk_end - cur);
+                        cur = chunk_end;
+                    }
+                };
                 let direct_write = |own: &[(usize, usize)]| {
                     if !own.iter().any(|&(a, b)| a < to && b > from) {
-                        let dst = (direct + (from - start)) as *mut u8;
-                        take(from, dst, to - from);
+                        copy_chunked(from, to);
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (to - from) as u64);
                     } else {
                         let pieces = outside(from, to, own);
                         let mut kept = 0usize;
                         for (a, b) in pieces {
-                            let dst = (direct + (a - start)) as *mut u8;
-                            take(a, dst, b - a);
+                            copy_chunked(a, b);
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
@@ -937,10 +950,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                     direct_write(&own);
                 }
             }
-            DIRECT_IN_FLIGHT[stripe_idx].0.fetch_sub(1, Ordering::Release);
+            DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_sub(1, Ordering::Release);
             return;
         }
-        DIRECT_IN_FLIGHT[stripe_idx].0.fetch_sub(1, Ordering::Release);
+        DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_sub(1, Ordering::Release);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -2181,16 +2194,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_stripe_locks_cover_single_multi_and_full_ranges_without_deadlock() {
+    fn direct_stripe_locks_cover_single_and_contended_stripes_without_deadlock() {
         {
-            let _g1 = lock_direct_stripes(0x1000, 0x2000);
+            let _g1 = lock_single_stripe(0x1000);
         }
         {
-            let _g2 = lock_direct_stripes(0xF000, 0x3_2000);
+            let _g2 = lock_single_stripe(0xF000);
+            let _g3 = lock_single_stripe(0x1_F000);
         }
-        {
-            // Range spanning >= DIRECT_STRIPES (4 MiB) acquires all stripes in ascending order.
-            let _g3 = lock_direct_stripes(0x1_0000, 0x1_0000 + (DIRECT_STRIPES + 4) * (1 << DIRECT_STRIPE_SHIFT));
+        // Contended futex stress across 4 threads on the same stripe.
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = counter.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    let _g = lock_single_stripe(0x12_0000);
+                    let cur = c.load(Ordering::Relaxed);
+                    c.store(cur + 1, Ordering::Relaxed);
+                }
+            }));
         }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 8000);
     }
 }

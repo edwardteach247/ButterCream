@@ -723,15 +723,23 @@ pub(crate) struct Live(u64);
 impl Live {
     /// Its serial, given now if it is not live: the next of the count, its
     /// place among the live lists taken under the same lock.
+    #[inline(always)]
     pub(crate) fn begin(&mut self) -> u64 {
-        if self.0 == 0 {
-            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.serial += 1;
-            self.0 = order.serial;
-            let serial = self.0;
-            order.live.insert(serial);
+        if self.0 != 0 {
+            return self.0;
         }
-        self.0
+        self.begin_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_slow(&mut self) -> u64 {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        order.serial += 1;
+        self.0 = order.serial;
+        let serial = self.0;
+        order.live.insert(serial);
+        serial
     }
 
     /// Its serial, 0 if it is not live.
@@ -1510,6 +1518,30 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
+    let retire_entries = |by_record: &mut Map<(u32, u32)>, free: &mut Vec<u32>, entries: PlaceEntries| {
+        entries.for_each(|(i, key)| {
+            by_record.remove(&key);
+            if let Some(e) = PLACED_TABLE.made(i) {
+                // The generation first: a making that stores its view after
+                // this looks at it again and clears what it stored
+                // ([`take_entry`]).
+                let generation = e.generation.load(Acquire);
+                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+                if e.key.swap(0, AcqRel) != 0 {
+                    moved_now();
+                }
+            }
+            free.push(i);
+            count(N::NamedEnded);
+        });
+    };
+    // Exact-point fast path (mip handles & single-address removals): one B-tree lookup+remove.
+    if end == start.saturating_add(1) {
+        if let Some(entries) = named.by_place.remove(&start) {
+            retire_entries(&mut named.by_record, &mut named.free, entries);
+        }
+        return;
+    }
     let mut range_iter = named.by_place.range(start..end);
     let Some((&first_place, _)) = range_iter.next() else { return };
     let mut places: Vec<u64> = Vec::new();
@@ -1522,30 +1554,15 @@ pub(crate) fn left(start: u64, end: u64) {
             None
         }
     };
-    let mut remove_place = |place: u64| {
-        if let Some(entries) = named.by_place.remove(&place) {
-            entries.for_each(|(i, key)| {
-                named.by_record.remove(&key);
-                if let Some(e) = PLACED_TABLE.made(i) {
-                    // The generation first: a making that stores its view after
-                    // this looks at it again and clears what it stored
-                    // ([`take_entry`]).
-                    let generation = e.generation.load(Acquire);
-                    e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                    if e.key.swap(0, AcqRel) != 0 {
-                        moved_now();
-                    }
-                }
-                named.free.push(i);
-                count(N::NamedEnded);
-            });
-        }
-    };
     if let Some(place) = single {
-        remove_place(place);
+        if let Some(entries) = named.by_place.remove(&place) {
+            retire_entries(&mut named.by_record, &mut named.free, entries);
+        }
     } else {
         for place in places {
-            remove_place(place);
+            if let Some(entries) = named.by_place.remove(&place) {
+                retire_entries(&mut named.by_record, &mut named.free, entries);
+            }
         }
     }
 }

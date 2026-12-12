@@ -3986,7 +3986,10 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
+                OBJECTS_WAITING.store(true, std::sync::atomic::Ordering::Release);
+            });
             fed.push((resource, host));
         }
     };
@@ -4250,12 +4253,20 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+static OBJECTS_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    if !OBJECTS_WAITING.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    with_queue(|q| {
+        OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut q.objects)
+    })
 }
 
 /// An upload a drain records.

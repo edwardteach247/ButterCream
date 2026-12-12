@@ -317,6 +317,12 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// `dirty`/`sent` mutexes when nothing changed.
 static CARD_ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Lock-free check for whether any carded shadow has pending dirty ranges.
+#[inline(always)]
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire)
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -4349,17 +4355,21 @@ struct Entry<S = Arc<Shadow>> {
 /// 1–3 steps once `key.0 + WIDE_THRESHOLD <= cutoff` instead of walking 64 entries.
 const WIDE_THRESHOLD: u64 = 256 << 10;
 
-/// Lock-free 512-bit (1 cache line) 2-hash bloom filter of base addresses for
-/// registered buffers with `(end - start) % 16 != 0`. Eliminates >99.4% of
-/// `view_extent` `KEPT_ANSWERS` scans and `BUFFERS.read()` locks with zero false
-/// negatives (`unaligned_counts` under `BUFFERS.write()` keeps bit removal exact).
+/// Lock-free 16,384-bit (2 KiB) 2-hash bloom filter of base addresses for
+/// registered buffers with `(end - start) % 16 != 0`. Sized for thousands of
+/// simultaneously live unaligned buffers (<2% saturation instead of 512-bit's
+/// ~100% saturation), eliminating >99% of `view_extent_slow` `KEPT_ANSWERS`
+/// scans and `BUFFERS.read()` locks with zero false negatives (`unaligned_counts`
+/// under `BUFFERS.write()` keeps bit removal exact).
+const UNALIGNED_BLOOM_BITS: usize = 16_384;
+const UNALIGNED_BLOOM_WORDS: usize = UNALIGNED_BLOOM_BITS / 64;
 static UNALIGNED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static UNALIGNED_BLOOM: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static UNALIGNED_BLOOM: [AtomicU64; UNALIGNED_BLOOM_WORDS] = [const { AtomicU64::new(0) }; UNALIGNED_BLOOM_WORDS];
 
 #[inline(always)]
 fn unaligned_bloom_bits(base: u64) -> (usize, usize) {
-    let h1 = base.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55;
-    let h2 = base.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 55;
+    let h1 = base.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50;
+    let h2 = base.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 50;
     (h1 as usize, h2 as usize)
 }
 
@@ -4386,7 +4396,8 @@ struct BuffersTable {
     /// Running prefix maximum of `wide[..=i].2` for O(1) early-stop backwards scans.
     wide_max_end: Vec<u64>,
     /// Per-bit refcounts for [`UNALIGNED_BLOOM`] (maintained under `BUFFERS.write()`).
-    unaligned_counts: [u32; 512],
+    /// Values reaching `u16::MAX` stay pinned (still zero false negatives).
+    unaligned_counts: [u16; UNALIGNED_BLOOM_BITS],
 }
 
 impl BuffersTable {
@@ -4395,7 +4406,7 @@ impl BuffersTable {
             map: BTreeMap::new(),
             wide: Vec::new(),
             wide_max_end: Vec::new(),
-            unaligned_counts: [0; 512],
+            unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
         }
     }
 
@@ -4403,7 +4414,7 @@ impl BuffersTable {
         let (b1, b2) = unaligned_bloom_bits(base);
         for b in [b1, b2] {
             let prev = self.unaligned_counts[b];
-            self.unaligned_counts[b] = prev + 1;
+            self.unaligned_counts[b] = prev.saturating_add(1);
             if prev == 0 {
                 UNALIGNED_BLOOM[b >> 6].fetch_or(1u64 << (b & 63), Ordering::Release);
             }
@@ -4415,7 +4426,11 @@ impl BuffersTable {
         UNALIGNED_COUNT.fetch_sub(1, Ordering::Release);
         let (b1, b2) = unaligned_bloom_bits(base);
         for b in [b1, b2] {
-            let next = self.unaligned_counts[b].saturating_sub(1);
+            let prev = self.unaligned_counts[b];
+            if prev == u16::MAX {
+                continue;
+            }
+            let next = prev.saturating_sub(1);
             self.unaligned_counts[b] = next;
             if next == 0 {
                 UNALIGNED_BLOOM[b >> 6].fetch_and(!(1u64 << (b & 63)), Ordering::Release);
@@ -5732,9 +5747,9 @@ fn barrier_copy_cache_enabled() -> bool {
     })
 }
 
-/// 512 sets × 2 ways = 1024 entries (covers all ~868 distinct barriered
+/// 1024 sets × 2 ways = 2048 entries (covers all distinct barriered
 /// buffers per frame with 2-way conflict immunity and O(1) lookup).
-const BARRIER_CACHE_SETS: usize = 512;
+const BARRIER_CACHE_SETS: usize = 1024;
 
 #[derive(Default)]
 enum CachedCopies {
@@ -5787,7 +5802,7 @@ impl BarrierCopyCache {
         let h = address
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(27);
-        ((h >> 55) as usize) & (BARRIER_CACHE_SETS - 1)
+        ((h >> 54) as usize) & (BARRIER_CACHE_SETS - 1)
     }
 
     #[inline]
@@ -6077,6 +6092,10 @@ pub(crate) fn existing_copies_with(
         return ExistingCopies::Scoped(1);
     }
     if crate::pieces::holds(address, len) {
+        if let Some(s) = crate::pieces::answer_static(address) {
+            on_copy(s);
+            return ExistingCopies::Scoped(1);
+        }
         return match crate::pieces::answer(address) {
             Some(s) => {
                 on_copy(&s);

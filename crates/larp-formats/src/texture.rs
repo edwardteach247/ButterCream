@@ -171,6 +171,18 @@ struct MipRuns {
     max_tiled_end: usize,
 }
 
+/// Precomputed static tile-walk plan for one `(kind, element_log2, block_log2)` entry,
+/// built once inside [`cached_pattern`] so [`try_walk_tiles`] skips per-call column/row
+/// setup loops (`-250M` PGO iterations).
+#[derive(Debug)]
+struct StaticTilePlan {
+    full_cols: &'static [u16],
+    y_local: &'static [u16],
+    chunk: usize,
+    col_or: u16,
+    y_or: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub desc: Desc,
@@ -192,6 +204,9 @@ pub struct Layout {
     /// axis; empty slices for linear and unsupported modes. Shared static
     /// tables eliminate per-layout `spread()` computation and heap allocations.
     pattern: [&'static [u32]; 3],
+    /// Precomputed full-tile plan for `try_walk_tiles` (non-tail mips), `None`
+    /// for linear/unsupported/non-uniform layouts.
+    tile_plan: Option<&'static StaticTilePlan>,
     /// Lazily computed per-mip horizontal contiguous copy runs (only populated
     /// if the scalar fallback in `walk` is actually reached).
     mip_runs: std::sync::OnceLock<std::sync::Arc<[MipRuns]>>,
@@ -282,15 +297,95 @@ fn spread(bits: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// Cached static spread tables for all 45 valid `(kind, element_log2, block_log2)`
-/// combinations (`kind` in `0..3`, `element_log2` in `0..5`, `block_log2` in `{8, 12, 16}`).
-fn cached_pattern(kind: usize, element_log2: u32, block_log2: u32) -> [&'static [u32]; 3] {
-    static TABLE: std::sync::OnceLock<[[[[&'static [u32]; 3]; 3]; 5]; 3]> = std::sync::OnceLock::new();
+fn build_static_tile_plan(
+    px: &[u32],
+    py: &[u32],
+    element_bytes: usize,
+    tile_bytes: usize,
+) -> Option<&'static StaticTilePlan> {
+    let bw = px.len();
+    let bh = py.len();
+    if bw == 0 || bh == 0 || bw * element_bytes > 1024 || bh > 256 || tile_bytes > 65536 {
+        return None;
+    }
+    let mut full_cols = Vec::new();
+    let mut chunk = 0usize;
+    let mut col_or = 0u16;
+    let mut first_lin = 0usize;
+    let mut first_tiled = px[0] as usize;
+    for x in 1..bw {
+        let off = px[x] as usize;
+        let at = x * element_bytes;
+        if off != first_tiled + (at - first_lin) {
+            let run_len = at - first_lin;
+            if chunk == 0 {
+                if !matches!(run_len, 8 | 16 | 32 | 64) {
+                    return None;
+                }
+                chunk = run_len;
+            } else if run_len != chunk {
+                return None;
+            }
+            if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || full_cols.len() >= 128 {
+                return None;
+            }
+            full_cols.push(first_tiled as u16);
+            col_or |= first_tiled as u16;
+            first_tiled = off;
+            first_lin = at;
+        }
+    }
+    let last_len = bw * element_bytes - first_lin;
+    if chunk == 0 {
+        if !matches!(last_len, 8 | 16 | 32 | 64) {
+            return None;
+        }
+        chunk = last_len;
+    } else if last_len != chunk {
+        return None;
+    }
+    if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || full_cols.len() >= 128 {
+        return None;
+    }
+    full_cols.push(first_tiled as u16);
+    col_or |= first_tiled as u16;
+
+    let mut y_local = Vec::with_capacity(bh);
+    let mut y_or = 0u32;
+    for &off in py {
+        if off >= tile_bytes as u32 {
+            return None;
+        }
+        y_local.push(off as u16);
+        y_or |= off;
+    }
+    if (y_or & (chunk as u32 - 1)) != 0 || (y_or & u32::from(col_or)) != 0 {
+        return None;
+    }
+    Some(Box::leak(Box::new(StaticTilePlan {
+        full_cols: Box::leak(full_cols.into_boxed_slice()),
+        y_local: Box::leak(y_local.into_boxed_slice()),
+        chunk,
+        col_or,
+        y_or,
+    })))
+}
+
+/// Cached static spread tables and precomputed tile-walk plans for all 45 valid
+/// `(kind, element_log2, block_log2)` combinations (`kind` in `0..3`,
+/// `element_log2` in `0..5`, `block_log2` in `{8, 12, 16}`).
+fn cached_pattern(
+    kind: usize,
+    element_log2: u32,
+    block_log2: u32,
+) -> ([&'static [u32]; 3], Option<&'static StaticTilePlan>) {
+    type Entry = ([&'static [u32]; 3], Option<&'static StaticTilePlan>);
+    static TABLE: std::sync::OnceLock<[[[Entry; 3]; 5]; 3]> = std::sync::OnceLock::new();
     let block_idx = match block_log2 {
         8 => 0,
         12 => 1,
         16 => 2,
-        _ => return [&[], &[], &[]],
+        _ => return ([&[], &[], &[]], None),
     };
     let table = TABLE.get_or_init(|| {
         const BLOCKS: [u32; 3] = [8, 12, 16];
@@ -298,9 +393,11 @@ fn cached_pattern(kind: usize, element_log2: u32, block_log2: u32) -> [&'static 
             std::array::from_fn(|el| {
                 std::array::from_fn(|bi| {
                     let axes = pattern(k, el as u32, BLOCKS[bi]);
-                    axes.map(|bits| -> &'static [u32] {
+                    let pat = axes.map(|bits| -> &'static [u32] {
                         Box::leak(spread(&bits).into_boxed_slice())
-                    })
+                    });
+                    let plan = build_static_tile_plan(pat[0], pat[1], 1usize << el, 1usize << BLOCKS[bi]);
+                    (pat, plan)
                 })
             })
         })
@@ -472,6 +569,7 @@ impl Layout {
             first_tail_mip: d.mips,
             mips,
             pattern: [&[], &[], &[]],
+            tile_plan: None,
             mip_runs: std::sync::OnceLock::new(),
         }
     }
@@ -634,15 +732,17 @@ impl Layout {
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
         let addressable = !d.swizzle.xor() && d.samples == 1;
-        let pattern: [&'static [u32]; 3] = if addressable {
+        let (pattern, tile_plan) = if addressable {
             let kind = if thick {
                 2
             } else {
                 usize::from(d.swizzle.display())
             };
-            cached_pattern(kind, element_log2, block_log2)
+            let (pat, plan) = cached_pattern(kind, element_log2, block_log2);
+            let plan = plan.filter(|p| p.y_local.len() == block[1] as usize && pat[0].len() == block[0] as usize);
+            (pat, plan)
         } else {
-            [&[], &[], &[]]
+            ([&[] as &[u32], &[], &[]], None)
         };
         Layout {
             desc: d,
@@ -655,6 +755,7 @@ impl Layout {
             first_tail_mip,
             mips,
             pattern,
+            tile_plan,
             mip_runs: std::sync::OnceLock::new(),
         }
     }
@@ -894,6 +995,31 @@ impl Layout {
         if tiled_len < self.bytes_from(mip) as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        if self.desc.swizzle == Swizzle::LINEAR {
+            let tiled_row_pitch = m.pitch as usize * n;
+            let mh = m.height as usize;
+            let same_pitch = row_pitch == tiled_row_pitch && mh > 1;
+            let whole_slice_bytes = (mh - 1) * row_pitch + bytes;
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let tiled_base = (u64::from(s) * self.slice_size + m.offset) as usize;
+                let lin_base = z as usize * depth_pitch;
+                if same_pitch && tiled_base + whole_slice_bytes <= tiled_len && lin_base + whole_slice_bytes <= linear_len {
+                    copy_run_unchecked::<DETILE>(src, dst, tiled_base, lin_base, whole_slice_bytes);
+                } else {
+                    for y in 0..mh {
+                        copy_run::<DETILE>(
+                            src,
+                            dst,
+                            tiled_base + y * tiled_row_pitch,
+                            lin_base + y * row_pitch,
+                            bytes,
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
         if detile_avx2_enabled()
             && try_walk_tiles::<DETILE>(self, src, dst, m, first, depth, row_pitch, depth_pitch)
         {
@@ -1035,7 +1161,7 @@ fn try_walk_tiles<const DETILE: bool>(
     const MAX_BH: usize = 256;
 
     let tile_bytes = layout.alignment as usize;
-    if !matches!(tile_bytes, 4096 | 65536)
+    if !matches!(tile_bytes, 256 | 4096 | 65536)
         || layout.desc.swizzle == Swizzle::LINEAR
         || layout.pattern[0].is_empty()
     {
@@ -1056,11 +1182,12 @@ fn try_walk_tiles<const DETILE: bool>(
     let px = layout.pattern[0];
     let py = layout.pattern[1];
     let tiled_len = if DETILE { src.len() } else { dst.len() };
-    let mut full_cols = [0u16; MAX_RUNS];
-    let mut y_local = [0u16; MAX_BH];
+    let mut stack_cols = [0u16; MAX_RUNS];
+    let mut stack_y = [0u16; MAX_BH];
 
     let (
-        full_len,
+        full_cols_slice,
+        y_local_slice,
         chunk,
         col_or,
         y_or,
@@ -1073,6 +1200,21 @@ fn try_walk_tiles<const DETILE: bool>(
         partial_tail_lin,
         partial_tail_off,
         tiles_span_bytes,
+    ): (
+        &[u16],
+        &[u16],
+        usize,
+        u16,
+        u32,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
     ) = if let Some(tail) = m.tail {
         let tx = tail.x as usize;
         let ty = tail.y as usize;
@@ -1107,7 +1249,7 @@ fn try_walk_tiles<const DETILE: bool>(
                     if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || runs_len >= MAX_RUNS {
                         return false;
                     }
-                    full_cols[runs_len] = first_tiled as u16;
+                    stack_cols[runs_len] = first_tiled as u16;
                     col_or |= first_tiled as u16;
                     runs_len += 1;
                     first_tiled = off;
@@ -1118,7 +1260,7 @@ fn try_walk_tiles<const DETILE: bool>(
             if chunk == 0 {
                 if matches!(last_len, 8 | 16 | 32 | 64) && first_tiled < tile_bytes && (first_tiled & (last_len - 1)) == 0 {
                     chunk = last_len;
-                    full_cols[0] = first_tiled as u16;
+                    stack_cols[0] = first_tiled as u16;
                     col_or |= first_tiled as u16;
                     runs_len = 1;
                 } else {
@@ -1135,7 +1277,7 @@ fn try_walk_tiles<const DETILE: bool>(
                 if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || runs_len >= MAX_RUNS {
                     return false;
                 }
-                full_cols[runs_len] = first_tiled as u16;
+                stack_cols[runs_len] = first_tiled as u16;
                 col_or |= first_tiled as u16;
                 runs_len += 1;
             } else if last_len < chunk && first_tiled < tile_bytes {
@@ -1153,7 +1295,7 @@ fn try_walk_tiles<const DETILE: bool>(
             if off >= tile_bytes as u32 {
                 return false;
             }
-            y_local[y] = off as u16;
+            stack_y[y] = off as u16;
             y_or |= off;
         }
         if (chunk > 1 && (y_or & (chunk as u32 - 1)) != 0) || (y_or & u32::from(col_or)) != 0 {
@@ -1169,7 +1311,8 @@ fn try_walk_tiles<const DETILE: bool>(
             }
         }
         (
-            runs_len,
+            &stack_cols[..runs_len],
+            &stack_y[..mh],
             chunk,
             col_or,
             y_or,
@@ -1184,67 +1327,15 @@ fn try_walk_tiles<const DETILE: bool>(
             tile_bytes,
         )
     } else {
-        // Build full-tile intra-block column offsets on the stack from `layout.pattern[0]`.
-        let mut full_len = 0usize;
-        let mut chunk = 0usize;
-        let mut col_or = 0u16;
-        {
-            let mut first_lin = 0usize;
-            let mut first_tiled = px[0] as usize;
-            for x in 1..bw as usize {
-                let off = px[x] as usize;
-                let at = x * n;
-                if off != first_tiled + (at - first_lin) {
-                    let run_len = at - first_lin;
-                    if chunk == 0 {
-                        if !matches!(run_len, 8 | 16 | 32 | 64) {
-                            return false;
-                        }
-                        chunk = run_len;
-                    } else if run_len != chunk {
-                        return false;
-                    }
-                    if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || full_len >= MAX_RUNS {
-                        return false;
-                    }
-                    full_cols[full_len] = first_tiled as u16;
-                    col_or |= first_tiled as u16;
-                    full_len += 1;
-                    first_tiled = off;
-                    first_lin = at;
-                }
-            }
-            let tile_row_bytes = bw as usize * n;
-            let last_len = tile_row_bytes - first_lin;
-            if chunk == 0 {
-                if !matches!(last_len, 8 | 16 | 32 | 64) {
-                    return false;
-                }
-                chunk = last_len;
-            } else if last_len != chunk {
-                return false;
-            }
-            if first_tiled >= tile_bytes || (first_tiled & (chunk - 1)) != 0 || full_len >= MAX_RUNS {
-                return false;
-            }
-            full_cols[full_len] = first_tiled as u16;
-            col_or |= first_tiled as u16;
-            full_len += 1;
-        }
-
-        // Copy intra-tile row offsets to stack and verify alignment & disjointness from `col_or`.
-        let mut y_or = 0u32;
-        for y in 0..bh as usize {
-            let off = py[y];
-            if off >= tile_bytes as u32 {
-                return false;
-            }
-            y_local[y] = off as u16;
-            y_or |= off;
-        }
-        if (y_or & (chunk as u32 - 1)) != 0 || (y_or & u32::from(col_or)) != 0 {
+        // O(1) precomputed static full-tile plan from `cached_pattern` (zero setup loops).
+        let Some(plan) = layout.tile_plan else {
             return false;
-        }
+        };
+        let full_cols = plan.full_cols;
+        let y_local = plan.y_local;
+        let chunk = plan.chunk;
+        let col_or = plan.col_or;
+        let y_or = plan.y_or;
 
         let bw_shift = bw.trailing_zeros();
         let pitch_blocks = (m.pitch >> bw_shift) as usize;
@@ -1261,7 +1352,7 @@ fn try_walk_tiles<const DETILE: bool>(
         let partial_tail_len = rem_bytes % chunk;
         let partial_tail_lin = partial_full_chunks * chunk;
         let partial_tail_off = if partial_tail_len > 0 {
-            if partial_full_chunks >= full_len {
+            if partial_full_chunks >= full_cols.len() {
                 return false;
             }
             full_cols[partial_full_chunks] as usize
@@ -1287,7 +1378,8 @@ fn try_walk_tiles<const DETILE: bool>(
             None => return false,
         };
         (
-            full_len,
+            full_cols,
+            y_local,
             chunk,
             col_or,
             y_or,
@@ -1325,8 +1417,8 @@ fn try_walk_tiles<const DETILE: bool>(
         }
     }
 
-    let full_cols_slice = &full_cols[..full_len];
-    let partial_cols_slice = &full_cols[..partial_full_chunks];
+    let partial_cols_slice = &full_cols_slice[..partial_full_chunks];
+    let y_local = y_local_slice;
     let tile_row_bytes = bw as usize * n;
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");

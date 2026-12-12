@@ -290,8 +290,11 @@ impl Plan {
         kernels: FloatKernels,
     ) {
         let b = self.fft_size;
-        let mut raw_re = [0f32; MAX_HALF_FFT];
-        let mut raw_im = [0f32; MAX_HALF_FFT];
+        let mut raw_re_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        let mut raw_im_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        // SAFETY: `raw_re[..b]` and `raw_im[..b]` are written completely (`0` and `1..b`) before reading.
+        let raw_re = unsafe { std::slice::from_raw_parts_mut(raw_re_u.as_mut_ptr().cast::<f32>(), b) };
+        let raw_im = unsafe { std::slice::from_raw_parts_mut(raw_im_u.as_mut_ptr().cast::<f32>(), b) };
         raw_re[0] = y_re[0];
         raw_im[0] = y_re[0];
         let wr_tab = &self.rfft_cos;
@@ -302,12 +305,12 @@ impl Plan {
             if kernels.fma {
                 // SAFETY: `kernels.vector && kernels.fma` + `avx2` verified; `b >= 16`.
                 k = unsafe {
-                    pack_irfft_avx2_fma(y_re, y_im, wr_tab, wi_tab, &mut raw_re[..b], &mut raw_im[..b], b)
+                    pack_irfft_avx2_fma(y_re, y_im, wr_tab, wi_tab, raw_re, raw_im, b)
                 };
             } else {
                 // SAFETY: `kernels.vector` + `avx2` verified; non-FMA is bit-exact with scalar.
                 k = unsafe {
-                    pack_irfft_avx2(y_re, y_im, wr_tab, wi_tab, &mut raw_re[..b], &mut raw_im[..b], b)
+                    pack_irfft_avx2(y_re, y_im, wr_tab, wi_tab, raw_re, raw_im, b)
                 };
             }
         }
@@ -325,10 +328,17 @@ impl Plan {
             raw_im[k] = si + (wr * dr + wi * di);
             k += 1;
         }
-        for (dst, &src) in self.perm.iter().enumerate() {
-            let s = usize::from(src);
-            u_re[dst] = raw_re[s];
-            u_im[dst] = raw_im[s];
+        // SAFETY: `self.perm.len() == b == u_re.len() == u_im.len()`, every `src < b`.
+        unsafe {
+            let rr = raw_re.as_ptr();
+            let ri = raw_im.as_ptr();
+            let ur = u_re.as_mut_ptr();
+            let ui = u_im.as_mut_ptr();
+            for (dst, &src) in self.perm.iter().enumerate() {
+                let s = usize::from(src);
+                *ur.add(dst) = *rr.add(s);
+                *ui.add(dst) = *ri.add(s);
+            }
         }
     }
 }
@@ -1087,12 +1097,13 @@ unsafe fn mac_tiled_avx_fma(
     }
 }
 
-/// Bin-tiled fused AVX-512F+FMA complex MAC: keeps 32 bins (`ar0/ai0/ar1/ai1` in
-/// 4 ZMM registers) resident across all active partitions, halving outer bin-tile
-/// iterations and doubling memory/FMA throughput on Zen 4 / AVX-512 CPUs.
+/// Bin-tiled fused AVX-512F+FMA complex MAC: tiles 64 bins (`4 × 16`) with 16 split
+/// ZMM accumulators (`ar_p, ar_n, ai_p, ai_n` per 16-bin vector) so each accumulator
+/// has only 1 FMA per partition (2× ILP over chained `fmadd`+`fnmadd`), hoisting
+/// `base.add(k)` out of the inner partition loop.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::incompatible_msrv)]
 unsafe fn mac_tiled_avx512_fma(
     h_re: &[f32],
     h_im: &[f32],
@@ -1120,47 +1131,149 @@ unsafe fn mac_tiled_avx512_fma(
     let (h_first, x_first) = pairs[0];
     let rest = &pairs[1..];
 
-    let mut k = 0;
-    while k + 32 <= b {
+    let mut k = 0usize;
+    while k + 64 <= b {
         unsafe {
-            let hr0 = _mm512_loadu_ps(hr_base.add(h_first + k));
-            let hi0 = _mm512_loadu_ps(hi_base.add(h_first + k));
-            let xr0 = _mm512_loadu_ps(xr_base.add(x_first + k));
-            let xi0 = _mm512_loadu_ps(xi_base.add(x_first + k));
-            let mut ar0 = _mm512_fnmadd_ps(xi0, hi0, _mm512_mul_ps(xr0, hr0));
-            let mut ai0 = _mm512_fmadd_ps(xi0, hr0, _mm512_mul_ps(xr0, hi0));
+            let hr_k = hr_base.add(k);
+            let hi_k = hi_base.add(k);
+            let xr_k = xr_base.add(k);
+            let xi_k = xi_base.add(k);
 
-            let hr1 = _mm512_loadu_ps(hr_base.add(h_first + k + 16));
-            let hi1 = _mm512_loadu_ps(hi_base.add(h_first + k + 16));
-            let xr1 = _mm512_loadu_ps(xr_base.add(x_first + k + 16));
-            let xi1 = _mm512_loadu_ps(xi_base.add(x_first + k + 16));
-            let mut ar1 = _mm512_fnmadd_ps(xi1, hi1, _mm512_mul_ps(xr1, hr1));
-            let mut ai1 = _mm512_fmadd_ps(xi1, hr1, _mm512_mul_ps(xr1, hi1));
+            let hr0 = _mm512_loadu_ps(hr_k.add(h_first));
+            let hi0 = _mm512_loadu_ps(hi_k.add(h_first));
+            let xr0 = _mm512_loadu_ps(xr_k.add(x_first));
+            let xi0 = _mm512_loadu_ps(xi_k.add(x_first));
+            let mut ar0_p = _mm512_mul_ps(xr0, hr0);
+            let mut ar0_n = _mm512_mul_ps(xi0, hi0);
+            let mut ai0_p = _mm512_mul_ps(xr0, hi0);
+            let mut ai0_n = _mm512_mul_ps(xi0, hr0);
+
+            let hr1 = _mm512_loadu_ps(hr_k.add(h_first + 16));
+            let hi1 = _mm512_loadu_ps(hi_k.add(h_first + 16));
+            let xr1 = _mm512_loadu_ps(xr_k.add(x_first + 16));
+            let xi1 = _mm512_loadu_ps(xi_k.add(x_first + 16));
+            let mut ar1_p = _mm512_mul_ps(xr1, hr1);
+            let mut ar1_n = _mm512_mul_ps(xi1, hi1);
+            let mut ai1_p = _mm512_mul_ps(xr1, hi1);
+            let mut ai1_n = _mm512_mul_ps(xi1, hr1);
+
+            let hr2 = _mm512_loadu_ps(hr_k.add(h_first + 32));
+            let hi2 = _mm512_loadu_ps(hi_k.add(h_first + 32));
+            let xr2 = _mm512_loadu_ps(xr_k.add(x_first + 32));
+            let xi2 = _mm512_loadu_ps(xi_k.add(x_first + 32));
+            let mut ar2_p = _mm512_mul_ps(xr2, hr2);
+            let mut ar2_n = _mm512_mul_ps(xi2, hi2);
+            let mut ai2_p = _mm512_mul_ps(xr2, hi2);
+            let mut ai2_n = _mm512_mul_ps(xi2, hr2);
+
+            let hr3 = _mm512_loadu_ps(hr_k.add(h_first + 48));
+            let hi3 = _mm512_loadu_ps(hi_k.add(h_first + 48));
+            let xr3 = _mm512_loadu_ps(xr_k.add(x_first + 48));
+            let xi3 = _mm512_loadu_ps(xi_k.add(x_first + 48));
+            let mut ar3_p = _mm512_mul_ps(xr3, hr3);
+            let mut ar3_n = _mm512_mul_ps(xi3, hi3);
+            let mut ai3_p = _mm512_mul_ps(xr3, hi3);
+            let mut ai3_n = _mm512_mul_ps(xi3, hr3);
 
             for &(hp, xp) in rest {
-                let hr0 = _mm512_loadu_ps(hr_base.add(hp + k));
-                let hi0 = _mm512_loadu_ps(hi_base.add(hp + k));
-                let xr0 = _mm512_loadu_ps(xr_base.add(xp + k));
-                let xi0 = _mm512_loadu_ps(xi_base.add(xp + k));
-                ar0 = _mm512_fmadd_ps(xr0, hr0, ar0);
-                ai0 = _mm512_fmadd_ps(xr0, hi0, ai0);
-                ar0 = _mm512_fnmadd_ps(xi0, hi0, ar0);
-                ai0 = _mm512_fmadd_ps(xi0, hr0, ai0);
+                let hr0 = _mm512_loadu_ps(hr_k.add(hp));
+                let hi0 = _mm512_loadu_ps(hi_k.add(hp));
+                let xr0 = _mm512_loadu_ps(xr_k.add(xp));
+                let xi0 = _mm512_loadu_ps(xi_k.add(xp));
+                ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
+                ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
+                ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
+                ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
 
-                let hr1 = _mm512_loadu_ps(hr_base.add(hp + k + 16));
-                let hi1 = _mm512_loadu_ps(hi_base.add(hp + k + 16));
-                let xr1 = _mm512_loadu_ps(xr_base.add(xp + k + 16));
-                let xi1 = _mm512_loadu_ps(xi_base.add(xp + k + 16));
-                ar1 = _mm512_fmadd_ps(xr1, hr1, ar1);
-                ai1 = _mm512_fmadd_ps(xr1, hi1, ai1);
-                ar1 = _mm512_fnmadd_ps(xi1, hi1, ar1);
-                ai1 = _mm512_fmadd_ps(xi1, hr1, ai1);
+                let hr1 = _mm512_loadu_ps(hr_k.add(hp + 16));
+                let hi1 = _mm512_loadu_ps(hi_k.add(hp + 16));
+                let xr1 = _mm512_loadu_ps(xr_k.add(xp + 16));
+                let xi1 = _mm512_loadu_ps(xi_k.add(xp + 16));
+                ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
+                ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
+                ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
+                ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
+
+                let hr2 = _mm512_loadu_ps(hr_k.add(hp + 32));
+                let hi2 = _mm512_loadu_ps(hi_k.add(hp + 32));
+                let xr2 = _mm512_loadu_ps(xr_k.add(xp + 32));
+                let xi2 = _mm512_loadu_ps(xi_k.add(xp + 32));
+                ar2_p = _mm512_fmadd_ps(xr2, hr2, ar2_p);
+                ar2_n = _mm512_fmadd_ps(xi2, hi2, ar2_n);
+                ai2_p = _mm512_fmadd_ps(xr2, hi2, ai2_p);
+                ai2_n = _mm512_fmadd_ps(xi2, hr2, ai2_n);
+
+                let hr3 = _mm512_loadu_ps(hr_k.add(hp + 48));
+                let hi3 = _mm512_loadu_ps(hi_k.add(hp + 48));
+                let xr3 = _mm512_loadu_ps(xr_k.add(xp + 48));
+                let xi3 = _mm512_loadu_ps(xi_k.add(xp + 48));
+                ar3_p = _mm512_fmadd_ps(xr3, hr3, ar3_p);
+                ar3_n = _mm512_fmadd_ps(xi3, hi3, ar3_n);
+                ai3_p = _mm512_fmadd_ps(xr3, hi3, ai3_p);
+                ai3_n = _mm512_fmadd_ps(xi3, hr3, ai3_n);
             }
 
-            _mm512_storeu_ps(sr.add(k), ar0);
-            _mm512_storeu_ps(si.add(k), ai0);
-            _mm512_storeu_ps(sr.add(k + 16), ar1);
-            _mm512_storeu_ps(si.add(k + 16), ai1);
+            _mm512_storeu_ps(sr.add(k), _mm512_sub_ps(ar0_p, ar0_n));
+            _mm512_storeu_ps(si.add(k), _mm512_add_ps(ai0_p, ai0_n));
+            _mm512_storeu_ps(sr.add(k + 16), _mm512_sub_ps(ar1_p, ar1_n));
+            _mm512_storeu_ps(si.add(k + 16), _mm512_add_ps(ai1_p, ai1_n));
+            _mm512_storeu_ps(sr.add(k + 32), _mm512_sub_ps(ar2_p, ar2_n));
+            _mm512_storeu_ps(si.add(k + 32), _mm512_add_ps(ai2_p, ai2_n));
+            _mm512_storeu_ps(sr.add(k + 48), _mm512_sub_ps(ar3_p, ar3_n));
+            _mm512_storeu_ps(si.add(k + 48), _mm512_add_ps(ai3_p, ai3_n));
+        }
+        k += 64;
+    }
+
+    while k + 32 <= b {
+        unsafe {
+            let hr_k = hr_base.add(k);
+            let hi_k = hi_base.add(k);
+            let xr_k = xr_base.add(k);
+            let xi_k = xi_base.add(k);
+
+            let hr0 = _mm512_loadu_ps(hr_k.add(h_first));
+            let hi0 = _mm512_loadu_ps(hi_k.add(h_first));
+            let xr0 = _mm512_loadu_ps(xr_k.add(x_first));
+            let xi0 = _mm512_loadu_ps(xi_k.add(x_first));
+            let mut ar0_p = _mm512_mul_ps(xr0, hr0);
+            let mut ar0_n = _mm512_mul_ps(xi0, hi0);
+            let mut ai0_p = _mm512_mul_ps(xr0, hi0);
+            let mut ai0_n = _mm512_mul_ps(xi0, hr0);
+
+            let hr1 = _mm512_loadu_ps(hr_k.add(h_first + 16));
+            let hi1 = _mm512_loadu_ps(hi_k.add(h_first + 16));
+            let xr1 = _mm512_loadu_ps(xr_k.add(x_first + 16));
+            let xi1 = _mm512_loadu_ps(xi_k.add(x_first + 16));
+            let mut ar1_p = _mm512_mul_ps(xr1, hr1);
+            let mut ar1_n = _mm512_mul_ps(xi1, hi1);
+            let mut ai1_p = _mm512_mul_ps(xr1, hi1);
+            let mut ai1_n = _mm512_mul_ps(xi1, hr1);
+
+            for &(hp, xp) in rest {
+                let hr0 = _mm512_loadu_ps(hr_k.add(hp));
+                let hi0 = _mm512_loadu_ps(hi_k.add(hp));
+                let xr0 = _mm512_loadu_ps(xr_k.add(xp));
+                let xi0 = _mm512_loadu_ps(xi_k.add(xp));
+                ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
+                ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
+                ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
+                ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
+
+                let hr1 = _mm512_loadu_ps(hr_k.add(hp + 16));
+                let hi1 = _mm512_loadu_ps(hi_k.add(hp + 16));
+                let xr1 = _mm512_loadu_ps(xr_k.add(xp + 16));
+                let xi1 = _mm512_loadu_ps(xi_k.add(xp + 16));
+                ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
+                ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
+                ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
+                ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
+            }
+
+            _mm512_storeu_ps(sr.add(k), _mm512_sub_ps(ar0_p, ar0_n));
+            _mm512_storeu_ps(si.add(k), _mm512_add_ps(ai0_p, ai0_n));
+            _mm512_storeu_ps(sr.add(k + 16), _mm512_sub_ps(ar1_p, ar1_n));
+            _mm512_storeu_ps(si.add(k + 16), _mm512_add_ps(ai1_p, ai1_n));
         }
         k += 32;
     }
@@ -1389,14 +1502,17 @@ impl Convolver {
         if !silent {
             // Pack real input `x[0..b]` (with zero-padded second half `x[b..2b] = 0`)
             // into a size-`b` complex array `z[m] = x[2m] + i*x[2m+1]` for `m < b/2`.
-            let mut raw_re = [0f32; MAX_HALF_FFT];
-            let mut raw_im = [0f32; MAX_HALF_FFT];
+            let mut raw_re_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+            let mut raw_im_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+            // SAFETY: `[0..pairs]` is populated below and `[pairs..b]` is explicitly zeroed before reading.
+            let raw_re = unsafe { std::slice::from_raw_parts_mut(raw_re_u.as_mut_ptr().cast::<f32>(), b) };
+            let raw_im = unsafe { std::slice::from_raw_parts_mut(raw_im_u.as_mut_ptr().cast::<f32>(), b) };
             let pairs = in_len / 2;
             let (mut m, mut any_nonzero) = (0usize, false);
             #[cfg(target_arch = "x86_64")]
             if kernels.vector && pairs >= 8 && larp_simd::cpu().avx2 {
                 // SAFETY: `avx2` verified; `2 * pairs <= in_len <= input.len()`, `pairs <= b/2 <= MAX_HALF_FFT`.
-                let (done, nz) = unsafe { deinterleave_finite_avx2(input, &mut raw_re, &mut raw_im, pairs) };
+                let (done, nz) = unsafe { deinterleave_finite_avx2(input, raw_re, raw_im, pairs) };
                 m = done;
                 any_nonzero = nz;
             }
@@ -1410,24 +1526,38 @@ impl Convolver {
                 any_nonzero |= fa != 0.0 || fc != 0.0;
                 m += 1;
             }
-            if in_len % 2 == 1 {
+            let zero_re_from = if in_len % 2 == 1 {
                 let a = input[in_len - 1];
                 let fa = if a.is_finite() { a } else { 0.0 };
                 raw_re[pairs] = fa;
                 any_nonzero |= fa != 0.0;
-            }
+                pairs + 1
+            } else {
+                pairs
+            };
             if any_nonzero {
-                let mut re = [0f32; MAX_HALF_FFT];
-                let mut im = [0f32; MAX_HALF_FFT];
-                for (dst, &src) in fft.perm.iter().enumerate() {
-                    let s = usize::from(src);
-                    re[dst] = raw_re[s];
-                    im[dst] = raw_im[s];
+                raw_re[zero_re_from..b].fill(0.0);
+                raw_im[pairs..b].fill(0.0);
+                let mut re_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+                let mut im_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+                // SAFETY: `fft.perm` writes every `dst in 0..b` from initialized `raw_re/raw_im[0..b]`.
+                let re = unsafe { std::slice::from_raw_parts_mut(re_u.as_mut_ptr().cast::<f32>(), b) };
+                let im = unsafe { std::slice::from_raw_parts_mut(im_u.as_mut_ptr().cast::<f32>(), b) };
+                unsafe {
+                    let rr = raw_re.as_ptr();
+                    let ri = raw_im.as_ptr();
+                    let dr = re.as_mut_ptr();
+                    let di = im.as_mut_ptr();
+                    for (dst, &src) in fft.perm.iter().enumerate() {
+                        let s = usize::from(src);
+                        *dr.add(dst) = *rr.add(s);
+                        *di.add(dst) = *ri.add(s);
+                    }
                 }
-                fft.run_permuted(&mut re[..b], &mut im[..b], false, kernels);
+                fft.run_permuted(re, im, false, kernels);
                 fft.unpack_rfft(
-                    &re[..b],
-                    &im[..b],
+                    re,
+                    im,
                     &mut self.x_re[slot..slot + b],
                     &mut self.x_im[slot..slot + b],
                     kernels,
@@ -1461,8 +1591,11 @@ impl Convolver {
             return;
         }
 
-        let mut yr = [0f32; MAX_HALF_FFT];
-        let mut yi = [0f32; MAX_HALF_FFT];
+        let mut yr_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        let mut yi_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        // SAFETY: `mac_*` unconditionally initializes all `0..b` elements of `yr` and `yi`.
+        let yr = unsafe { std::slice::from_raw_parts_mut(yr_u.as_mut_ptr().cast::<f32>(), b) };
+        let yi = unsafe { std::slice::from_raw_parts_mut(yi_u.as_mut_ptr().cast::<f32>(), b) };
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {
@@ -1475,8 +1608,8 @@ impl Convolver {
                             &self.x_re,
                             &self.x_im,
                             &self.active_pairs,
-                            &mut yr[..b],
-                            &mut yi[..b],
+                            yr,
+                            yi,
                             b,
                         );
                     }
@@ -1489,8 +1622,8 @@ impl Convolver {
                             &self.x_re,
                             &self.x_im,
                             &self.active_pairs,
-                            &mut yr[..b],
-                            &mut yi[..b],
+                            yr,
+                            yi,
                             b,
                         );
                     }
@@ -1504,8 +1637,8 @@ impl Convolver {
                         &self.x_re,
                         &self.x_im,
                         &self.active_pairs,
-                        &mut yr[..b],
-                        &mut yi[..b],
+                        yr,
+                        yi,
                         b,
                     );
                 }
@@ -1523,18 +1656,21 @@ impl Convolver {
                 &self.x_re,
                 &self.x_im,
                 &self.active_pairs,
-                &mut yr[..b],
-                &mut yi[..b],
+                yr,
+                yi,
                 b,
             );
         }
 
         // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = 0).
         yi[0] = 0.0;
-        let mut ur = [0f32; MAX_HALF_FFT];
-        let mut ui = [0f32; MAX_HALF_FFT];
-        fft.pack_irfft_permuted(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b], kernels);
-        fft.run_permuted(&mut ur[..b], &mut ui[..b], true, kernels);
+        let mut ur_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        let mut ui_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        // SAFETY: `pack_irfft_permuted` initializes all `0..b` elements of `ur` and `ui`.
+        let ur = unsafe { std::slice::from_raw_parts_mut(ur_u.as_mut_ptr().cast::<f32>(), b) };
+        let ui = unsafe { std::slice::from_raw_parts_mut(ui_u.as_mut_ptr().cast::<f32>(), b) };
+        fft.pack_irfft_permuted(yr, yi, ur, ui, kernels);
+        fft.run_permuted(ur, ui, true, kernels);
         let scale = gain / n as f32;
         let out_pairs = out_n / 2;
         let mut j = 0usize;

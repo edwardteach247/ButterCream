@@ -421,13 +421,20 @@ unsafe fn drain_slots_block_avx512<F: FnMut(*mut u8, usize)>(
 #[target_feature(enable = "avx512f")]
 #[allow(clippy::incompatible_msrv)]
 unsafe fn clear_slots_avx512_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut release: F) {
-    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_or_si512, _mm512_test_epi64_mask};
+    use std::arch::x86_64::{
+        __m512i, _mm512_loadu_si512, _mm512_or_si512, _mm512_ternarylogic_epi64,
+        _mm512_test_epi64_mask,
+    };
+
+    const _: () = assert!(CLEAR_SLOTS_COUNT % 64 == 8);
+    const FULL_END: usize = CLEAR_SLOTS_COUNT - 8;
 
     let base_ptr = unsafe { ctx.add(CLEAR_SLOTS_START) as *mut usize };
     let mut i = 0usize;
-    // Unroll 8 ZMMs (64 pointers = 512 bytes/iter); 95.8% of blocks are all-zero,
-    // so outlining the non-zero drain keeps the scan loop compact (~12 instructions).
-    while i + 64 <= CLEAR_SLOTS_COUNT {
+    // Unroll 8 ZMMs (64 pointers = 512 bytes/iter) with 3-input `vpternlogq(0xFE)`
+    // OR reduction (3 ternary ORs + 1 binary OR = 4 ops instead of 7); 95.8% of blocks
+    // are all-zero, so outlining the non-zero drain keeps the scan loop compact.
+    while i < FULL_END {
         let p = unsafe { base_ptr.add(i) };
         let v0 = unsafe { _mm512_loadu_si512(p as *const __m512i) };
         let v1 = unsafe { _mm512_loadu_si512(p.add(8) as *const __m512i) };
@@ -437,23 +444,20 @@ unsafe fn clear_slots_avx512_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut re
         let v5 = unsafe { _mm512_loadu_si512(p.add(40) as *const __m512i) };
         let v6 = unsafe { _mm512_loadu_si512(p.add(48) as *const __m512i) };
         let v7 = unsafe { _mm512_loadu_si512(p.add(56) as *const __m512i) };
-        let a01 = _mm512_or_si512(v0, v1);
-        let a23 = _mm512_or_si512(v2, v3);
-        let a45 = _mm512_or_si512(v4, v5);
-        let a67 = _mm512_or_si512(v6, v7);
-        let any = _mm512_or_si512(_mm512_or_si512(a01, a23), _mm512_or_si512(a45, a67));
+        let a = _mm512_ternarylogic_epi64::<0xFE>(v0, v1, v2);
+        let b = _mm512_ternarylogic_epi64::<0xFE>(v3, v4, v5);
+        let c = _mm512_or_si512(v6, v7);
+        let any = _mm512_ternarylogic_epi64::<0xFE>(a, b, c);
         if _mm512_test_epi64_mask(any, any) != 0 {
             unsafe { drain_slots_block_avx512(ctx, p, 8, &mut release) };
         }
         i += 64;
     }
-    while i < CLEAR_SLOTS_COUNT {
-        let p = unsafe { base_ptr.add(i) };
-        let v = unsafe { _mm512_loadu_si512(p as *const __m512i) };
-        if _mm512_test_epi64_mask(v, v) != 0 {
-            unsafe { drain_slots_block_avx512(ctx, p, 1, &mut release) };
-        }
-        i += 8;
+    // Exact static 8-slot tail (`2,248 = 35 * 64 + 8`).
+    let tail_p = unsafe { base_ptr.add(FULL_END) };
+    let v_tail = unsafe { _mm512_loadu_si512(tail_p as *const __m512i) };
+    if _mm512_test_epi64_mask(v_tail, v_tail) != 0 {
+        unsafe { drain_slots_block_avx512(ctx, tail_p, 1, &mut release) };
     }
 }
 
@@ -532,6 +536,31 @@ unsafe fn clear_slots_scalar_with<F: FnMut(*mut u8, usize)>(ctx: *mut u8, mut re
 #[cfg(test)]
 unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
     unsafe { clear_slots_scalar_with(ctx, |c, v| release(c, v)) };
+}
+
+/// Direct AVX-512F detour entry installed at load time on AVX-512 hosts.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+pub unsafe extern "win64" fn recomp_clear_bound_descriptor_slots_avx512(ctx: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe {
+        let pre: ClearPreFn = std::mem::transmute(base + CLEAR_SLOTS_PRE_RVA);
+        pre(ctx);
+        let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
+        let page_size = *((base + RING_PAGE_SIZE_RVA) as *const u32);
+        let records_base = *((base + RING_RECORDS_PTR_RVA) as *const usize);
+        let release = |c: *mut u8, val: usize| {
+            let _ = super::ring::release_page_users_inner(
+                c,
+                val as *mut u8,
+                ring_base,
+                page_size,
+                records_base,
+            );
+        };
+        clear_slots_avx512_with(ctx, release);
+    }
 }
 
 pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
@@ -1592,12 +1621,24 @@ pub(crate) unsafe fn apply(
     IMAGE_BASE.store(base, Release);
     ROOTSIZE_LEARNED.store(rootsize_learned.map_or(0, |f| f as usize), Release);
 
+    let clear_slots_entry = {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            recomp_clear_bound_descriptor_slots_avx512 as *const () as usize
+        } else {
+            recomp_clear_bound_descriptor_slots as *const () as usize
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            recomp_clear_bound_descriptor_slots as *const () as usize
+        }
+    };
     let targets = [
         FunctionTarget {
             name: "vic_ClearBoundDescriptorSlots",
             offset: CLEAR_BOUND_SLOTS_RVA,
             prologue: CLEAR_BOUND_SLOTS_PROLOGUE,
-            replacement: recomp_clear_bound_descriptor_slots as *const () as usize,
+            replacement: clear_slots_entry,
         },
         FunctionTarget {
             name: "vic_BindGraphicsDescriptorTables",

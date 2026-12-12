@@ -79,7 +79,7 @@ thread_local! {
 #[inline]
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
-    NOTE.set((table, layout));
+    NOTE.with(|cell| cell.set((table, layout)));
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at

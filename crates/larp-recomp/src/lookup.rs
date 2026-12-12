@@ -166,9 +166,12 @@ unsafe fn lookup_shader_param_avx512(
     needle: u32,
 ) -> u8 {
     use std::arch::x86_64::{
-        __m512i, _mm512_and_si512, _mm512_loadu_si512, _mm512_mask_cmpeq_epi32_mask,
-        _mm512_maskz_loadu_epi32, _mm512_set1_epi32,
+        __m512i, _MM_HINT_T0, _mm_prefetch, _mm512_and_si512, _mm512_loadu_si512,
+        _mm512_mask_cmpeq_epi32_mask, _mm512_maskz_loadu_epi32, _mm512_set1_epi32,
     };
+
+    const TAIL_LOAD_MASKS: [u16; 8] = [0, 0x0003, 0x000F, 0x003F, 0x00FF, 0x03FF, 0x0FFF, 0x3FFF];
+    const TAIL_KEY_MASKS: [u16; 8] = [0, 0x0001, 0x0005, 0x0015, 0x0055, 0x0155, 0x0555, 0x1555];
 
     let v_mask = _mm512_set1_epi32(!3u32 as i32);
     let v_needle = _mm512_set1_epi32((needle << 2) as i32);
@@ -176,6 +179,9 @@ unsafe fn lookup_shader_param_avx512(
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
     unsafe {
         for i in 0..count {
+            if i + 1 < count {
+                _mm_prefetch((*array.add(i + 1)).cast(), _MM_HINT_T0);
+            }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
             let n = table.add(3).read() as usize;
@@ -203,8 +209,8 @@ unsafe fn lookup_shader_param_avx512(
             }
             if !matched && j < n {
                 let rem = n - j; // 1..=7 pairs -> 2..=14 dwords
-                let load_mask = ((1u32 << (rem * 2)) - 1) as u16;
-                let key_mask = 0x5555 & load_mask;
+                let load_mask = *TAIL_LOAD_MASKS.get_unchecked(rem);
+                let key_mask = *TAIL_KEY_MASKS.get_unchecked(rem);
                 let p = pairs.add(j * 2);
                 // Fault-suppressing masked load never reads past `pairs[2 * n]`.
                 let v = _mm512_maskz_loadu_epi32(load_mask, p.cast());
@@ -220,6 +226,22 @@ unsafe fn lookup_shader_param_avx512(
         }
     }
     0
+}
+
+/// Direct AVX-512F detour entry installed at load time on AVX-512 hosts
+/// (eliminates wrapper call overhead on ~43.8M calls).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+pub unsafe extern "win64" fn recomp_lookup_shader_param_avx512(
+    array: *const *const *const u8,
+    count: u16,
+    key: u32,
+) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    unsafe { lookup_shader_param_avx512(array, usize::from(count), key & 0x3fff_ffff) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -346,40 +368,11 @@ pub extern "win64" fn recomp_lookup_shader_param(
     }
 }
 
-/// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
-/// with direct-index / single-element fast paths when `[map + 0x1c] == 0`.
-pub extern "win64" fn recomp_open_hash_lookup_u32(
-    map: *const u8,
-    key: u32,
-    out_val: *mut u32,
-) -> u8 {
-    // SAFETY: `map` and `out_val` follow the title's `FUN_140047dc0` contract.
+#[cold]
+#[inline(never)]
+unsafe fn open_hash_lookup_direct_cold(map: *const u8, key: u32, out_val: *mut u32) -> u8 {
+    // Direct-indexed / single-entry mode (`[map + 0x1c] == 0`).
     unsafe {
-        if (map.add(0x1c) as *const u32).read() != 0 {
-            if key == u32::MAX {
-                return 0;
-            }
-            let cap = (map.add(0x18) as *const u32).read();
-            if cap == 0 {
-                return 0;
-            }
-            let mask = cap.wrapping_sub(1);
-            let entries = (map.add(0x20) as *const *const u32).read();
-            let mut idx = key & mask;
-            loop {
-                let k = entries.add((idx as usize) * 2).read();
-                if k == u32::MAX {
-                    return 0;
-                }
-                if k == key {
-                    out_val.write(entries.add((idx as usize) * 2 + 1).read());
-                    return 1;
-                }
-                idx = idx.wrapping_add(1) & mask;
-            }
-        }
-
-        // Direct-indexed / single-entry mode (`[map + 0x1c] == 0`).
         let count = (map.add(0x6c) as *const u16).read() as u32;
         if count == 1 {
             if key == 0 {
@@ -398,6 +391,43 @@ pub extern "win64" fn recomp_open_hash_lookup_u32(
             return 1;
         }
         0
+    }
+}
+
+/// Replaces `FUN_140047dc0`: open-addressed power-of-two `u32 -> u32` lookup
+/// with single-64-bit `(key, val)` loads and outlined direct-index fallback.
+pub extern "win64" fn recomp_open_hash_lookup_u32(
+    map: *const u8,
+    key: u32,
+    out_val: *mut u32,
+) -> u8 {
+    // SAFETY: `map` and `out_val` follow the title's `FUN_140047dc0` contract.
+    unsafe {
+        if (map.add(0x1c) as *const u32).read() == 0 {
+            return open_hash_lookup_direct_cold(map, key, out_val);
+        }
+        if key == u32::MAX {
+            return 0;
+        }
+        let cap = (map.add(0x18) as *const u32).read();
+        if cap == 0 {
+            return 0;
+        }
+        let mask = cap.wrapping_sub(1);
+        let entries = (map.add(0x20) as *const *const u64).read();
+        let mut idx = key & mask;
+        loop {
+            let kv = entries.add(idx as usize).read();
+            let k = kv as u32;
+            if k == key {
+                out_val.write((kv >> 32) as u32);
+                return 1;
+            }
+            if k == u32::MAX {
+                return 0;
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
     }
 }
 
@@ -570,12 +600,24 @@ pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
+    let param_lookup_entry = {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            recomp_lookup_shader_param_avx512 as *const () as usize
+        } else {
+            recomp_lookup_shader_param as *const () as usize
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            recomp_lookup_shader_param as *const () as usize
+        }
+    };
     let targets = [
         FunctionTarget {
             name: "vic_LookupShaderParamSet",
             offset: LOOKUP_SHADER_PARAM_RVA,
             prologue: LOOKUP_SHADER_PARAM_PROLOGUE,
-            replacement: recomp_lookup_shader_param as *const () as usize,
+            replacement: param_lookup_entry,
         },
         FunctionTarget {
             name: "vic_OpenHashLookupU32",
