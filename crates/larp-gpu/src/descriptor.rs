@@ -86,10 +86,17 @@ impl Heap {
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
+    #[inline(always)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
+        self.host_init()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn host_init(&self) -> Option<&host::HostHeap> {
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
@@ -1001,9 +1008,10 @@ const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// access, the resource description, and the 10 active view words before the
+/// address (words 12..16 are console-only trailing fields zeroed by
+/// [`normalize_placed_desc`]).
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
@@ -1030,24 +1038,75 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
-#[inline]
+#[inline(always)]
 fn shape_hash(shape: &Shape) -> u64 {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
-    let mut h0 = u64::from(shape.0).wrapping_mul(K0);
-    let mut h1 = K1;
-    let r = &shape.1;
-    let d = &shape.2;
-    for i in 0..7 {
-        let w0 = u64::from(r[i * 2]) | (u64::from(r[i * 2 + 1]) << 32);
-        let w1 = u64::from(d[i * 2]) | (u64::from(d[i * 2 + 1]) << 32);
-        h0 = (h0 ^ w0).wrapping_mul(K0);
-        h1 = (h1 ^ w1).wrapping_mul(K1);
-        h0 ^= h0 >> 29;
-        h1 ^= h1 >> 29;
-    }
-    let h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K0);
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    let rp = shape.1.as_ptr().cast::<u64>();
+    let dp = shape.2.as_ptr().cast::<u64>();
+    // SAFETY: `shape.1` is 14×u32 = 7×u64 (56 bytes) and `shape.2` is 10×u32 = 5×u64 (40 bytes).
+    let (r0, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4) = unsafe {
+        (
+            rp.read_unaligned(),
+            rp.add(1).read_unaligned(),
+            rp.add(2).read_unaligned(),
+            rp.add(3).read_unaligned(),
+            rp.add(4).read_unaligned(),
+            rp.add(5).read_unaligned(),
+            rp.add(6).read_unaligned(),
+            dp.read_unaligned(),
+            dp.add(1).read_unaligned(),
+            dp.add(2).read_unaligned(),
+            dp.add(3).read_unaligned(),
+            dp.add(4).read_unaligned(),
+        )
+    };
+    let mut h0 = (u64::from(shape.0) ^ r0).wrapping_mul(K0);
+    let mut h1 = (K1 ^ r1).wrapping_mul(K1);
+    let mut h2 = (K2 ^ r2).wrapping_mul(K2);
+    let mut h3 = (K3 ^ r3).wrapping_mul(K3);
+    h0 = (h0 ^ r4).wrapping_mul(K0);
+    h1 = (h1 ^ r5).wrapping_mul(K1);
+    h2 = (h2 ^ r6).wrapping_mul(K2);
+    h3 = (h3 ^ d0).wrapping_mul(K3);
+    h0 = (h0 ^ d1).wrapping_mul(K0);
+    h1 = (h1 ^ d2).wrapping_mul(K1);
+    h2 = (h2 ^ d3).wrapping_mul(K2);
+    h3 = (h3 ^ d4).wrapping_mul(K3);
+    let a = (h0 ^ h1.rotate_left(31)).wrapping_mul(K0);
+    let b = (h2 ^ h3.rotate_left(29)).wrapping_mul(K1);
+    let h = (a ^ b.rotate_left(17)).wrapping_mul(K2);
     h ^ (h >> 29)
+}
+
+#[inline(always)]
+fn shape_eq(a: &Shape, b: &Shape) -> bool {
+    if a.0 != b.0 {
+        return false;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `a.1`/`b.1` are 56 bytes (2 overlapping 32-byte reads at offsets 0 and 24 bytes);
+        // `a.2`/`b.2` are 40 bytes (one 32-byte read at offset 0 and one 8-byte read at offset 32).
+        unsafe {
+            let ar = a.1.as_ptr().cast::<u8>();
+            let br = b.1.as_ptr().cast::<u8>();
+            let ad = a.2.as_ptr().cast::<u8>();
+            let bd = b.2.as_ptr().cast::<u8>();
+            let x0 = _mm256_xor_si256(_mm256_loadu_si256(ar.cast()), _mm256_loadu_si256(br.cast()));
+            let x1 = _mm256_xor_si256(_mm256_loadu_si256(ar.add(24).cast()), _mm256_loadu_si256(br.add(24).cast()));
+            let x2 = _mm256_xor_si256(_mm256_loadu_si256(ad.cast()), _mm256_loadu_si256(bd.cast()));
+            let tail = ad.add(32).cast::<u64>().read_unaligned() ^ bd.add(32).cast::<u64>().read_unaligned();
+            tail == 0 && _mm256_testz_si256(_mm256_or_si256(_mm256_or_si256(x0, x1), x2), _mm256_set1_epi32(-1)) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        a.1 == b.1 && a.2 == b.2
+    }
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry holding `index + 1` (`1..=SHAPES` fits in 23 bits);
@@ -1109,10 +1168,10 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-/// Tiny 16-entry L1-resident direct-mapped inline hot-shape front cache (`~2 KiB`/thread)
+/// 256-entry L1-resident direct-mapped inline hot-shape front cache (`~28 KiB`/thread)
 /// ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`: eliminates the 3-hop cold `SHAPE_PAGES` chase
 /// on the hottest repeated buffer-SRV shapes across ~15,150 `create_placed_srv` calls/frame.
-const HOT_SHAPES_LEN: usize = 64;
+const HOT_SHAPES_LEN: usize = 256;
 
 struct HotShapeSlot {
     hash: u64,
@@ -1124,7 +1183,7 @@ impl HotShapeSlot {
     const EMPTY: Self = Self {
         hash: 0,
         stored: 0,
-        shape: (false, [0; 14], [0; 14]),
+        shape: (false, [0; 14], [0; 10]),
     };
 }
 
@@ -1132,7 +1191,7 @@ thread_local! {
     static HOT_SHAPES: std::cell::UnsafeCell<[HotShapeSlot; HOT_SHAPES_LEN]> =
         const { std::cell::UnsafeCell::new([HotShapeSlot::EMPTY; HOT_SHAPES_LEN]) };
     /// Compact 32 KiB L1-resident TLS cache mapping shape hash -> `(hash_hi32, number + 1)`
-    /// (instead of storing 120-byte `Shape` copies = 491 KiB/thread). Verified collision-free
+    /// (instead of storing 100-byte `Shape` copies = 409 KiB/thread). Verified collision-free
     /// via lock-free read-only `shape_at(number)`.
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Refused shapes (only populated if `SHAPES` ever fills up; 0 bytes in normal runs).
@@ -1144,7 +1203,7 @@ fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
     HOT_SHAPES.with(|cell| {
         // SAFETY: leaf TLS access, no re-entrancy.
         let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        if slot.stored != 0 && slot.hash == h && slot.shape == *shape {
+        if slot.stored != 0 && slot.hash == h && shape_eq(&slot.shape, shape) {
             Some(slot.stored - 1)
         } else {
             None
@@ -1282,6 +1341,7 @@ fn shape_insert_missed(shape: &Shape, h: u64) -> Option<u32> {
 }
 
 /// Checks whether `shape` already has a permanent shape number without allocating one.
+#[inline]
 fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1290,6 +1350,13 @@ fn shape_known(shape: &Shape, h: u64) -> Option<Option<u32>> {
         had(0);
         return Some(Some(number));
     }
+    shape_known_slow(shape, h)
+}
+
+#[inline(never)]
+fn shape_known_slow(shape: &Shape, h: u64) -> Option<Option<u32>> {
+    #[cfg(feature = "diagnostics")]
+    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = h as usize & (SHAPE_NUMBERS_KEPT - 1);
     if let Some(cached) = SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, h, shape)) {
         #[cfg(feature = "diagnostics")]
@@ -1441,11 +1508,11 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 /// Extracts a placed view's [`Shape`] and address from already-normalized
 /// `resource` (`placed_desc_key`) and `desc` (`normalize_placed_desc`) arrays
 /// without repeating normalization.
-#[inline]
+#[inline(always)]
 fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    let rest = [
+        desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8], desc[9],
+    ];
     (
         (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -1493,10 +1560,24 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
-    let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
-    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
+    let desc = [
+        rest[0],
+        rest[1],
+        rest[2],
+        rest[3],
+        rest[4],
+        rest[5],
+        rest[6],
+        rest[7],
+        rest[8],
+        rest[9],
+        address as u32,
+        (address >> 32) as u32,
+        0,
+        0,
+        0,
+        0,
+    ];
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -2212,44 +2293,40 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
-#[inline]
+#[inline(always)]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::read_words;
+    use std::sync::atomic::Ordering;
+    let stripe = stripe(handle);
+    let before = stripe.load(Ordering::Acquire);
+    if before & (STRIPE_DONE - 1) == 0 {
+        let words = read_words::<N>(handle);
+        // The words are read before the stripe is read again. On x86-64 TSO,
+        // loads are hardware-ordered so a compiler fence suffices; other
+        // architectures emit an Acquire fence.
+        #[cfg(target_arch = "x86_64")]
+        std::sync::atomic::compiler_fence(Ordering::Acquire);
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::Acquire);
+        if stripe.load(Ordering::Relaxed) == before {
+            return words;
+        }
+    }
+    read_record_slow::<N>(handle, stripe)
+}
+
+#[cold]
+#[inline(never)]
+fn read_record_slow<const N: usize>(handle: u64, stripe: &std::sync::atomic::AtomicU64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::Ordering;
-    let stripe = stripe(handle);
     let mut spins_left = 256u32;
     let mut yields_left = 16u32;
-    #[cfg(feature = "diagnostics")]
-    let mut again = false;
     loop {
-        let before = stripe.load(Ordering::Acquire);
-        if before & (STRIPE_DONE - 1) == 0 {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again. On x86-64 TSO,
-            // loads are hardware-ordered so a compiler fence suffices; other
-            // architectures emit an Acquire fence.
-            #[cfg(target_arch = "x86_64")]
-            std::sync::atomic::compiler_fence(Ordering::Acquire);
-            #[cfg(not(target_arch = "x86_64"))]
-            std::sync::atomic::fence(Ordering::Acquire);
-            if stripe.load(Ordering::Relaxed) == before {
-                #[cfg(feature = "diagnostics")]
-                if again {
-                    RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                return words;
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            again = true;
-        }
-        // Spin briefly for normal concurrent writes (~100-500 ns), yield a few
-        // times for same-core handoff, and only sleep(1ms) if a lower-priority
-        // writer is genuinely preempted (Windows sleep(1ms) can take 1-15 ms).
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
@@ -2259,12 +2336,25 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
+        let before = stripe.load(Ordering::Acquire);
+        if before & (STRIPE_DONE - 1) == 0 {
+            let words = read_words::<N>(handle);
+            #[cfg(target_arch = "x86_64")]
+            std::sync::atomic::compiler_fence(Ordering::Acquire);
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(Ordering::Acquire);
+            if stripe.load(Ordering::Relaxed) == before {
+                #[cfg(feature = "diagnostics")]
+                RECORDS[READS_RETRIED].fetch_add(1, Ordering::Relaxed);
+                return words;
+            }
+        }
     }
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
-#[inline]
+#[inline(always)]
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(target_arch = "x86_64")]
     if handle & 15 == 0 {
@@ -2273,14 +2363,19 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
             // loads without zero-init or chunk loop (VODKA `8d16ed3`).
             let p = handle as *const core::arch::x86_64::__m128i;
             // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
-            // each 16-byte half is loaded whole.
+            // each 16-byte half is loaded whole; `N == 8` means `[u32; N]` is 32 bytes.
             let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
-            let mut out = [0u32; N];
-            // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
-            unsafe {
-                std::ptr::copy_nonoverlapping((&raw const pair).cast::<u32>(), out.as_mut_ptr(), 8);
-            }
-            return out;
+            return unsafe { std::mem::transmute_copy::<[core::arch::x86_64::__m128i; 2], [u32; N]>(&pair) };
+        }
+        if N == 3 {
+            // Fast path for 12-byte header reads `(tag, i, generation)`.
+            // SAFETY: slot is 16-byte aligned and at least 16 bytes; volatile loads all 16 bytes atomically.
+            let four: [u32; 4] = unsafe {
+                std::mem::transmute((handle as *const core::arch::x86_64::__m128i).read_volatile())
+            };
+            let three = [four[0], four[1], four[2]];
+            // SAFETY: `N == 3`.
+            return unsafe { std::mem::transmute_copy::<[u32; 3], [u32; N]>(&three) };
         }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
@@ -2590,9 +2685,13 @@ pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
 
 /// Reads the 32-byte record at `handle` ONCE under its stripe seqlock and
 /// returns both raw words and parsed form.
-#[inline]
+#[inline(always)]
 pub(crate) fn read_parsed_record(handle: u64) -> ([u64; 4], ParsedRecord) {
     let words = read_record::<8>(handle);
+    #[cfg(target_endian = "little")]
+    // SAFETY: on little-endian targets `[u32; 8]` has identical layout to `[u64; 4]`.
+    let raw: [u64; 4] = unsafe { std::mem::transmute(words) };
+    #[cfg(not(target_endian = "little"))]
     let raw = [
         u64::from(words[0]) | (u64::from(words[1]) << 32),
         u64::from(words[2]) | (u64::from(words[3]) << 32),
@@ -2698,7 +2797,7 @@ pub(crate) extern "system" fn create_placed_srv(
                 normalize_placed_desc(false, &raw_desc)
             };
             let rest = [
-                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8], desc[9], 0, 0, 0, 0,
+                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8], desc[9],
             ];
             let shape: Shape = (false, resource, rest);
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;

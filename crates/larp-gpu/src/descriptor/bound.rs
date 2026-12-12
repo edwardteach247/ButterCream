@@ -131,7 +131,15 @@ fn parse_guard(raw: Option<&str>) -> Guard {
     }
 }
 
-fn switches() -> &'static Switches {
+static GUARD_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn switches_init() -> &'static Switches {
+    switches_lock()
+}
+
+fn switches_lock() -> &'static Switches {
     static S: OnceLock<Switches> = OnceLock::new();
     S.get_or_init(|| {
         let report = std::env::var("LARP_HEAP_BOUND")
@@ -156,13 +164,29 @@ fn switches() -> &'static Switches {
         } else if guard == Guard::Off {
             tracing::info!("LARP_CAP_GUARD=0: cap guard disabled");
         }
+        let encoded = match guard {
+            Guard::Off => 1,
+            Guard::On => 2,
+            Guard::Verify => 3,
+        };
+        GUARD_CACHE.store(encoded, std::sync::atomic::Ordering::Release);
         Switches { report, guard, cap }
     })
 }
 
+#[inline]
+fn switches() -> &'static Switches {
+    switches_lock()
+}
+
 #[inline(always)]
 pub(super) fn guard() -> Guard {
-    switches().guard
+    match GUARD_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => Guard::On,
+        1 => Guard::Off,
+        3 => Guard::Verify,
+        _ => switches_init().guard,
+    }
 }
 
 #[inline(always)]

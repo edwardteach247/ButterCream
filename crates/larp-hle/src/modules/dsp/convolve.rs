@@ -236,13 +236,32 @@ impl Plan {
     /// Unpacks a size-`B` forward complex DFT of even/odd packed real samples into
     /// bins `0..B` of the size-`2B` real DFT (bin 0 imaginary is 0; Nyquist omitted).
     #[inline]
-    fn unpack_rfft(&self, z_re: &[f32], z_im: &[f32], out_re: &mut [f32], out_im: &mut [f32]) {
+    fn unpack_rfft(
+        &self,
+        z_re: &[f32],
+        z_im: &[f32],
+        out_re: &mut [f32],
+        out_im: &mut [f32],
+        kernels: FloatKernels,
+    ) {
         let b = self.fft_size;
         out_re[0] = z_re[0] + z_im[0];
         out_im[0] = 0.0;
         let wr_tab = &self.rfft_cos;
         let wi_tab = &self.rfft_sin;
-        for k in 1..b {
+        let mut k = 1usize;
+        #[cfg(target_arch = "x86_64")]
+        if kernels.vector && b >= 16 && larp_simd::cpu().avx2 {
+            if kernels.fma {
+                // SAFETY: `kernels.vector && kernels.fma` + `avx2` verified; `b >= 16`.
+                k = unsafe { unpack_rfft_avx2_fma(z_re, z_im, wr_tab, wi_tab, out_re, out_im, b) };
+            } else {
+                // SAFETY: `kernels.vector` + `avx2` verified; non-FMA is bit-exact with scalar.
+                k = unsafe { unpack_rfft_avx2(z_re, z_im, wr_tab, wi_tab, out_re, out_im, b) };
+            }
+        }
+        let _ = kernels;
+        while k < b {
             let bk = b - k;
             let (ar, ai) = (z_re[k], z_im[k]);
             let (br, bi) = (z_re[bk], z_im[bk]);
@@ -253,6 +272,7 @@ impl Plan {
             let (wr, wi) = (wr_tab[k], wi_tab[k]);
             out_re[k] = zer + (wr * zor - wi * zoi);
             out_im[k] = zei + (wr * zoi + wi * zor);
+            k += 1;
         }
     }
 
@@ -261,7 +281,14 @@ impl Plan {
     /// whose unscaled size-`B` inverse DFT produces `u[m] = y[2m] + i*y[2m+1]`,
     /// writing directly into `perm` order so `run_permuted` avoids an extra copy.
     #[inline]
-    fn pack_irfft_permuted(&self, y_re: &[f32], y_im: &[f32], u_re: &mut [f32], u_im: &mut [f32]) {
+    fn pack_irfft_permuted(
+        &self,
+        y_re: &[f32],
+        y_im: &[f32],
+        u_re: &mut [f32],
+        u_im: &mut [f32],
+        kernels: FloatKernels,
+    ) {
         let b = self.fft_size;
         let mut raw_re = [0f32; MAX_HALF_FFT];
         let mut raw_im = [0f32; MAX_HALF_FFT];
@@ -269,7 +296,23 @@ impl Plan {
         raw_im[0] = y_re[0];
         let wr_tab = &self.rfft_cos;
         let wi_tab = &self.rfft_sin;
-        for k in 1..b {
+        let mut k = 1usize;
+        #[cfg(target_arch = "x86_64")]
+        if kernels.vector && b >= 16 && larp_simd::cpu().avx2 {
+            if kernels.fma {
+                // SAFETY: `kernels.vector && kernels.fma` + `avx2` verified; `b >= 16`.
+                k = unsafe {
+                    pack_irfft_avx2_fma(y_re, y_im, wr_tab, wi_tab, &mut raw_re[..b], &mut raw_im[..b], b)
+                };
+            } else {
+                // SAFETY: `kernels.vector` + `avx2` verified; non-FMA is bit-exact with scalar.
+                k = unsafe {
+                    pack_irfft_avx2(y_re, y_im, wr_tab, wi_tab, &mut raw_re[..b], &mut raw_im[..b], b)
+                };
+            }
+        }
+        let _ = kernels;
+        while k < b {
             let bk = b - k;
             let (ar, ai) = (y_re[k], y_im[k]);
             let (br, bi) = (y_re[bk], y_im[bk]);
@@ -280,6 +323,7 @@ impl Plan {
             let (wr, wi) = (wr_tab[k], wi_tab[k]);
             raw_re[k] = sr + (wi * dr - wr * di);
             raw_im[k] = si + (wr * dr + wi * di);
+            k += 1;
         }
         for (dst, &src) in self.perm.iter().enumerate() {
             let s = usize::from(src);
@@ -287,6 +331,184 @@ impl Plan {
             u_im[dst] = raw_im[s];
         }
     }
+}
+
+/// Bit-exact non-FMA AVX2 `unpack_rfft` (`k = 1..b-7`, returning next scalar `k`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_rfft_avx2(
+    z_re: &[f32],
+    z_im: &[f32],
+    wr_tab: &[f32],
+    wi_tab: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    b: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let rev = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let half = _mm256_set1_ps(0.5);
+    let zr = z_re.as_ptr();
+    let zi = z_im.as_ptr();
+    let wrp = wr_tab.as_ptr();
+    let wip = wi_tab.as_ptr();
+    let orp = out_re.as_mut_ptr();
+    let oip = out_im.as_mut_ptr();
+    let mut k = 1usize;
+    while k + 8 <= b {
+        let rev_off = b - k - 7;
+        unsafe {
+            let ar = _mm256_loadu_ps(zr.add(k));
+            let ai = _mm256_loadu_ps(zi.add(k));
+            let br = _mm256_permutevar8x32_ps(_mm256_loadu_ps(zr.add(rev_off)), rev);
+            let bi = _mm256_permutevar8x32_ps(_mm256_loadu_ps(zi.add(rev_off)), rev);
+            let zer = _mm256_mul_ps(half, _mm256_add_ps(ar, br));
+            let zei = _mm256_mul_ps(half, _mm256_sub_ps(ai, bi));
+            let zor = _mm256_mul_ps(half, _mm256_add_ps(ai, bi));
+            let zoi = _mm256_mul_ps(half, _mm256_sub_ps(br, ar));
+            let wr = _mm256_loadu_ps(wrp.add(k));
+            let wi = _mm256_loadu_ps(wip.add(k));
+            let tr = _mm256_sub_ps(_mm256_mul_ps(wr, zor), _mm256_mul_ps(wi, zoi));
+            let ti = _mm256_add_ps(_mm256_mul_ps(wr, zoi), _mm256_mul_ps(wi, zor));
+            _mm256_storeu_ps(orp.add(k), _mm256_add_ps(zer, tr));
+            _mm256_storeu_ps(oip.add(k), _mm256_add_ps(zei, ti));
+        }
+        k += 8;
+    }
+    k
+}
+
+/// Fused AVX2+FMA `unpack_rfft` (`k = 1..b-7`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn unpack_rfft_avx2_fma(
+    z_re: &[f32],
+    z_im: &[f32],
+    wr_tab: &[f32],
+    wi_tab: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    b: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let rev = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let half = _mm256_set1_ps(0.5);
+    let zr = z_re.as_ptr();
+    let zi = z_im.as_ptr();
+    let wrp = wr_tab.as_ptr();
+    let wip = wi_tab.as_ptr();
+    let orp = out_re.as_mut_ptr();
+    let oip = out_im.as_mut_ptr();
+    let mut k = 1usize;
+    while k + 8 <= b {
+        let rev_off = b - k - 7;
+        unsafe {
+            let ar = _mm256_loadu_ps(zr.add(k));
+            let ai = _mm256_loadu_ps(zi.add(k));
+            let br = _mm256_permutevar8x32_ps(_mm256_loadu_ps(zr.add(rev_off)), rev);
+            let bi = _mm256_permutevar8x32_ps(_mm256_loadu_ps(zi.add(rev_off)), rev);
+            let zer = _mm256_mul_ps(half, _mm256_add_ps(ar, br));
+            let zei = _mm256_mul_ps(half, _mm256_sub_ps(ai, bi));
+            let zor = _mm256_mul_ps(half, _mm256_add_ps(ai, bi));
+            let zoi = _mm256_mul_ps(half, _mm256_sub_ps(br, ar));
+            let wr = _mm256_loadu_ps(wrp.add(k));
+            let wi = _mm256_loadu_ps(wip.add(k));
+            let tr = _mm256_fmsub_ps(wr, zor, _mm256_mul_ps(wi, zoi));
+            let ti = _mm256_fmadd_ps(wr, zoi, _mm256_mul_ps(wi, zor));
+            _mm256_storeu_ps(orp.add(k), _mm256_add_ps(zer, tr));
+            _mm256_storeu_ps(oip.add(k), _mm256_add_ps(zei, ti));
+        }
+        k += 8;
+    }
+    k
+}
+
+/// Bit-exact non-FMA AVX2 `pack_irfft` (`k = 1..b-7`, returning next scalar `k`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_irfft_avx2(
+    y_re: &[f32],
+    y_im: &[f32],
+    wr_tab: &[f32],
+    wi_tab: &[f32],
+    raw_re: &mut [f32],
+    raw_im: &mut [f32],
+    b: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let rev = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let yr = y_re.as_ptr();
+    let yi = y_im.as_ptr();
+    let wrp = wr_tab.as_ptr();
+    let wip = wi_tab.as_ptr();
+    let rrp = raw_re.as_mut_ptr();
+    let rip = raw_im.as_mut_ptr();
+    let mut k = 1usize;
+    while k + 8 <= b {
+        let rev_off = b - k - 7;
+        unsafe {
+            let ar = _mm256_loadu_ps(yr.add(k));
+            let ai = _mm256_loadu_ps(yi.add(k));
+            let br = _mm256_permutevar8x32_ps(_mm256_loadu_ps(yr.add(rev_off)), rev);
+            let bi = _mm256_permutevar8x32_ps(_mm256_loadu_ps(yi.add(rev_off)), rev);
+            let sr = _mm256_add_ps(ar, br);
+            let si = _mm256_sub_ps(ai, bi);
+            let dr = _mm256_sub_ps(ar, br);
+            let di = _mm256_add_ps(ai, bi);
+            let wr = _mm256_loadu_ps(wrp.add(k));
+            let wi = _mm256_loadu_ps(wip.add(k));
+            let tr = _mm256_sub_ps(_mm256_mul_ps(wi, dr), _mm256_mul_ps(wr, di));
+            let ti = _mm256_add_ps(_mm256_mul_ps(wr, dr), _mm256_mul_ps(wi, di));
+            _mm256_storeu_ps(rrp.add(k), _mm256_add_ps(sr, tr));
+            _mm256_storeu_ps(rip.add(k), _mm256_add_ps(si, ti));
+        }
+        k += 8;
+    }
+    k
+}
+
+/// Fused AVX2+FMA `pack_irfft` (`k = 1..b-7`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pack_irfft_avx2_fma(
+    y_re: &[f32],
+    y_im: &[f32],
+    wr_tab: &[f32],
+    wi_tab: &[f32],
+    raw_re: &mut [f32],
+    raw_im: &mut [f32],
+    b: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let rev = _mm256_set_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let yr = y_re.as_ptr();
+    let yi = y_im.as_ptr();
+    let wrp = wr_tab.as_ptr();
+    let wip = wi_tab.as_ptr();
+    let rrp = raw_re.as_mut_ptr();
+    let rip = raw_im.as_mut_ptr();
+    let mut k = 1usize;
+    while k + 8 <= b {
+        let rev_off = b - k - 7;
+        unsafe {
+            let ar = _mm256_loadu_ps(yr.add(k));
+            let ai = _mm256_loadu_ps(yi.add(k));
+            let br = _mm256_permutevar8x32_ps(_mm256_loadu_ps(yr.add(rev_off)), rev);
+            let bi = _mm256_permutevar8x32_ps(_mm256_loadu_ps(yi.add(rev_off)), rev);
+            let sr = _mm256_add_ps(ar, br);
+            let si = _mm256_sub_ps(ai, bi);
+            let dr = _mm256_sub_ps(ar, br);
+            let di = _mm256_add_ps(ai, bi);
+            let wr = _mm256_loadu_ps(wrp.add(k));
+            let wi = _mm256_loadu_ps(wip.add(k));
+            let tr = _mm256_fmsub_ps(wi, dr, _mm256_mul_ps(wr, di));
+            let ti = _mm256_fmadd_ps(wr, dr, _mm256_mul_ps(wi, di));
+            _mm256_storeu_ps(rrp.add(k), _mm256_add_ps(sr, tr));
+            _mm256_storeu_ps(rip.add(k), _mm256_add_ps(si, ti));
+        }
+        k += 8;
+    }
+    k
 }
 
 #[inline]
@@ -865,6 +1087,157 @@ unsafe fn mac_tiled_avx_fma(
     }
 }
 
+/// Bin-tiled fused AVX-512F+FMA complex MAC: keeps 32 bins (`ar0/ai0/ar1/ai1` in
+/// 4 ZMM registers) resident across all active partitions, halving outer bin-tile
+/// iterations and doubling memory/FMA throughput on Zen 4 / AVX-512 CPUs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mac_tiled_avx512_fma(
+    h_re: &[f32],
+    h_im: &[f32],
+    x_re: &[f32],
+    x_im: &[f32],
+    pairs: &[(usize, usize)],
+    yr: &mut [f32],
+    yi: &mut [f32],
+    b: usize,
+) {
+    use std::arch::x86_64::*;
+
+    if pairs.is_empty() {
+        yr.fill(0.0);
+        yi.fill(0.0);
+        return;
+    }
+
+    let hr_base = h_re.as_ptr();
+    let hi_base = h_im.as_ptr();
+    let xr_base = x_re.as_ptr();
+    let xi_base = x_im.as_ptr();
+    let sr = yr.as_mut_ptr();
+    let si = yi.as_mut_ptr();
+    let (h_first, x_first) = pairs[0];
+    let rest = &pairs[1..];
+
+    let mut k = 0;
+    while k + 32 <= b {
+        unsafe {
+            let hr0 = _mm512_loadu_ps(hr_base.add(h_first + k));
+            let hi0 = _mm512_loadu_ps(hi_base.add(h_first + k));
+            let xr0 = _mm512_loadu_ps(xr_base.add(x_first + k));
+            let xi0 = _mm512_loadu_ps(xi_base.add(x_first + k));
+            let mut ar0 = _mm512_fnmadd_ps(xi0, hi0, _mm512_mul_ps(xr0, hr0));
+            let mut ai0 = _mm512_fmadd_ps(xi0, hr0, _mm512_mul_ps(xr0, hi0));
+
+            let hr1 = _mm512_loadu_ps(hr_base.add(h_first + k + 16));
+            let hi1 = _mm512_loadu_ps(hi_base.add(h_first + k + 16));
+            let xr1 = _mm512_loadu_ps(xr_base.add(x_first + k + 16));
+            let xi1 = _mm512_loadu_ps(xi_base.add(x_first + k + 16));
+            let mut ar1 = _mm512_fnmadd_ps(xi1, hi1, _mm512_mul_ps(xr1, hr1));
+            let mut ai1 = _mm512_fmadd_ps(xi1, hr1, _mm512_mul_ps(xr1, hi1));
+
+            for &(hp, xp) in rest {
+                let hr0 = _mm512_loadu_ps(hr_base.add(hp + k));
+                let hi0 = _mm512_loadu_ps(hi_base.add(hp + k));
+                let xr0 = _mm512_loadu_ps(xr_base.add(xp + k));
+                let xi0 = _mm512_loadu_ps(xi_base.add(xp + k));
+                ar0 = _mm512_fmadd_ps(xr0, hr0, ar0);
+                ai0 = _mm512_fmadd_ps(xr0, hi0, ai0);
+                ar0 = _mm512_fnmadd_ps(xi0, hi0, ar0);
+                ai0 = _mm512_fmadd_ps(xi0, hr0, ai0);
+
+                let hr1 = _mm512_loadu_ps(hr_base.add(hp + k + 16));
+                let hi1 = _mm512_loadu_ps(hi_base.add(hp + k + 16));
+                let xr1 = _mm512_loadu_ps(xr_base.add(xp + k + 16));
+                let xi1 = _mm512_loadu_ps(xi_base.add(xp + k + 16));
+                ar1 = _mm512_fmadd_ps(xr1, hr1, ar1);
+                ai1 = _mm512_fmadd_ps(xr1, hi1, ai1);
+                ar1 = _mm512_fnmadd_ps(xi1, hi1, ar1);
+                ai1 = _mm512_fmadd_ps(xi1, hr1, ai1);
+            }
+
+            _mm512_storeu_ps(sr.add(k), ar0);
+            _mm512_storeu_ps(si.add(k), ai0);
+            _mm512_storeu_ps(sr.add(k + 16), ar1);
+            _mm512_storeu_ps(si.add(k + 16), ai1);
+        }
+        k += 32;
+    }
+}
+
+/// Bit-exact AVX2 input deinterleave + NaN/Inf flush-to-zero (`pairs` pairs of floats).
+/// Returns `(pairs_done, any_nonzero)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn deinterleave_finite_avx2(
+    input: &[f32],
+    raw_re: &mut [f32],
+    raw_im: &mut [f32],
+    pairs: usize,
+) -> (usize, bool) {
+    use std::arch::x86_64::*;
+    let exp_mask = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
+    let abs_mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
+    let mut nz_acc = _mm256_setzero_si256();
+    let inp = input.as_ptr();
+    let rp = raw_re.as_mut_ptr();
+    let ip = raw_im.as_mut_ptr();
+    let mut m = 0usize;
+    while m + 8 <= pairs {
+        unsafe {
+            let v0 = _mm256_loadu_ps(inp.add(2 * m));
+            let v1 = _mm256_loadu_ps(inp.add(2 * m + 8));
+            let ev = _mm256_shuffle_ps(v0, v1, 0x88);
+            let od = _mm256_shuffle_ps(v0, v1, 0xDD);
+            let a = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(ev), 0xD8));
+            let c = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(od), 0xD8));
+            // `is_finite` <=> `(bits & 0x7f800000) != 0x7f800000`; flush non-finite to +0.0.
+            let ai = _mm256_castps_si256(a);
+            let ci = _mm256_castps_si256(c);
+            let a_inf = _mm256_cmpeq_epi32(_mm256_and_si256(ai, exp_mask), exp_mask);
+            let c_inf = _mm256_cmpeq_epi32(_mm256_and_si256(ci, exp_mask), exp_mask);
+            let fa = _mm256_andnot_si256(a_inf, ai);
+            let fc = _mm256_andnot_si256(c_inf, ci);
+            nz_acc = _mm256_or_si256(nz_acc, _mm256_and_si256(_mm256_or_si256(fa, fc), abs_mask));
+            _mm256_storeu_ps(rp.add(m), _mm256_castsi256_ps(fa));
+            _mm256_storeu_ps(ip.add(m), _mm256_castsi256_ps(fc));
+        }
+        m += 8;
+    }
+    (m, _mm256_testz_si256(nz_acc, nz_acc) == 0)
+}
+
+/// Bit-exact AVX2 output scale and re-interleave (`ur[half_b..], ui[half_b..] * scale -> output`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn interleave_scale_avx2(
+    ur: &[f32],
+    ui: &[f32],
+    output: &mut [f32],
+    out_pairs: usize,
+    scale: f32,
+) -> usize {
+    use std::arch::x86_64::*;
+    let vscale = _mm256_set1_ps(scale);
+    let rp = ur.as_ptr();
+    let ip = ui.as_ptr();
+    let op = output.as_mut_ptr();
+    let mut j = 0usize;
+    while j + 8 <= out_pairs {
+        unsafe {
+            let r = _mm256_mul_ps(_mm256_loadu_ps(rp.add(j)), vscale);
+            let i = _mm256_mul_ps(_mm256_loadu_ps(ip.add(j)), vscale);
+            let lo = _mm256_unpacklo_ps(r, i);
+            let hi = _mm256_unpackhi_ps(r, i);
+            _mm256_storeu_ps(op.add(2 * j), _mm256_permute2f128_ps(lo, hi, 0x20));
+            _mm256_storeu_ps(op.add(2 * j + 8), _mm256_permute2f128_ps(lo, hi, 0x31));
+        }
+        j += 8;
+    }
+    j
+}
+
 fn plan(block: usize) -> &'static Plan {
     static PLAN_512: OnceLock<Plan> = OnceLock::new();
     static PLAN_1024: OnceLock<Plan> = OnceLock::new();
@@ -875,10 +1248,15 @@ fn plan(block: usize) -> &'static Plan {
     }
 }
 
+/// Per-partition padding (16 floats = 64B cache line) so `block == 1024`
+/// partitions (`1040 * 4 = 4160B`) never alias on the exact same 4 KiB L1D set.
+const PART_PAD: usize = 16;
+
 /// Immutable partitioned frequency-domain impulse response shared across channels
 /// and cached across repeated stream activations.
 pub(super) struct IrSpectrum {
     pub(super) block: usize,
+    stride: usize,
     pub(super) parts: usize,
     #[cfg(test)]
     pub(super) valid_blocks: usize,
@@ -914,24 +1292,27 @@ impl IrSpectrum {
             blocks -= 1;
         }
         let parts = blocks.max(1);
-        let mut h_re = vec![0f32; parts * block];
-        let mut h_im = vec![0f32; parts * block];
+        let stride = block + PART_PAD;
+        let mut h_re = vec![0f32; parts * stride];
+        let mut h_im = vec![0f32; parts * stride];
         let mut nonzero = vec![false; parts];
         for k in 0..blocks {
             let win = &ir[k * fft_size..(k + 1) * fft_size];
+            let base = k * stride;
             let mut any = false;
             for bin in 0..block {
                 let (r, i) = (win[2 * bin], win[2 * bin + 1]);
                 let fr = if r.is_finite() { r } else { 0.0 };
                 let fi = if i.is_finite() { i } else { 0.0 };
-                h_re[k * block + bin] = fr;
-                h_im[k * block + bin] = fi;
+                h_re[base + bin] = fr;
+                h_im[base + bin] = fi;
                 any |= fr != 0.0 || fi != 0.0;
             }
             nonzero[k] = any;
         }
         Some(Arc::new(Self {
             block,
+            stride,
             parts,
             #[cfg(test)]
             valid_blocks,
@@ -945,7 +1326,7 @@ impl IrSpectrum {
 /// One channel's partitioned frequency-domain convolution state.
 pub(super) struct Convolver {
     ir: Arc<IrSpectrum>,
-    /// The last `parts` input spectra, a ring; `head` is the newest.
+    /// The last `parts` input spectra, a ring (strided by `ir.stride`); `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
     inputs_nonzero: Vec<bool>,
@@ -957,7 +1338,7 @@ pub(super) struct Convolver {
 impl Convolver {
     pub(super) fn from_spectrum(ir: Arc<IrSpectrum>) -> Self {
         let parts = ir.parts;
-        let len = parts * ir.block;
+        let len = parts * ir.stride;
         Self {
             ir,
             x_re: vec![0f32; len],
@@ -991,6 +1372,7 @@ impl Convolver {
 
     fn process_with(&mut self, input: &[f32], output: &mut [f32], gain: f32, kernels: FloatKernels) {
         let b = self.ir.block;
+        let stride = self.ir.stride;
         let n = 2 * b;
         let half_b = b / 2;
         let parts = self.ir.parts;
@@ -1003,15 +1385,22 @@ impl Convolver {
             self.active_inputs -= 1;
             self.inputs_nonzero[self.head] = false;
         }
-        let slot = self.head * b;
+        let slot = self.head * stride;
         if !silent {
             // Pack real input `x[0..b]` (with zero-padded second half `x[b..2b] = 0`)
             // into a size-`b` complex array `z[m] = x[2m] + i*x[2m+1]` for `m < b/2`.
             let mut raw_re = [0f32; MAX_HALF_FFT];
             let mut raw_im = [0f32; MAX_HALF_FFT];
             let pairs = in_len / 2;
-            let mut any_nonzero = false;
-            for m in 0..pairs {
+            let (mut m, mut any_nonzero) = (0usize, false);
+            #[cfg(target_arch = "x86_64")]
+            if kernels.vector && pairs >= 8 && larp_simd::cpu().avx2 {
+                // SAFETY: `avx2` verified; `2 * pairs <= in_len <= input.len()`, `pairs <= b/2 <= MAX_HALF_FFT`.
+                let (done, nz) = unsafe { deinterleave_finite_avx2(input, &mut raw_re, &mut raw_im, pairs) };
+                m = done;
+                any_nonzero = nz;
+            }
+            while m < pairs {
                 let a = input[2 * m];
                 let c = input[2 * m + 1];
                 let fa = if a.is_finite() { a } else { 0.0 };
@@ -1019,6 +1408,7 @@ impl Convolver {
                 raw_re[m] = fa;
                 raw_im[m] = fc;
                 any_nonzero |= fa != 0.0 || fc != 0.0;
+                m += 1;
             }
             if in_len % 2 == 1 {
                 let a = input[in_len - 1];
@@ -1040,6 +1430,7 @@ impl Convolver {
                     &im[..b],
                     &mut self.x_re[slot..slot + b],
                     &mut self.x_im[slot..slot + b],
+                    kernels,
                 );
                 self.inputs_nonzero[self.head] = true;
                 self.active_inputs += 1;
@@ -1062,7 +1453,7 @@ impl Convolver {
             if !self.inputs_nonzero[x_slot] {
                 continue;
             }
-            self.active_pairs.push((k * b, x_slot * b));
+            self.active_pairs.push((k * stride, x_slot * stride));
         }
 
         if self.active_pairs.is_empty() {
@@ -1075,18 +1466,34 @@ impl Convolver {
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {
-                // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `b` is 512 or 1024.
-                unsafe {
-                    mac_tiled_avx_fma(
-                        &self.ir.h_re,
-                        &self.ir.h_im,
-                        &self.x_re,
-                        &self.x_im,
-                        &self.active_pairs,
-                        &mut yr[..b],
-                        &mut yi[..b],
-                        b,
-                    );
+                if std::arch::is_x86_feature_detected!("avx512f") && b.is_multiple_of(32) {
+                    // SAFETY: `avx512f + fma` verified; `b` is 512 or 1024 (multiple of 32).
+                    unsafe {
+                        mac_tiled_avx512_fma(
+                            &self.ir.h_re,
+                            &self.ir.h_im,
+                            &self.x_re,
+                            &self.x_im,
+                            &self.active_pairs,
+                            &mut yr[..b],
+                            &mut yi[..b],
+                            b,
+                        );
+                    }
+                } else {
+                    // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `b` is 512 or 1024.
+                    unsafe {
+                        mac_tiled_avx_fma(
+                            &self.ir.h_re,
+                            &self.ir.h_im,
+                            &self.x_re,
+                            &self.x_im,
+                            &self.active_pairs,
+                            &mut yr[..b],
+                            &mut yi[..b],
+                            b,
+                        );
+                    }
                 }
             } else {
                 // SAFETY: `kernels.vector` verified AVX; `b` is 512 or 1024.
@@ -1126,13 +1533,20 @@ impl Convolver {
         yi[0] = 0.0;
         let mut ur = [0f32; MAX_HALF_FFT];
         let mut ui = [0f32; MAX_HALF_FFT];
-        fft.pack_irfft_permuted(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b]);
+        fft.pack_irfft_permuted(&yr[..b], &yi[..b], &mut ur[..b], &mut ui[..b], kernels);
         fft.run_permuted(&mut ur[..b], &mut ui[..b], true, kernels);
         let scale = gain / n as f32;
         let out_pairs = out_n / 2;
-        for j in 0..out_pairs {
+        let mut j = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if kernels.vector && out_pairs >= 8 && larp_simd::cpu().avx2 {
+            // SAFETY: `avx2` verified; `out_pairs <= half_b`, `2 * out_pairs <= output.len()`.
+            j = unsafe { interleave_scale_avx2(&ur[half_b..b], &ui[half_b..b], output, out_pairs, scale) };
+        }
+        while j < out_pairs {
             output[2 * j] = ur[half_b + j] * scale;
             output[2 * j + 1] = ui[half_b + j] * scale;
+            j += 1;
         }
         if out_n % 2 == 1 {
             output[out_n - 1] = ur[half_b + out_pairs] * scale;
@@ -1163,7 +1577,7 @@ pub(super) fn layout_for(ir: &[f32], block: usize) -> Vec<f32> {
         fft.run(&mut z_re, &mut z_im, false);
         let mut re = vec![0f32; block];
         let mut im = vec![0f32; block];
-        fft.unpack_rfft(&z_re, &z_im, &mut re, &mut im);
+        fft.unpack_rfft(&z_re, &z_im, &mut re, &mut im, larp_simd::float::float_kernels());
         for bin in 0..block {
             out[k * n + 2 * bin] = re[bin];
             out[k * n + 2 * bin + 1] = if bin == 0 { 0.0 } else { im[bin] };

@@ -65,6 +65,9 @@ pub(crate) struct GraphicsState {
     /// Cached formatted description for `(self.rasterizer, quad=false, dynamic_bias=false)`
     /// (shared across all interned pipelines referencing this `Arc<GraphicsState>`).
     described: OnceLock<Box<str>>,
+    /// Cached formatted description for the zeroed-depth-bias rasterizer variant
+    /// produced by `host_raster(true)` (eliminates ~244k uncached `Debug::fmt` calls).
+    described_zero_bias: OnceLock<Box<str>>,
 }
 
 // SAFETY: `inputs[i].SemanticName` points exclusively to `&'static CStr`
@@ -125,6 +128,7 @@ impl Default for GraphicsState {
                 Quality: 0,
             },
             described: OnceLock::new(),
+            described_zero_bias: OnceLock::new(),
         }
     }
 }
@@ -458,8 +462,24 @@ impl GraphicsState {
         dynamic_bias: bool,
         f: impl FnOnce(&str) -> R,
     ) -> R {
-        if raster == self.rasterizer {
-            let base = self.described.get_or_init(|| self.format_described_raster(self.rasterizer));
+        let cached_base = if raster == self.rasterizer {
+            Some(self.described.get_or_init(|| self.format_described_raster(self.rasterizer)))
+        } else if raster.DepthBias == 0
+            && raster.DepthBiasClamp == 0.0
+            && raster.SlopeScaledDepthBias == 0.0
+            && raster
+                == (D3D12_RASTERIZER_DESC {
+                    DepthBias: 0,
+                    DepthBiasClamp: 0.0,
+                    SlopeScaledDepthBias: 0.0,
+                    ..self.rasterizer
+                })
+        {
+            Some(self.described_zero_bias.get_or_init(|| self.format_described_raster(raster)))
+        } else {
+            None
+        };
+        if let Some(base) = cached_base {
             if !quad && !dynamic_bias {
                 return f(base);
             }
@@ -720,7 +740,13 @@ pub(crate) struct Stage {
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
+    /// Root SRVs excluding the pre-extracted layer system slots (`tables_param`,
+    /// `strides_param`, `shifts_param`) so `State::bind` skips linear special-slot
+    /// matching on every draw.
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    pub(crate) tables_param: Option<u32>,
+    pub(crate) strides_param: Option<u32>,
+    pub(crate) shifts_param: Option<u32>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -976,6 +1002,17 @@ fn compute_pipeline(
     super::blobs::pipeline(name, "compute", cache && !bypass, create)
 }
 
+/// Precomputed full-res stochastic reflection indirect-dispatch shift classification
+/// (eliminates per-dispatch string hash comparisons in `State::execute_indirect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SrShift {
+    None,
+    /// `63381c3250b287fa` / `ff6fdf23ce0b9048` (`+64` B when full-res).
+    Filter,
+    /// `9a33a94e28209a2f` (`-64` B when full-res).
+    WaterResolve,
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
@@ -999,6 +1036,8 @@ pub(crate) struct HostPipeline {
     /// Precomputed static indirect-dispatch bound class for `stages[0]` (eliminates
     /// per-call `&str` binary searches in `State::execute_indirect`).
     pub(crate) indirect_bound: crate::indirect::BoundClass,
+    /// Precomputed reflection indirect-dispatch record shift class for `stages[0]`.
+    pub(crate) sr_shift: SrShift,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -1420,15 +1459,36 @@ impl HostPipeline {
             stages
                 .iter()
                 .zip(stage_bindings)
-                .map(|(&(shader, _, quad), (user_data, layer_constants, root_cbvs, root_srvs, root_uavs))| {
+                .map(|(&(shader, _, quad), (user_data, layer_constants, root_cbvs, mut root_srvs, root_uavs))| {
                     let translated = translation(shader, quad, fallback).expect("validated shader translation");
                     let t = &translated.host;
                     let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+                    let mut tables_param = None;
+                    let mut strides_param = None;
+                    let mut shifts_param = None;
+                    root_srvs.retain(|&(slot, param)| match slot {
+                        larp_shader::emit::SLOT_TABLES => {
+                            tables_param = Some(param);
+                            false
+                        }
+                        larp_shader::emit::SLOT_STRIDES => {
+                            strides_param = Some(param);
+                            false
+                        }
+                        larp_shader::emit::SLOT_SHIFTS => {
+                            shifts_param = Some(param);
+                            false
+                        }
+                        _ => true,
+                    });
                     Stage {
                         shader: shader.clone(),
                         user_data,
                         root_cbvs,
                         root_srvs,
+                        tables_param,
+                        strides_param,
+                        shifts_param,
                         root_uavs,
                         walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                             && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -1521,6 +1581,17 @@ impl HostPipeline {
             let indirect_bound = stages.first().map_or(crate::indirect::BoundClass::Unread, |s| {
                 crate::indirect::BoundClass::classify(s.shader.hash.as_str())
             });
+            let sr_shift = stages.first().map_or(SrShift::None, |s| {
+                if s.shader.hash.eq_ignore_ascii_case("63381c3250b287fa")
+                    || s.shader.hash.eq_ignore_ascii_case("ff6fdf23ce0b9048")
+                {
+                    SrShift::Filter
+                } else if s.shader.hash.eq_ignore_ascii_case("9a33a94e28209a2f") {
+                    SrShift::WaterResolve
+                } else {
+                    SrShift::None
+                }
+            });
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -1534,6 +1605,7 @@ impl HostPipeline {
                 any_uav_writes,
                 group_base,
                 indirect_bound,
+                sr_shift,
                 name,
                 name_id,
                 slots: 0,
@@ -1651,6 +1723,7 @@ impl HostPipeline {
                 any_uav_writes,
                 group_base: None,
                 indirect_bound: crate::indirect::BoundClass::Unread,
+                sr_shift: SrShift::None,
                 name,
                 name_id,
                 slots: 0,
@@ -1844,6 +1917,7 @@ impl HostPipeline {
             any_uav_writes,
             group_base: None,
             indirect_bound: crate::indirect::BoundClass::Unread,
+            sr_shift: SrShift::None,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },

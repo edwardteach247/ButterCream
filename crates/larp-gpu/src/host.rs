@@ -2284,6 +2284,9 @@ fn vkd3d_reports_faults() -> Option<String> {
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
+/// Fast-path cached pointer to the initialized [`Host`] (`0` = uninitialized,
+/// `1` = initialization failed / `None`, otherwise `&'static Host as usize`).
+static HOST_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
@@ -2323,9 +2326,39 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
+/// Fast check for whether the host GPU is initialized and available without
+/// touching `OnceLock` state or returning `&Host`.
+#[inline(always)]
+pub(crate) fn host_is_ready() -> bool {
+    let p = HOST_PTR.load(Ordering::Relaxed);
+    if p > 1 {
+        return true;
+    }
+    if p == 1 {
+        return false;
+    }
+    host_init().is_some()
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+#[inline(always)]
 pub(crate) fn host() -> Option<&'static Host> {
+    let p = HOST_PTR.load(Ordering::Acquire);
+    if p > 1 {
+        // SAFETY: `HOST_PTR` is published with `Release` only after `HOST`
+        // holds `Some(Host)` for `'static`.
+        return Some(unsafe { &*(p as *const Host) });
+    }
+    if p == 1 {
+        return None;
+    }
+    host_init()
+}
+
+#[cold]
+#[inline(never)]
+fn host_init() -> Option<&'static Host> {
     let res = HOST
         .get_or_init(|| match create() {
             Ok(host) => Some(host),
@@ -2335,6 +2368,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             }
         })
         .as_ref();
+    HOST_PTR.store(res.map_or(1, |h| std::ptr::from_ref(h) as usize), Ordering::Release);
     if let Some(host) = res {
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
@@ -3998,9 +4032,13 @@ fn record_twin_copy(
 /// without it ([`DRED_MARK`] in the pipeline cache folder, taken at the
 /// start): the next removal is then reported with the card's breadcrumbs.
 /// `0` keeps it off.
-pub(crate) fn dred_on() -> bool {
+static DRED_ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn dred_on_init() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
         let marked = mark.as_ref().is_some_and(|m| m.exists());
         let on = dred_wanted(std::env::var("LARP_D3D12_DRED").ok().as_deref(), marked);
@@ -4012,7 +4050,18 @@ pub(crate) fn dred_on() -> bool {
             );
         }
         on
-    })
+    });
+    DRED_ON_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn dred_on() -> bool {
+    match DRED_ON_CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => dred_on_init(),
+    }
 }
 
 /// The file whose presence turns device-removed data on for the next start ([`dred_on`]).
@@ -7277,6 +7326,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     line.line.push(Late::Signal(fence, value));
+    LATE_ACTIVE.store(true, Ordering::Release);
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     if crate::queue::ahead::on()
@@ -7329,7 +7379,14 @@ pub(crate) fn ahead_completed() -> [u64; 2] {
 /// the value in a way not known here (shaders, a timestamp, another
 /// width), they are settled and memory is asked again. If it is met: per
 /// host queue (`crate::queues`) the fence value it waits behind (0: none).
+/// Lock-free hint mirroring `!line.line.is_empty() || !line.in_hand.is_empty()` so
+/// hot `late_met` value-wait polls skip acquiring `LINE` mutex when no flights are active.
+static LATE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    if !LATE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     let (address, bytes) = wait.place();
     {
         let line = line();
@@ -7650,6 +7707,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut fences: Vec<Option<(usize, u64)>> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7659,14 +7717,11 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                fences.clear();
+                fences.extend(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }));
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let n = landable(&fences, completed);
@@ -7693,13 +7748,12 @@ fn relay_worker() {
                         effects
                     });
                 }
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
+                line.in_hand.clear();
+                line.in_hand.extend(items.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                LATE_ACTIVE.store(!line.line.is_empty() || !line.in_hand.is_empty(), Ordering::Release);
                 break Ok(items);
             }
         };
@@ -10064,8 +10118,13 @@ impl Host {
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
-                .filter(|(h, _)| h.ready())
-                .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
+                .filter_map(|(h, texture)| {
+                    // Recycled textures may start in `SHADER_READ` (`0xC0`) or
+                    // `SHADER_READ | COPY_SOURCE` (`0x8C0`) even before `!h.ready()`.
+                    let state = if h.ready() { read } else { h.first_state() };
+                    (state != D3D12_RESOURCE_STATE_COPY_DEST)
+                        .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
+                })
                 .collect();
             // `LARP_PRESENT_QUEUE=1` (part `own`): first-fill texture event uploads go to
             // the dedicated `own` direct queue, handing textures back in COMMON state.
@@ -10308,25 +10367,21 @@ impl Host {
                     }
                 }
             }
-            if unmade.len() > 32 {
-                let workers = 4usize.min((unmade.len() + 31) / 32);
-                let chunk_len = unmade.len().div_ceil(workers);
-                let made_now = std::sync::atomic::AtomicU32::new(0);
-                std::thread::scope(|s| {
-                    for chunk in unmade.chunks(chunk_len) {
-                        let counter = &made_now;
-                        s.spawn(move || {
-                            let mut local = 0u32;
-                            for h in chunk {
-                                if h.texture(crate::texevents::Maker::Drain).is_some() {
-                                    local += 1;
-                                }
-                            }
-                            counter.fetch_add(local, Ordering::Relaxed);
-                        });
+            if unmade.len() >= 16 {
+                // Dispatch onto the persistent warm `run_parallel_handles` worker pool
+                // instead of spawning OS threads per burst on `larp-submit`.
+                fn make_hosted_drain(ptr: u64) {
+                    // SAFETY: `unmade` borrows live `Arc<Hosted>`s inside `ops` for the call's duration.
+                    let h = unsafe { &*(ptr as *const Hosted) };
+                    let _ = h.texture(crate::texevents::Maker::Drain);
+                }
+                let ptrs: Vec<u64> = unmade.iter().map(|h| std::sync::Arc::as_ptr(h) as u64).collect();
+                run_parallel_handles(&ptrs, make_hosted_drain);
+                for h in &unmade {
+                    if h.made().is_some() {
+                        created += 1;
                     }
-                });
-                created += made_now.load(Ordering::Relaxed);
+                }
             }
         }
         let mut waves: u32 = 0;
@@ -11961,6 +12016,7 @@ impl Host {
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
+            LATE_ACTIVE.store(!items.is_empty(), Ordering::Release);
             // What is still in the air, from the flights that are (coalesced in place, 0 allocs).
             written.clear();
             by_copy.clear();
@@ -12765,6 +12821,7 @@ impl Host {
                 effects,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            LATE_ACTIVE.store(true, Ordering::Release);
             *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -12852,6 +12909,7 @@ impl Host {
                 effects,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            LATE_ACTIVE.store(true, Ordering::Release);
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -12975,12 +13033,16 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let begin_hitch = crate::hitch::enabled();
+        let t_begin0 = begin_hitch.then(std::time::Instant::now);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        let t_begin1 = begin_hitch.then(std::time::Instant::now);
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        let t_begin2 = begin_hitch.then(std::time::Instant::now);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -13017,6 +13079,7 @@ impl Host {
         } else {
             Vec::new()
         };
+        let t_begin3 = begin_hitch.then(std::time::Instant::now);
         // Batch layer upload helper lists (`object_send`, `mips_send`, `texture_drain`,
         // readbacks) into ONE shared pre-submission command list when submitting late
         // on the graphics queue, eliminating 1-4 separate Reset/Close + WDDM submits.
@@ -13026,6 +13089,22 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission, pre_lists.as_mut());
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t_begin0, t_begin1, t_begin2, t_begin3) {
+            let total = t0.elapsed();
+            if total.as_micros() >= 4_000 {
+                tracing::warn!(
+                    target: "larp_gpu::hitch",
+                    frame = crate::frame::current(),
+                    queue,
+                    total_ms = format_args!("{:.1}", total.as_secs_f64() * 1000.0),
+                    make_waiting_ms = format_args!("{:.1}", t1.duration_since(t0).as_secs_f64() * 1000.0),
+                    slotfree_ms = format_args!("{:.1}", t2.duration_since(t1).as_secs_f64() * 1000.0),
+                    early_kick_ms = format_args!("{:.1}", t3.duration_since(t2).as_secs_f64() * 1000.0),
+                    object_send_ms = format_args!("{:.1}", t3.elapsed().as_secs_f64() * 1000.0),
+                    "begin_detail"
+                );
+            }
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -14803,6 +14882,7 @@ impl HostList {
     /// destination, a clear): while it and [`HostList::id`] stand, what a
     /// draw did to make a texture readable for its shaders still holds
     /// (`crate::draw`'s `Seen`).
+    #[inline(always)]
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
     }
@@ -14818,6 +14898,7 @@ impl HostList {
     /// The list's number and how often the last use of a texture it names
     /// changed since: while the key is the same, the last use noted of
     /// every texture is the one noted when the key was read.
+    #[inline(always)]
     pub(crate) fn uses_key(&self) -> (u64, u64) {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
@@ -16492,6 +16573,12 @@ impl HostList {
     /// What the list's refreshes are at: its number and how often
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
+    #[inline(always)]
+    pub(crate) fn refresh_epoch(&self) -> u64 {
+        self.refresh_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
     }
@@ -16630,8 +16717,15 @@ impl HostList {
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
+    #[inline]
     pub(crate) fn first(&self, id: usize) -> bool {
-        self.deferred().kept_ids.insert(id)
+        let slot = lately_slot(id);
+        if lately_has(&self.kept_lately, slot, id) {
+            return false;
+        }
+        let inserted = self.deferred().kept_ids.insert(id);
+        lately_put(&self.kept_lately, slot, id);
+        inserted
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
@@ -16654,6 +16748,7 @@ impl HostList {
     }
 
     /// The list's number since its last reset ([`HostList::id`]).
+    #[inline(always)]
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
     }

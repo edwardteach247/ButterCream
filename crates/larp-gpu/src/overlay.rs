@@ -321,18 +321,55 @@ pub(crate) struct Picture {
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
+/// Fills `dst` with `colour` using 8-pixel (24-byte = 3×`u64`) unaligned stores,
+/// avoiding LLVM's scalar 3-byte loop (`300.5M` `Vec<[u8; 3]>::extend_with` in PGO).
+#[inline]
+fn fill_rgb(dst: &mut [[u8; 3]], colour: [u8; 3]) {
+    let n = dst.len();
+    if n < 8 {
+        dst.fill(colour);
+        return;
+    }
+    let [r, g, b] = colour;
+    // 8 pixels = 24 bytes = 3 little-endian u64 words:
+    // w0: [r g b r g b r g]
+    // w1: [b r g b r g b r]
+    // w2: [g b r g b r g b]
+    let w0 = u64::from_le_bytes([r, g, b, r, g, b, r, g]);
+    let w1 = u64::from_le_bytes([b, r, g, b, r, g, b, r]);
+    let w2 = u64::from_le_bytes([g, b, r, g, b, r, g, b]);
+    let mut ptr = dst.as_mut_ptr().cast::<u64>();
+    let chunks = n / 8;
+    // SAFETY: `chunks * 8 <= n`, so `chunks * 24` bytes are strictly in bounds of `dst`.
+    unsafe {
+        for _ in 0..chunks {
+            ptr.write_unaligned(w0);
+            ptr.add(1).write_unaligned(w1);
+            ptr.add(2).write_unaligned(w2);
+            ptr = ptr.add(3);
+        }
+    }
+    dst[chunks * 8..].fill(colour);
+}
+
 fn raster(panel: &Panel, look: Look) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let n_pixels = (width * height) as usize;
+    let mut pixels = Vec::<[u8; 3]>::with_capacity(n_pixels);
+    // SAFETY: immediately initialized across the full `0..n_pixels` span by `fill_rgb`.
+    unsafe {
+        pixels.set_len(n_pixels);
+    }
+    fill_rgb(&mut pixels, BACKGROUND);
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
-                pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                fill_rgb(&mut pixels[row + x0 as usize..row + x1 as usize], colour);
             }
         }
     };

@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -334,11 +335,13 @@ pub(crate) fn take(
     let rest = D3D12_RESOURCE_STATES(
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
     );
+    // `Hosted::for_loaded` (`KIND_LOADED`) rests in `SHADER_READ | COPY_SOURCE` (`0x8C0`).
+    let rest_loaded = D3D12_RESOURCE_STATES(rest.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
     let failed = if refs != 1 {
         Some(0usize)
     } else if key(&made) != k {
         Some(1usize)
-    } else if p.state != D3D12_RESOURCE_STATE_COPY_DEST && p.state != rest {
+    } else if p.state != D3D12_RESOURCE_STATE_COPY_DEST && p.state != rest && p.state != rest_loaded {
         Some(2usize)
     } else {
         None

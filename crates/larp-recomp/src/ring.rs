@@ -199,11 +199,39 @@ unsafe extern "win64" fn recomp_ring_alloc_gfx(base_ctx: *mut u8, size: u32, ali
     unsafe { ring_alloc_entry(base_ctx, size, align, GFX_RING_CTX_OFFSET, RING_SLOW_GFX_RVA) }
 }
 
+#[cold]
+#[inline(never)]
+fn compute_page_idx_cold(offset: u64, page_size: u32) -> usize {
+    if page_size == 0 {
+        return 0;
+    }
+    if page_size.is_power_of_two() {
+        (offset >> page_size.trailing_zeros()) as u32 as usize
+    } else {
+        (offset / u64::from(page_size)) as u32 as usize
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn retire_ring_page_cold(ctx: *mut u8, record: *mut u8) {
+    // SAFETY: verified against `+0x4da9f80`.
+    unsafe {
+        *(record.add(0x40) as *mut u64) = 0;
+        let tail_slot = ctx.add(0x12200) as *mut *mut *mut u8;
+        let tail = *tail_slot;
+        *tail = record;
+        *tail_slot = record.add(0x38) as *mut *mut u8;
+        let count_slot = ctx.add(0x12208) as *mut u32;
+        *count_slot = (*count_slot).wrapping_add(1);
+    }
+}
+
 /// Decrements the page-user count for `ptr` inside the constant ring
 /// (`MEM_ReleaseConstantRingPageForPtr` `+0x4da9f50` + `MEM_DecConstantRingPageUsers`
 /// `+0x4da9f80`), replacing the title's 64-bit hardware `DIV` with a shift when
-/// `page_size` is a power of two. Returns `1` iff the page's user count reached
-/// zero (and appends the page record to the context's retired list), else `0`.
+/// `page_size` is a power of two. Non-`0x40000` division and `next == 0`
+/// retirement are outlined so hot callers remain panic-free leaf functions.
 ///
 /// # Safety
 /// `ctx` and `ptr` must match the contract of `MEM_ReleaseConstantRingPageForPtr`.
@@ -218,10 +246,8 @@ pub(crate) unsafe fn release_page_users_inner(
     let offset = (ptr as u64).wrapping_sub(ring_base);
     let page_idx = if page_size == 0x40000 {
         (offset >> 18) as u32 as usize
-    } else if page_size.is_power_of_two() {
-        (offset >> page_size.trailing_zeros()) as u32 as usize
     } else {
-        (offset / u64::from(page_size)) as u32 as usize
+        compute_page_idx_cold(offset, page_size)
     };
     // SAFETY: verified against `+0x4da9f50` and `+0x4da9f80`.
     unsafe {
@@ -230,13 +256,7 @@ pub(crate) unsafe fn release_page_users_inner(
         let next = (*counter).wrapping_sub(1);
         *counter = next;
         if next == 0 {
-            *(record.add(0x40) as *mut u64) = 0;
-            let tail_slot = ctx.add(0x12200) as *mut *mut *mut u8;
-            let tail = *tail_slot;
-            *tail = record;
-            *tail_slot = record.add(0x38) as *mut *mut u8;
-            let count_slot = ctx.add(0x12208) as *mut u32;
-            *count_slot = (*count_slot).wrapping_add(1);
+            retire_ring_page_cold(ctx, record);
             1
         } else {
             0
@@ -271,6 +291,31 @@ unsafe fn maybe_flush_retired_ring_pages(ctx: *mut u8, base: usize) {
     }
 }
 
+/// Out-of-line slow path for replacing a non-null bound ring pointer (22.5% of
+/// calls), keeping the 77.5% null-slot overwrite path in `set_bound_ring_ptr_inner`
+/// a pure zero-push leaf function without SEH unwind tables.
+#[inline(never)]
+unsafe fn release_old_bound_ptr_and_store(
+    ctx: *mut u8,
+    entry: *mut *mut u8,
+    old_ptr: *mut u8,
+    new_ptr: *mut u8,
+    allow_flush: u8,
+) {
+    // SAFETY: verified against `+0x0004430` (`+0xe800`) and `+0x0006b10` (`+0xdb40`).
+    unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
+        let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
+        let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
+        let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
+        let freed = release_page_users_inner(ctx, old_ptr, ring_base, page_size, records_base);
+        if (freed & allow_flush) == 1 {
+            maybe_flush_retired_ring_pages(ctx, base);
+        }
+        *entry = new_ptr;
+    }
+}
+
 #[inline(always)]
 unsafe fn set_bound_ring_ptr_inner(
     ctx: *mut u8,
@@ -283,17 +328,11 @@ unsafe fn set_bound_ring_ptr_inner(
     unsafe {
         let entry = (ctx.add(table_off) as *mut *mut u8).add(slot);
         let old_ptr = *entry;
-        if !old_ptr.is_null() {
-            let base = IMAGE_BASE.load(Relaxed);
-            let ring_base = *((base + RING_BASE_GLOBAL_RVA) as *const u64);
-            let page_size = *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32);
-            let records_base = *((base + RING_RECORDS_GLOBAL_RVA) as *const usize);
-            let freed = release_page_users_inner(ctx, old_ptr, ring_base, page_size, records_base);
-            if (freed & allow_flush) == 1 {
-                maybe_flush_retired_ring_pages(ctx, base);
-            }
+        if old_ptr.is_null() {
+            *entry = new_ptr;
+            return;
         }
-        *entry = new_ptr;
+        release_old_bound_ptr_and_store(ctx, entry, old_ptr, new_ptr, allow_flush);
     }
 }
 

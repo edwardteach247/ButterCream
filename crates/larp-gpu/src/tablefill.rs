@@ -76,23 +76,9 @@ thread_local! {
 /// writer adds +10 and +12 to those runs. A transient layout with either
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
+#[inline]
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
-    if layout != 0 {
-        // SAFETY: the layout the title's fill has just read, title data.
-        let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
-        if a | b != 0 {
-            add(N::OddLayouts, 1);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(
-                    layout = format_args!("{layout:#x}"),
-                    "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
-                )
-            });
-        }
-    }
     NOTE.set((table, layout));
 }
 
@@ -136,6 +122,17 @@ fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     // SAFETY: a layout the title's fill or table object names, title data
     // that lives as long as the program or the object using it (header is 24 bytes).
     let header = unsafe { (layout as *const [u8; 16]).read_unaligned() };
+    if !persistent && (header[10] | header[12]) != 0 {
+        add(N::OddLayouts, 1);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                layout = format_args!("{layout:#x}"),
+                "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
+                 (said once; counted)"
+            )
+        });
+    }
     let count = u32::from(u16::from_le_bytes([header[8], header[9]]));
     let runs = if persistent {
         [
@@ -339,10 +336,17 @@ struct ParsedLayout {
     entries: Box<[u32]>,
 }
 
-/// Immutable 4 KiB-page occupancy bitmap over `[low, high)` for O(1) rejection
-/// of writes to non-persistent descriptor-heap gaps (capped at 512 MiB span = 16 KiB).
+/// Direct 4 KiB-page lookup table over `[low, high)` for O(1) rejection & direct
+/// table dispatch on descriptor writes (capped at 512 MiB span = 256 KiB max):
+/// - `PAGE_EMPTY` (`u16::MAX`): no persistent table overlaps this 4 KiB page.
+/// - `< PAGE_MULTI` (`0x8000`): unique index into `Persistent::tables`.
+/// - `>= PAGE_MULTI`: multiple tables touch this page; low 15 bits hold the lowest
+///   table index in `Persistent::tables` that overlaps this page.
 const PERSISTENT_PAGE_SHIFT: u64 = 12; // 4 KiB = 128 descriptors
 const PERSISTENT_BITMAP_MAX_SPAN: u64 = 512 << 20;
+const PAGE_EMPTY: u16 = u16::MAX;
+const PAGE_MULTI: u16 = 0x8000;
+const PAGE_INDEX_MASK: u16 = 0x7FFF;
 
 /// The persistent tables, by address, and by its index in the title's
 /// array each one's pre-parsed layout and count of writes.
@@ -350,7 +354,7 @@ struct Persistent {
     tables: Vec<Table>,
     parsed: Box<[Option<ParsedLayout>]>,
     writes: Box<[AtomicU64]>,
-    page_bits: Box<[u64]>,
+    page_table: Box<[u16]>,
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
@@ -364,53 +368,55 @@ impl Persistent {
             (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
         let writes = (0..parsed.len()).map(|_| AtomicU64::new(0)).collect();
         let span = high.saturating_sub(low);
-        let page_bits = if span > 0 && span <= PERSISTENT_BITMAP_MAX_SPAN {
+        let page_table = if span > 0 && span <= PERSISTENT_BITMAP_MAX_SPAN && tables.len() < PAGE_MULTI as usize {
             let pages = ((span - 1) >> PERSISTENT_PAGE_SHIFT) as usize + 1;
-            let mut bits = vec![0u64; pages.div_ceil(64)];
-            for t in &tables {
+            let mut pt = vec![PAGE_EMPTY; pages];
+            for (ti, t) in tables.iter().enumerate() {
                 if t.end > t.start {
                     let p0 = ((t.start - low) >> PERSISTENT_PAGE_SHIFT) as usize;
                     let p1 = ((t.end - 1 - low) >> PERSISTENT_PAGE_SHIFT) as usize;
-                    for p in p0..=p1 {
-                        bits[p >> 6] |= 1u64 << (p & 63);
+                    let ti16 = ti as u16;
+                    for slot in &mut pt[p0..=p1] {
+                        if *slot == PAGE_EMPTY {
+                            *slot = ti16;
+                        } else {
+                            // `tables` is sorted by `start`, so the existing index is already the minimum.
+                            *slot |= PAGE_MULTI;
+                        }
                     }
                 }
             }
-            bits.into_boxed_slice()
+            pt.into_boxed_slice()
         } else {
             Box::new([])
         };
-        Self { tables, parsed, writes, page_bits, low, high }
-    }
-
-    #[inline]
-    fn page_bits_overlap(&self, dst: u64, end: u64) -> bool {
-        if self.page_bits.is_empty() {
-            return true;
-        }
-        let p0 = ((dst.max(self.low) - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
-        let p1 = ((end.min(self.high) - 1 - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
-        let w0 = p0 >> 6;
-        let w1 = p1 >> 6;
-        if w0 == w1 {
-            let mask = (u64::MAX << (p0 & 63)) & (u64::MAX >> (63 - (p1 & 63)));
-            return (self.page_bits[w0] & mask) != 0;
-        }
-        if (self.page_bits[w0] & (u64::MAX << (p0 & 63))) != 0 {
-            return true;
-        }
-        for &word in &self.page_bits[(w0 + 1)..w1] {
-            if word != 0 {
-                return true;
-            }
-        }
-        (self.page_bits[w1] & (u64::MAX >> (63 - (p1 & 63)))) != 0
+        Self { tables, parsed, writes, page_table, low, high }
     }
 
     /// The index of the table that begins at `table`.
     #[inline]
     fn at(&self, table: u64) -> Option<u32> {
         if table < self.low || table >= self.high {
+            return None;
+        }
+        if !self.page_table.is_empty() {
+            let entry = self.page_table[((table - self.low) >> PERSISTENT_PAGE_SHIFT) as usize];
+            if entry == PAGE_EMPTY {
+                return None;
+            }
+            if (entry & PAGE_MULTI) == 0 {
+                let t = &self.tables[entry as usize];
+                return (t.start == table).then_some(t.index);
+            }
+            let start_idx = (entry & PAGE_INDEX_MASK) as usize;
+            for t in &self.tables[start_idx..] {
+                if t.start == table {
+                    return Some(t.index);
+                }
+                if t.start > table {
+                    return None;
+                }
+            }
             return None;
         }
         let i = self.tables.partition_point(|t| t.start < table);
@@ -425,15 +431,62 @@ impl Persistent {
 
     /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
     /// persistent table it meets has its count of writes moved.
+    #[inline]
     fn written(&self, dst: u64, len: u64) {
         if len == 0 {
             return;
         }
         let end = dst.saturating_add(len);
-        if end <= self.low || dst >= self.high || !self.page_bits_overlap(dst, end) {
+        if end <= self.low || dst >= self.high {
             return;
         }
-        // Tables are disjoint: from the last that begins at or before `dst`.
+        if !self.page_table.is_empty() {
+            let p0 = ((dst.max(self.low) - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+            let p1 = ((end.min(self.high) - 1 - self.low) >> PERSISTENT_PAGE_SHIFT) as usize;
+            if p0 == p1 {
+                let entry = self.page_table[p0];
+                if entry == PAGE_EMPTY {
+                    return;
+                }
+                if (entry & PAGE_MULTI) == 0 {
+                    let t = &self.tables[entry as usize];
+                    if t.start < end && t.end > dst {
+                        self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+                    }
+                    return;
+                }
+                let from = (entry & PAGE_INDEX_MASK) as usize;
+                for t in &self.tables[from..] {
+                    if t.start >= end {
+                        break;
+                    }
+                    if t.end > dst {
+                        self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+                    }
+                }
+                return;
+            }
+            let mut from = usize::MAX;
+            for &entry in &self.page_table[p0..=p1] {
+                if entry != PAGE_EMPTY {
+                    from = (entry & PAGE_INDEX_MASK) as usize;
+                    break;
+                }
+            }
+            if from == usize::MAX {
+                return;
+            }
+            for t in &self.tables[from..] {
+                if t.start >= end {
+                    break;
+                }
+                if t.end > dst {
+                    self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+                }
+            }
+            return;
+        }
+        // Fallback when span > 512 MiB or >= 32k tables.
         let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
         for t in self.tables[from..].iter().take_while(|t| t.start < end) {
             if t.end > dst {
@@ -508,6 +561,7 @@ pub(crate) fn writes(i: u32) -> u64 {
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
+#[inline]
 pub(crate) fn written(dst: u64, len: u64) {
     if let Some(p) = PERSISTENT.get() {
         p.written(dst, len);

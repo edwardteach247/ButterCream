@@ -158,6 +158,71 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
 /// and returns `1` as soon as a valid entry (`(packed_key & 3) == 0` and
 /// `val != u32::MAX`) is found.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn lookup_shader_param_avx512(
+    array: *const *const *const u8,
+    count: usize,
+    needle: u32,
+) -> u8 {
+    use std::arch::x86_64::{
+        __m512i, _mm512_and_si512, _mm512_loadu_si512, _mm512_mask_cmpeq_epi32_mask,
+        _mm512_maskz_loadu_epi32, _mm512_set1_epi32,
+    };
+
+    let v_mask = _mm512_set1_epi32(!3u32 as i32);
+    let v_needle = _mm512_set1_epi32((needle << 2) as i32);
+
+    // SAFETY: `array` holds `count` valid double-indirected parameter tables.
+    unsafe {
+        for i in 0..count {
+            let obj = *(*array.add(i));
+            let table = (obj.add(0xc98) as *const *const u8).read().add(8);
+            let n = table.add(3).read() as usize;
+            if n == 0 {
+                continue;
+            }
+            let off = (table.add(0x0e) as *const u16).read() as usize;
+            let pairs = table.add(off) as *const u32;
+            let mut j = 0usize;
+            let mut matched = false;
+            while j + 8 <= n {
+                let p = pairs.add(j * 2);
+                let v = _mm512_loadu_si512(p as *const __m512i);
+                let hit = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v, v_mask), v_needle);
+                if hit != 0 {
+                    let lane = hit.trailing_zeros() as usize;
+                    let packed = p.add(lane).read();
+                    if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
+                        return 1;
+                    }
+                    matched = true;
+                    break;
+                }
+                j += 8;
+            }
+            if !matched && j < n {
+                let rem = n - j; // 1..=7 pairs -> 2..=14 dwords
+                let load_mask = ((1u32 << (rem * 2)) - 1) as u16;
+                let key_mask = 0x5555 & load_mask;
+                let p = pairs.add(j * 2);
+                // Fault-suppressing masked load never reads past `pairs[2 * n]`.
+                let v = _mm512_maskz_loadu_epi32(load_mask, p.cast());
+                let hit = _mm512_mask_cmpeq_epi32_mask(key_mask, _mm512_and_si512(v, v_mask), v_needle);
+                if hit != 0 {
+                    let lane = hit.trailing_zeros() as usize;
+                    let packed = p.add(lane).read();
+                    if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn lookup_shader_param_avx2(
     array: *const *const *const u8,
@@ -259,6 +324,11 @@ pub extern "win64" fn recomp_lookup_shader_param(
     }
     let needle = key & 0x3fff_ffff;
     let count = usize::from(count);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F checked at runtime; `array` satisfies title contract.
+        return unsafe { lookup_shader_param_avx512(array, count, needle) };
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         // SAFETY: AVX2 enabled at compile time; `array` satisfies title contract.
@@ -724,7 +794,7 @@ mod tests {
 
     #[test]
     fn shader_param_avx2_matches_scalar_across_lengths_and_break_semantics() {
-        for n in 0usize..=15 {
+        for n in 0usize..=25 {
             // Table layout: 8-byte header prefix, then `table`:
             // table[3] = n (u8), table[0x0e..0x10] = offset (u16 = 0x10), pairs at table + 0x10.
             let mut raw_table = vec![0u8; 8 + 0x10 + n * 8 + 32];
@@ -751,7 +821,7 @@ mod tests {
             let entry: *const *const u8 = &obj_ptr;
             let array = [entry];
 
-            for probe in [0x99u32, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x107, 0x10e, 0xc000_0103] {
+            for probe in [0u32, 0x99, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x107, 0x10e, 0x115, 0x118, 0xc000_0103] {
                 let needle = probe & 0x3fff_ffff;
                 let expected = unsafe { lookup_shader_param_scalar(array.as_ptr(), 1, needle) };
                 let got = recomp_lookup_shader_param(array.as_ptr(), 1, probe);
@@ -760,6 +830,11 @@ mod tests {
                 if std::arch::is_x86_feature_detected!("avx2") {
                     let got_avx2 = unsafe { lookup_shader_param_avx2(array.as_ptr(), 1, needle) };
                     assert_eq!(got_avx2, expected, "avx2 n={n} probe={probe:#x}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    let got_avx512 = unsafe { lookup_shader_param_avx512(array.as_ptr(), 1, needle) };
+                    assert_eq!(got_avx512, expected, "avx512 n={n} probe={probe:#x}");
                 }
             }
         }

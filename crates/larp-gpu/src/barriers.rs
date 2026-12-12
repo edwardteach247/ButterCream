@@ -162,18 +162,64 @@ const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
 const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
 const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
 
+/// Packed relaxed cache of hot barrier env switches (bit 7 = initialized).
+static BARRIER_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const BF_DEDUP_GLOBAL: u8 = 1 << 0;
+const BF_NARROW: u8 = 1 << 1;
+const BF_SCOPED_INDIRECT_WIDEN: u8 = 1 << 2;
+const BF_SCOPED_TWIN: u8 = 1 << 3;
+const BF_SCOPED_BUFFER: u8 = 1 << 4;
+const BF_SCOPED_MULTI: u8 = 1 << 5;
+const BF_INIT: u8 = 1 << 7;
+
+#[cold]
+#[inline(never)]
+fn init_barrier_flags() -> u8 {
+    static INIT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| {
+        let env_default_on = |name: &str| {
+            !std::env::var(name).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            })
+        };
+        let dedup = env_default_on("LARP_DEDUP_GLOBAL_BARRIERS");
+        tracing::info!(on = dedup, "barriers: consecutive global barrier deduplication (LARP_DEDUP_GLOBAL_BARRIERS)");
+        let narrow = env_default_on("LARP_NARROW_BARRIERS");
+        tracing::info!(on = narrow, "barriers: per-list stage tracking SyncBefore narrowing (LARP_NARROW_BARRIERS)");
+        let scoped_widen = env_default_on("LARP_SCOPED_INDIRECT_WIDEN");
+        tracing::info!(on = scoped_widen, "barriers: scoped indirect compute-helper widening (LARP_SCOPED_INDIRECT_WIDEN)");
+        let scoped_twin = env_default_on("LARP_SCOPED_TWIN_BARRIER");
+        tracing::info!(on = scoped_twin, "barriers: resource-scoped depth-twin UAV barriers (LARP_SCOPED_TWIN_BARRIER)");
+        let scoped_buf = env_default_on("LARP_SCOPED_BUFFER_BARRIER");
+        if scoped_buf {
+            tracing::info!("barriers: LARP_SCOPED_BUFFER_BARRIER=1, using resource-scoped D3D12_BUFFER_BARRIERs");
+        }
+        let scoped_multi = env_default_on("LARP_SCOPED_MULTI_BARRIER");
+        tracing::info!(on = scoped_multi, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
+        let mut bits = BF_INIT;
+        if dedup { bits |= BF_DEDUP_GLOBAL; }
+        if narrow { bits |= BF_NARROW; }
+        if scoped_widen { bits |= BF_SCOPED_INDIRECT_WIDEN; }
+        if scoped_twin { bits |= BF_SCOPED_TWIN; }
+        if scoped_buf { bits |= BF_SCOPED_BUFFER; }
+        if scoped_multi { bits |= BF_SCOPED_MULTI; }
+        BARRIER_FLAGS.store(bits, std::sync::atomic::Ordering::Release);
+        bits
+    })
+}
+
+#[inline(always)]
+fn barrier_flags() -> u8 {
+    let f = BARRIER_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 { f } else { init_barrier_flags() }
+}
+
 /// Default ON (`LARP_DEDUP_GLOBAL_BARRIERS=0` disables): elides consecutive
 /// identical or subsumed pure global barriers when no GPU command was recorded
 /// on this command list between them.
+#[inline(always)]
 fn dedup_global_barriers_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_DEDUP_GLOBAL_BARRIERS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "barriers: consecutive global barrier deduplication (LARP_DEDUP_GLOBAL_BARRIERS)");
-        on
-    })
+    (barrier_flags() & BF_DEDUP_GLOBAL) != 0
 }
 
 /// True when global barrier `g` adds no new sync/access ordering over an
@@ -198,15 +244,9 @@ fn buffer_subsumed_by(b: Buffer, prev: Buffer) -> bool {
         && access_covers(prev.access[1], b.access[1])
 }
 
+#[inline(always)]
 fn narrow_barriers_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_NARROW_BARRIERS").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "barriers: per-list stage tracking SyncBefore narrowing (LARP_NARROW_BARRIERS)");
-        on
-    })
+    (barrier_flags() & BF_NARROW) != 0
 }
 
 /// Default ON (`LARP_SCOPED_INDIRECT_WIDEN=0` disables): skip widening all
@@ -214,30 +254,18 @@ fn narrow_barriers_enabled() -> bool {
 /// SHADER_RESOURCE`; instead emit a resource-scoped `D3D12_BUFFER_BARRIER`
 /// (`clamp_before`) right before the ~10/frame helper compute dispatches
 /// (`expand_rect_draw`, `bound_split`, or `diag` `record_check`).
+#[inline(always)]
 pub(crate) fn scoped_indirect_widen_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SCOPED_INDIRECT_WIDEN").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "barriers: scoped indirect compute-helper widening (LARP_SCOPED_INDIRECT_WIDEN)");
-        on
-    })
+    (barrier_flags() & BF_SCOPED_INDIRECT_WIDEN) != 0
 }
 
 /// V2 Loop 2A (`LARP_SCOPED_TWIN_BARRIER`, default ON; `0`/`off`/`false` disables):
 /// replace global (often `ANY_ACCESS`-widened) barriers on depth-twin UAV transitions
 /// with resource-scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV` barriers directly on
 /// `twin.colour` and optional `twin.plane` (`kept as global barriers` -> `0.0/f`).
+#[inline(always)]
 fn scoped_twin_barrier_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SCOPED_TWIN_BARRIER").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        });
-        tracing::info!(on, "barriers: resource-scoped depth-twin UAV barriers (LARP_SCOPED_TWIN_BARRIER)");
-        on
-    })
+    (barrier_flags() & BF_SCOPED_TWIN) != 0
 }
 
 #[inline]
@@ -517,44 +545,32 @@ const RTAS_SYNC_MASK: u32 = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
 /// Default ON (`LARP_SCOPED_BUFFER_BARRIER=0` disables): lowers resolvable
 /// title `GROUP_BUFFER` barriers to resource-scoped `D3D12_BUFFER_BARRIER`s
 /// targeting their backing host `ID3D12Resource` instead of `D3D12_GLOBAL_BARRIER`s.
+#[inline(always)]
 pub(crate) fn scoped_buffer_barriers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SCOPED_BUFFER_BARRIER")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if on {
-            tracing::info!("barriers: LARP_SCOPED_BUFFER_BARRIER=1, using resource-scoped D3D12_BUFFER_BARRIERs");
-        }
-        on
-    })
+    (barrier_flags() & BF_SCOPED_BUFFER) != 0
 }
 
 /// Phase 13A (`LARP_SCOPED_MULTI_BARRIER`, default ON; `0`/`off`/`false` disables):
 /// resolves multi-sub-buffer ranges (`shadow::existing_copies`, up to 8 backing copies),
 /// elides global barriers on unbacked registered buffers, and skips spurious global
 /// barriers on non-UAV depth-twin texture transitions.
+#[inline(always)]
 pub(crate) fn scoped_multi_barriers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_SCOPED_MULTI_BARRIER")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        tracing::info!(on, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
-        on
-    })
+    (barrier_flags() & BF_SCOPED_MULTI) != 0
 }
 
 /// Whether `(sync, access)` can be emitted safely as a `D3D12_BUFFER_BARRIER`.
+#[inline(always)]
 fn buffer_barrier_eligible(sync: [u32; 2], access: [u32; 2]) -> bool {
-    let g = Global { sync, access };
-    if !g.known() {
+    let s = sync[0] | sync[1];
+    if (s & (!SYNC_IMAGE | RTAS_SYNC_MASK)) != 0 {
         return false;
     }
-    if (sync[0] | sync[1]) & RTAS_SYNC_MASK != 0 {
-        return false;
-    }
-    access.iter().all(|&a| a == ACCESS_COMMON || (a != ACCESS_NO_ACCESS && a & !BUFFER_ACCESS_MASK == 0))
+    let a0 = access[0];
+    let a1 = access[1];
+    let ok = |a: u32| a == ACCESS_COMMON || (a != ACCESS_NO_ACCESS && (a & !BUFFER_ACCESS_MASK) == 0);
+    // `BUFFER_ACCESS_MASK` is a subset of `ACCESS_IMAGE`, so `ok(a0) && ok(a1)` implies `known()`.
+    ok(a0) && ok(a1)
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -883,9 +899,13 @@ impl Global {
     }
 
     /// Whether its values are in the image of the title's mappings.
+    #[inline(always)]
     fn known(&self) -> bool {
-        let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
-        self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
+        let a0 = self.access[0];
+        let a1 = self.access[1];
+        ((self.sync[0] | self.sync[1]) & !SYNC_IMAGE) == 0
+            && (a0 == ACCESS_NO_ACCESS || (a0 & !ACCESS_IMAGE) == 0)
+            && (a1 == ACCESS_NO_ACCESS || (a1 & !ACCESS_IMAGE) == 0)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1041,6 +1061,9 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Folded during [`Read::texture`]: whether any emitted texture barrier
+    /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
+    invalidates_twin: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -1076,6 +1099,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.twin_aliases.clear();
     read.twin_uavs.clear();
     read.refused = 0;
+    read.invalidates_twin = false;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -1117,6 +1141,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
                     let mut last_res: usize = 0;
                     let mut last_bytes: Option<(*mut u8, u64)> = None;
+                    let mut last_held_raw: usize = 0;
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -1150,14 +1175,20 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                     &mut read.copy_scratch,
                                     |shadow| {
                                         let raw = shadow.buffer.as_raw();
+                                        let raw_addr = raw as usize;
                                         if let Some(list) = list {
-                                            list.hold_copy(shadow);
-                                        } else if !read
-                                            .buffer_copies
-                                            .iter()
-                                            .any(|s| std::sync::Arc::ptr_eq(s, shadow))
+                                            if raw_addr != last_held_raw {
+                                                list.hold_copy(shadow);
+                                                last_held_raw = raw_addr;
+                                            }
+                                        } else if raw_addr != last_held_raw
+                                            && !read
+                                                .buffer_copies
+                                                .iter()
+                                                .any(|s| std::sync::Arc::ptr_eq(s, shadow))
                                         {
                                             read.buffer_copies.push(std::sync::Arc::clone(shadow));
+                                            last_held_raw = raw_addr;
                                         }
                                         read.buffers.push(Buffer {
                                             sync: r.sync,
@@ -1424,6 +1455,10 @@ impl Read {
                 if dst.resource != b.resource {
                     continue;
                 }
+                if dst.sync == b.sync && dst.access == b.access {
+                    merged = true;
+                    break;
+                }
                 if buffer_subsumed_by(b, *dst) {
                     merged = true;
                     break;
@@ -1543,14 +1578,18 @@ impl Read {
         {
             self.aliased_clears.push((tex_idx, at, r.sub));
         }
-        self.textures.push(Texture {
+        let tex = Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: tex_raw,
             sub: r.sub,
             flags: r.flags,
-        });
+        };
+        if tex.discards_contents() {
+            self.invalidates_twin = true;
+        }
+        self.textures.push(tex);
         self.says.push((at, written_layout(r.layout[1])));
     }
 
@@ -2245,7 +2284,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.stated_batch(&read.copies, &read.textures, &read.says);
             }
         }
-        let invalidates_twin = read.textures.iter().any(Texture::discards_contents);
+        let invalidates_twin = read.invalidates_twin;
         if invalidates_twin {
             list.invalidate_twin_contents();
         }

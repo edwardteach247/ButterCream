@@ -1749,9 +1749,10 @@ static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// (`larp_gpu::tablefill`).
 fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // SAFETY: the function as it was, three integer arguments; it returns
-    // nothing, and `rax` is passed back as it comes.
+    // nothing, and `rax` is passed back as it comes. `TABLE_FILLS` is stored
+    // during startup detour installation before any title thread runs.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+        unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Relaxed)) };
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
     result

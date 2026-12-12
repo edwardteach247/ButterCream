@@ -134,6 +134,9 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static INIT_TLS_TID_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CRIT_SECTION_WAIT_ADDR: AtomicUsize = AtomicUsize::new(0);
 static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Cached `larp_loader::title_tls_index().unwrap_or(0)` populated once in `init_base`,
+/// eliminating `Option<u32>` sentinel checks on every critical-section lock/unlock.
+static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------
 // 1. `vic_CriticalSectionLock` (`+0x4b40`).
@@ -151,7 +154,7 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
             out(reg) tls_array,
             options(nostack, pure, readonly),
         );
-        *tls_array.add(larp_loader::title_tls_index().unwrap_or(0) as usize)
+        *tls_array.add(TITLE_TLS_INDEX.load(Relaxed))
     }
 }
 
@@ -344,12 +347,15 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
         let mut ring = base.add(prio * MPMC_RING_STRIDE);
 
         loop {
-            let head = (&*(ring as *const AtomicU32)).load(Relaxed);
-            let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
-            let mut tail = tail_atomic.load(Relaxed);
+            // Single 64-bit load of adjacent `head` (+0x00) and `tail` (+0x04)
+            // halves memory ops across the empty-priority-ring scan.
+            let ht = (&*(ring as *const AtomicU64)).load(Relaxed);
+            let head = ht as u32;
+            let mut tail = (ht >> 32) as u32;
 
             // Fast empty check (inlined `+0x4d9da50`).
             if head != tail {
+                let tail_atomic = &*(ring.add(0x04) as *const AtomicU32);
                 // Vyukov bounded MPMC dequeue (inlined `+0x4d9da60`).
                 loop {
                     let slot_idx = (tail & MPMC_RING_MASK) as usize;
@@ -923,6 +929,7 @@ pub(crate) fn init_base(base: usize) {
     INIT_TLS_TID_ADDR.store(base + INIT_TLS_TID_RVA, Relaxed);
     CRIT_SECTION_WAIT_ADDR.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
     STREAMING_MGR_SLOT.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
+    TITLE_TLS_INDEX.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
 }
 
 #[cfg(windows)]
@@ -1099,23 +1106,23 @@ mod tests {
 
     #[test]
     fn mpmc_priority_pop_pops_highest_nonempty_priority_and_updates_seq() {
-        let mut rings = vec![0u8; 2 * MPMC_RING_STRIDE];
+        let mut rings = vec![0u64; 2 * MPMC_RING_STRIDE / 8];
         // Ring 0 has one ready item at slot 0: head=1, tail=0, seq[0]=1, val[0]=0x1234_5678.
         // Ring 1 is empty: head=5, tail=5.
         unsafe {
-            let r0 = rings.as_mut_ptr();
+            let r0 = rings.as_mut_ptr().cast::<u8>();
             (r0 as *mut u32).write(1); // head
             (r0.add(0x04) as *mut u32).write(0); // tail
             (r0.add(0x08) as *mut u32).write(1); // seq[0] = tail + 1
             (r0.add(0x2008) as *mut usize).write(0x1234_5678);
 
-            let r1 = rings.as_mut_ptr().add(MPMC_RING_STRIDE);
+            let r1 = r0.add(MPMC_RING_STRIDE);
             (r1 as *mut u32).write(5);
             (r1.add(0x04) as *mut u32).write(5);
 
             let mut pool_words = [0u64; 4];
             let pool = pool_words.as_mut_ptr() as *mut u8;
-            (pool.add(0x08) as *mut *mut u8).write(rings.as_mut_ptr());
+            (pool.add(0x08) as *mut *mut u8).write(r0);
             (pool.add(0x18) as *mut i32).write(1);
 
             let got = recomp_mpmc_priority_pop(pool);

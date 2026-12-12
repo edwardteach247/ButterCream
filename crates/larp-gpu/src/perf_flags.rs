@@ -3,6 +3,24 @@
 //! disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[inline(always)]
+fn cached_env_bool(cache: &AtomicU8, cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    match cache.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => cached_env_bool_slow(cache, cell, var, label),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cached_env_bool_slow(cache: &AtomicU8, cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    let on = env_bool(cell, var, label);
+    cache.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
@@ -14,10 +32,11 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn fast_heap_tables() -> bool {
+    static CACHE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+    cached_env_bool(&CACHE, &ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
 #[inline]
@@ -26,10 +45,11 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn opt_view_mirror() -> bool {
+    static CACHE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    cached_env_bool(&CACHE, &ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
 #[inline]
@@ -48,10 +68,12 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn opt_twin_elide() -> bool {
+    static CACHE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    cached_env_bool(
+        &CACHE,
         &ON,
         "LARP_OPT_TWIN_ELIDE",
         "WP-6.5 depth-twin dirty/unused copy elision",

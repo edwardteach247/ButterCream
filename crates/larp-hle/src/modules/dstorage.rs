@@ -1657,7 +1657,8 @@ fn below_normal() {
 /// payloads, saving ~378 MB/s heap churn and ~60 MiB RAM.
 const ZLIB_CACHE_SHARDS: usize = 16;
 const ZLIB_CACHE_MAX_ENTRY: usize = 2 << 20;
-const ZLIB_ADMIT_RING: usize = 256;
+const ZLIB_ADMIT_SETS: usize = 64;
+const ZLIB_ADMIT_WAYS: usize = 4;
 
 enum ZlibLookup {
     Hit(Arc<[u8]>),
@@ -1669,8 +1670,9 @@ struct ZlibShard {
     map: std::collections::HashMap<store::Key, Arc<[u8]>>,
     order: std::collections::VecDeque<store::Key>,
     bytes: usize,
-    seen: [u64; ZLIB_ADMIT_RING],
-    seen_pos: u8,
+    /// 64-set × 4-way set-associative admission ring (256 slots, O(1) 4-element probe).
+    seen: [[u64; ZLIB_ADMIT_WAYS]; ZLIB_ADMIT_SETS],
+    seen_pos: [u8; ZLIB_ADMIT_SETS],
 }
 
 struct ZlibRamCache {
@@ -1688,8 +1690,8 @@ impl ZlibRamCache {
                     map: std::collections::HashMap::new(),
                     order: std::collections::VecDeque::new(),
                     bytes: 0,
-                    seen: [0; ZLIB_ADMIT_RING],
-                    seen_pos: 0,
+                    seen: [[0; ZLIB_ADMIT_WAYS]; ZLIB_ADMIT_SETS],
+                    seen_pos: [0; ZLIB_ADMIT_SETS],
                 })
             }),
         }
@@ -1723,12 +1725,14 @@ impl ZlibRamCache {
             return ZlibLookup::Hit(hit.clone());
         }
         let tag = Self::key_tag(key);
-        if shard.seen.contains(&tag) {
+        let set = ((tag >> 8) as usize) & (ZLIB_ADMIT_SETS - 1);
+        let pos = (shard.seen_pos[set] as usize) & (ZLIB_ADMIT_WAYS - 1);
+        let ways = &mut shard.seen[set];
+        if ways[0] == tag || ways[1] == tag || ways[2] == tag || ways[3] == tag {
             return ZlibLookup::Admit;
         }
-        let pos = shard.seen_pos as usize;
-        shard.seen[pos] = tag;
-        shard.seen_pos = shard.seen_pos.wrapping_add(1);
+        ways[pos] = tag;
+        shard.seen_pos[set] = shard.seen_pos[set].wrapping_add(1);
         ZlibLookup::Skip
     }
 

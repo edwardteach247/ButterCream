@@ -493,11 +493,19 @@ mod sampler {
             let mut rows = vec![Row { band: Band::Head, spans: head }];
 
             let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
+            let (low_1pct, low_01pct) = if slowest.len() >= LOWS_LEAST {
+                let k1 = ((slowest.len() as f32 * 0.01).ceil() as usize).max(1).min(slowest.len());
+                let k01 = ((slowest.len() as f32 * 0.001).ceil() as usize).max(1).min(k1);
+                // O(N) quickselect instead of O(N log N) full sort on every 250ms HUD tick.
+                slowest.select_nth_unstable_by(k1 - 1, |a, b| b.total_cmp(a));
+                let l1 = slowest[..k1].iter().sum::<f32>() / k1 as f32;
+                slowest[..k1].select_nth_unstable_by(k01 - 1, |a, b| b.total_cmp(a));
+                let l01 = slowest[..k01].iter().sum::<f32>() / k01 as f32;
+                (l1, l01)
+            } else {
+                (0.0, 0.0)
             };
+            let low = |share: f32| if share <= 0.002 { low_01pct } else { low_1pct };
 
             // Simple mode (F9 press 1): compact FPS + lows + GPU + VRAM + RAM.
             if panel_mode == 1 {
@@ -521,8 +529,12 @@ mod sampler {
 
             // Full mode (F9 press 2): full graph + memory pools + CPU threads + NVML + playtime.
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let median = if sorted.is_empty() {
+                0.0
+            } else {
+                let mid = sorted.len() / 2;
+                *sorted.select_nth_unstable_by(mid, f32::total_cmp).1
+            };
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
