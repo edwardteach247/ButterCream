@@ -62,12 +62,17 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: crate::memman::Spillable,
     translated: OnceLock<Option<Translated>>,
+    /// Pure console translation without `shader_replace`, lazily populated only
+    /// if D3D12 refuses a pipeline built with a replaced shader (`01-vodka` `490597c`).
+    unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
     /// One of the title's final scene-composite pixel shaders (`crate::postfx`).
     pub(crate) composite: bool,
+    /// The title's native temporal resolve pass (`CS_TAA2_Resolve`, `crate::gametaa`).
+    pub(crate) taa2: bool,
     counted: bool,
 }
 
@@ -236,9 +241,11 @@ fn shader_hashed_backed(
                 hash,
                 container: crate::memman::Spillable::disk_backed(bytes.to_vec(), Some(*full.as_bytes()), backing),
                 translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 composite,
+                taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
                 counted: true,
             })
         })
@@ -490,11 +497,50 @@ impl Shader {
             },
         )
     }
+    /// Pure translation of the console container without `shader_replace`,
+    /// used only as a fallback if D3D12 refuses a pipeline built with a
+    /// replaced shader (e.g. an incompatible third-party shader pack).
+    pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        timed(&self.unreplaced, || {
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&container, false, false);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unreplaced fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// Fast path for host pipelines already built from a translated shader:
     /// reads the initialized `OnceLock` directly without closure or timing overhead.
     #[inline]
     pub(crate) fn translated_ready(&self) -> &Translated {
         self.translated
+            .get()
+            .and_then(Option::as_ref)
+            .expect("host pipelines are made from translated shaders")
+    }
+
+    /// Fast path for host pipelines built from the unreplaced fallback translation.
+    #[inline]
+    pub(crate) fn unreplaced_translated_ready(&self) -> &Translated {
+        self.unreplaced
             .get()
             .and_then(Option::as_ref)
             .expect("host pipelines are made from translated shaders")
@@ -586,9 +632,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         container: crate::memman::Spillable::empty(),
         translated,
+        unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
+        taa2: false,
         counted: false,
     }))
 }
@@ -858,6 +906,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
+/// if already made, without queuing, waiting, or advancing drop tracking (`#1642`).
+#[inline]
+pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::peek(&pipeline(this).host)
 }
 
 /// Combined single-dereference fast path for draws/dispatches/indirects:

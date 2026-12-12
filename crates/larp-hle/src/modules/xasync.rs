@@ -10,11 +10,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -211,12 +212,157 @@ impl Pool {
     }
 }
 
+struct TimerEntry {
+    due: Instant,
+    seq: u64,
+    id: u64,
+    port: u32,
+    queue: Arc<Queue>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.due, self.seq) == (other.due, other.seq)
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        (self.due, self.seq).cmp(&(other.due, other.seq))
+    }
+}
+
+/// Shared timer wheel for delayed `XTaskQueue` callbacks (`08-victory-xmem` `6aa2ae2`),
+/// replacing per-delayed-item OS thread spawns.
+struct TimerWheel {
+    entries: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    wake: Condvar,
+}
+
+static TIMERS: OnceLock<Arc<TimerWheel>> = OnceLock::new();
+static NEXT_TIMER_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_DELAYED_ID: AtomicU64 = AtomicU64::new(1);
+
+impl TimerWheel {
+    fn get() -> &'static Arc<TimerWheel> {
+        TIMERS.get_or_init(|| {
+            let wheel = Arc::new(TimerWheel {
+                entries: Mutex::new(BinaryHeap::new()),
+                wake: Condvar::new(),
+            });
+            let worker = wheel.clone();
+            let _ = std::thread::Builder::new()
+                .name("larp-xtaskqueue-timer".into())
+                .spawn(move || {
+                    larp_tracy::thread_name("xasync: timer wheel");
+                    super::placement::title_thread();
+                    worker.run();
+                });
+            wheel
+        })
+    }
+
+    fn schedule(&self, queue: Arc<Queue>, port: u32, id: u64, delay_ms: u32) {
+        if queue.terminated.load(Ordering::Acquire) {
+            return;
+        }
+        let entry = TimerEntry {
+            due: Instant::now() + Duration::from_millis(delay_ms.into()),
+            seq: NEXT_TIMER_SEQ.fetch_add(1, Ordering::Relaxed),
+            id,
+            port,
+            queue,
+        };
+        let mut entries = lock(&self.entries);
+        if entry.queue.terminated.load(Ordering::SeqCst) {
+            drop(entries);
+            return;
+        }
+        let earlier = entries
+            .peek()
+            .is_none_or(|Reverse(top)| entry.due < top.due);
+        entries.push(Reverse(entry));
+        if earlier {
+            self.wake.notify_one();
+        }
+    }
+
+    fn cancel_for(queue: &Arc<Queue>) {
+        let Some(wheel) = TIMERS.get() else {
+            return;
+        };
+        let mut removed = Vec::new();
+        {
+            let mut entries = lock(&wheel.entries);
+            let old = std::mem::take(&mut *entries);
+            for item in old.into_vec() {
+                if Arc::ptr_eq(&item.0.queue, queue) {
+                    removed.push(item.0);
+                } else {
+                    entries.push(item);
+                }
+            }
+            if !removed.is_empty() {
+                wheel.wake.notify_one();
+            }
+        }
+        drop(removed);
+    }
+
+    fn run(self: Arc<Self>) {
+        let mut entries = lock(&self.entries);
+        loop {
+            let Some(Reverse(top)) = entries.peek() else {
+                entries = self.wake.wait(entries).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.due > now {
+                let wait = top.due.saturating_duration_since(now);
+                entries = self
+                    .wake
+                    .wait_timeout(entries, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            let mut ready = Vec::new();
+            while entries.peek().is_some_and(|Reverse(e)| e.due <= now) {
+                if let Some(Reverse(entry)) = entries.pop() {
+                    ready.push(entry);
+                }
+            }
+            drop(entries);
+            for entry in ready {
+                let task = lock(&entry.queue.delayed).remove(&entry.id);
+                if let Some(task) = task {
+                    if entry.queue.terminated.load(Ordering::Acquire) {
+                        task.run(true);
+                    } else {
+                        entry.queue.deliver(entry.port, task);
+                    }
+                }
+            }
+            entries = lock(&self.entries);
+        }
+    }
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
+    delayed: Mutex<BTreeMap<u64, Task>>,
 }
 
 impl Queue {
@@ -225,6 +371,7 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            delayed: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -238,13 +385,15 @@ impl Queue {
         if delay_ms == 0 {
             self.deliver(port, task);
         } else {
-            let queue = self.clone();
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
-            });
+            let id = NEXT_DELAYED_ID.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut delayed = lock(&self.delayed);
+                if self.terminated.load(Ordering::SeqCst) {
+                    return E_ABORT;
+                }
+                delayed.insert(id, task);
+            }
+            TimerWheel::get().schedule(self.clone(), port, id, delay_ms);
         }
         S_OK
     }
@@ -403,7 +552,12 @@ pub fn XTaskQueueTerminate(
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
+    queue.terminated.store(true, Ordering::SeqCst);
+    TimerWheel::cancel_for(&queue);
+    let delayed: Vec<Task> = std::mem::take(&mut *lock(&queue.delayed)).into_values().collect();
+    for task in delayed {
+        task.run(true);
+    }
     for port in &queue.ports {
         let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
         // Dispatches waiting on this queue end: nothing more will come.

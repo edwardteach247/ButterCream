@@ -43,6 +43,26 @@ const WORKING_SET_GDKX_FLAG: u32 = 0x2000_0000;
 static PHYS_PAGES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static PHYS_PAGES_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_DEFAULT_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Trusted layout registry for live `XMemAllocDefault` blocks keyed by user pointer (`#4929`).
+static ALLOC_REGISTRY: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+
+fn alloc_registry() -> &'static Mutex<HashMap<usize, Layout>> {
+    ALLOC_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_block(
+    registry: &Mutex<HashMap<usize, Layout>>,
+    user: usize,
+    layout: Layout,
+    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reserve(&mut registry).is_err() {
+        return false;
+    }
+    registry.insert(user, layout);
+    true
+}
 static VALLOC_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static VALLOC_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
 static TITLE_USED_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -399,28 +419,39 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    alloc_default(size, attributes, |user, layout| {
+        register_block(alloc_registry(), user, layout, |registry| registry.try_reserve(1))
+    })
+}
+
+fn alloc_default(
+    size: usize,
+    attributes: u64,
+    register: impl FnOnce(usize, Layout) -> bool,
+) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    // shortcut: the host heap's addresses lie above 2^40, unlike the
-    // console's; nothing seen builds ray-tracing structures in this memory
-    // (the title uses its GPU heap). Sub-allocate from a
-    // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
     if block.is_null() {
         return block.cast();
     }
+    // SAFETY: the block holds the alignment (at least the header) and then `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    if !register(user as usize, layout) {
+        // SAFETY: `block` came from `alloc(layout)` above and was never published or counted.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
     ALLOC_DEFAULT_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-    // SAFETY: the block holds the alignment (at least the header) and then
-    // `size` bytes.
+    // SAFETY: as above.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -429,7 +460,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
-    // whole reservation, or a header-prefixed block.
+    // whole reservation, or a header-prefixed block registered in `ALLOC_REGISTRY`.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             untrack_valloc_commit(address as usize);
@@ -437,12 +468,15 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        atomic_sub_sat(&ALLOC_DEFAULT_BYTES, size);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let Some(layout) = alloc_registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize)) else {
+            tracing::warn!(
+                "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
+                user as usize
+            );
+            return;
+        };
+        atomic_sub_sat(&ALLOC_DEFAULT_BYTES, layout.size());
+        dealloc(user.sub(layout.align()), layout);
     }
 }
 

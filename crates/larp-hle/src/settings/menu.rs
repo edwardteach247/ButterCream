@@ -31,6 +31,13 @@ pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
 
+static OPEN_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Schedules an open on the next input poll (used by native pause menu `<Settings> PC`).
+pub(super) fn request_open() {
+    OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
     if let Some(s) = state().as_mut() {
@@ -376,7 +383,8 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
+    let requested_open = OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel);
+    if (pressed & TOGGLE != 0) || (requested_open && !s.menu.open) {
         if s.menu.open {
             close(s);
         } else {
@@ -738,13 +746,18 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = if !s.writable {
+        // What was read is empty: written, it would replace every other value in the file.
+        format!("not written to {}: it did not read at the start", s.path.display())
+    } else {
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+        w @ (When::Now | When::Reset) if !def.target.in_block() && def.target != Target::DrawScale => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now {

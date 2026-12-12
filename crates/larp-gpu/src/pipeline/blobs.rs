@@ -733,15 +733,16 @@ unsafe extern "C" {
 }
 
 /// Whether the host's `Create*PipelineState` runs under an SEH guard
-/// (`LARP_COMPILER_GUARD`: on or off; on AMD cards by default): a fault of the
-/// driver's shader compiler while a pipeline is made (seen as amdxc64 access
-/// violations) skips that pipeline, logged, instead of ending the game.
+/// (`LARP_COMPILER_GUARD`: on or off; on AMD and Intel Arc cards by default):
+/// a fault of the driver's shader compiler while a pipeline is made (seen as
+/// `amdxc64` / `igd12dxva64` access violations) skips that pipeline, logged,
+/// instead of ending the game.
 fn compiler_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true") => true,
         Some("0" | "off" | "false") => false,
-        _ => crate::host::host().is_some_and(|h| h.is_amd()),
+        _ => crate::host::host().is_some_and(|h| h.is_amd() || h.is_intel()),
     })
 }
 

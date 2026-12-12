@@ -669,8 +669,10 @@ fn plain_sse_resolver(t: &Tables, bc: u8) -> impl FnMut(usize, &[u8]) -> Result<
     let zero = Plain::default();
     move |i, s| {
         let (ep_ref, ix_ref) = references(s, paired);
-        let r = pick(i, ep_ref, &history, dictionary, &zero);
-        let rx = pick(i, ix_ref, &history, dictionary, &zero);
+        let r = pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?;
+        let rx = pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?;
         let mut v = Plain::default();
         // SAFETY: `simd_pack::on()` checked SSE4.1+SSSE3 before constructing this resolver,
         // and `s` has at least the format's record stride (12/24/12/24 bytes).
@@ -767,14 +769,18 @@ impl<'a, R: Fn(&Tables, &[u8]) -> Plain> Plains<'a, R> {
     }
 
     fn resolver(mut self) -> impl FnMut(usize, &[u8]) -> Result<Plain, Error> + use<'a, R> {
-        move |i, s| Ok(self.resolve(i, s))
+        move |i, s| self.resolve(i, s)
     }
 
-    fn resolve(&mut self, i: usize, s: &[u8]) -> Plain {
+    fn resolve(&mut self, i: usize, s: &[u8]) -> Result<Plain, Error> {
         let zero = Plain::default();
         let (ep_ref, ix_ref) = references(s, self.paired);
-        let ep_ref = pick(i, ep_ref, &self.history, self.dictionary, &zero).ep;
-        let ix_ref = pick(i, ix_ref, &self.history, self.dictionary, &zero).ix;
+        let ep_ref = pick(i, ep_ref, &self.history, self.dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ep;
+        let ix_ref = pick(i, ix_ref, &self.history, self.dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ix;
         let mut v = (self.residual)(self.t, s);
         for k in 0..8 {
             v.ep[k] = v.ep[k].wrapping_add(ep_ref[k]) & self.mask.ep[k];
@@ -783,7 +789,7 @@ impl<'a, R: Fn(&Tables, &[u8]) -> Plain> Plains<'a, R> {
             v.ix[k] = v.ix[k].wrapping_add(ix_ref[k]) & self.mask.ix[k];
         }
         self.history[i % HISTORY] = v;
-        v
+        Ok(v)
     }
 }
 
@@ -833,7 +839,9 @@ fn bc7_resolver(t: &Tables, use_sse: bool) -> impl FnMut(usize, &[u8]) -> Result
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -856,7 +864,9 @@ fn bc7_resolver(t: &Tables, use_sse: bool) -> impl FnMut(usize, &[u8]) -> Result
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -951,7 +961,9 @@ fn bc6_resolver(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -975,7 +987,9 @@ fn bc6_resolver(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,

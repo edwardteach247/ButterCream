@@ -25,10 +25,11 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod nintendo;
 mod playstation;
 
 /// Number of distinct button prompt styles.
-pub const STYLE_COUNT: usize = 3;
+pub const STYLE_COUNT: usize = 4;
 
 /// What the icon movie's button pictures show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,16 +41,19 @@ pub enum Style {
     KeyCaps = 1,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation = 2,
+    /// Nintendo Switch Pro / paired Joy-Con physical button labels (`B/A/Y/X/L/R/ZL/ZR/+/-`).
+    Nintendo = 3,
 }
 
 impl Style {
-    pub const ALL: [Self; STYLE_COUNT] = [Self::Xbox, Self::KeyCaps, Self::PlayStation];
+    pub const ALL: [Self; STYLE_COUNT] = [Self::Xbox, Self::KeyCaps, Self::PlayStation, Self::Nintendo];
 
     #[must_use]
     pub const fn from_u8(raw: u8) -> Self {
         match raw {
             1 => Self::KeyCaps,
             2 => Self::PlayStation,
+            3 => Self::Nintendo,
             _ => Self::Xbox,
         }
     }
@@ -65,6 +69,7 @@ impl Style {
             Self::Xbox => "Xbox buttons",
             Self::KeyCaps => "Keyboard key caps",
             Self::PlayStation => "PlayStation symbols",
+            Self::Nintendo => "Nintendo Switch labels",
         }
     }
 }
@@ -239,6 +244,8 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x04 => "MMB",
         0x05 => "M4",
         0x06 => "M5",
+        0x0E => "MWU",
+        0x0F => "MWD",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
@@ -672,13 +679,19 @@ pub(crate) fn build_multi_style(
         Err(Refusal::NothingDrawn) => HashMap::new(),
         Err(other) => return Err(other),
     };
-    if kb_map.is_empty() && ps_map.is_empty() {
+    let nin_map: HashMap<u16, ShapeBody> = match nintendo::bodies(&movie, &icons, glyph) {
+        Ok(bodies) => bodies.into_iter().map(|b| (b.id(), b)).collect(),
+        Err(Refusal::NothingDrawn) => HashMap::new(),
+        Err(other) => return Err(other),
+    };
+    if kb_map.is_empty() && ps_map.is_empty() && nin_map.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
 
     let mut shape_ids: Vec<u16> = kb_map
         .keys()
         .chain(ps_map.keys())
+        .chain(nin_map.keys())
         .copied()
         .collect::<HashSet<_>>()
         .into_iter()
@@ -691,17 +704,18 @@ pub(crate) fn build_multi_style(
         .ok_or(Refusal::Unreadable)?;
 
     let mut replacements: Vec<ShapeBody> = Vec::with_capacity(shape_ids.len());
-    let mut extras: Vec<ShapeBody> = Vec::with_capacity(shape_ids.len() * 2);
+    let mut extras: Vec<ShapeBody> = Vec::with_capacity(shape_ids.len() * (STYLE_COUNT - 1));
     // Maps emitted DefineShape3 character id -> (group_idx, is_live, styles_mask).
     let mut emitted_roles: HashMap<u16, (u16, bool, u8)> =
-        HashMap::with_capacity(shape_ids.len() * 3);
+        HashMap::with_capacity(shape_ids.len() * STYLE_COUNT);
 
     for (idx, &live_id) in shape_ids.iter().enumerate() {
         let group_idx = u16::try_from(idx).map_err(|_| Refusal::Unreadable)?;
         let xbox = movie.shape_body(live_id).ok_or(Refusal::Unreadable)?;
         let key_caps = kb_map.get(&live_id).cloned().unwrap_or_else(|| xbox.clone());
         let playstation = ps_map.get(&live_id).cloned().unwrap_or_else(|| xbox.clone());
-        let variants = [xbox, key_caps, playstation];
+        let nintendo = nin_map.get(&live_id).cloned().unwrap_or_else(|| xbox.clone());
+        let variants = [xbox, key_caps, playstation, nintendo];
 
         let live_body = &variants[initial as usize];
         let mut covered = 0u8;
@@ -1267,12 +1281,16 @@ mod tests {
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
         use super::labels_for;
         let bound = vec![
-            (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::A, vec![0xFF, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
+            (PadControl::Left, vec![0x0E]),
+            (PadControl::Right, vec![0x0F]),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::Left]), Some(vec!["MWU"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::Right]), Some(vec!["MWD"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
@@ -1392,7 +1410,7 @@ mod tests {
                 assert_eq!(masks[g] & spec.styles_mask, 0, "duplicate style coverage in group {g}");
                 masks[g] |= spec.styles_mask;
             }
-            let all_bits = Style::Xbox.bit() | Style::KeyCaps.bit() | Style::PlayStation.bit();
+            let all_bits = Style::ALL.iter().fold(0u8, |acc, s| acc | s.bit());
             assert!(live_counts.iter().all(|&c| c == 1));
             assert!(masks.iter().all(|&m| m == all_bits));
         }

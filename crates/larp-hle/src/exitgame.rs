@@ -1,19 +1,13 @@
 //! The pause menu's "Exit Game" (build 1.0.2.1; larpcity/larp #613 by
-//! muhammed-aksoy / `05-larp-dilih`, GPL-3.0-or-later). Off by default:
+//! muhammed-aksoy / `DropItLikeItsHot`, GPL-3.0-or-later). Off by default:
 //! `exit_game = on` in settings or `LARP_EXIT_GAME=1`.
+//!
+//! Registers on the shared [`crate::scriptevents`] dispatcher so it coexists
+//! cleanly with the native pause-menu `<Settings> PC` entry (`settings::pause`).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const BUILD_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-const PREFERRED: usize = 0x1_4000_0000;
-/// `StateDispatchScriptEvent`'s vtable, slot 8 (RVA).
-const SLOT: usize = 0x062f_1010;
-/// The function that slot holds: builds the event and dispatches it (RVA).
-const ENTER: usize = 0x027d_d320;
-/// `push rsi; push rdi; sub rsp,38h; lea rdi,[rsp+20h]`.
-const ENTER_PROLOGUE: [u8; 11] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8D, 0x7C, 0x24, 0x20];
-/// Where the state keeps the event's hash.
-const HASH_AT: usize = 0x20;
 /// joaat("EXIT_GAME").
 const EXIT_GAME: u32 = 0xF352_993A;
 const EXIT_BINDING: &[u8] = b"\xfd\xff\x28\x00\x00\x00pause_menu.DataProvider.ExitGameVisible\x00\
@@ -25,9 +19,6 @@ const LOOKED_AT: usize = 0x1_0000;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-
-type Enter = unsafe extern "system" fn(*mut u8);
 
 /// Sets whether pause-menu Exit Game is requested (read from settings at start).
 pub fn set(on: bool) {
@@ -44,25 +35,23 @@ fn wanted() -> bool {
     WANTED.load(Ordering::Relaxed)
 }
 
-unsafe extern "system" fn entered(state: *mut u8) {
-    // SAFETY: the title calls slot 8 with its state object, holding the hash at +0x20.
-    let hash = unsafe { state.add(HASH_AT).cast::<u32>().read_unaligned() };
-    if hash == EXIT_GAME {
+fn takes_event(hash: u32) -> bool {
+    if ON.load(Ordering::Acquire) && hash == EXIT_GAME {
         tracing::info!(
             "pause menu: Exit Game chosen; ending the title as its window's close button does"
         );
         crate::modules::lifecycle::end_title("Exit Game in the pause menu", Box::new(|| {}));
-        return;
+        return true;
     }
-    // SAFETY: the original vtable slot function.
-    unsafe { std::mem::transmute::<usize, Enter>(ORIGINAL.load(Ordering::Acquire))(state) }
+    false
 }
 
-/// Installs the pause menu Exit Game hook when enabled and the image is build 1.0.2.1.
+/// Installs the pause menu Exit Game receiver on `crate::scriptevents` when
+/// enabled and the image is build 1.0.2.1.
 ///
 /// # Safety
-/// `base` is the mapped, relocated title image and no title thread runs yet.
-pub unsafe fn install(blake3_hex: &str, base: usize) {
+/// `image` is the mapped, relocated title image and no title thread runs yet.
+pub unsafe fn install(blake3_hex: &str, image: &larp_loader::LoadedImage) {
     if !wanted() {
         return;
     }
@@ -70,41 +59,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("pause menu: Exit Game is for game build 1.0.2.1 only; left to the title");
         return;
     }
-    let slot = (base + SLOT) as *mut usize;
-    // SAFETY: caller guarantees mapped build 1.0.2.1 image.
-    let (held, prologue) = unsafe {
-        (
-            slot.read_unaligned(),
-            std::slice::from_raw_parts((base + ENTER) as *const u8, ENTER_PROLOGUE.len()),
-        )
-    };
-    if held != base + ENTER || prologue != ENTER_PROLOGUE {
-        tracing::warn!(
-            held = format_args!("{:#x}", held.wrapping_sub(base) + PREFERRED),
-            "pause menu: the script event state differs; Exit Game is left to the title"
-        );
+    // SAFETY: caller guarantees mapped build 1.0.2.1 image before title threads start.
+    if let Err(why) = unsafe { crate::scriptevents::install(image) } {
+        tracing::warn!(why, "pause menu: script event dispatcher refused; Exit Game is left to the title");
         return;
-    }
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    let mut old = 0u32;
-    // SAFETY: one pointer-sized slot of the image's read-only data.
-    if unsafe { VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut old) } == 0 {
-        tracing::warn!(
-            "pause menu: the script event state's slot could not be made writable; Exit Game is left to the title"
-        );
-        return;
-    }
-    ORIGINAL.store(held, Ordering::Release);
-    // SAFETY: slot is writable and no title thread runs yet.
-    unsafe {
-        slot.write_unaligned(entered as Enter as usize);
-        VirtualProtect(slot.cast(), 8, old, &mut old);
     }
     ON.store(true, Ordering::Release);
-    tracing::info!(
-        slot = format_args!("{:#x}", PREFERRED + SLOT),
-        "pause menu: Exit Game ends the title (exit_game)"
-    );
+    crate::scriptevents::register(takes_event);
+    tracing::info!("pause menu: Exit Game ends the title (exit_game)");
 }
 
 /// Makes the Exit item bind to `SavingAvailable` when `out`, an inflated

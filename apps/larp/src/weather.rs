@@ -63,6 +63,7 @@ static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
 
 // Game-thread state.
 static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
+static WEATHER_FIX_ON: AtomicBool = AtomicBool::new(false);
 
 struct WatchdogState {
     last_story_rank: i32,
@@ -852,6 +853,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
+    RAIN_RECHECK.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
@@ -918,6 +920,14 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 /// (free-roam orphaned-lock watchdog).
 extern "system" fn hook_update_dynamic() {
     let t = at();
+    if !WEATHER_FIX_ON.load(Ordering::Relaxed) {
+        let orig: extern "system" fn() =
+            unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
+        orig();
+        // SAFETY: the title's weather step, on its thread.
+        unsafe { rain_tick(t) };
+        return;
+    }
 
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
     unsafe {
@@ -946,6 +956,7 @@ extern "system" fn hook_update_dynamic() {
     orig();
 
     unsafe {
+        rain_tick(t);
         if !weather_tables_ready(t) {
             return;
         }
@@ -1079,6 +1090,178 @@ extern "system" fn hook_update_dynamic() {
 }
 
 // ---------------------------------------------------------------------------
+// Rain fix (#249; KetcappDev's Universal Rain Fix, MIT; via DropItLikeItsHot)
+// ---------------------------------------------------------------------------
+
+/// The title's name hash (lower case, one byte at a time), as its weather kinds are named.
+const fn joaat(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        h = h.wrapping_add(b[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// The weather types the cycle uses start here; below are the base types, the donors among them.
+const FIRST_CYCLE_TYPE: usize = 17;
+const TYPE_STRIDE: usize = 0x38;
+const TYPE_PRESET_AT: usize = 0x28;
+const TYPE_KIND_AT: usize = 0x30;
+/// A precipitation preset's rain amount (f32; 0: dry).
+const PRESET_RAIN_AT: usize = 0x18;
+const RAIN_RECHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// Each rainy kind and the base type whose preset rains like it (the Universal Rain Fix's map).
+const RAINY: [(u32, usize); 6] = [
+    (joaat("rain"), 8),
+    (joaat("heavyrain"), 10),
+    (joaat("shower"), 12),
+    (joaat("drizzle"), 7),
+    (joaat("thunderstorm"), 10),
+    (joaat("tropicalstorm"), 11),
+];
+
+/// The rain fix is on (`LARP_RAIN_FIX`, and its byte check passed).
+static RAIN_ON: AtomicBool = AtomicBool::new(false);
+/// Look at the table at the next step (a save loaded).
+static RAIN_RECHECK: AtomicBool = AtomicBool::new(true);
+
+struct RainState {
+    table: usize,
+    count: usize,
+    at: Option<Instant>,
+    /// The table's layout was not the one expected: left alone until it is made again.
+    refused: bool,
+}
+
+static RAIN: Mutex<RainState> = Mutex::new(RainState { table: 0, count: 0, at: None, refused: false });
+
+/// One weather type as read: its kind's name hash and its preset's rain, where readable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TypeView {
+    kind: Option<u32>,
+    rain: Option<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+enum RainPlan {
+    /// `(type, donor base type)` pairs: the type takes the donor's preset.
+    Repairs(Vec<(usize, usize)>),
+    /// A donor base type's preset does not rain: not the layout expected, nothing to change.
+    DonorDry(usize),
+}
+
+fn rain_repairs(types: &[TypeView]) -> RainPlan {
+    let mut out = Vec::new();
+    for (i, t) in types.iter().enumerate().skip(FIRST_CYCLE_TYPE) {
+        let Some(kind) = t.kind else { continue };
+        let Some(&(_, donor)) = RAINY.iter().find(|(k, _)| *k == kind) else { continue };
+        let Some(rain) = t.rain else { continue };
+        if rain > 0.0 {
+            continue;
+        }
+        match types.get(donor).and_then(|d| d.rain) {
+            Some(r) if r > 0.0 => out.push((i, donor)),
+            _ => return RainPlan::DonorDry(donor),
+        }
+    }
+    RainPlan::Repairs(out)
+}
+
+/// An address in the title's heap (user space, aligned).
+fn plausible(p: usize) -> bool {
+    (0x1_0000..0x8000_0000_0000).contains(&p) && p.is_multiple_of(4)
+}
+
+fn image_bytes_match(base: usize, size: usize, rva: usize, want: &[u8]) -> bool {
+    if rva.checked_add(want.len()).is_none_or(|end| end > size) {
+        return false;
+    }
+    // SAFETY: bounds checked against the mapped image size.
+    unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want.len()) == want }
+}
+
+unsafe fn read_types(t: &At) -> Option<(usize, Vec<TypeView>)> {
+    let g = &t.w.globals;
+    let n = unsafe { get::<u32>(t.g(g.weather_type_count)) } as usize;
+    let table = unsafe { get::<usize>(t.g(g.weather_types_ptr)) };
+    if !(FIRST_CYCLE_TYPE + 1..=MAX_WEATHER_TYPES).contains(&n) || !plausible(table) {
+        return None;
+    }
+    let types = (0..n)
+        .map(|i| {
+            let rec = table + i * TYPE_STRIDE;
+            // SAFETY: the title's loaded table of `n` records; pointers checked plausible.
+            unsafe {
+                let kind = get::<usize>(rec + TYPE_KIND_AT);
+                let preset = get::<usize>(rec + TYPE_PRESET_AT);
+                TypeView {
+                    kind: plausible(kind).then(|| get::<u32>(kind)),
+                    rain: plausible(preset).then(|| get::<f32>(preset + PRESET_RAIN_AT)),
+                }
+            }
+        })
+        .collect();
+    Some((table, types))
+}
+
+unsafe fn rain_tick(t: &At) {
+    if !RAIN_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut st) = RAIN.try_lock() else { return };
+    let g = &t.w.globals;
+    let count = unsafe { get::<u32>(t.g(g.weather_type_count)) } as usize;
+    let table = unsafe { get::<usize>(t.g(g.weather_types_ptr)) };
+    let now = Instant::now();
+    let changed = table != st.table || count != st.count;
+    let due = RAIN_RECHECK.swap(false, Ordering::AcqRel)
+        || changed
+        || st.at.is_none_or(|at| now.saturating_duration_since(at) >= RAIN_RECHECK_EVERY);
+    if !due {
+        return;
+    }
+    st.at = Some(now);
+    if changed {
+        st.table = table;
+        st.count = count;
+        st.refused = false;
+    }
+    if st.refused {
+        return;
+    }
+    let Some((table, types)) = (unsafe { read_types(t) }) else { return };
+    match rain_repairs(&types) {
+        RainPlan::Repairs(r) if r.is_empty() => {}
+        RainPlan::Repairs(r) => {
+            for &(i, donor) in &r {
+                // SAFETY: two records of the loaded table (indices below its count).
+                unsafe {
+                    let preset = get::<usize>(table + donor * TYPE_STRIDE + TYPE_PRESET_AT);
+                    put::<usize>(table + i * TYPE_STRIDE + TYPE_PRESET_AT, preset);
+                }
+            }
+            tracing::info!(
+                "weather: rain fix: {} rainy weather types given a precipitation preset that rains ({} types in the table)",
+                r.len(),
+                types.len()
+            );
+        }
+        RainPlan::DonorDry(donor) => {
+            st.refused = true;
+            tracing::warn!("weather: rain fix: base type #{donor}'s preset does not rain: not the layout expected, nothing changed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Installation
 // ---------------------------------------------------------------------------
 
@@ -1086,22 +1269,57 @@ fn parse_disabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-fn env_disabled() -> bool {
-    parse_disabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref())
+fn env_disabled(var: &str) -> bool {
+    parse_disabled(std::env::var(var).ok().as_deref())
 }
 
-/// Installs the dynamic weather and season fixes in the mapped image at `base`
-/// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
+/// Installs the dynamic weather/season fixes (`LARP_WEATHER_FIX`) and universal
+/// rain fix (`LARP_RAIN_FIX`) in the mapped image at `base` (`size` bytes).
 /// Call before the title runs.
-pub fn install(blake3_hex: &str, base: usize) {
-    if env_disabled() {
+pub fn install(blake3_hex: &str, base: usize, size: usize) {
+    let weather_on = !env_disabled("LARP_WEATHER_FIX");
+    let rain_on = !env_disabled("LARP_RAIN_FIX");
+    if !weather_on {
         tracing::info!("weather: fix off (LARP_WEATHER_FIX)");
+    }
+    if !rain_on {
+        tracing::info!("weather: rain fix off (LARP_RAIN_FIX)");
+    }
+    if !weather_on && !rain_on {
         return;
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
         tracing::debug!("weather: no hook table for this build");
         return;
     };
+
+    let _ = AT.set(At { w, base });
+
+    if rain_on {
+        let c = w.rain_check;
+        if image_bytes_match(base, size, c.rva, c.old) {
+            RAIN_ON.store(true, Ordering::Relaxed);
+            tracing::info!(
+                "weather: rain fix armed (bytes at title+{:#x} as expected; LARP_RAIN_FIX=0 turns it off)",
+                c.rva
+            );
+        } else {
+            tracing::warn!("weather: rain fix off: the bytes at title+{:#x} are not the ones expected", c.rva);
+        }
+    }
+    if !weather_on {
+        if RAIN_ON.load(Ordering::Relaxed) {
+            let f = w.update_dynamic;
+            let hook = hook_update_dynamic as *const () as usize;
+            // SAFETY: exact build image mapped at `base`, before any title thread starts;
+            // `detour` verifies `f.entry` before patching.
+            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIG_UPDATE_DYNAMIC) } {
+                Ok(()) => tracing::info!("weather: rain fix alone (weather step at title+{:#x})", f.rva),
+                Err(e) => tracing::warn!("weather: rain fix off: update_dynamic at title+{:#x} not detoured: {e}", f.rva),
+            }
+        }
+        return;
+    }
 
     // All or nothing: the hooks call one another, so a half-placed set could call a missing one.
     let p = w.overtime_persist_patch;
@@ -1117,14 +1335,11 @@ pub fn install(blake3_hex: &str, base: usize) {
         w.weather_clock_save,
         w.weather_clock_load,
     ];
-    // SAFETY: the table is for this exact image, mapped at `base`.
-    let same = |rva: usize, want: &[u8]| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, want.len()) == want };
-    if !same(p.rva, p.old) || !entries.iter().all(|f| same(f.rva, f.entry)) {
+    if !image_bytes_match(base, size, p.rva, p.old) || !entries.iter().all(|f| image_bytes_match(base, size, f.rva, f.entry)) {
         tracing::warn!("weather: a site does not match; nothing placed");
         return;
     }
-
-    let _ = AT.set(At { w, base });
+    WEATHER_FIX_ON.store(true, Ordering::Relaxed);
 
     // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
     let mut placed = 0usize;
@@ -1234,5 +1449,39 @@ mod tests {
 
         let invalid = DateTime { year: 1969, ..valid };
         assert!(!clock_is_valid(&invalid));
+    }
+
+    #[test]
+    fn rain_fix_hashes_and_repairs() {
+        assert_eq!(joaat("RAIN"), 0x54A6_9840);
+        assert_eq!(joaat("heavyrain"), 0x7D71_0BF6);
+        assert_eq!(joaat("shower"), 0xE726_79D5);
+        assert_eq!(joaat("drizzle"), 0x995C_7F44);
+        assert_eq!(joaat("thunderstorm"), 0x7C1C_4A13);
+        assert_eq!(joaat("tropicalstorm"), 0x6515_D1FA);
+
+        let mut t: Vec<TypeView> = (0..FIRST_CYCLE_TYPE)
+            .map(|i| TypeView {
+                kind: Some(0x1000 + i as u32),
+                rain: Some(match i {
+                    7 => 0.4,
+                    8 => 0.6,
+                    10 => 1.0,
+                    11 => 0.8,
+                    12 => 0.2,
+                    _ => 0.0,
+                }),
+            })
+            .collect();
+        t.push(TypeView { kind: Some(joaat("rain")), rain: Some(0.0) }); // 17
+        t.push(TypeView { kind: Some(joaat("clouds")), rain: Some(0.0) }); // 18
+        t.push(TypeView { kind: Some(joaat("shower")), rain: Some(0.3) }); // 19
+        t.push(TypeView { kind: Some(joaat("tropicalstorm")), rain: Some(0.0) }); // 20
+        assert_eq!(rain_repairs(&t), RainPlan::Repairs(vec![(17, 8), (20, 11)]));
+        t[8].rain = Some(0.0);
+        assert_eq!(rain_repairs(&t), RainPlan::DonorDry(8));
+        assert!(!plausible(0));
+        assert!(plausible(0x1_4000_0000));
+        assert!(!plausible(0x1_4000_0002));
     }
 }

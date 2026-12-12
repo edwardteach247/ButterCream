@@ -421,11 +421,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// Latest title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
+    /// dropped a draw with this pipeline (`NO_DROPPED_FRAME` while never
+    /// dropped, `#1642`). Prevents same-frame repeats from escalating to a
+    /// full wait while preserving strictly-later-frame `#335` protection.
+    dropped_frame: AtomicU64,
     /// Timestamp of the first draw ask when this pipeline was not yet made,
     /// used to cap warm-gameplay async waits so no draw can wait indefinitely.
     first_asked: OnceLock<Instant>,
@@ -532,7 +532,7 @@ impl Pending {
             deferred: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             first_asked: OnceLock::new(),
             base: None,
             out_of_memory: AtomicU32::new(0),
@@ -568,7 +568,7 @@ impl Pending {
             deferred: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             first_asked: OnceLock::new(),
             base: Some(base.clone()),
             out_of_memory: AtomicU32::new(0),
@@ -981,8 +981,30 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet (`#1642`).
+const NO_DROPPED_FRAME: u64 = u64::MAX;
+
+/// Latest title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
+/// dropped a draw with this pipeline (`NO_DROPPED_FRAME` while never dropped).
+/// Monotonic CAS (`fetch_update`) prevents out-of-order concurrent misses from
+/// regressing the marker while keeping cross-frame `#335` protection intact.
+fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
+    let recorded = frame.min(NO_DROPPED_FRAME - 1);
+    let _ = dropped_frame.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        if cur == NO_DROPPED_FRAME || recorded > cur {
+            Some(recorded)
+        } else {
+            None
+        }
+    });
+}
+
+/// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
+/// made, without queuing, waiting, or updating drop state (`#1642`).
+#[inline]
+pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
 #[inline]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) != u64::MAX
@@ -1035,15 +1057,24 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             note_pressure_reload(began.elapsed(), made, p.key());
         } else if !cull
             && !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
-            wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
+            let dropped = p.dropped_frame.load(Ordering::Acquire);
+            if dropped == NO_DROPPED_FRAME {
+                wait_budgeted(p, frame, budget);
+                if p.made.get().is_none() {
+                    record_budget_miss(&p.dropped_frame, frame);
+                }
+            } else if frame <= dropped {
+                // Already queued and budget-dropped earlier in this frame (`#1642`):
+                // return immediately without escalating to a same-frame full wait.
+            } else if waits_for_all() {
+                wait_for(p, frame);
+            } else {
+                wait(p, frame);
+                if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    wait_lasting(p, frame);
+                }
             }
         } else if !cull
             && p.is_async_geometry()
@@ -2749,20 +2780,98 @@ fn is_loading_cache(loaded: u64, compiled: u64, warmed_queued: u64, of: u64) -> 
 /// the batch since the queue was last empty (while the title is held, during
 /// background compilation, and when an in-use pipeline compile causes a
 /// gameplay stutter), and that ends the hold.
+/// Whether a startup is warming from on-disk blobs or rebuilding (`larpcity` #6016).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmKind {
+    WarmReuse,
+    ManifestSkip,
+    ColdRebuild,
+}
+
+impl WarmKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmReuse => "warm reuse",
+            Self::ManifestSkip => "manifest skip",
+            Self::ColdRebuild => "cold rebuild",
+        }
+    }
+}
+
+fn warm_kind(loaded: u64, skipped: u64, compiled: u64) -> WarmKind {
+    if compiled == 0 {
+        return if loaded > 0 {
+            WarmKind::WarmReuse
+        } else if skipped > 0 {
+            WarmKind::ManifestSkip
+        } else {
+            WarmKind::ColdRebuild
+        };
+    }
+    if loaded > 0 && loaded.saturating_mul(3) >= compiled {
+        WarmKind::WarmReuse
+    } else {
+        WarmKind::ColdRebuild
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WarmReport {
+    loaded: u64,
+    skipped: u64,
+    compiled: u64,
+    kind: WarmKind,
+}
+
+impl WarmReport {
+    fn new(loaded: u64, skipped: u64, compiled: u64) -> Self {
+        Self { loaded, skipped, compiled, kind: warm_kind(loaded, skipped, compiled) }
+    }
+
+    fn message(self) -> String {
+        format!(
+            "pipelines: warm start reusing {} blobs, {} made without ({}); {} already on disk and skipped",
+            self.loaded,
+            self.compiled,
+            self.kind.as_str(),
+            self.skipped
+        )
+    }
+}
+
+/// Estimated time left for the current pipeline batch once 50 are made and 10 s
+/// have elapsed (`GimzzyLarp`, GPL-3.0-or-later).
+fn time_left(made: u64, waiting: u64, spent: Duration) -> Option<String> {
+    if waiting == 0 || made < 50 || spent < Duration::from_secs(10) {
+        return None;
+    }
+    let secs = waiting as f64 * spent.as_secs_f64() / made as f64;
+    Some(if secs < 60.0 {
+        "under a minute left".into()
+    } else {
+        format!("about {} min left", (secs / 60.0).ceil() as u64)
+    })
+}
+
 fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar (unless an in-use compile stuttered).
     const SHOWN_FROM: u64 = 10;
+    const WARM_LOG_EVERY: Duration = Duration::from_secs(30);
     let fp = fast_play();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         let mut batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
+        let mut batch_start = Instant::now();
+        let mut last_stage: Option<ProgressStage> = None;
+        let mut warm_logged_at: Option<Instant> = None;
         let mut empty_since: Option<Instant> = None;
         let mut base_empty_since: Option<Instant> = None;
-        let mut shown: Option<(ProgressStage, u64, u64, bool, bool)> = None;
+        let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, Option<String>)> = None;
         let mut last = (0u64, Instant::now());
         let mut wake_seq = 0u64;
         loop {
@@ -2800,9 +2909,26 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
+            let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_skipped_from);
             let warmed_queued = WARMED_QUEUED.load(Ordering::Relaxed).saturating_sub(batch_warmed_from);
             let loading_cache = is_loading_cache(loaded, compiled, warmed_queued, of);
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold
+                && made > 0
+                && LISTED_QUEUED.load(Ordering::Relaxed)
+                && warm_logged_at.is_none_or(|at| at.elapsed() >= WARM_LOG_EVERY)
+            {
+                let report = WarmReport::new(loaded, skipped, compiled);
+                tracing::info!(
+                    loaded = report.loaded,
+                    skipped = report.skipped,
+                    compiled = report.compiled,
+                    kind = report.kind.as_str(),
+                    "{}",
+                    report.message()
+                );
+                warm_logged_at = Some(Instant::now());
+            }
             if hold && fp.enabled {
                 let base_waiting = BASE_WAITING.load(Ordering::Relaxed);
                 let base_finished = BASE_FINISHED.load(Ordering::Relaxed);
@@ -2892,7 +3018,10 @@ fn progress() {
                 batch_from = FINISHED.load(Ordering::Relaxed);
                 batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                 batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
+                batch_start = Instant::now();
+                last_stage = None;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
                 }
@@ -2907,6 +3036,10 @@ fn progress() {
             } else {
                 ProgressStage::Background
             };
+            if last_stage != Some(stage) {
+                last_stage = Some(stage);
+                batch_start = Instant::now();
+            }
             let (disp_made, disp_of) = if stage == ProgressStage::FastBase {
                 let bm = BASE_FINISHED.load(Ordering::Relaxed);
                 let bo = bm + BASE_WAITING.load(Ordering::Relaxed);
@@ -2926,14 +3059,20 @@ fn progress() {
                 }
                 continue;
             }
-            if shown != Some((stage, disp_made, disp_of, loading_cache, stuttering)) {
-                shown = Some((stage, disp_made, disp_of, loading_cache, stuttering));
+            let eta = time_left(disp_made, disp_of.saturating_sub(disp_made), batch_start.elapsed());
+            let next_key = (stage, disp_made, disp_of, loading_cache, stuttering, loaded, skipped, compiled, eta.clone());
+            if shown.as_ref() != Some(&next_key) {
+                shown = Some(next_key);
                 crate::overlay::show_at_top(progress_panel(
                     stage,
                     disp_made,
                     disp_of,
                     loading_cache,
                     stuttering,
+                    loaded,
+                    skipped,
+                    compiled,
+                    eta.as_deref(),
                 ));
             }
         }
@@ -2946,13 +3085,19 @@ fn progress() {
 }
 
 /// The top F9-style progress panel: a distinct phase label, `X of X shaders`,
-/// an optional live stutter warning when compiling in-use pipelines, and a bar.
+/// optional cache breakdown (`Loaded / Skipped / New`) and ETA, optional stutter
+/// warning when compiling in-use pipelines, and a progress bar.
+#[allow(clippy::too_many_arguments)]
 fn progress_panel(
     stage: ProgressStage,
     made: u64,
     of: u64,
     loading_cache: bool,
     stuttering: bool,
+    loaded: u64,
+    skipped: u64,
+    compiled: u64,
+    eta: Option<&str>,
 ) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const BAR_NORMAL: [u8; 3] = [120, 170, 255];
@@ -2962,14 +3107,25 @@ fn progress_panel(
     let key = progress_title_key(stage, loading_cache);
     let title = larp_core::i18n::text(key);
     let count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
+    let detail = if loaded > 0 || skipped > 0 || compiled > 0 {
+        let mut s = format!("Loaded {loaded}  Skipped {skipped}  New {compiled}");
+        if let Some(left) = eta {
+            s.push_str("  -  ");
+            s.push_str(left);
+        }
+        Some(s)
+    } else {
+        eta.map(str::to_owned)
+    };
     let stutter_text = stuttering.then(|| larp_core::i18n::text("overlay.stuttering_in_use_pipelines"));
     let title_w = larp_core::i18n::display_width(title) as u16;
     let count_w = larp_core::i18n::display_width(&count) as u16;
+    let detail_w = detail.as_deref().map_or(0, |s| larp_core::i18n::display_width(s) as u16);
     let stutter_w = stutter_text.map_or(0, |s| larp_core::i18n::display_width(s) as u16);
     let row1_w = title_w.saturating_add(2).saturating_add(count_w);
-    let columns = row1_w.max(stutter_w).clamp(46, 74);
+    let columns = row1_w.max(detail_w).max(stutter_w).clamp(46, 74);
     let filled = if of == 0 { u16::MAX } else { (made.min(of) * u64::from(u16::MAX) / of) as u16 };
-    let mut rows = Vec::with_capacity(if stuttering { 3 } else { 2 });
+    let mut rows = Vec::with_capacity(4);
     rows.push(Row {
         band: Band::Plain,
         spans: vec![
@@ -2977,6 +3133,12 @@ fn progress_panel(
             Span { column: columns.saturating_sub(count_w), text: count, tone: Tone::Value },
         ],
     });
+    if let Some(detail) = detail {
+        rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: detail, tone: Tone::Dim }],
+        });
+    }
     if let Some(warning) = stutter_text {
         rows.push(Row {
             band: Band::Plain,
@@ -2996,6 +3158,29 @@ fn progress_panel(
         spans: Vec::new(),
     });
     Panel { columns, rows }
+}
+
+#[cfg(test)]
+mod banner_eta_and_warm_tests {
+    use super::*;
+
+    #[test]
+    fn time_left_follows_observed_batch_rate() {
+        let s = Duration::from_secs;
+        assert_eq!(time_left(49, 1000, s(60)), None);
+        assert_eq!(time_left(500, 1000, s(9)), None);
+        assert_eq!(time_left(500, 0, s(60)), None);
+        assert_eq!(time_left(500, 3000, s(100)).as_deref(), Some("about 10 min left"));
+        assert_eq!(time_left(500, 100, s(100)).as_deref(), Some("under a minute left"));
+    }
+
+    #[test]
+    fn warm_report_classifies_reuse_skip_and_rebuild() {
+        assert_eq!(WarmReport::new(100, 50, 0).kind, WarmKind::WarmReuse);
+        assert_eq!(WarmReport::new(0, 500, 0).kind, WarmKind::ManifestSkip);
+        assert_eq!(WarmReport::new(10, 0, 500).kind, WarmKind::ColdRebuild);
+        assert_eq!(WarmReport::new(200, 0, 500).kind, WarmKind::WarmReuse);
+    }
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -4063,14 +4248,34 @@ mod tests {
         ];
         let unique: HashSet<&str> = keys.into_iter().collect();
         assert_eq!(unique.len(), 8);
-        let panel = progress_panel(ProgressStage::RenderPhases, 12345, 22867, false, false);
+        let panel = progress_panel(
+            ProgressStage::RenderPhases,
+            12345,
+            22867,
+            false,
+            false,
+            0,
+            0,
+            0,
+            None,
+        );
         assert!(panel.columns >= 46);
     }
 
     #[test]
     fn progress_panel_shows_shader_count_and_in_use_stutter_notice() {
         larp_core::i18n::set_language(Some("en"));
-        let normal = progress_panel(ProgressStage::Background, 1234, 80500, false, false);
+        let normal = progress_panel(
+            ProgressStage::Background,
+            1234,
+            80500,
+            false,
+            false,
+            0,
+            0,
+            0,
+            None,
+        );
         assert_eq!(normal.rows.len(), 2);
         assert_eq!(normal.rows[0].spans[0].text, "Compiling background pipelines");
         assert_eq!(normal.rows[0].spans[1].text, "1234 of 80500 shaders");
@@ -4079,7 +4284,17 @@ mod tests {
             crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == [120, 170, 255]
         ));
 
-        let stuttering = progress_panel(ProgressStage::Background, 1234, 80500, false, true);
+        let stuttering = progress_panel(
+            ProgressStage::Background,
+            1234,
+            80500,
+            false,
+            true,
+            0,
+            0,
+            0,
+            None,
+        );
         assert_eq!(stuttering.rows.len(), 3);
         assert_eq!(stuttering.rows[0].spans[0].text, "Compiling background pipelines");
         assert_eq!(stuttering.rows[0].spans[1].text, "1234 of 80500 shaders");
@@ -4105,7 +4320,7 @@ mod tests {
             larp_core::i18n::set_language(Some(tag));
             for stage in stages {
                 for loading in [false, true] {
-                    let p = progress_panel(stage, 123456, 123456, loading, true);
+                    let p = progress_panel(stage, 123456, 123456, loading, true, 0, 0, 0, None);
                     let row1_end = p.rows[0].spans[1].column
                         + larp_core::i18n::display_width(&p.rows[0].spans[1].text) as u16;
                     let title_end = larp_core::i18n::display_width(&p.rows[0].spans[0].text) as u16;

@@ -83,6 +83,11 @@ pub(crate) fn watching() -> bool {
     WATCHING.load(Relaxed)
 }
 
+/// Forgets the last seen G-buffer (frame reset or context destroy under `LARP_RR_FIXES=reset`).
+pub(crate) fn clear() {
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The last G-buffer bound: the title resources in the guide slots, whether
 /// the albedo target was bound sRGB, its size and the frame.
 struct Seen {
@@ -125,6 +130,8 @@ pub(crate) struct Guides {
     pub targets: [This; 3],
     /// The albedo target was bound sRGB (read through an sRGB view).
     pub albedo_srgb: bool,
+    /// Dimensions of the bound G-buffer (for `crate::rrspec` scaling).
+    pub size: [u32; 2],
 }
 
 /// The guides for a `render`-sized scene; why not if there are none.
@@ -141,6 +148,7 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
     Ok(Guides {
         targets,
         albedo_srgb: seen.albedo_srgb,
+        size: seen.size,
     })
 }
 

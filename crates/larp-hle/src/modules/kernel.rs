@@ -507,6 +507,67 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+/// Validates a BCP-47 locale override from `LARP_GAME_LANGUAGE` (e.g. `"es-MX"`,
+/// `"zh-CN"`, `"fr-FR"`). Returns `None` for empty / `"auto"` / `"default"` / `"system"`.
+fn parse_game_language(raw: Option<&str>) -> Option<String> {
+    let tag = raw?.trim();
+    if tag.is_empty()
+        || tag.eq_ignore_ascii_case("auto")
+        || tag.eq_ignore_ascii_case("default")
+        || tag.eq_ignore_ascii_case("system")
+    {
+        return None;
+    }
+    if tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(tag.replace('_', "-"))
+    } else {
+        tracing::warn!(value = tag, "LARP_GAME_LANGUAGE: invalid locale tag, ignoring");
+        None
+    }
+}
+
+/// Configured in-game language override from `LARP_GAME_LANGUAGE`, if any (`vodka`/`GimzzyLarp`).
+pub(crate) fn game_language_override() -> Option<&'static str> {
+    static LANG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANG.get_or_init(|| {
+        let parsed = parse_game_language(std::env::var("LARP_GAME_LANGUAGE").ok().as_deref());
+        if let Some(ref locale) = parsed {
+            tracing::info!(locale = %locale, "game language: overriding system locale (LARP_GAME_LANGUAGE)");
+        }
+        parsed
+    })
+    .as_deref()
+}
+
+fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
+    let wide: Vec<u16> = locale.encode_utf16().chain(Some(0)).collect();
+    if out.is_null() || cap <= 0 || (cap as usize) < wide.len() {
+        return 0;
+    }
+    // SAFETY: caller supplied `out` writable for `cap` UTF-16 code units.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+    }
+    wide.len() as i32
+}
+
+/// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
+/// Overrides the title's startup locale query with `LARP_GAME_LANGUAGE` when set.
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
+    if let Some(locale) = game_language_override() {
+        let written = write_locale_wide(locale, out, cap);
+        if written == 0 {
+            host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return written;
+    }
+    host::get_user_default_locale_name(out, cap)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -514,6 +575,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-localization-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
@@ -524,6 +586,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
+            hle_export!(GetUserDefaultLocaleName),
             hle_export!(LoadLibraryExA),
             hle_export!(LoadLibraryExW),
             hle_export!(LoadLibraryA),
@@ -597,6 +660,11 @@ mod host {
     pub(super) fn set_last_error(code: u32) {
         // SAFETY: see above.
         unsafe { SetLastError(code) }
+    }
+
+    pub(super) fn get_user_default_locale_name(out: *mut u16, cap: i32) -> i32 {
+        // SAFETY: forwarded Win32 call with caller-provided UTF-16 buffer and length.
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(out, cap) }
     }
 
     pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {

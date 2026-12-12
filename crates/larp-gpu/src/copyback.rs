@@ -50,6 +50,7 @@ use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -67,8 +68,8 @@ pub(crate) fn writes(state: u32) -> bool {
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// sent in that frame (with optional exposure write sequence number): counted once landed.
+pub(crate) struct Back(Arc<buffers::Kept>, u64, u64);
 
 // ----- Counts -----
 
@@ -186,12 +187,13 @@ pub(crate) fn mapped(
         );
         return None;
     }
-    match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
-        Ok(address) => {
+    match buffers::read_map(resource as usize) {
+        Ok((buffer_addr, answer)) => {
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
-            buffers::judge_read(address);
-            Some(address as *mut u8)
+            buffers::judge_read(buffer_addr);
+            let _ = buffer_addr;
+            Some(answer as *mut u8)
         }
         Err(why) => {
             add(MAP_REFUSED, 1);
@@ -264,24 +266,35 @@ pub(crate) fn behind<'a>(
     tail.ensure_open();
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
+    let mut seqs = Vec::with_capacity(kept.len());
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
-    buffers::record(list, &kept);
+    buffers::record(list, &kept, number, &mut seqs);
     crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(
+            kept.into_iter()
+                .zip(seqs)
+                .map(|((k, _), seq)| Back(k, frame, seq))
+                .collect(),
+        );
     }
 }
 
+/// Submission `number` was signalled on host queue `queue` with `fence`.
+pub(crate) fn signalled(number: u64, queue: usize, fence: u64) {
+    buffers::signalled(number, queue, fence);
+}
+
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: counted (`buffers::ran`); exposure targets record completion.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for Back(k, sent, seq) in backs {
+        buffers::ran(&k, sent, seq);
     }
 }
 

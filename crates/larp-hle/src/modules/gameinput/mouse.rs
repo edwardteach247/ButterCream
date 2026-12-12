@@ -12,9 +12,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
@@ -54,12 +54,128 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a poll
+/// between the two updates cannot split one diagonal packet across two samples
+/// (`larpcity/larp` #5954 / #6003).
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+fn add_raw_motion(dx: i32, dy: i32) {
+    loop {
+        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let (x, y) = unpack_motion(cur);
+        let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
+        if RAW_MOTION
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-static WHEEL_LAST_US: AtomicU64 = AtomicU64::new(0);
-const WHEEL_GAP_US: u64 = 150_000;
+/// The poll after a default wheel notch's press shows none so quick notches stay
+/// separate presses in `taps` (`larpcity/larp`).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
+const WHEEL_BACKLOG: i32 = 8;
+
+/// Synthetic virtual keys for bindable `WheelUp` / `WheelDown` actions (`ReVictory` #689).
+const KEY_WHEEL_UP: u8 = 0x0E;
+const KEY_WHEEL_DOWN: u8 = 0x0F;
+static WHEEL_KEY_ACCUM: AtomicI32 = AtomicI32::new(0);
+
+#[derive(Default)]
+struct WheelPresses {
+    rest: i32,
+    waiting: i32,
+    held: Option<(u8, Instant)>,
+    released: Option<Instant>,
+}
+
+impl WheelPresses {
+    const NOTCH: i32 = 120;
+    const HOLD: Duration = Duration::from_millis(100);
+    const GAP: Duration = Duration::from_millis(70);
+    const MOST_WAITING: i32 = 3;
+
+    fn step(&mut self, moved: i32, now: Instant) -> Option<u8> {
+        if moved != 0 {
+            if self.rest.signum() * moved.signum() < 0 || self.waiting.signum() * moved.signum() < 0 {
+                self.rest = 0;
+                self.waiting = 0;
+            }
+            self.rest += moved;
+            let notches = self.rest / Self::NOTCH;
+            self.rest -= notches * Self::NOTCH;
+            self.waiting = (self.waiting + notches).clamp(-Self::MOST_WAITING, Self::MOST_WAITING);
+        }
+        if let Some((key, since)) = self.held {
+            if now.duration_since(since) < Self::HOLD {
+                return Some(key);
+            }
+            self.held = None;
+            self.released = Some(now);
+            return None;
+        }
+        if self.released.is_some_and(|at| now.duration_since(at) < Self::GAP) || self.waiting == 0 {
+            return None;
+        }
+        let key = if self.waiting > 0 { KEY_WHEEL_UP } else { KEY_WHEEL_DOWN };
+        self.waiting -= self.waiting.signum();
+        self.held = Some((key, now));
+        Some(key)
+    }
+}
+
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+fn wheel_key_bit(captured: bool, up_bound: bool, down_bound: bool) -> u32 {
+    static PRESSES: LazyLock<Mutex<WheelPresses>> = LazyLock::new(|| Mutex::new(WheelPresses::default()));
+    let moved = WHEEL_KEY_ACCUM.swap(0, Ordering::Relaxed);
+    let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    if !captured || (!up_bound && !down_bound) {
+        *presses = WheelPresses::default();
+        return 0;
+    }
+    match presses.step(moved, Instant::now()) {
+        Some(KEY_WHEEL_UP) if up_bound => MB_WHEEL_UP,
+        Some(KEY_WHEEL_DOWN) if down_bound => MB_WHEEL_DOWN,
+        _ => 0,
+    }
+}
+
+/// Mouse buttons packed into one word: low 16 bits are currently held, high 16
+/// bits record buttons pressed since the last poll so rapid click+release bursts
+/// between polls are never lost (`larpcity/larp`).
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+const PRESSED_SHIFT: u32 = 16;
+const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
 static BUTTON_DOWN_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const BUTTON_STUCK_US: u64 = 150_000;
 
@@ -68,15 +184,24 @@ fn button_down(bit: u32) {
         return;
     }
     BUTTON_DOWN_AT[bit.trailing_zeros() as usize].store(super::now(), Ordering::Relaxed);
-    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit | (bit << PRESSED_SHIFT), Ordering::Relaxed);
     super::note_kb_mouse();
+}
+
+fn polled_mouse_buttons(captured: bool) -> u32 {
+    let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
+    if captured {
+        (state | (state >> PRESSED_SHIFT)) & HELD
+    } else {
+        0
+    }
 }
 
 /// Releases mouse buttons stuck held via missed WM_*BUTTONUP after focus/clip loss (#1889).
 fn release_buttons_let_go() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
-    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed) & HELD;
     if held == 0 {
         return;
     }
@@ -107,7 +232,7 @@ fn release_buttons_let_go() {
         }
     }
     if gone != 0 {
-        MOUSE_BUTTONS.fetch_and(!gone, Ordering::Relaxed);
+        MOUSE_BUTTONS.fetch_and(!(gone & HELD), Ordering::Relaxed);
     }
 }
 
@@ -388,6 +513,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
         default_text: "Alt",
     },
+    ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
+        default_text: "L",
+    },
 ];
 
 const MB_LEFT: u32 = 1 << 0;
@@ -395,6 +548,8 @@ const MB_RIGHT: u32 = 1 << 1;
 const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
+const MB_WHEEL_UP: u32 = 1 << 5;
+const MB_WHEEL_DOWN: u32 = 1 << 6;
 
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -413,6 +568,26 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Rebindable keyboard/mouse fallback for right stick while mouse is idle (defaults `I/K/J/L`, #5471).
+    right_stick_up: Vec<u8>,
+    right_stick_down: Vec<u8>,
+    right_stick_left: Vec<u8>,
+    right_stick_right: Vec<u8>,
+}
+
+impl Bindings {
+    fn uses_vk(&self, vk: u8) -> bool {
+        self.buttons.iter().any(|&(k, _)| k == vk)
+            || self.focus_vks.contains(&vk)
+            || self.left_trigger_vk == vk
+            || self.right_trigger_vk == vk
+            || self.handbrake_vk == vk
+            || self.right_stick_mouse_vk == vk
+            || self.right_stick_up.contains(&vk)
+            || self.right_stick_down.contains(&vk)
+            || self.right_stick_left.contains(&vk)
+            || self.right_stick_right.contains(&vk)
+    }
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -434,6 +609,8 @@ fn parse_vk(name: &str) -> Option<u8> {
         "MOUSE3" | "MMB" => Some(0x04),
         "MOUSE4" | "XBUTTON1" => Some(0x05),
         "MOUSE5" | "XBUTTON2" => Some(0x06),
+        "WHEELUP" | "WHEEL_UP" | "MWHEELUP" | "SCROLLUP" => Some(KEY_WHEEL_UP),
+        "WHEELDOWN" | "WHEEL_DOWN" | "MWHEELDOWN" | "SCROLLDOWN" => Some(KEY_WHEEL_DOWN),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -506,6 +683,8 @@ fn vk_name(vk: u8) -> String {
         0x04 => "Mouse3".to_owned(),
         0x05 => "Mouse4".to_owned(),
         0x06 => "Mouse5".to_owned(),
+        KEY_WHEEL_UP => "WheelUp".to_owned(),
+        KEY_WHEEL_DOWN => "WheelDown".to_owned(),
         0x20 => "Space".to_owned(),
         0x10 => "Shift".to_owned(),
         0xA0 => "LShift".to_owned(),
@@ -704,6 +883,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: key_for(&["right_stick_up", "rightstickup"], b'I'),
+        right_stick_down: key_for(&["right_stick_down", "rightstickdown"], b'K'),
+        right_stick_left: key_for(&["right_stick_left", "rightstickleft"], b'J'),
+        right_stick_right: key_for(&["right_stick_right", "rightstickright"], b'L'),
     }
 }
 
@@ -1231,9 +1414,10 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_GAP.store(false, Ordering::Relaxed);
+    WHEEL_KEY_ACCUM.store(0, Ordering::Relaxed);
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -1281,6 +1465,9 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
         return;
     }
     let _ = load_config();
+    if super::rawthread::take_over() {
+        return;
+    }
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
@@ -1293,6 +1480,44 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     } else {
         tracing::info!("mouse: Raw Input registered for KB+M camera control");
     }
+}
+
+#[cfg(windows)]
+fn handle_relative_motion(dx: i32, dy: i32) {
+    add_raw_motion(dx, dy);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+        super::note_kb_mouse();
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// Called from `rawthread` (`LARP_MOUSE_THREAD=1`) when our window is in front.
+#[cfg(windows)]
+pub(super) fn thread_motion(dx: i32, dy: i32) {
+    if !mnk_enabled()
+        || !CAPTURED.load(Ordering::Relaxed)
+        || crate::settings::is_open()
+        || MAP_RELEASED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let hint_fresh = {
+        let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
+        last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
+    };
+    let on_map = if hint_fresh && !MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        false
+    } else {
+        crate::mapmouse::is_map_active()
+    };
+    if on_map {
+        return;
+    }
+    handle_relative_motion(dx, dy);
 }
 
 #[cfg(windows)]
@@ -1406,9 +1631,14 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
-            } else if CAPTURED.load(Ordering::Relaxed) {
-                // Re-apply ClipCursor after Alt-Tab return (#1890).
-                apply_clip_rect(hwnd);
+            } else {
+                if super::rawthread::owns() {
+                    let _ = super::rawthread::take_over();
+                }
+                if CAPTURED.load(Ordering::Relaxed) {
+                    // Re-apply ClipCursor after Alt-Tab return (#1890).
+                    apply_clip_rect(hwnd);
+                }
             }
             false
         }
@@ -1481,20 +1711,25 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MOUSEWHEEL => {
-            if CAPTURED.load(Ordering::Relaxed) {
-                let now = super::now();
-                let prev = WHEEL_LAST_US.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) >= WHEEL_GAP_US {
-                    WHEEL_LAST_US.store(now, Ordering::Relaxed);
-                    let delta = ((wparam >> 16) as u16) as i16;
-                    let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
-                        -i32::from(delta)
-                    } else {
-                        i32::from(delta)
-                    };
-                    WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
-                    super::note_kb_mouse();
+            let delta = ((wparam >> 16) as u16) as i16;
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                if delta > 0 {
+                    REBIND_MOUSE_VK.store(KEY_WHEEL_UP, Ordering::Relaxed);
+                    return true;
+                } else if delta < 0 {
+                    REBIND_MOUSE_VK.store(KEY_WHEEL_DOWN, Ordering::Relaxed);
+                    return true;
                 }
+            }
+            if CAPTURED.load(Ordering::Relaxed) && delta != 0 {
+                WHEEL_KEY_ACCUM.fetch_add(i32::from(delta), Ordering::Relaxed);
+                let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
+                    -i32::from(delta)
+                } else {
+                    i32::from(delta)
+                };
+                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                super::note_kb_mouse();
             }
             false
         }
@@ -1558,16 +1793,7 @@ pub fn handle_window_message(
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
                         // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                            super::note_kb_mouse();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
+                        handle_relative_motion(m.lLastX, m.lLastY);
                     }
                 }
             }
@@ -1644,13 +1870,25 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
         0x04 => mb & MB_MIDDLE != 0,
         0x05 => mb & MB_X1 != 0,
         0x06 => mb & MB_X2 != 0,
+        KEY_WHEEL_UP => mb & MB_WHEEL_UP != 0,
+        KEY_WHEEL_DOWN => mb & MB_WHEEL_DOWN != 0,
         _ => key_held(keys, vk),
     }
 }
 
-/// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
+/// Whether `vk` names a mouse button (Mouse1..Mouse5) or wheel action, not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
-    matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
+    matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | KEY_WHEEL_UP | KEY_WHEEL_DOWN)
+}
+
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
+    let axis = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
+    };
+    normalize_unit_circle(
+        axis(&cfg.right_stick_right) - axis(&cfg.right_stick_left),
+        axis(&cfg.right_stick_up) - axis(&cfg.right_stick_down),
+    )
 }
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
@@ -1700,6 +1938,10 @@ fn eval_buttons(
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
+            || cfg.right_stick_up.contains(&vk)
+            || cfg.right_stick_down.contains(&vk)
+            || cfg.right_stick_left.contains(&vk)
+            || cfg.right_stick_right.contains(&vk)
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1765,12 +2007,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let up_bound = cfg.uses_vk(KEY_WHEEL_UP);
+    let down_bound = cfg.uses_vk(KEY_WHEEL_DOWN);
+    let mut mb = if captured {
         release_buttons_let_go();
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        polled_mouse_buttons(true)
     } else {
+        let _ = polled_mouse_buttons(false);
         0
     };
+    mb |= wheel_key_bit(captured, up_bound, down_bound);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -1792,10 +2038,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    let wheel = wheel_press();
+    if wheel > 0 && !up_bound {
         buttons |= LEFT;
-    } else if wheel < 0 {
+    } else if wheel < 0 && !down_bound {
         buttons |= RIGHT;
     }
 
@@ -1850,8 +2096,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (dx_i, dy_i) = take_raw_motion();
+    let dx = dx_i as f32;
+    let dy = dy_i as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
@@ -1862,10 +2109,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Rebindable keyboard/mouse fallback for right stick (default I/J/K/L) normalized to
+    // unit circle so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb);
     }
 
     PadState {
@@ -1937,6 +2184,10 @@ mod tests {
             move_right: b'D',
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: vec![b'I'],
+            right_stick_down: vec![b'K'],
+            right_stick_left: vec![b'J'],
+            right_stick_right: vec![b'L'],
         }
     }
 
@@ -2141,5 +2392,41 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn raw_motion_packs_both_axes_without_cross_lane_carry() {
+        let _ = take_raw_motion();
+        add_raw_motion(-5, 12);
+        add_raw_motion(8, -20);
+        assert_eq!(take_raw_motion(), (3, -8));
+        assert_eq!(take_raw_motion(), (0, 0));
+    }
+
+    #[test]
+    fn wheel_binds_and_rebindable_right_stick_work_cleanly() {
+        assert_eq!(parse_vk("WheelUp"), Some(KEY_WHEEL_UP));
+        assert_eq!(parse_vk("WheelDown"), Some(KEY_WHEEL_DOWN));
+        assert_eq!(vk_name(KEY_WHEEL_UP), "WheelUp");
+        assert_eq!(vk_name(KEY_WHEEL_DOWN), "WheelDown");
+
+        let map = parse_ini_text(
+            "jump = WheelUp\nright_stick_up = U\nright_stick_left = H\nright_stick_right = none\n",
+        );
+        let b = build_bindings(&map);
+        assert!(b.uses_vk(KEY_WHEEL_UP));
+        assert!(!b.uses_vk(KEY_WHEEL_DOWN));
+        assert_eq!(eval_buttons(&b, &[], MB_WHEEL_UP, false, false, false), X);
+
+        let (rx, ry) = keyboard_right_stick(&b, &[ks(b'U'), ks(b'H')], 0);
+        assert!(rx < -0.7 && ry > 0.7 && (rx.hypot(ry) - 1.0).abs() < 1e-5);
+        assert_eq!(keyboard_right_stick(&b, &[ks(b'L')], 0), (0.0, 0.0));
+
+        let mut wp = WheelPresses::default();
+        let t0 = Instant::now();
+        assert_eq!(wp.step(240, t0), Some(KEY_WHEEL_UP));
+        assert_eq!(wp.step(0, t0 + Duration::from_millis(50)), Some(KEY_WHEEL_UP));
+        assert_eq!(wp.step(0, t0 + Duration::from_millis(100)), None);
+        assert_eq!(wp.step(0, t0 + Duration::from_millis(170)), Some(KEY_WHEEL_UP));
     }
 }

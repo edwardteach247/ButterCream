@@ -743,6 +743,102 @@ fn in_taken_slow(at: usize, end: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`,
+/// highest first. Lock-free and without allocating when no taken buffer meets
+/// `[from, to)` (gated by `ANY_TAKEN` and the 64 KiB `TAKEN_PAGES` bitmap).
+pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to || !ANY_TAKEN.load(Acquire) {
+        return Vec::new();
+    }
+    let snap = owned_snapshot();
+    if to <= snap.taken_min || from >= snap.taken_max || taken_pages_empty(from, to) {
+        return Vec::new();
+    }
+    taken_in_slow(from, to)
+}
+
+#[cold]
+#[inline(never)]
+fn taken_in_slow(from: usize, to: usize) -> Vec<(usize, usize)> {
+    meeting(&owned_map(), from, to)
+        .filter(|r| r.2 == Owner::Taken)
+        .map(|(s, e, _)| (s.max(from), e.min(to)))
+        .collect()
+}
+
+/// Clamps candidate loose window `[start, start + len)` to the maximal gap
+/// inside it containing `[address, end)` that overlaps no `Owner::Taken` range.
+/// Returns `None` if `[address, end)` itself touches a taken buffer.
+fn clamp_in_map(
+    owned: &BTreeMap<usize, (usize, Owner)>,
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    if address >= end {
+        return None;
+    }
+    let win_end = start.saturating_add(len);
+    if meeting(owned, address, end).any(|r| r.2 == Owner::Taken) {
+        return None;
+    }
+    // The ranges do not overlap, so walking down from the ask their ends
+    // fall: the first taken one ending above the window's start bounds the
+    // gap, and one ending at or below it ends the walk.
+    let mut gap_lo = start;
+    for (_, &(e, o)) in owned.range(..address).rev() {
+        if e <= gap_lo {
+            break;
+        }
+        if o == Owner::Taken && e <= address {
+            gap_lo = e;
+            break;
+        }
+    }
+    let mut gap_hi = win_end;
+    for (&s, &(_, o)) in owned.range(end..win_end) {
+        if o == Owner::Taken {
+            gap_hi = s;
+            break;
+        }
+    }
+    if gap_lo > address || gap_hi < end {
+        return None;
+    }
+    for align in [64usize << 10, 4usize << 10] {
+        // A gap that starts within `align` of the top of the address space
+        // has no aligned start: that alignment is passed over.
+        let Some(a_lo) = gap_lo.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            continue;
+        };
+        let a_hi = gap_hi & !(align - 1);
+        if a_lo <= address && a_hi >= end && a_hi > a_lo {
+            return Some((a_lo, a_hi - a_lo));
+        }
+    }
+    Some((gap_lo, gap_hi - gap_lo))
+}
+
+/// The loose window `[start, start + len)` for the ask `[address, end)`,
+/// clamped clear of taken buffers where it can be ([`clamp_in_map`]), and
+/// whether the result still meets one (only when the ask itself does).
+/// Both from one read of the map, so a buffer taken meanwhile cannot make
+/// a window clamped clear of the old map count as over a taken one.
+pub(crate) fn window_clear_of_taken(address: usize, end: usize, start: usize, len: usize) -> (usize, usize, bool) {
+    if !touches_taken(start, len) {
+        return (start, len, false);
+    }
+    let owned = owned_map();
+    if !meeting(&owned, start, start.saturating_add(len)).any(|r| r.2 == Owner::Taken) {
+        return (start, len, false);
+    }
+    match clamp_in_map(&owned, address, end, start, len) {
+        Some((s, l)) => (s, l, false),
+        None => (start, len, true),
+    }
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Acquire) {
@@ -1536,11 +1632,36 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
 /// buffer: it is mirrored as any window, so on the card it shows title
 /// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`] and said as an error, the first [`SAID_EACH`]
-/// one by one with the buffers met and the frame.
+/// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
+/// ask inside the buffer gets the buffer's copy, and a view through the
+/// window reads only its own range), so said only at the debug level; an
+/// ask that reads them is [`ask_reaches_taken`].
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
+    tracing::debug!(
+        at = format_args!("{at:#x}"),
+        len,
+        window = format_args!("{start:#x}+{bytes:#x}"),
+        asker = %asker,
+        nth,
+        "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the GPU \
+         owns (harmless unless an ask through it reads there)"
+    );
+}
+
+/// Asks through windows of title memory that read part of a taken buffer,
+/// since the start.
+pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// An ask of `[at, at + len)` made at `asker`, through the window
+/// `[start, start + bytes)` of title memory outside buffers, reads part of
+/// a taken buffer: on the card it gets title memory's bytes there, not
+/// what the GPU wrote into the buffer. Counted, and said as an error, the
+/// first [`SAID_EACH`] one by one with the buffers met and the frame.
+#[cold]
+pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+    let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
             at = format_args!("{at:#x}"),
@@ -1549,10 +1670,10 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
             asker = %asker,
             nth,
             frame = crate::frame::current(),
-            buffers = %taken_met(start, bytes),
-            "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the \
-             GPU owns: it shows title memory's bytes there, not what the GPU holds (the first 16 said, then \
-             each that doubles the count)"
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: an ask through a window of title memory outside buffers reads part of a \
+             buffer the GPU owns: it gets title memory's bytes there, not what the GPU holds (the first 16 \
+             said, then each that doubles the count)"
         );
     }
 }

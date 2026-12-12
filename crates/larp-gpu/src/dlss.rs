@@ -351,6 +351,13 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::clear();
+        if RR_BROKEN.swap(false, Relaxed) {
+            tracing::info!("DLSS Ray Reconstruction: retried after frame reset (LARP_RR_FIXES=reset)");
+        }
+    }
+    crate::gametaa::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1072,7 +1079,11 @@ fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], a
     f.output == output
         && render[0] <= f.render[0]
         && render[1] <= f.render[1]
-        && (f.auto_exposure || !auto_exposure)
+        && crate::rrfixes::exposure_fits(
+            f.auto_exposure,
+            auto_exposure,
+            crate::rrfixes::on(crate::rrfixes::Fix::Exposure),
+        )
         && f.rr == rr
         && f.ctx_flags == ctx_flags
 }
@@ -1235,6 +1246,10 @@ struct Context {
     xess: Option<crate::xess::Context>,
     /// Context was created for `DLSS_RR` (watch G-buffer and decode guides).
     rr: bool,
+    /// Ray reconstruction's run of frames without guides/camera (`crate::rrhold`).
+    hold: Mutex<crate::rrhold::Hold>,
+    /// Replaced features retained per-context for fast SR<->RR return (`crate::rrhold`).
+    kept: Mutex<Vec<Arc<Feature>>>,
     /// Dispatches so far, those the title's list or inputs were missing for
     /// included.
     dispatches: AtomicU64,
@@ -1371,8 +1386,16 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         fsr,
         xess,
         rr: upscaler == DLSS_RR,
+        hold: Mutex::default(),
+        kept: Mutex::new(Vec::new()),
         dispatches: AtomicU64::new(0),
     };
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::clear();
+        if RR_BROKEN.swap(false, Relaxed) {
+            tracing::info!("DLSS Ray Reconstruction: retried with new upscaler context (LARP_RR_FIXES=reset)");
+        }
+    }
     // The G-buffer is watched, and the guide decode pass made, only for ray
     // reconstruction (zero overhead when off).
     crate::gbuffer::watch(ctx.rr);
@@ -1406,6 +1429,10 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
+        crate::gbuffer::watch(false);
+        crate::gbuffer::clear();
+    }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1828,13 +1855,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.mark_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        // Ray reconstruction where its guides and camera are available; seamless DLSS-SR fallback.
+        // With no exposure texture the feature finds the exposure.
+        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // Ray reconstruction where its guides and camera are available; ride out short
+        // missing-guide gaps (`crate::rrhold`) before switching to Super Resolution.
         let rr_inputs = ctx.rr.then(|| rr_inputs(render, planes, fov, depth_inverted));
-        if let Some(inputs) = &rr_inputs {
+        let held = match &rr_inputs {
+            Some(Ok(_)) => {
+                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).found();
+                None
+            }
+            Some(Err(why)) => hold_frame(ctx, why, render, upscale, auto_exposure),
+            None => None,
+        };
+        if let Some(inputs) = rr_inputs.as_ref().filter(|_| held.is_none()) {
             rr_fell_back(inputs.as_ref().err().copied());
         }
         let rr_inputs = rr_inputs.and_then(Result::ok);
-        let rr = rr_inputs.is_some();
+        let rr = rr_inputs.is_some() || held.is_some();
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -1842,26 +1880,41 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut reused = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
-            let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
-                    && (f.auto_exposure || !auto_exposure)
-                    && f.rr == rr
-            });
+            let fits = slot
+                .as_ref()
+                .is_some_and(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
-            let spare = if fits || !reuse_features() {
+            let kept = if fits {
+                None
+            } else {
+                let mut kept = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
+                let at = kept
+                    .iter()
+                    .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                at.map(|i| kept.remove(i))
+            };
+            let spare = if fits || kept.is_some() || !reuse_features() {
                 None
             } else {
                 let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-                let at = spares.iter().position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                let at = spares
+                    .iter()
+                    .position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
                 at.map(|i| spares.remove(i))
             };
             if fits {
                 (slot.clone(), None)
+            } else if let Some(feature) = kept {
+                reused = true;
+                tracing::info!(
+                    render = format_args!("{}x{}", feature.render[0], feature.render[1]),
+                    output = format_args!("{}x{}", feature.output[0], feature.output[1]),
+                    ray_reconstruction = rr,
+                    "DLSS: reused context-kept feature (LARP_DLSS_KEEP)"
+                );
+                let old = slot.replace(feature.clone());
+                (Some(feature), old)
             } else if let Some(feature) = spare {
                 reused = true;
                 tracing::info!(
@@ -1879,6 +1932,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 made_here = true;
                 let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
                 drop(spares);
+                let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
+                drop(kept_old);
                 let made = {
                     let _held = lock();
                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
@@ -1889,13 +1944,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (feature, old)
             }
         };
-        // The context's share of a feature replaced goes outside the lock.
-        drop(old);
+        // Keep replaced feature in per-context pool (VRAM-gated) or drop outside the lock.
+        if let Some(old) = old {
+            let gone = crate::rrhold::put(
+                &mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()),
+                old,
+                crate::rrhold::keep_cap(),
+            );
+            drop(gone);
+        }
         let Some(feature) = feature else {
             if rr {
                 rr_broke("its feature could not be made");
             }
-            if made_here {
+            // Bilinear fallback (`darner`): keep the 3D scene moving instead of freezing
+            // behind moving UI when NGX refuses a feature for the requested sizes.
+            let fell_back = unsafe {
+                match (
+                    windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&color),
+                    windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&out),
+                ) {
+                    (Some(c), Some(o)) => {
+                        crate::upscale_fallback::instead_of_dlss(&list.list, c, render, o, upscale)
+                    }
+                    _ => false,
+                }
+            };
+            if fell_back {
+                state.after_foreign(list);
+                code = FFX_OK;
+            } else if made_here {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
@@ -1907,12 +1985,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((guides, _)) => match rr_guides(list, guides, render) {
                 Ok(outputs) => Some(outputs),
                 Err(why) => {
-                    rr_broke(why);
+                    if crate::rrfixes::on(crate::rrfixes::Fix::Fallback) {
+                        rr_fell_back(Some(why));
+                    } else {
+                        rr_broke(why);
+                    }
                     state.after_foreign(list);
                     return;
                 }
             },
             None => None,
+        };
+        // Reflections hit distance (`LARP_RR_SPECULAR`, default ON): eliminates specular smearing.
+        let hit = match &rr_inputs {
+            Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
+            _ => None,
         };
         // Opt-in reactive mask (`0xD8` -> `DLSS.Input.Bias.Current.Color.Mask`).
         // Never bind `0x108` (`transparencyAndComposition`) to legacy `TransparencyLayer`.
@@ -1965,10 +2052,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let safe_jitter = sanitize_jitter(jitter);
             let safe_scale = sanitize_mv_scale(scale);
             let (safe_pre, safe_delta) = sanitize_scalars(pre_exposure, frame_ms);
+            if let Some(outputs) = &held {
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
+                map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                if crate::rrspec::on() {
+                    map.set_resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                }
+            }
             if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                if crate::rrspec::on() {
+                    let hit_ptr = hit.as_ref().map_or(std::ptr::null_mut(), |h| h.texture.as_raw());
+                    map.set_resource(c"DLSSD.SpecularHitDistance", hit_ptr);
+                }
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
                 let [to_view, to_clip] = &*kept;
@@ -2012,6 +2111,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
+            if guides.is_some() {
+                ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -2062,6 +2164,46 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 static RR_FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
 static RR_BROKEN: AtomicBool = AtomicBool::new(false);
 static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
+
+fn hold_frame(
+    ctx: &Context,
+    why: &'static str,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+) -> Option<Arc<crate::rrdecode::Outputs>> {
+    let runs = ctx
+        .feature
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|f| spare_fits(f, ctx.flags, render, output, auto_exposure, true));
+    let last = (runs && !RR_BROKEN.load(Relaxed))
+        .then(|| crate::rrdecode::last(render))
+        .flatten();
+    let missed = ctx
+        .hold
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .missed(last.is_some(), crate::rrhold::hold_on());
+    match missed {
+        crate::rrhold::Missed::Absorbed(in_row) => {
+            crate::rrhold::absorbed(why, render, output, in_row);
+            last
+        }
+        crate::rrhold::Missed::Switched(held) => {
+            if held > 0 {
+                tracing::warn!(
+                    frames = held,
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    output = format_args!("{}x{}", output[0], output[1]),
+                    "DLSS Ray Reconstruction: still without inputs ({why}) after {held} held frames; switching to SR (LARP_RR_HOLD)"
+                );
+            }
+            None
+        }
+    }
+}
 
 fn rr_fell_back(why: Option<&'static str>) {
     let was = std::mem::replace(&mut *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);

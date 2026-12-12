@@ -1410,6 +1410,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // the bounce copy so the kernel never hits our write-watch guard pages.
         let need_bounce = (options & MEMORY_SOURCE == 0) && !matches!(into, Some(Destination::Buffer(_)));
         let bytes = if need_bounce {
+            check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
             let mut data = bounce_slot.get(size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
@@ -1863,6 +1864,25 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Verifies `[request.offset, request.offset + request.source_size)` lies
+/// inside the backing file before allocating `source_size` bytes (`#5914`).
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 || request.options & MEMORY_SOURCE != 0 {
+        return Ok(());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file into `slot`'s buffer (read whole, or the request fails).
 fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<reuse::Source<'a>, HRESULT> {
@@ -1873,6 +1893,7 @@ fn read_source<'a>(request: &Request, slot: &'a mut reuse::Slot<'_>) -> Result<r
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(reuse::Source::Title(bytes));
     }
+    check_file_range(request)?;
     let mut bytes = slot.get(size);
     read_into(request, &mut bytes)?;
     Ok(reuse::Source::Read(bytes))

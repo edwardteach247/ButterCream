@@ -135,6 +135,10 @@ pub(crate) fn pending_submit_runs() -> u64 {
     PENDING_SUBMIT_RUNS.load(Ordering::Acquire)
 }
 
+pub(crate) fn submit_lane_busy() -> bool {
+    SUBMIT_LANE_INFLIGHT.load(Ordering::Relaxed) != 0
+}
+
 pub(crate) fn async_submit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

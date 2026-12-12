@@ -280,7 +280,9 @@ pub(super) fn resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Resolve
         if control.ctrl == 0 {
             return Err(Error("unused BC7 control code"));
         }
-        let base = &pick(i, ep_ref, &history, dictionary, &zero).ep;
+        let base = &pick(i, ep_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ep;
         let common = control.subsets.min(usize::from((base.ctrl & 0xff) >> 6));
         let three = control.subsets == 3;
         let mut ep = Bc7Ep {
@@ -322,7 +324,9 @@ pub(super) fn resolver(t: &Tables) -> impl FnMut(usize, &[u8]) -> Result<Resolve
                 ep.rows[2] = reconstruct_row(raw, base.rows[if common == 3 { 2 } else { 0 }], scale, mask);
             }
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+            .ok_or(Error("reference past dictionary"))?
+            .ix;
         let ix = std::array::from_fn(|set| {
             let bits = control.index_bits[set];
             if bits != 0 {

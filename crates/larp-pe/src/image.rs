@@ -143,6 +143,17 @@ impl ImageInfo {
             )));
         }
 
+        let size_of_image = opt.size_of_image();
+
+        // 0 means "no entry point" (the loader clears it for patched images);
+        // a nonzero entry RVA must lie strictly inside the image (`#2232`).
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image (SizeOfImage {size_of_image:#x})"
+            )));
+        }
+
         let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
@@ -155,6 +166,7 @@ impl ImageInfo {
                 characteristics: s.characteristics.get(LE).0,
             })
             .collect();
+        validate_section_ranges(&sections, size_of_image, data.len())?;
 
         let dir_present = |index: usize| {
             file.data_directory(index)
@@ -162,11 +174,11 @@ impl ImageInfo {
         };
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => parse_imports(&table, size_of_image)?,
             None => Vec::new(),
         };
-        let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
-        let exports = parse_exports(&file)?;
+        let delay_imports = parse_delay_imports(&file, size_of_image)?;
+        let exports = parse_exports(&file, size_of_image)?;
         let tls = parse_tls(&file, &sections, data, opt.image_base())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
@@ -181,8 +193,8 @@ impl ImageInfo {
             subsystem: opt.subsystem().0,
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
-            size_of_image: opt.size_of_image(),
-            entry_rva: opt.address_of_entry_point(),
+            size_of_image,
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -315,34 +327,95 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
+/// Validates section virtual and raw file ranges against `size_of_image` and `data_len` (`#4358`).
+fn validate_section_ranges(
+    sections: &[SectionInfo],
+    size_of_image: u32,
+    data_len: usize,
+) -> Result<(), PeError> {
+    for section in sections {
+        let mapped_size = match section.virtual_size {
+            0 => section.file_size,
+            vs => vs,
+        };
+        let virt_end = section.rva.checked_add(mapped_size).ok_or_else(|| {
+            PeError::Malformed(format!(
+                "section {} at {:#x} with size {mapped_size:#x} overflows image bounds",
+                section.name, section.rva
+            ))
+        })?;
+        if virt_end > size_of_image {
+            return Err(PeError::Malformed(format!(
+                "section {} at {:#x}..{virt_end:#x} exceeds SizeOfImage {size_of_image:#x}",
+                section.name, section.rva
+            )));
+        }
+        if section.file_size != 0 {
+            let raw_end = usize::try_from(section.file_offset)
+                .ok()
+                .and_then(|offset| offset.checked_add(section.file_size as usize))
+                .ok_or_else(|| {
+                    PeError::Malformed(format!(
+                        "section {} raw range at {:#x} with size {:#x} overflows",
+                        section.name, section.file_offset, section.file_size
+                    ))
+                })?;
+            if raw_end > data_len {
+                return Err(PeError::Malformed(format!(
+                    "section {} raw range {:#x}..{raw_end:#x} exceeds file size {data_len:#x}",
+                    section.name, section.file_offset
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportInfo>, PeError> {
+    if let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        let directory_rva = dd.virtual_address.get(LE);
+        let directory_size = dd.size.get(LE);
+        if directory_rva != 0 {
+            let directory_end = directory_rva.checked_add(directory_size).ok_or_else(|| {
+                PeError::Malformed(format!(
+                    "export directory RVA {directory_rva:#x} + size {directory_size:#x} overflows image bounds"
+                ))
+            })?;
+            if directory_end > size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "export directory {directory_rva:#x}..{directory_end:#x} is outside the image (size {size_of_image:#x})"
+                )));
+            }
+        }
+    }
     let Some(table) = file.export_table()? else {
         return Ok(Vec::new());
     };
-    Ok(table
-        .exports()?
-        .into_iter()
-        // An address of 0 marks an unused slot in the address table (a gap
-        // in the ordinals), not an export at the image base.
-        .filter(|e| !matches!(e.target, ExportTarget::Address(0)))
-        .map(|e| {
-            let (rva, forward) = match e.target {
-                ExportTarget::Address(rva) => (Some(rva), None),
-                ExportTarget::ForwardByName(d, n) => {
-                    (None, Some(format!("{}.{}", utf8(d), utf8(n))))
+    let mut exports = Vec::new();
+    for e in table.exports()? {
+        if matches!(e.target, ExportTarget::Address(0)) {
+            continue;
+        }
+        let (rva, forward) = match e.target {
+            ExportTarget::Address(rva) => {
+                if rva >= size_of_image {
+                    return Err(PeError::Malformed(format!(
+                        "export RVA {rva:#x} is outside the image (size {size_of_image:#x})"
+                    )));
                 }
-                ExportTarget::ForwardByOrdinal(d, o) => {
-                    (None, Some(format!("{}.#{}", utf8(d), o.0)))
-                }
-            };
-            ExportInfo {
-                name: e.name.map(utf8),
-                ordinal: e.ordinal.0,
-                rva,
-                forward,
+                (Some(rva), None)
             }
-        })
-        .collect())
+            ExportTarget::ForwardByName(d, n) => (None, Some(format!("{}.{}", utf8(d), utf8(n)))),
+            ExportTarget::ForwardByOrdinal(d, o) => (None, Some(format!("{}.#{}", utf8(d), o.0))),
+        };
+        exports.push(ExportInfo {
+            name: e.name.map(utf8),
+            ordinal: e.ordinal.0,
+            rva,
+            forward,
+        });
+    }
+    Ok(exports)
 }
 
 fn file_range(sections: &[SectionInfo], rva: u32) -> Option<(u32, u32)> {
@@ -401,6 +474,14 @@ fn parse_tls(
                 break;
             }
             callback_rvas.push(va_to_rva(va, image_base)?);
+        }
+        if callback_rvas.len() == MAX_TLS_CALLBACKS
+            && let Some(slot) = array.as_chunks::<8>().0.get(MAX_TLS_CALLBACKS)
+            && u64::from_le_bytes(*slot) != 0
+        {
+            return Err(PeError::Malformed(format!(
+                "TLS callback array has more than {MAX_TLS_CALLBACKS} callbacks"
+            )));
         }
     }
     Ok(Some(TlsInfo {

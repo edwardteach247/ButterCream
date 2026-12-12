@@ -4,7 +4,8 @@
 //! (`files`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -84,22 +85,47 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => used_bytes(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+/// Bytes under `dir`, or the first path that could not be read (`#5129`): an
+/// unreadable entry must not shrink the usage and overstate the quota left.
+/// An entry below `dir` removed while scanning counts as zero bytes.
+fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
+    used_bytes_seen(dir, &mut |_| {})
 }
 
-/// What the host disk under `dir` has free (unlimited if unknown).
-pub(crate) fn disk_free(dir: &Path) -> u64 {
+fn used_bytes_seen(dir: &Path, before: &mut dyn FnMut(&Path)) -> Result<u64, (PathBuf, io::Error)> {
+    let at_dir = |error| (dir.to_owned(), error);
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let mut used = 0u64;
+    for entry in std::fs::read_dir(dir).map_err(at_dir)? {
+        let entry = entry.map_err(at_dir)?;
+        let path = entry.path();
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err((path, error)),
+        };
+        let size = if metadata.is_dir() {
+            before(&path);
+            match used_bytes_seen(&path, before) {
+                Ok(size) => size,
+                Err((failed, error)) if failed == path && gone(&error) => 0,
+                Err(failed) => return Err(failed),
+            }
+        } else {
+            metadata.len()
+        };
+        used = used.saturating_add(size);
+    }
+    Ok(used)
+}
+
+/// Interprets `GetDiskFreeSpaceExW`: a failed query is unknown, not unlimited (`#5065`).
+fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
+    (ok != 0).then_some(free)
+}
+
+/// What the host disk under `dir` has free, or `None` when it cannot be queried.
+pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -113,27 +139,37 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
             null,
         )
     };
-    if ok != 0 {
-        return free;
-    }
-    u64::MAX
+    disk_free_result(ok, free)
 }
 
-fn space() -> SpaceInfo {
-    let title = runtime::title();
-    let used = used_bytes(&title.storage);
+fn space() -> Result<SpaceInfo, HRESULT> {
+    space_of(&runtime::title())
+}
+
+fn space_of(title: &runtime::Title) -> Result<SpaceInfo, HRESULT> {
+    let used = used_bytes(&title.storage).map_err(|(path, error)| {
+        tracing::warn!(path = %path.display(), %error, "could not read persistent storage usage");
+        E_FAIL
+    })?;
     let free = title.storage_bytes.saturating_sub(used);
-    SpaceInfo {
+    Ok(SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
-        available_free: free.min(disk_free(&title.storage)),
+        // Unknown host free space must not be presented as writable capacity.
+        available_free: free.min(disk_free(&title.storage).unwrap_or(0)),
         total_free: free,
         used,
         total: title.storage_bytes,
-    }
+    })
 }
 
 extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
-    put(out, space())
+    if out.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    match space() {
+        Ok(info) => put(out, info),
+        Err(hr) => hr,
+    }
 }
 
 /// Tells our prompts apart from other calls on the same block.
@@ -141,12 +177,16 @@ static PROMPT: u8 = 0;
 
 /// There is nobody to ask: granted when the quota has room, else declined.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
-        S_OK
-    } else {
-        E_ABORT
-    };
-    xasync::finished(block, (&raw const PROMPT).cast(), hr)
+    xasync::finished(block, (&raw const PROMPT).cast(), answer(bytes, space()))
+}
+
+/// A usage that could not be read fails the prompt rather than granting it.
+fn answer(bytes: u64, space: Result<SpaceInfo, HRESULT>) -> HRESULT {
+    match space {
+        Ok(info) if bytes <= info.total_free => S_OK,
+        Ok(_) => E_ABORT,
+        Err(hr) => hr,
+    }
 }
 
 extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -164,3 +204,36 @@ static VTABLE: Methods<8> = Methods([
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_disk_space_query_is_not_reported_as_unlimited() {
+        assert_eq!(disk_free_result(0, u64::MAX), None);
+        assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+
+    #[test]
+    fn unreadable_usage_fails_queries_and_prompts() {
+        let dir = std::env::temp_dir().join(format!("larp-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("save.dat"), [0u8; 100]).unwrap();
+        let mut title = runtime::Title {
+            storage: dir.clone(),
+            storage_bytes: 1000,
+            ..Default::default()
+        };
+        let info = space_of(&title).unwrap();
+        assert_eq!((info.used, info.total_free, info.total), (100, 900, 1000));
+        assert_eq!(answer(900, Ok(info)), S_OK);
+        assert_eq!(answer(901, Ok(info)), E_ABORT);
+        title.storage = dir.join("save.dat");
+        assert_eq!(space_of(&title), Err(E_FAIL));
+        assert_eq!(answer(0, space_of(&title)), E_FAIL);
+        assert_eq!(space_info(&OBJECT, std::ptr::null_mut()), xasync::E_INVALIDARG);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

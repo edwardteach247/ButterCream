@@ -735,6 +735,25 @@ impl View {
     }
 }
 
+/// A named view read from a compute/graphics root descriptor table (used by
+/// `crate::gametaa`, `crate::rrspec`, and diagnostics `crate::passrec`).
+pub(crate) struct TableView {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) stage: &'static str,
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) view: View,
+}
+
+/// Returns `(title_resource_ptr, is_uav)` if `view` references a texture resource object.
+pub(crate) fn texture_of(view: &View) -> Option<(usize, bool)> {
+    match view {
+        View::Shader(r, _) if *r != 0 && crate::resource::buffer_bytes(*r as This).is_none() => Some((*r, false)),
+        View::Unordered(r, _, _) if *r != 0 && crate::resource::buffer_bytes(*r as This).is_none() => Some((*r, true)),
+        _ => None,
+    }
+}
+
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
 /// bytes. A view of a resource lives as long as the resource: when the

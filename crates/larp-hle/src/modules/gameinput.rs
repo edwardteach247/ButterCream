@@ -32,6 +32,8 @@ mod hidwatch;
 mod playstation;
 // The PS5 build's trigger effects and their DualSense encodings, ported from Darner.
 mod ps5_trigger;
+#[cfg(windows)]
+mod rawthread;
 mod script;
 mod sdl;
 mod stats;
@@ -43,6 +45,7 @@ pub enum ConnectedPad {
     None = 0,
     Xbox = 1,
     PlayStation = 2,
+    Nintendo = 3,
 }
 
 impl ConnectedPad {
@@ -50,6 +53,7 @@ impl ConnectedPad {
         match raw {
             1 => Self::Xbox,
             2 => Self::PlayStation,
+            3 => Self::Nintendo,
             _ => Self::None,
         }
     }
@@ -63,10 +67,12 @@ impl ConnectedPad {
             mouse::ControlsMode::Mnk => Style::KeyCaps,
             mouse::ControlsMode::Pad => match self {
                 Self::PlayStation => Style::PlayStation,
+                Self::Nintendo => Style::Nintendo,
                 Self::Xbox | Self::None => Style::Xbox,
             },
             mouse::ControlsMode::Auto => match self {
                 Self::PlayStation => Style::PlayStation,
+                Self::Nintendo => Style::Nintendo,
                 Self::Xbox => Style::Xbox,
                 Self::None => Style::KeyCaps,
             },
@@ -82,6 +88,7 @@ pub enum LastInput {
     KeyboardMouse = 1,
     Pad = 2,
     PlayStationPad = 3,
+    NintendoPad = 4,
 }
 
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
@@ -93,6 +100,7 @@ pub(super) fn note_kb_mouse() {
 fn note_pad_input(pad_kind: ConnectedPad) {
     let kind = match pad_kind {
         ConnectedPad::PlayStation => LastInput::PlayStationPad,
+        ConnectedPad::Nintendo => LastInput::NintendoPad,
         _ => LastInput::Pad,
     };
     LAST_INPUT.store(kind as u8, Ordering::Relaxed);
@@ -121,6 +129,7 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
         match last_input() {
             LastInput::KeyboardMouse => larp_game::prompts::Style::KeyCaps,
             LastInput::PlayStationPad => larp_game::prompts::Style::PlayStation,
+            LastInput::NintendoPad => larp_game::prompts::Style::Nintendo,
             LastInput::Pad => effective.prompt_style(mouse::ControlsMode::Pad),
             LastInput::None => effective.prompt_style(mode),
         }
@@ -131,6 +140,7 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
         larp_game::prompts::Style::Xbox => 0,
         larp_game::prompts::Style::KeyCaps => 1,
         larp_game::prompts::Style::PlayStation => 2,
+        larp_game::prompts::Style::Nintendo => 3,
     };
     if LAST_STYLE.swap(raw, Ordering::Relaxed) == raw {
         return;
@@ -272,6 +282,7 @@ mod padfile {
             1 => Some(ConnectedPad::None),
             2 => Some(ConnectedPad::Xbox),
             3 => Some(ConnectedPad::PlayStation),
+            4 => Some(ConnectedPad::Nintendo),
             _ => None,
         }
     }
@@ -282,6 +293,7 @@ mod padfile {
             Some(ConnectedPad::None) => 1,
             Some(ConnectedPad::Xbox) => 2,
             Some(ConnectedPad::PlayStation) => 3,
+            Some(ConnectedPad::Nintendo) => 4,
         };
         PAD_KIND_OVERRIDE.store(encoded, Ordering::Release);
     }
@@ -473,6 +485,9 @@ mod padfile {
                 "xbox" | "xinput" => Some(LineAction::PadKind(Some(ConnectedPad::Xbox))),
                 "ps" | "ps4" | "ps5" | "playstation" | "ds4" | "dualsense" => {
                     Some(LineAction::PadKind(Some(ConnectedPad::PlayStation)))
+                }
+                "nintendo" | "switch" | "switchpro" | "joycon" => {
+                    Some(LineAction::PadKind(Some(ConnectedPad::Nintendo)))
                 }
                 "none" | "off" | "keys" | "mnk" | "keyboard" => {
                     Some(LineAction::PadKind(Some(ConnectedPad::None)))
@@ -760,6 +775,52 @@ fn a_held_stick_does_not_keep_renewing_controller_priority() {
     assert!(!activity.maps_keys(mouse::ControlsMode::Auto, true, 300_099));
     assert!(activity.maps_keys(mouse::ControlsMode::Auto, true, 300_100));
 }
+
+#[cfg(test)]
+#[test]
+fn active_pad_ignores_resting_off_center_hotas_and_follows_moved_pad() {
+    let mut active = ActivePad::default();
+    let hotas = PadState { left_x: 0.9, right_y: -0.8, ..PadState::default() };
+    let rest = PadState::default();
+    let moved = PadState { buttons: A, ..PadState::default() };
+    let pads0 = [Some(hotas), Some(rest), None, None];
+    assert_eq!(active.pick(&pads0), rest);
+    assert_eq!(active.pick(&pads0), rest);
+    let pads1 = [Some(hotas), Some(moved), None, None];
+    assert_eq!(active.pick(&pads1), moved);
+    let pads2 = [Some(hotas), Some(rest), None, None];
+    assert_eq!(active.pick(&pads2), rest);
+}
+
+#[cfg(test)]
+#[test]
+fn held_at_close_only_swallows_buttons_and_keys_held_when_menu_closed() {
+    let mut held = ([0; PADS], vec![0x79]);
+    held.0[0] = VIEW | MENU;
+    let mut pads = [None; PADS];
+    pads[0] = Some(PadState {
+        buttons: VIEW | MENU | A,
+        right_trigger: 1.0,
+        left_x: 0.4,
+        ..PadState::default()
+    });
+    let mut keys = vec![
+        KeyState { virtual_key: 0x79, ..KeyState::default() },
+        KeyState { virtual_key: b'W', ..KeyState::default() },
+    ];
+    keep_held_at_close(&mut pads, &mut keys, &mut held);
+    let p = pads[0].expect("pad");
+    assert_eq!(p.buttons, A);
+    assert_eq!(p.right_trigger, 1.0);
+    assert_eq!(p.left_x, 0.4);
+    assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'W']);
+    pads[0] = Some(PadState { buttons: MENU, ..PadState::default() });
+    keep_held_at_close(&mut pads, &mut Vec::new(), &mut held);
+    assert_eq!(pads[0].expect("pad").buttons, 0);
+    pads[0] = Some(PadState { buttons: VIEW | MENU, ..PadState::default() });
+    keep_held_at_close(&mut pads, &mut Vec::new(), &mut held);
+    assert_eq!(pads[0].expect("pad").buttons, VIEW);
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -917,6 +978,78 @@ fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
         }
     }
     all
+}
+
+/// Which of the host's physical pads the player is using (`GimzzyLarp` ActivePad).
+/// Prevents resting off-center HOTAS/pedals/wheels or worn secondary sticks from
+/// permanently hijacking the merged gamepad: the last-moved pad owns slot 0 until
+/// another pad changes buttons or moves a stick/trigger past [`PAD_MOVE`].
+/// `LARP_PAD_MERGE=1` restores joining all physical pads together.
+#[derive(Default)]
+struct ActivePad {
+    slot: Option<usize>,
+    seen: [Option<PadState>; PADS],
+    said: u32,
+}
+
+const PAD_MOVE: f32 = 0.15;
+
+impl ActivePad {
+    fn moved(now: &PadState, then: &PadState) -> bool {
+        let pairs = [
+            (now.left_trigger, then.left_trigger),
+            (now.right_trigger, then.right_trigger),
+            (now.left_x, then.left_x),
+            (now.left_y, then.left_y),
+            (now.right_x, then.right_x),
+            (now.right_y, then.right_y),
+        ];
+        now.buttons != then.buttons || pairs.iter().any(|(a, b)| (a - b).abs() > PAD_MOVE)
+    }
+
+    fn pick(&mut self, pads: &[Option<PadState>; PADS]) -> PadState {
+        let mut first_moved = None;
+        let mut active_moved = false;
+        for (slot, pad) in pads.iter().enumerate() {
+            match (pad, self.seen[slot]) {
+                (Some(now), Some(then)) => {
+                    if Self::moved(now, &then) {
+                        self.seen[slot] = Some(*now);
+                        active_moved |= self.slot == Some(slot);
+                        first_moved.get_or_insert(slot);
+                    }
+                }
+                (Some(now), None) => self.seen[slot] = Some(*now),
+                (None, _) => {
+                    self.seen[slot] = None;
+                    if self.slot == Some(slot) {
+                        self.slot = None;
+                    }
+                }
+            }
+        }
+        if let (false, Some(slot)) = (active_moved, first_moved)
+            && self.slot != Some(slot)
+        {
+            self.slot = Some(slot);
+            if self.said < 16 {
+                self.said += 1;
+                let others = pads.iter().flatten().count().saturating_sub(1);
+                tracing::info!(slot, others, "pad: active host pad switched to last-moved controller");
+            }
+        }
+        self.slot.and_then(|slot| pads[slot]).unwrap_or_default()
+    }
+}
+
+/// The physical host pads as one: the last-moved pad ([`ActivePad`]), or all
+/// joined together with `LARP_PAD_MERGE=1`. Always run BEFORE `padfile::apply`
+/// so scripted `LARP_PAD_FILE` presses are never swallowed.
+fn one_pad(pads: &[Option<PadState>; PADS]) -> PadState {
+    static MERGE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("LARP_PAD_MERGE").is_ok_and(|v| v.trim() == "1"));
+    static ACTIVE: LazyLock<Mutex<ActivePad>> = LazyLock::new(Mutex::default);
+    if *MERGE { merged(pads) } else { lock(&ACTIVE).pick(pads) }
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -1083,10 +1216,39 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// What [`menu_input`] keeps from the title after the settings menu closes (`jaxe`):
+/// per pad the buttons, and the keys, held at the close and not let go since.
+static HELD_AT_CLOSE: Mutex<([u32; PADS], Vec<u8>)> = Mutex::new(([0; PADS], Vec::new()));
+
+fn keep_held_at_close(
+    pads: &mut [Option<PadState>; PADS],
+    keys: &mut Vec<KeyState>,
+    held: &mut ([u32; PADS], Vec<u8>),
+) {
+    let (buttons, vks) = held;
+    for (pad, mask) in pads.iter_mut().zip(buttons.iter_mut()) {
+        match pad {
+            Some(pad) => {
+                *mask &= pad.buttons;
+                pad.buttons &= !*mask;
+            }
+            None => *mask = 0,
+        }
+    }
+    vks.retain(|vk| keys.iter().any(|k| k.virtual_key == *vk));
+    if !vks.is_empty() {
+        keys.retain(|k| !vks.contains(&k.virtual_key));
+    }
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+/// the title gets pads at rest and no keys; once closed, only the specific
+/// buttons/keys still held at close wait for their release (`jaxe`).
+fn menu_input(
+    mut pads: [Option<PadState>; PADS],
+    mut keys: Vec<KeyState>,
+) -> (bool, [Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
@@ -1149,7 +1311,18 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     }
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pad_buttons;
-    menu::input_with_keys(held, anything, &raw_vks)
+    let was_open = menu::is_open();
+    let taken = menu::input_with_keys(held, anything, &raw_vks);
+    let mut held_at_close = lock(&HELD_AT_CLOSE);
+    if was_open && !menu::is_open() {
+        held_at_close.0 = pads.map(|p| p.map_or(0, |p| p.buttons));
+        held_at_close.1.clone_from(&raw_vks);
+    }
+    if taken {
+        return (true, pads, keys);
+    }
+    keep_held_at_close(&mut pads, &mut keys, &mut held_at_close);
+    (false, pads, keys)
 }
 
 #[repr(C)]
@@ -1498,8 +1671,20 @@ impl Hub {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let physical: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let pad_kind = source.connected_pad();
+            // Run `ActivePad` ONLY on physical host pads before `padfile::apply` so a
+            // resting off-center HOTAS/pedal cannot hijack slot 0 while `LARP_PAD_FILE`
+            // commands still land immediately without being treated as a cold baseline.
+            let mut pads = if merge_pads() {
+                let mut out = [None; PADS];
+                if physical.iter().any(Option::is_some) {
+                    out[0] = Some(one_pad(&physical));
+                }
+                out
+            } else {
+                physical
+            };
             padfile::apply(&mut pads);
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -1535,7 +1720,8 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let (menu_taken, pads, keys) = menu_input(pads, keys);
+        let blocked = menu_taken || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -2511,7 +2697,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

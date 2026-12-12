@@ -203,7 +203,7 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 /// Dedicated VRAM threshold below which generated frames default to at most
 /// 2x (`1` generated) to prevent driver resets under memory pressure; lift
 /// with `LARP_FG_SMALL_CARD_ANY=1`.
-const SMALL_CARD_MB: u32 = 10 * 1024;
+pub(crate) const SMALL_CARD_MB: u32 = 10 * 1024;
 
 fn small_card_any() -> bool {
     static ANY: OnceLock<bool> = OnceLock::new();
@@ -485,6 +485,11 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// Reads the title's camera on the calling thread (`crate::gametaa`).
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|source| source())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -1505,9 +1510,11 @@ impl Presenting {
         crate::host::presentq::before_present(host);
         crate::framecap::pace(false, false);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let took = crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         crate::host::presentq::after_present(host);
-        PRESENTED.fetch_add(1, Relaxed);
+        if took {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated

@@ -103,6 +103,15 @@ pub enum Target {
     FramePacing,
     /// Target monitor index (`larp_gpu::monitor`): 0 primary, 1..=4 monitor number.
     Monitor,
+    /// Global vertical field-of-view scale (`larp_hle::fov`, `LARP_FOV`): 50% to 150%.
+    Fov,
+    /// Live draw-distance scale (`LARP_DRAW_SCALE`): scales `lod_scale`, `grass_lod`,
+    /// and inverse `small_cull_threshold` live.
+    DrawScale,
+    /// Live ambient pedestrian & scenario spawn density (`larp_hle::population`, `LARP_CROWD_DENSITY`).
+    CrowdDensity,
+    /// Live road & parked vehicle spawn density (`larp_hle::population`, `LARP_TRAFFIC_DENSITY`).
+    TrafficDensity,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -151,6 +160,10 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("title"),
+            Target::Fov => Some("100%"),
+            Target::DrawScale => Some("100%"),
+            Target::CrowdDensity => Some("100%"),
+            Target::TrafficDensity => Some("100%"),
             Target::ExitGame => Some("off"),
             Target::DsTriggerStrength => Some("100%"),
             Target::FrameCap => Some("off"),
@@ -193,6 +206,10 @@ impl Target {
             | Target::MfgUnlocker
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::Fov
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::ExitGame
             | Target::DsTriggerStrength
             | Target::FrameCap
@@ -214,6 +231,22 @@ pub const fn size(width: u32, height: u32) -> f64 {
 pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
+}
+
+/// The five 16:9 output sizes in the title's own fixed mode list. Any other
+/// listed resolution (ultrawide `3440x1440` or 16:10 sizes) goes through
+/// `hooks::ultrawide_output` native mode + UI pool patching.
+pub const TITLE_SIZES: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1664, 936),
+    (1280, 720),
+];
+
+/// Whether `(width, height)` is one of the title's own fixed 16:9 sizes.
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
 }
 
 /// When a changed value reaches the game.
@@ -281,6 +314,44 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+const FOV_SCALE: &[Choice] = &[
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("110%", 1.10),
+    c("120%", 1.20),
+    c("130%", 1.30),
+    c("140%", 1.40),
+    c("150%", 1.50),
+];
+
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -343,11 +414,17 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -919,6 +996,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("cap", 0.0), c("smooth", 1.0)],
         when: When::Start("frame pacing mode is read before the first present"),
         env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
+        key: "fov",
+        page: Page::Picture,
+        label: "Camera FOV scale",
+        about: "Scales the global camera vertical field of view live (70% to 150%; bypassed when first_person_fov is active in 1st-person).",
+        target: Target::Fov,
+        choices: FOV_SCALE,
+        when: When::Now,
+        env: Some("LARP_FOV"),
+    },
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance scale",
+        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "monitor",

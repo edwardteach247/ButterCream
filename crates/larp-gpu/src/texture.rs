@@ -140,10 +140,54 @@ fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> b
                 .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
 }
 
+/// One part of a [`Through`]: its layout in the written texture's format,
+/// then in the read one's.
+type AliasPart = (
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+);
+
 enum AliasPlan {
     Direct,
     Through(Through),
 }
+
+struct CachedAliasPlan {
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
+    plan: AliasPlan,
+}
+
+impl CachedAliasPlan {
+    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
+        through_fits(&self.written, &self.read, written, read)
+    }
+}
+
+/// Levels times layers of a texture of `d` (a volume's slices are one part).
+fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize)
+    };
+    u32::from(d.MipLevels) * layers
+}
+
+/// Whether the cached alias plan descriptions still match the current
+/// source (`written`) and view (`read`) textures (`#1998`).
+fn through_fits(
+    cached_written: &D3D12_RESOURCE_DESC,
+    cached_read: &D3D12_RESOURCE_DESC,
+    written: &D3D12_RESOURCE_DESC,
+    read: &D3D12_RESOURCE_DESC,
+) -> bool {
+    cached_written == written && cached_read == read
+}
+
+/// Since the start: alias layouts rebuilt because the textures they were made
+/// for changed ([`through_fits`]).
+static THROUGH_STALE: AtomicU64 = AtomicU64::new(0);
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -152,10 +196,7 @@ enum AliasPlan {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
-    parts: Vec<(
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    )>,
+    parts: Vec<AliasPart>,
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -167,7 +208,7 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy plans of [`alias`], by the placed view's texture.
-static PLANS: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+static PLANS: Mutex<Option<HashMap<usize, Arc<CachedAliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -188,14 +229,33 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let plan = {
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let cached = {
         let mut map = PLANS.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        let stale = match map.get(&(placed as usize)) {
+            Some(entry) if entry.fits(&of_from, &of_to) => None,
+            Some(_) => map.remove(&(placed as usize)),
+            None => None,
+        };
+        if let Some(stale) = stale {
+            let n = THROUGH_STALE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::debug!(
+                    times = n,
+                    view = ?placed,
+                    texture = ?source,
+                    made_for = ?(stale.written.Format.0, stale.read.Format.0),
+                    formats_now = ?(of_from.Format.0, of_to.Format.0),
+                    parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
+                    "alias copies: cached layouts no longer match source/view textures; rebuilding"
+                );
+            }
+        }
         match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
+            Some(entry) => entry.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 let plan = if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
                     tracing::debug!(
                         view = ?placed,
@@ -206,19 +266,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         read_as = of_to.Format.0,
                         "alias copies: direct GPU CopyResource plan"
                     );
-                    Arc::new(AliasPlan::Direct)
+                    AliasPlan::Direct
                 } else {
-                    // Levels times layers (a volume's slices are one part).
-                    let count = |d: &D3D12_RESOURCE_DESC| {
-                        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                            1
-                        } else {
-                            u32::from(d.DepthOrArraySize)
-                        };
-                        u32::from(d.MipLevels) * layers
-                    };
-                    let parts = count(&of_from);
-                    if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                    let parts = alias_parts(&of_from);
+                    if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
                         return false;
                     }
                     let mut rows = [(); 2]
@@ -277,16 +328,22 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: staged copy through intermediate buffer"
                     );
                     let [of_written, of_read] = rows;
-                    Arc::new(AliasPlan::Through(Through {
+                    AliasPlan::Through(Through {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
-                    }))
+                    })
                 };
-                map.insert(placed as usize, plan.clone());
-                plan
+                let entry = Arc::new(CachedAliasPlan {
+                    written: of_from,
+                    read: of_to,
+                    plan,
+                });
+                map.insert(placed as usize, entry.clone());
+                entry
             }
         }
     };
+    let plan = &cached.plan;
     let first = list.first_use(placed as usize);
     let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
     if !first && !written {
@@ -296,7 +353,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    match &*plan {
+    match plan {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]

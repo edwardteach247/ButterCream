@@ -27,6 +27,30 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// The file's text: UTF-8, or UTF-16 with its byte order mark (PowerShell 5's `>` and
+/// `Out-File`, Notepad's "Unicode"); anything else as UTF-8 with invalid bytes replaced
+/// (`03-gimzzy` `e64c728`). Returns `(text, exact)` where `exact` is `false` when
+/// replacement characters were introduced.
+pub(super) fn decode(bytes: &[u8]) -> (String, bool) {
+    let utf16 = |to_unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .map(|c| to_unit([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
+        let exact = bytes.len().is_multiple_of(2)
+            && char::decode_utf16(units.iter().copied()).all(|c| c.is_ok());
+        (String::from_utf16_lossy(&units), exact)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_owned(), true),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+        },
+    }
+}
+
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {

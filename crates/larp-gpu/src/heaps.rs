@@ -51,7 +51,9 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -175,7 +177,85 @@ impl Heap {
     }
 }
 
-#[derive(Default)]
+/// Give memory pressure time to ease before retrying a pooled heap creation (`#4620`).
+const HEAP_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+enum HeapCreation {
+    Ready(u64),
+    Cooling(u64, Instant),
+    Retrying(u64),
+    Refused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CreationNotice {
+    OutOfMemory,
+    Refused,
+}
+
+impl HeapCreation {
+    const fn ready() -> Self {
+        Self::Ready(0)
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    fn can_grow(&self, now: impl FnOnce() -> Instant) -> bool {
+        match *self {
+            Self::Ready(_) => true,
+            Self::Cooling(_, until) => now() >= until,
+            Self::Retrying(_) | Self::Refused => false,
+        }
+    }
+
+    /// Open one retry after the cooldown. The caller holds the pool lock.
+    fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
+        match *self {
+            Self::Ready(epoch) => Some(epoch),
+            Self::Cooling(epoch, until) if now() >= until => {
+                *self = Self::Retrying(epoch);
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn failed(
+        &mut self,
+        attempt: u64,
+        error: Option<HRESULT>,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<CreationNotice> {
+        if matches!(self, Self::Refused) {
+            return None;
+        }
+        if error != Some(E_OUTOFMEMORY) {
+            *self = Self::Refused;
+            return Some(CreationNotice::Refused);
+        }
+        let notice = match *self {
+            Self::Ready(epoch) if epoch == attempt => Some(CreationNotice::OutOfMemory),
+            Self::Retrying(epoch) if epoch == attempt => None,
+            _ => return None,
+        };
+        // A new epoch leaves outstanding allocations unable to move the
+        // deadline or reopen creation, whichever order they finish in.
+        *self = Self::Cooling(attempt.wrapping_add(1), now() + HEAP_RETRY_DELAY);
+        notice
+    }
+
+    fn succeeded(&mut self, attempt: u64) -> bool {
+        if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
+            *self = Self::Ready(attempt);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
@@ -183,21 +263,21 @@ struct Pool {
     total_free: u64,
     /// Cached count of completely empty heaps (`free_bytes == HEAP`) in this pool.
     empty_count: usize,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Transient OOM cooldown / retry epoch state (`#4620`).
+    creation: HeapCreation,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: [Mutex<Pool>; KINDS] = [
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
-    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
+    Mutex::new(Pool { heaps: Vec::new(), total_free: 0, empty_count: 0, creation: HeapCreation::ready() }),
 ];
 
 /// Per-kind single-flight guard around `CreateHeap` so a thundering herd of
@@ -350,7 +430,7 @@ fn tight_card_vram(kind: usize) -> bool {
 
 #[inline]
 fn pool_needs_warm(pool: &Pool, kind: Kind, hs: u64, target_spares: usize) -> bool {
-    if pool.refused || target_spares == 0 || pool.empty_count >= target_spares {
+    if !pool.creation.is_ready() || target_spares == 0 || pool.empty_count >= target_spares {
         return false;
     }
     if pool.empty_count + 1 < target_spares {
@@ -512,10 +592,18 @@ fn request_warm(kind: Kind) {
     }
 }
 
-/// Fast attempt to slice `len` bytes from an existing heap of `kind` under
-/// `POOLS`. Returns `Err(())` if `pool.refused`, `Ok(Some((heap, idx, off, should_warm)))`
-/// on hit, or `Ok(None)` when a new heap must be created.
-fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u64, bool)>, ()> {
+enum TakeAttempt {
+    Existing(ID3D12Heap, usize, u64, bool),
+    Grow(u64),
+    Unavailable,
+}
+
+/// Slices `len` bytes from an existing heap of `kind` under `POOLS`, preferring
+/// the fullest heap and the shortest fitting free piece inside it (best-fit,
+/// reducing intra-heap fragmentation). If `begin_grow` is false (fast path
+/// before `CREATING[kind]`), checks `can_grow` without mutating `creation`; if
+/// true (under `CREATING[kind]`), opens a creation epoch via `creation.begin`.
+fn try_take_locked(kind: Kind, len: u64, begin_grow: bool) -> TakeAttempt {
     let mut pool = pool(kind as usize);
     let mut fullest: Option<(u64, usize, u64, u64)> = None;
     for (i, h) in pool.heaps.iter().enumerate() {
@@ -523,7 +611,7 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         if h.free_bytes < len {
             continue;
         }
-        if let Some((&at, &n)) = h.free.iter().find(|&(_, &n)| n >= len) {
+        if let Some((&at, &n)) = h.free.iter().filter(|&(_, &n)| n >= len).min_by_key(|&(_, &n)| n) {
             if fullest.is_none_or(|(best_free, ..)| h.free_bytes < best_free) {
                 fullest = Some((h.free_bytes, i, at, n));
             }
@@ -549,53 +637,72 @@ fn try_take_locked(kind: Kind, len: u64) -> Result<Option<(ID3D12Heap, usize, u6
         }
         let target_spares = spare_cap_for(kind as usize, false, tight_card_vram(kind as usize));
         let should_warm = pool_needs_warm(&pool, kind, hs, target_spares);
-        return Ok(Some((heap, i, at, should_warm)));
+        return TakeAttempt::Existing(heap, i, at, should_warm);
     }
-    if pool.refused { Err(()) } else { Ok(None) }
+    if begin_grow {
+        match pool.creation.begin(Instant::now) {
+            Some(attempt) => TakeAttempt::Grow(attempt),
+            None => TakeAttempt::Unavailable,
+        }
+    } else if pool.creation.can_grow(Instant::now) {
+        TakeAttempt::Grow(0)
+    } else {
+        TakeAttempt::Unavailable
+    }
 }
 
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    match try_take_locked(kind, len) {
-        Ok(Some((heap, i, at, should_warm))) => {
+    match try_take_locked(kind, len, false) {
+        TakeAttempt::Existing(heap, i, at, should_warm) => {
             if should_warm {
                 request_warm(kind);
             }
             return Some((heap, i, at));
         }
-        Err(()) => return None,
-        Ok(None) => {}
+        TakeAttempt::Unavailable => return None,
+        TakeAttempt::Grow(_) => {}
     }
     // Single-flight per-kind creation: serialize only callers that missed the
-    // pool so 16 threads never issue 16 concurrent CreateHeap(128 MiB) calls,
+    // pool so 16 threads never issue 16 concurrent CreateHeap calls,
     // while never holding POOLS across the driver call.
     let _creating = CREATING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
     // Re-check: another thread or larp-heap-warm may have installed a heap while we waited.
-    match try_take_locked(kind, len) {
-        Ok(Some((heap, i, at, should_warm))) => {
+    let attempt = match try_take_locked(kind, len, true) {
+        TakeAttempt::Existing(heap, i, at, should_warm) => {
             drop(_creating);
             if should_warm {
                 request_warm(kind);
             }
             return Some((heap, i, at));
         }
-        Err(()) => return None,
-        Ok(None) => {}
-    }
+        TakeAttempt::Unavailable => return None,
+        TakeAttempt::Grow(attempt) => attempt,
+    };
     let hs = heap_size(kind);
     let desc = heap_desc(kind);
     let mut heap: Option<ID3D12Heap> = None;
-    let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+    let t0 = crate::hitch::enabled().then(Instant::now);
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     if let Some(t0) = t0 {
         crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, hs);
     }
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pool = pool(kind as usize);
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let error = made.err().map(|err| err.code());
+        let notice = pool(kind as usize).creation.failed(attempt, error, Instant::now);
+        match notice {
+            Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                kind = kind as usize,
+                cooldown = ?HEAP_RETRY_DELAY,
+                "out of memory creating a heap for placed buffers; pausing heap creation of this kind"
+            ),
+            Some(CreationNotice::Refused) => tracing::warn!(
+                kind = kind as usize,
+                ?error,
+                "no heap for placed buffers: buffers of this kind are committed from now on"
+            ),
+            None => {}
         }
         return None;
     };
@@ -625,6 +732,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if is_empty {
         pool.empty_count += 1;
     }
+    let recovered = pool.creation.succeeded(attempt);
     let target_spares = spare_cap_for(kind as usize, false, tight_card_vram(kind as usize));
     // After a synchronous foreground miss, immediately replenish up to
     // `target_spares` off-thread so rapid streaming bursts never chain two
@@ -633,6 +741,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         || pool_needs_warm(&pool, kind, hs, target_spares);
     drop(pool);
     drop(_creating);
+    if recovered {
+        tracing::info!(kind = kind as usize, "heap creation for placed buffers recovered after out of memory");
+    }
     if should_warm {
         request_warm(kind);
     }
@@ -1159,5 +1270,36 @@ mod tests {
         assert!(!idle_expired(Some(10_000), 10_000 + IDLE_MS - 1, false));
         assert!(idle_expired(Some(10_000), 10_000 + IDLE_MS, false));
         assert!(idle_expired(Some(10_000), 10_001, true));
+    }
+
+    #[test]
+    fn out_of_memory_allows_one_retry_per_cooldown_until_recovered() {
+        let start = Instant::now();
+        let mut creation = HeapCreation::ready();
+        let attempt = creation.begin(|| start).unwrap();
+        assert_eq!(creation.begin(|| start), Some(attempt));
+        assert_eq!(
+            creation.failed(attempt, Some(E_OUTOFMEMORY), || start),
+            Some(CreationNotice::OutOfMemory)
+        );
+        assert!(!creation.is_ready());
+        let due = start + HEAP_RETRY_DELAY;
+        assert!(!creation.can_grow(|| due - Duration::from_millis(1)));
+        assert_eq!(creation.begin(|| due - Duration::from_millis(1)), None);
+        assert!(creation.can_grow(|| due));
+        let retry = creation.begin(|| due).unwrap();
+        assert!(!creation.can_grow(|| due));
+        assert_eq!(creation.begin(|| due), None);
+        assert_eq!(creation.failed(retry, Some(E_OUTOFMEMORY), || due), None);
+        let next_due = due + HEAP_RETRY_DELAY;
+        let retry2 = creation.begin(|| next_due).unwrap();
+        assert!(creation.succeeded(retry2));
+        assert!(creation.is_ready());
+        // Non-OOM failure permanently refuses.
+        assert_eq!(
+            creation.failed(retry2, Some(HRESULT(-1)), || next_due),
+            Some(CreationNotice::Refused)
+        );
+        assert!(!creation.can_grow(|| next_due + Duration::from_secs(60)));
     }
 }

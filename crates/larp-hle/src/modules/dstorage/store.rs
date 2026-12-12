@@ -279,14 +279,28 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open(store);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open(store);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
+}
+
+/// Marks the store failed, stops future writes, and drains any entries queued
+/// before `load()` failed (`#3292`).
+fn fail_open(store: &Store) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    STATE.store(FAILED, Release);
+    WRITING.store(false, Release);
+    queue.clear();
 }
 
 /// The store's identity: its format and the decoder in use (its source and
@@ -327,11 +341,12 @@ struct Files {
 
 impl Files {
     /// Whether `data.bin`'s drive has `MIN_FREE` (asked every few seconds).
+    /// Fails closed when free space cannot be queried (`#5356` / `#5065`).
     fn room(&mut self) -> bool {
         match self.room {
             Some((at, room)) if at.elapsed() < ROOM_EVERY => room,
             _ => {
-                let room = free_bytes(&self.dir).is_none_or(|free| free >= MIN_FREE);
+                let room = free_bytes(&self.dir).is_some_and(|free| free >= MIN_FREE);
                 self.room = Some((Instant::now(), room));
                 room
             }
@@ -942,7 +957,12 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
+        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !WRITING.load(Acquire) {
+            return;
+        }
+        queue.push_back(entry);
+        drop(queue);
         store.wake.notify_one();
     }
 

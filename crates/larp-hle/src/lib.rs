@@ -28,13 +28,16 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod achievements;
 pub mod exitgame;
 pub mod firstperson;
+pub mod fov;
 pub mod hookguard;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
 pub mod modules;
+pub mod population;
 pub mod profile;
 pub mod recguard;
 mod registry;
@@ -42,7 +45,10 @@ pub mod rainrange;
 pub mod rt_clarity;
 pub mod runtime;
 pub mod mapmouse;
+pub mod screenfx;
+pub mod scriptevents;
 pub mod settings;
+pub mod spatial_fallback;
 pub mod stallfeed;
 pub mod vehicle;
 
@@ -54,6 +60,7 @@ pub use larp_gpu::framecap;
 pub use larp_gpu::monitor;
 pub use larp_gpu::overlay;
 pub use larp_gpu::screenshot;
+pub use larp_gpu::tdr;
 pub use larp_gpu::bvh;
 pub use larp_gpu::queue::ahead;
 pub use larp_gpu::cardmem;

@@ -5,6 +5,42 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// `LARP_ANISOTROPY=<2..16>` (off unless set; hybrid `gimzzy` floor + `DropItLikeItsHot`
+/// `filter & !0x181 == 0x54`): raises anisotropic samplers (both `CreateSamplerX` and
+/// canonical/bespoke static samplers) to at least this level while leaving point and
+/// bilinear samplers untouched.
+pub(crate) fn anisotropy_floor() -> Option<u32> {
+    static FLOOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_floor(std::env::var("LARP_ANISOTROPY").ok().as_deref());
+        if let Some(n) = floor {
+            tracing::info!("samplers: anisotropic ones filter at {n}x at least (LARP_ANISOTROPY)");
+        }
+        floor
+    })
+}
+
+fn parse_floor(text: Option<&str>) -> Option<u32> {
+    let n: u32 = text?.trim().trim_end_matches(['x', 'X']).parse().ok()?;
+    (2..=16).contains(&n).then_some(n)
+}
+
+/// Whether a host `D3D12_FILTER` code is anisotropic (plain, comparison, minimum or
+/// maximum reduction; point or linear mip).
+#[inline]
+pub(crate) fn anisotropic(filter: u32) -> bool {
+    filter & !0x181 == 0x54
+}
+
+/// Host anisotropy for a sampler: the title's `level`, raised to `floor` when anisotropic.
+#[inline]
+pub(crate) fn raised(level: u32, is_anisotropic: bool, floor: Option<u32>) -> u32 {
+    match floor {
+        Some(n) if is_anisotropic && level > 1 => level.max(n).min(16),
+        _ => level,
+    }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -54,7 +90,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised(self.anisotropy.clamp(1, 16), true, anisotropy_floor())
             } else {
                 1
             },
@@ -133,5 +169,32 @@ mod bias_tests {
         assert_eq!(level_bias(0.0, 9.0), 1.9375);
         assert_eq!(level_bias(1.0, f32::NAN), 1.0);
         assert_eq!(level_bias(-15.5, -2.0), -16.0);
+    }
+}
+
+#[cfg(test)]
+mod anisotropy_tests {
+    use super::{anisotropic, parse_floor, raised};
+
+    #[test]
+    fn floor_parses_2_to_16_and_matches_all_anisotropic_filters() {
+        assert_eq!(parse_floor(None), None);
+        assert_eq!(parse_floor(Some("16")), Some(16));
+        assert_eq!(parse_floor(Some(" 8x ")), Some(8));
+        for bad in ["", "0", "1", "17", "on", "-4"] {
+            assert_eq!(parse_floor(Some(bad)), None, "{bad}");
+        }
+        for f in [0x55, 0x54, 0xd5, 0x155, 0x1d5] {
+            assert!(anisotropic(f), "{f:#x}");
+        }
+        for f in [0x0, 0x14, 0x15, 0x95, 0x1, 0x10] {
+            assert!(!anisotropic(f), "{f:#x}");
+        }
+        assert_eq!(raised(4, true, None), 4);
+        assert_eq!(raised(4, true, Some(16)), 16);
+        assert_eq!(raised(2, true, Some(8)), 8);
+        assert_eq!(raised(16, true, Some(8)), 16);
+        assert_eq!(raised(1, true, Some(16)), 1);
+        assert_eq!(raised(4, false, Some(16)), 4);
     }
 }

@@ -67,10 +67,6 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 29;
-// The vertices or indices an instance from which a draw record runs empty.
-static const uint MOST_DRAW = 1u << 23;
-// Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
 static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
@@ -171,32 +167,35 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 #endif
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances. Total draw work stays
+        // bounded by 2^26 (obsolete 2^23 single-instance vertex cap removed).
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (a window checker found 90 records of 2^24
-        // vertices in one list).
-        if (want.x >= MOST_DRAW) {
-            want = uint2(0, 0);
-        }
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        uint3 g = uint3(0, 0, 0);
+        // Reject out-of-range y/z cleanly with zero cost; obsolete 2^20 total-group
+        // cap removed in favour of overflow-safe BUDGET check (`e00adc3`).
+        if (given.y <= 65535u && given.z <= 65535u) {
+            g = uint3(min(given.x, 65535u), given.y, given.z);
+            // In parts: one dimension, and not the garbage of an argument
+            // nothing wrote.
+            if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+                g.x = given.x;
+            }
         }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
+        uint max_groups = BUDGET / 64u;
+        if (g.x == 0 || g.y == 0 || g.z == 0) {
+            cost = 0u;
+        } else if (g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z) {
+            // Exceeds what fits the list's budget (avoids 32-bit overflow in x*y*z*64).
+            cost = BUDGET + 1u;
+        } else {
+            cost = g.x * g.y * g.z * 64u;
         }
-        cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.

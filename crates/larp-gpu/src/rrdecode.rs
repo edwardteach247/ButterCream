@@ -29,7 +29,7 @@ const HEAPS: usize = 16;
 const VIEWS: u32 = 6;
 
 /// The state the outputs are in between passes and when handed over.
-const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+pub(crate) const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
@@ -185,14 +185,18 @@ unsafe impl Send for Heaps {}
 static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 
-fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
+pub(crate) fn output(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Result<ID3D12Resource, &'static str> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
         Height: size[1],
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -213,6 +217,16 @@ fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'sta
     let made = made.ok_or("no texture for the decoded guides")?;
     crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
     Ok(made)
+}
+
+/// Last decoded guide outputs matching `size`, if any (`crate::rrhold`).
+pub(crate) fn last(size: [u32; 2]) -> Option<Arc<Outputs>> {
+    OUTPUTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|o| o.size == size)
+        .cloned()
 }
 
 /// A G-buffer target's format as the pass views it: its bytes as they are,
@@ -251,9 +265,9 @@ pub(crate) fn record(
             None => {
                 let made = Arc::new(Outputs {
                     size,
-                    albedo: output(device, size)?,
-                    normal_roughness: output(device, size)?,
-                    specular: output(device, size)?,
+                    albedo: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+                    normal_roughness: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
+                    specular: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
                 });
                 // The old ones go once the lists that named them have run.
                 *slot = Some(made.clone());

@@ -67,8 +67,13 @@ pub mod slfg;
 pub mod mfg_unlock;
 pub mod mfg_unlocker;
 mod gbuffer;
+mod gametaa;
 mod gpu_detile;
 mod rrdecode;
+mod rrfixes;
+mod rrhold;
+mod rrspec;
+mod upscale_fallback;
 pub mod postfx;
 pub mod ffx;
 pub mod fsr;
@@ -149,7 +154,7 @@ mod viewhold;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -165,8 +170,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, erase_background, on_bulk_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, set_borderless,
+    alt_enter, erase_background, is_title_window, on_bulk_thread, on_every_report, on_failure,
+    on_frame_thread, on_report, presentation_hwnd, set_borderless, window_destroyed,
 };
 pub use stall::our_wait_open;
 pub use output_mode::set_present_size;

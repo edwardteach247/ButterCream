@@ -620,6 +620,23 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// How far a DualSense trigger has to travel to read as fully pressed: 95%.
+///
+/// The Xbox build's input checks ask for a press of very nearly 1.0 in places,
+/// and DualSense triggers often peak at 243-249/255 under adaptive-trigger
+/// resistance or normal wear (`larpcity/larp`).
+#[cfg(any(windows, test))]
+const FULL_PRESS: f32 = 0.95;
+
+/// Rescales both triggers so that [`FULL_PRESS`] of their travel reads as 1.0,
+/// keeping lighter pulls proportional below it.
+#[cfg(any(windows, test))]
+fn full_press_short_of_end(state: &mut PadState) {
+    let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
+    state.left_trigger = stretch(state.left_trigger);
+    state.right_trigger = stretch(state.right_trigger);
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1344,7 +1361,12 @@ mod host {
             let state = if dongle && dongle_empty(report) {
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(Some)
+                parse(kind, report, bluetooth).map(|mut state| {
+                    if kind == Sony::DualSense {
+                        super::full_press_short_of_end(&mut state);
+                    }
+                    Some(state)
+                })
             };
             if let Some(state) = state
                 && let Some(asked) = set(state)
@@ -1712,6 +1734,21 @@ mod tests {
         // A DualShock 4 report is not a DualSense's, nor the other way.
         assert_eq!(parse(Sony::DualSense, &bt, true), None);
         assert_eq!(parse(Sony::DualShock4, &[0x31; 78], true), None);
+    }
+
+    #[test]
+    fn dualsense_triggers_reach_full_press_at_ninety_five_percent() {
+        let mut state = PadState {
+            left_trigger: 243.0 / 255.0,
+            right_trigger: 127.5 / 255.0,
+            ..PadState::default()
+        };
+        full_press_short_of_end(&mut state);
+        assert_eq!(state.left_trigger, 1.0);
+        assert!((state.right_trigger - (0.5 / FULL_PRESS)).abs() < 1e-5);
+        let mut zero = PadState::default();
+        full_press_short_of_end(&mut zero);
+        assert_eq!((zero.left_trigger, zero.right_trigger), (0.0, 0.0));
     }
 
     #[test]

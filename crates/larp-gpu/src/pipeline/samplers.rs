@@ -66,15 +66,52 @@ pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
 
+/// Host anisotropy for a static sampler (`LARP_ANISOTROPY` raises anisotropic ones).
+#[inline]
+pub(crate) fn host_anisotropy(filter: u32, level: u32) -> u32 {
+    crate::sampler::raised(level, crate::sampler::anisotropic(filter), crate::sampler::anisotropy_floor())
+}
+
+/// Tag appended to a pipeline blob name when `LARP_ANISOTROPY` changes any of its
+/// static samplers so raised blobs stay separate from default blobs. Empty when
+/// `floor` is `None` or no sampler in `samplers` changes.
+fn raised_tag(samplers: &[StaticSampler], floor: Option<u32>) -> Vec<u8> {
+    let changed = samplers.iter().any(|s| {
+        crate::sampler::raised(s.max_anisotropy, crate::sampler::anisotropic(s.filter), floor) != s.max_anisotropy
+    });
+    match floor {
+        Some(n) if changed => [b"anisotropy at least".as_slice(), &n.to_le_bytes()].concat(),
+        _ => Vec::new(),
+    }
+}
+
+/// Tag for unified Global Root Signatures carrying all 27 canonical [`TITLE`] samplers.
+fn raised_tag_canonical(floor: Option<u32>) -> Vec<u8> {
+    let changed = TITLE.iter().any(|w| {
+        crate::sampler::raised(w[5], crate::sampler::anisotropic(w[0]), floor) != w[5]
+    });
+    match floor {
+        Some(n) if changed => [b"anisotropy at least".as_slice(), &n.to_le_bytes()].concat(),
+        _ => Vec::new(),
+    }
+}
+
 /// Identity tag for [`super::manifest`] capturing static sampler placement state.
 pub(crate) fn identity() -> Vec<u8> {
-    let Some(made) = MADE.get() else {
-        return b"unordered".to_vec();
+    let mut out = match MADE.get() {
+        None => b"unordered".to_vec(),
+        Some(made) => {
+            let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed as u32;
+            let mut v = b"title places".to_vec();
+            v.extend_from_slice(&GENERATION.to_le_bytes());
+            v.extend_from_slice(&placed.to_le_bytes());
+            v
+        }
     };
-    let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed as u32;
-    let mut out = b"title places".to_vec();
-    out.extend_from_slice(&GENERATION.to_le_bytes());
-    out.extend_from_slice(&placed.to_le_bytes());
+    if let Some(n) = crate::sampler::anisotropy_floor() {
+        out.extend_from_slice(b"aniso");
+        out.extend_from_slice(&n.to_le_bytes());
+    }
     out
 }
 
@@ -105,13 +142,17 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
-    let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
+    if samplers.is_empty() {
         return Vec::new();
+    }
+    let tag = raised_tag(samplers, crate::sampler::anisotropy_floor());
+    let Some(made) = MADE.get() else {
+        return tag;
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots, .. } = &mut *made;
     let mut unlisted_hit = false;
-    let bytes = places_in(
+    let mut bytes = places_in(
         list,
         samplers,
         || {
@@ -126,24 +167,29 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     if unlisted_hit {
         RUN_OWN.set(true);
     }
+    bytes.extend_from_slice(&tag);
     bytes
 }
 
 /// Sampler-places tag for a unified global root signature carrying all 27
 /// canonical [`TITLE`] samplers (`s0..s26, space2`) in exact `prime()` order.
 pub(crate) fn canonical_places() -> Vec<u8> {
+    let tag = raised_tag_canonical(crate::sampler::anisotropy_floor());
     let Some(made) = MADE.get() else {
-        return Vec::new();
+        return tag;
     };
     let placed = made.lock().unwrap_or_else(|e| e.into_inner()).placed;
-    if placed < TITLE.len() {
+    let mut bytes = if placed < TITLE.len() {
         RUN_OWN.set(true);
         let run_id = run();
         let places: Vec<(u32, Option<u128>)> = (0..TITLE.len() as u32).map(|i| (i, Some(run_id))).collect();
-        return encode(&places);
-    }
-    let places: Vec<(u32, Option<u128>)> = (0..TITLE.len() as u32).map(|i| (i, None)).collect();
-    encode(&places)
+        encode(&places)
+    } else {
+        let places: Vec<(u32, Option<u128>)> = (0..TITLE.len() as u32).map(|i| (i, None)).collect();
+        encode(&places)
+    };
+    bytes.extend_from_slice(&tag);
+    bytes
 }
 
 fn places_in(
@@ -220,7 +266,7 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[3] as i32),
         MipLODBias: f32::from_bits(w[4]),
-        MaxAnisotropy: w[5],
+        MaxAnisotropy: host_anisotropy(w[0], w[5]),
         ComparisonFunc: D3D12_COMPARISON_FUNC(w[6] as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(w[7] as i32),
         MinLOD: f32::from_bits(w[8]),
@@ -304,5 +350,16 @@ mod tests {
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
         assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    #[test]
+    fn raised_anisotropy_names_separate_blobs() {
+        let aniso = TITLE.iter().find(|w| crate::sampler::anisotropic(w[0]) && w[5] < 16).unwrap();
+        let linear = TITLE.iter().find(|w| !crate::sampler::anisotropic(w[0])).unwrap();
+        assert!(raised_tag(&[sampler(aniso)], None).is_empty());
+        assert!(raised_tag(&[sampler(linear)], Some(16)).is_empty());
+        assert!(!raised_tag(&[sampler(aniso)], Some(16)).is_empty());
+        assert!(raised_tag_canonical(None).is_empty());
+        assert!(!raised_tag_canonical(Some(16)).is_empty());
     }
 }

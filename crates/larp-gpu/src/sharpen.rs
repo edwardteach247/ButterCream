@@ -170,6 +170,9 @@ static LAST_COLOR_MODE: AtomicU8 = AtomicU8::new(0);
 /// Passes recorded since the last report; scratch textures made since start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// Frame on which `gametaa` already sharpened pre-tonemap (`record_as`), so
+/// present-time sharpening avoids double-sharpening the same frame.
+static LAST_GAMETAA: AtomicU64 = AtomicU64::new(0);
 
 fn give_up(why: String) {
     if GIVEN_UP.set(why.clone()).is_ok() {
@@ -603,6 +606,95 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
+/// Whether the sharpener can read and write `format` on this host (`crate::gametaa`).
+pub(crate) fn sharpens(format: DXGI_FORMAT) -> bool {
+    crate::host::host().is_some_and(|host| usable(&host.device, format))
+}
+
+/// In-place RCAS/CAS sharpening of a UAV texture (`output`, optionally typed
+/// with `format` when `output` is typeless) via copy-to-scratch + [`record_from`],
+/// used by `crate::gametaa` for the game's native TAA output.
+pub(crate) fn record_as(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    output: *mut c_void,
+    hdr: bool,
+    format: Option<DXGI_FORMAT>,
+) {
+    let strength = strength();
+    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        return;
+    }
+    // SAFETY: live host texture borrowed for this call.
+    let Some(out_tex) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    let Some(host) = crate::host::host() else { return };
+    let Some(pass) = pass(&host.device) else { return };
+    let mode = mode();
+    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
+    // SAFETY: live resource.
+    let mut desc = unsafe { out_tex.GetDesc() };
+    if let Some(fmt) = format {
+        desc.Format = fmt;
+    }
+    let Some(copy) = pass.copy(&host.device, &desc, mode, hdr) else { return };
+    let (width, height) = (desc.Width as u32, desc.Height);
+    let params = Params { width, height, strength, _pad: 0 };
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let [out_to_src, out_to_uav] =
+        crate::barriers::around(out_tex, FIRST, LAYOUT_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_SOURCE);
+    let [copy_to_dst, copy_to_srv] =
+        crate::barriers::around(&copy, FIRST, LAYOUT_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_DEST);
+    let [copy_from_uav_to_srv, copy_back_to_uav] =
+        crate::barriers::around(&copy, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
+    crate::cardzones::own(
+        list,
+        match mode {
+            Mode::Rcas => "layer: AMD RCAS sharpening of game TAA picture",
+            Mode::Cas => "layer: AMD CAS sharpening of game TAA picture",
+        },
+    );
+    let l = &list.list;
+    // SAFETY: open list, live output and scratch texture kept on list, static pass objects.
+    unsafe {
+        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(&copy), "as sharpener's view of game TAA scratch copy");
+        host.device.CreateUnorderedAccessView(out_tex, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(out_tex), "as sharpener's view of game TAA output");
+        crate::barriers::record_textures(l, &[out_to_src, copy_to_dst]);
+        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(out_tex), None);
+        crate::barriers::record_textures(l, &[out_to_uav, copy_to_srv, copy_from_uav_to_srv]);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l_dispatch(l, pipeline, &params, pass.gpu + u64::from(slot * pass.step), width, height);
+        crate::barriers::record_textures(l, &[copy_back_to_uav]);
+    }
+    list.keep(&copy);
+    state.after_foreign(list);
+    LAST_GAMETAA.store(crate::frame::current().max(1), Relaxed);
+    LAST_COLOR_MODE.store(if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr } as u8, Relaxed);
+    PASSES.fetch_add(1, Relaxed);
+}
+
 /// Prepares our scratch UAV texture for DLSS to write directly into when
 /// sharpening is active, avoiding a full-frame `CopyTextureRegion` and barriers
 /// on the title's output texture. Returns the scratch texture paired with the
@@ -612,7 +704,7 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     LAST_COLOR_MODE.store(if hdr { ColorMode::LinearHdr } else { ColorMode::Sdr } as u8, Relaxed);
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if strength <= 0.0 || GIVEN_UP.get().is_some() || LAST_GAMETAA.load(Relaxed) == crate::frame::current().max(1) {
         return None;
     }
     let mode = mode();
@@ -709,7 +801,7 @@ pub(crate) fn record_present(
     color: ColorMode,
 ) -> Option<ID3D12Resource> {
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if strength <= 0.0 || GIVEN_UP.get().is_some() || LAST_GAMETAA.load(Relaxed) == crate::frame::current().max(1) {
         return None;
     }
     // SAFETY: live resource.

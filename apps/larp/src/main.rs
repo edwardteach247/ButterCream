@@ -10,6 +10,7 @@ mod bigalloc;
 mod census;
 mod copyback;
 mod effects;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -20,10 +21,14 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod play_log;
 mod run;
 mod shader;
+mod startup_report;
 mod subrender;
 mod subrender_order;
+#[cfg(windows)]
+mod tdr_cmd;
 mod tintfix;
 mod translate;
 mod weather;
@@ -174,6 +179,22 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// Summarize startup milestones and pipeline cache stats from a launcher or play log.
+    StartupReport {
+        /// Path to a specific log file (default: newest `logs/play.log` or `logs/larp-play-*.log`).
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
+    /// Inspect or raise Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) for slow frames.
+    #[cfg(windows)]
+    Tdr {
+        /// Raise `TdrDelay` (and `TdrDdiDelay` if lower) to N seconds (5..=60, requires Administrator).
+        #[arg(long, value_name = "SECONDS", conflicts_with = "reset")]
+        delay: Option<u32>,
+        /// Delete `TdrDelay` and `TdrDdiDelay` back to Windows defaults (requires Administrator).
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
+    },
     /// Inspect or configure NVIDIA's shader heap (`0x001ABC0F`) and isolated
     /// DXCache (`0x00199FFF`, `0x00AC8497`) for `larp.exe`.
     #[cfg(windows)]
@@ -319,6 +340,10 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
         } => {
+            // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
+            if let Some(log_path) = unsafe { play_log::start() } {
+                println!("play log       {}", log_path.display());
+            }
             let exe = match exe {
                 Some(p) => p,
                 None => {
@@ -372,6 +397,10 @@ fn main() -> Result<()> {
             let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
+                // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
+                if let Some(log_path) = unsafe { play_log::start() } {
+                    println!("play log       {}", log_path.display());
+                }
                 // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
                 let own_exe = std::env::current_exe().ok();
                 // Before anything that can pull a mod in (see `host_name::apply`).
@@ -392,6 +421,9 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile {
             mb,

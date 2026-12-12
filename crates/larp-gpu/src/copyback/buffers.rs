@@ -195,6 +195,8 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+    /// Optional exposure read sync tracker (`LARP_EXPOSURE_READ_SYNC` / `LARP_EXPOSURE_READ_LOG`).
+    expo: Option<super::exposure::Expo>,
 }
 
 /// An item's block.
@@ -223,6 +225,7 @@ struct Kepts {
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+static EXPOS: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -380,7 +383,30 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    let expo = (case == Case::ReadMap
+        && super::exposure::tracked()
+        && super::exposure::is_target(d.Format.0, d.Width, d.Height, d.DepthOrArraySize))
+    .then(|| {
+        let ring = super::exposure::mode() != super::exposure::Mode::Off;
+        let stride = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        tracing::info!(
+            resource,
+            format = d.Format.0,
+            width = d.Width,
+            height = d.Height,
+            slots = if ring { super::exposure::RING } else { 1 },
+            "exposure reads: read-Mapped texture tracked as exposure value target"
+        );
+        super::exposure::Expo::new(ring, stride, total as usize)
+    });
+    let bytes = match &expo {
+        Some(_) if super::exposure::mode() != super::exposure::Mode::Off => {
+            total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) * super::exposure::RING
+        }
+        _ => total,
+    };
+    let block = Block::make(bytes).ok_or("no read-back buffer")?;
+    let followed = expo.is_some();
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
@@ -391,6 +417,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
+        expo,
     });
     let data = k.data;
     {
@@ -408,6 +435,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
         }
+    }
+    if followed {
+        EXPOS.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
     }
     add(MADE_BY + case as usize, 1);
     add(MADE_BYTES_BY + case as usize, total);
@@ -437,6 +467,12 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
+    if k.expo.is_some() {
+        EXPOS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|live| !Arc::ptr_eq(live, &k));
+    }
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
@@ -473,16 +509,23 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    number: u64,
+    seqs: &mut Vec<u64>,
+) {
     for (k, copy) in work {
-        // SAFETY: an open list; the buffer and the texture are live (the
-        // map and the work hold them; a released buffer is retired past
-        // this submission).
+        let mut footprint = k.footprint;
+        let (seq, offset) = k.expo.as_ref().map_or((0, 0), |e| e.recorded(number));
+        footprint.Offset += offset;
+        seqs.push(seq);
+        // SAFETY: an open list; the buffer and the texture are live.
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&k.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -517,13 +560,39 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
-pub(super) fn ran(k: &Kept, frame: u64) {
+pub(super) fn ran(k: &Kept, frame: u64, seq: u64) {
+    if let Some(e) = &k.expo {
+        e.ran(seq);
+    }
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);
     EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+}
+
+pub(super) fn signalled(number: u64, queue: usize, fence: u64) {
+    if !super::exposure::tracked() {
+        return;
+    }
+    for k in EXPOS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some(e) = &k.expo {
+            e.signalled(number, queue, fence);
+        }
+    }
+}
+
+pub(super) fn read_map(resource: usize) -> Result<(usize, usize), &'static str> {
+    let data = texture_buffer(resource, Case::ReadMap)?;
+    if !super::exposure::tracked() {
+        return Ok((data, data));
+    }
+    let k = kept().by_resource.get(&resource).cloned();
+    match k.as_ref().and_then(|k| k.expo.as_ref().map(|e| (k, e))) {
+        Some((k, e)) => Ok((k.data, e.read(k.data))),
+        None => Ok((data, data)),
+    }
 }
 
 // ----- An item's block -----
