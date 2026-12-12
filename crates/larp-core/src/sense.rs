@@ -2,6 +2,7 @@
 //! blocks known-breaking developer switches unless `LARP_DEV=1` and clamps
 //! nonsensical memory budgets (`--card-budget` / `--stream-budget`) to safe floors.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Mutex;
@@ -20,6 +21,13 @@ pub fn blocked(key: &str, asked: impl Display, breaks: &str, safe: impl Display)
     }
 }
 
+pub fn allowed(key: &str, asked: impl Display, breaks: &str) {
+    let asked = asked.to_string();
+    if first(key, &asked) {
+        eprintln!("settings       WARNING: {key} {asked} breaks {breaks}; allowed because LARP_DEV=1");
+    }
+}
+
 pub fn fixed(key: &str, asked: impl Display, why: &str, using: impl Display) {
     let asked = asked.to_string();
     if first(key, &asked) {
@@ -27,13 +35,40 @@ pub fn fixed(key: &str, asked: impl Display, why: &str, using: impl Display) {
     }
 }
 
+thread_local! {
+    static DEV_HERE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn dev_for_this_thread(on: Option<bool>) {
+    DEV_HERE.with(|d| d.set(on));
+}
+
 pub fn dev() -> bool {
-    std::env::var("LARP_DEV").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
+    DEV_HERE.with(Cell::get).unwrap_or_else(|| {
+        std::env::var("LARP_DEV").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
     })
+}
+
+pub fn locked(key: &str) -> bool {
+    let _ = key;
+    !dev()
+}
+
+#[must_use]
+pub fn refuse(key: &str, asked: impl Display, breaks: &str, safe: impl Display) -> bool {
+    if locked(key) {
+        blocked(key, asked, breaks, safe);
+        true
+    } else {
+        allowed(key, asked, breaks);
+        false
+    }
 }
 
 pub struct Breaking {

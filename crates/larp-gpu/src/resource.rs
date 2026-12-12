@@ -2782,6 +2782,16 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The width the title gave texture `this`; `None` for buffers and for
+/// what is not a resource of ours (`GimzzyLarp` Nerr 5.1/5.2).
+pub(crate) fn texture_width(this: This) -> Option<u64> {
+    if !is_resource(this) {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.width)
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

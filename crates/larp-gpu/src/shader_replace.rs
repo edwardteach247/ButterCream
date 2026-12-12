@@ -794,30 +794,55 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
-/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
-/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
-fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvidiaShadowPolicy {
+    UseO3,
+    SkipByOverride,
+    SkipLegacyBlackwell,
+}
+
+/// DXIL byte-size ceiling below which the refactored structured `-O3`
+/// replacement for `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`, `larpcity/larp` `#5603`)
+/// avoids NVIDIA Blackwell 616-620 `ptxas` OOM (`#249`). Legacy flat `-O3` DXIL is ~168 KB
+/// (~5,182 PHIs) and OOMs `ptxas`, whereas the structured `-O3` DXIL is ~41 KB (~269 PHIs)
+/// and compiles cleanly in ~244 ms / ~96 MB RAM.
+const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
+
+fn nvidia_shadow_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    driver_version: Option<u32>,
+    is_blackwell: bool,
+    o3_bytes: usize,
+) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
-        return false;
+        return NvidiaShadowPolicy::UseO3;
     }
-    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
-        Some("1") => return false,
-        Some("0") => return true,
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
+        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
     }
-    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
-        return false;
-    };
-    if (61600..62100).contains(&version) {
-        tracing::warn!(
-            hash,
-            driver = format_args!("{}.{:02}", version / 100, version % 100),
-            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-        );
-        return true;
+    if is_blackwell
+        && driver_version.is_some_and(|v| (61600..62100).contains(&v))
+        && o3_bytes > STRUCTURED_O3_MAX_BYTES
+    {
+        return NvidiaShadowPolicy::SkipLegacyBlackwell;
     }
-    false
+    NvidiaShadowPolicy::UseO3
+}
+
+/// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
+/// already initialized (avoids mutating `HOST_MAX_WAVE` in offline `translate`, `#3238`).
+fn initialized_nvidia_shadow_info<T>(
+    cell: &std::sync::OnceLock<Option<T>>,
+    inspect: impl FnOnce(&T) -> (Option<u32>, bool),
+) -> (Option<u32>, bool) {
+    match crate::host::initialized(cell) {
+        Some(host) => inspect(host),
+        None => (None, false),
+    }
 }
 
 /// Per-hash or named-group bisect filter (`LARP_SHADER_REPLACE_SKIP=g1,g2,...`).
@@ -877,7 +902,7 @@ fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skip_nvidia_shadow_oom(hash, stage) || skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
+    if skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
         return None;
     }
     if stage == "compute"
@@ -900,6 +925,30 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     let replacement_hash = ReplacementHash::parse(hash)?;
     let file = file(replacement_hash, stage)?;
+    if stage == "compute" && hash == "191ecaed66eea3b1" {
+        let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        });
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, file.bytes.len()) {
+            NvidiaShadowPolicy::SkipByOverride => {
+                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                return None;
+            }
+            NvidiaShadowPolicy::SkipLegacyBlackwell => {
+                if let Some(version) = ver {
+                    tracing::warn!(
+                        hash,
+                        bytes = file.bytes.len(),
+                        driver = format_args!("{}.{:02}", version / 100, version % 100),
+                        "legacy flat 191ecaed66eea3b1 replacement skipped on NVIDIA Blackwell 616-620 driver to avoid ptxas OOM (#249)"
+                    );
+                }
+                return None;
+            }
+            NvidiaShadowPolicy::UseO3 => {}
+        }
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

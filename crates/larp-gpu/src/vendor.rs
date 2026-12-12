@@ -161,9 +161,30 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let asked = std::env::var("LARP_HOST_MAX_WAVE").ok();
     let wave = effective_max_wave(caps.waves.0, caps.waves.1, asked.as_deref());
     larp_shader::emit::set_host_max_wave(wave);
+    larp_shader::emit::set_host_vendor(desc.VendorId);
     larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
     larp_shader::emit::set_host_amd(desc.VendorId == AMD);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
+    let ps_keep_waterfall_default = crate::host::ps_keep_waterfall_default_for(
+        desc.VendorId == AMD,
+        larp_shader::emit::on_wine(),
+        crate::host::barycentrics_supported(device) == Some(false),
+    );
+    larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+    if larp_shader::emit::ps_keep_waterfall_enabled() {
+        tracing::info!(
+            default = ps_keep_waterfall_default,
+            "LARP_PS_KEEP_WATERFALL: pixel shaders keep console waterfall loops (RDNA 1 #5437)"
+        );
+    }
+    let said = larp_shader::emit::no_live_quads_said();
+    if !said.is_empty() {
+        tracing::info!("LARP_NO_LIVE_QUADS: {said}");
+    }
+    let unread = larp_shader::emit::no_live_quads_unread();
+    if !unread.is_empty() {
+        tracing::warn!(unread = ?unread, "LARP_NO_LIVE_QUADS: unrecognized entries ignored");
+    }
     let card = String::from_utf16_lossy(&desc.Description)
         .trim_end_matches('\0')
         .to_owned();

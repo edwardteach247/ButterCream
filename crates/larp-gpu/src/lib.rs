@@ -257,3 +257,13 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
+pub fn set_q3_indirect_split(on: bool) {
+    indirect::set_q3_split(on);
+}
+
+/// Whether Q3-gated indirect dispatch splitting is currently active.
+pub fn q3_indirect_split() -> bool {
+    indirect::q3_split()
+}

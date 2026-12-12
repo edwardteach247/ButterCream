@@ -7949,6 +7949,80 @@ impl State {
         }
     }
 
+    /// Full-resolution reflection spatial filters (`63381c3250b287fa`, `ff6fdf23ce0b9048`):
+    /// shifts to the four-groups-a-tile record (+64 B) when traced reflection width (`s1+64`)
+    /// equals written width (`s1+72`). Ported from `GimzzyLarp` (Nerr 5.1 / phys1ks).
+    fn sr_filter_shift(&self, p: &HostPipeline) -> u64 {
+        const FILTERS: [&str; 2] = ["63381c3250b287fa", "ff6fdf23ce0b9048"];
+        let Some(stage) = p.stages.first() else {
+            return 0;
+        };
+        if !FILTERS.iter().any(|h| stage.shader.hash.eq_ignore_ascii_case(h)) {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| {
+                u.root == larp_shader::RootType::Table
+                    && u.slot == 1
+                    && u.table_offset_dwords == offset
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => {
+                    crate::resource::texture_width(r as This)
+                }
+                _ => None,
+            }
+        };
+        match (width(64), width(72)) {
+            (Some(traced), Some(written)) if traced == written => {
+                once!("reflections: traced at full resolution, spatial filters moved to the four-groups-a-tile record");
+                64
+            }
+            _ => 0,
+        }
+    }
+
+    /// Full-resolution water reflections temporal resolve (`9a33a94e28209a2f`):
+    /// shifts 64 B back to the full-resolution record when traced reflection width (`s1+104`)
+    /// equals written width (`s1+128`). Ported from `GimzzyLarp` (Nerr 5.2 / phys1ks).
+    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        let Some(stage) = p.stages.first() else {
+            return 0;
+        };
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| {
+                u.root == larp_shader::RootType::Table
+                    && u.slot == 1
+                    && u.table_offset_dwords == offset
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => {
+                    crate::resource::texture_width(r as This)
+                }
+                _ => None,
+            }
+        };
+        match (width(104), width(128)) {
+            (Some(traced), Some(written)) if traced == written => {
+                once!("water reflections: the temporal resolve at full resolution dispatched from its full-resolution record");
+                64
+            }
+            _ => 0,
+        }
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -10365,6 +10439,13 @@ impl State {
             ));
             return IndirectOutcome::Dropped;
         }
+        // Full-res stochastic reflection spatial filters (`+64`) & water temporal
+        // resolve (`-64`) indirect dispatch record alignment (`GimzzyLarp` Nerr 5.1/5.2).
+        let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
+            (arguments + self.sr_filter_shift(p)).wrapping_sub(self.sr_water_resolve_back(p))
+        } else {
+            arguments
+        };
         let len = u64::from(stride) * u64::from(max.max(1));
         // Lookup + refresh arguments & optional count via `find_ref` (zero cross-core
         // `Arc<Shadow>` atomic refcount bouncing); `hold_copy` guarantees both host
