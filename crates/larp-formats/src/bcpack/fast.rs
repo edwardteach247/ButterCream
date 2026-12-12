@@ -268,7 +268,7 @@ fn chunk_pool(pool: Option<&Pool>, count: usize) -> Option<&Pool> {
 /// counted as they are handed to `pack`, times `block`.
 fn blocks<
     V: Copy + Default + Send + Sync + 'static,
-    P: Fn(&V, &mut [u8]) + Copy + Send + Sync + 'static,
+    P: Fn(&V, &mut [u8]) + Clone + Send + Sync + 'static,
 >(
     records: &[u8],
     stride: usize,
@@ -326,6 +326,7 @@ fn blocks<
         let values = At(buffers[which].as_mut_ptr());
         // Block `first` on, inside `dst` (`first` < `count`).
         let out = At(dst.add(first * block));
+        let pack_piece = pack.clone();
         pending = Some(pool.submit(
             made.div_ceil(PIECE),
             Box::new(move |piece| {
@@ -342,7 +343,7 @@ fn blocks<
                             std::slice::from_raw_parts_mut(out.add(k * block), block),
                         )
                     };
-                    pack(v, out);
+                    pack_piece(v, out);
                 }
             }),
         ));
@@ -595,6 +596,21 @@ fn unpack_into(
             )
         }
         _ => {
+            #[cfg(target_arch = "x86_64")]
+            if super::bc7_fast::on() {
+                let controls = super::bc7_fast::controls(t);
+                return blocks(
+                    records,
+                    stride,
+                    dst,
+                    block,
+                    super::bc7_fast::resolver(t),
+                    move |v: &super::bc7_fast::Resolved, out: &mut [u8]| {
+                        super::bc7_fast::pack_block(&controls, v, out);
+                    },
+                    pool,
+                );
+            }
             #[cfg(target_arch = "x86_64")]
             if use_sse {
                 return blocks(

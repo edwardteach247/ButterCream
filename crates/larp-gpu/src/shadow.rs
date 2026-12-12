@@ -70,6 +70,12 @@ pub(crate) struct Shadow {
     /// Recycled non-virgin slab slot for `owned_copy` that requires a GPU zero-fill
     /// if no initial title-memory upload overwrites it.
     needs_zero: bool,
+    /// Backing memory was placed in a recycled card heap (not guaranteed zeroed, `#5119`):
+    /// its first upload must zero the tail `[len .. host_shape().0]` and OOM must fall back
+    /// to a committed zeroed buffer instead of publishing an unfilled copy.
+    unzeroed: bool,
+    /// For an `unzeroed` copy: whether the tail zero-fill has already been queued/written.
+    tail_zeroed: AtomicBool,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -101,6 +107,9 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// Last frame stamp (`frame + 1`) when an unwatched copy was refreshed in
+    /// `HostList::heap_pass_refresh` (`Shadow::whole_due`, OceanDrive `740f0a7`).
+    whole_at: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -2360,7 +2369,8 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
-    /// The copy's own number (see the field).
+    /// The copy's own number (diagnostics).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2372,6 +2382,21 @@ impl Shadow {
         if self.window {
             crate::host::note_used(&self.used);
         }
+    }
+
+    /// Whether this copy is backed by a title buffer object whose write locks
+    /// require tracking in `used_by`.
+    #[inline]
+    pub(crate) fn has_uploaded(&self) -> bool {
+        self.uploaded.is_some()
+    }
+
+    /// Whether an unwatched copy is due for its once-per-frame whole refresh
+    /// on `frame` (atomic per-shadow gate replacing global `WHOLE` mutex map).
+    #[inline]
+    pub(crate) fn whole_due(&self, frame: u64) -> bool {
+        let stamp = frame.saturating_add(1);
+        self.whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
     }
 
     /// A use by `list` of `len` bytes at `address` of a copy it asked for
@@ -2525,6 +2550,8 @@ impl Shadow {
             slot_len: 0,
             slab: None,
             needs_zero: false,
+            unzeroed: false,
+            tail_zeroed: AtomicBool::new(false),
             data,
             gpu,
             start,
@@ -2537,6 +2564,7 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            whole_at: AtomicU64::new(0),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             id: {
@@ -2637,7 +2665,7 @@ impl Shadow {
             && readback.is_none()
             && Self::taken_direct_enabled()
         {
-            host()?.placed_uav_buffer_direct(crate::hostmem::Pool::Copies, size)
+            host()?.placed_uav_buffer_direct_tracked(crate::hostmem::Pool::Copies, size)
         } else {
             None
         };
@@ -2660,7 +2688,7 @@ impl Shadow {
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, direct)) = direct_taken {
+        let (mut shadow, tracked_size) = if let Some((buffer, direct, zeroed)) = direct_taken {
             crate::host::name(&buffer, || {
                 format!("title memory {start:#x}+{len:#x}, taken ring (GPU_UPLOAD direct)")
             });
@@ -2668,6 +2696,7 @@ impl Shadow {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
             shadow.direct = direct;
+            shadow.unzeroed = !zeroed;
             *shadow.direct_ready.get_mut() = false;
             (shadow, size)
         } else if let Some((buffer, gpu, lease, virgin)) = sub {
@@ -2863,14 +2892,16 @@ impl Shadow {
     /// is available (`LARP_BUFOBJ_DIRECT`, default ON), backs the buffer in
     /// CPU-visible VRAM so non-in-flight uploads write directly without
     /// staging copies or copy-queue waits.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// When `zeroed` is `true` (OOM upload fallback, `#5119`), forces a committed
+    /// zero-initialized buffer so an unfilled placed copy is never published.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let direct_sub = if len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+        let direct_sub = if !zeroed && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
             slab::alloc_direct(len)
         } else {
             None
         };
-        let (mut shadow, tracked_size) = if let Some((buffer, direct, gpu, lease, _virgin)) = direct_sub {
+        let (mut shadow, tracked_size, made_zeroed) = if let Some((buffer, direct, gpu, lease, virgin)) = direct_sub {
             let slot_len = lease.len;
             let base = lease.base;
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -2879,11 +2910,12 @@ impl Shadow {
             shadow.slab = Some(lease);
             shadow.direct = direct;
             *shadow.direct_ready.get_mut() = false;
-            (shadow, slot_len)
-        } else if len > 0
+            (shadow, slot_len, virgin)
+        } else if !zeroed
+            && len > 0
             && len <= slab::MAX_LEN
             && slab::enabled()
-            && let Some((buffer, gpu, lease, _virgin)) = slab::alloc(len, false)
+            && let Some((buffer, gpu, lease, virgin)) = slab::alloc(len, false)
         {
             let slot_len = lease.len;
             let base = lease.base;
@@ -2891,29 +2923,40 @@ impl Shadow {
             shadow.base = base;
             shadow.slot_len = slot_len;
             shadow.slab = Some(lease);
-            (shadow, slot_len)
+            (shadow, slot_len, virgin)
         } else {
             let size = len.next_multiple_of(1 << 16);
-            if let Some((buffer, direct)) = host()?.placed_uav_buffer_direct(crate::hostmem::Pool::Copies, size) {
+            if zeroed {
+                let h = host()?;
+                let buffer = h.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (zeroed)"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size, true)
+            } else if let Some((buffer, direct, committed)) =
+                host()?.placed_uav_buffer_direct_tracked(crate::hostmem::Pool::Copies, size)
+            {
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (GPU_UPLOAD direct)"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
                 shadow.direct = direct;
                 *shadow.direct_ready.get_mut() = false;
-                (shadow, size)
+                (shadow, size, committed)
             } else {
                 let h = host()?;
-                let buffer = crate::copyheaps::buffer(size, |heap, offset| h.uav_buffer_from(heap, offset, size))
-                    .or_else(|| h.placed_uav_buffer(crate::hostmem::Pool::Copies, size))?;
+                let (buffer, committed) = crate::copyheaps::buffer(size, |heap, offset| h.uav_buffer_from(heap, offset, size))
+                    .map(|b| (b, false))
+                    .or_else(|| h.placed_uav_buffer_tracked(crate::hostmem::Pool::Copies, size))?;
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size)
+                (Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len), size, committed)
             }
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.unzeroed = !made_zeroed;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(tracked_size, Ordering::Relaxed);
@@ -4855,6 +4898,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of `copy` past `len` to zero-fill from `Host::zeros()` in the same
+    /// submission (`#5119`): covers the 64 KiB-rounded tail of a placed unzeroed
+    /// copy on its first upload; 0 otherwise.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -5046,6 +5093,7 @@ fn direct_zero_init(shadow: &Arc<Shadow>) {
     unsafe {
         std::arch::x86_64::_mm_sfence();
     }
+    shadow.tail_zeroed.store(true, Ordering::Relaxed);
     BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
 }
 
@@ -5056,8 +5104,12 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     let total = if matches!(why, Upload::First) {
         if shadow.slot_len != 0 {
             shadow.slot_len as usize
+        } else if shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed) {
+            // Zero the entire 64 KiB-rounded placed buffer tail (`#5119`) because
+            // descriptor views with VIEW_SLACK can read past `len.next_multiple_of(256)`.
+            shadow.host_shape().0 as usize
         } else {
-            shadow.len.next_multiple_of(256).min(shadow.host_shape().0) as usize
+            len
         }
     } else {
         len
@@ -5113,6 +5165,7 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     unsafe {
         std::arch::x86_64::_mm_sfence();
     }
+    shadow.tail_zeroed.store(true, Ordering::Relaxed);
     BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
 }
 
@@ -5209,6 +5262,29 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// What stands for an uploaded copy whose first upload cannot be made
+/// (`lookup`, `#5119`). Committed/zeroed copies stand as-is; unzeroed placed
+/// copies are released first and replaced with a guaranteed-zeroed committed
+/// buffer (never publishing stale recycled card-heap bytes).
+fn in_place_of_unfilled<T>(
+    copy: T,
+    unzeroed: bool,
+    zeroed: impl FnOnce() -> Option<T>,
+    let_go: impl FnOnce(T),
+) -> Option<T> {
+    if !unzeroed {
+        return Some(copy);
+    }
+    let_go(copy);
+    zeroed()
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves unwritten.
+fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -5274,7 +5350,11 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: copy_len, arena, zero_buf: false });
+    // Once on first upload of a non-slab unzeroed placed copy, zero its full
+    // 64 KiB-rounded tail via `Host::zeros()` (`#5119`).
+    let first_tail = shadow.unzeroed && !shadow.is_slab() && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first_tail { unfilled_tail(shadow.host_shape().0, copy_len) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: copy_len, tail, arena, zero_buf: false });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -6344,8 +6424,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             one_maker::Turn::Waited => continue 'ask,
         };
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+        let mut copy = match plan {
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
             Plan::Owned { taken_ring } => Arc::new(Shadow::owned_copy(key.0, bytes, false, taken_ring)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -6398,8 +6478,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             let direct_first = first && direct_init;
             let first_len = if copy.is_slab() {
                 copy.slot_len
-            } else if copy.uploaded.is_some() {
-                copy.len.next_multiple_of(256).min(copy.host_shape().0)
             } else {
                 copy.len
             };
@@ -6412,7 +6490,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
-                            None => no_memory = true,
+                            None => {
+                                no_memory = true;
+                                if let Some(object) = copy.uploaded.clone() {
+                                    let unzeroed = copy.unzeroed;
+                                    let zeroed = || Shadow::uploaded_copy(object, true).map(Arc::new);
+                                    copy = in_place_of_unfilled(copy, unzeroed, zeroed, lost)?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -6434,6 +6519,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                             upload: zero,
                             offset: 0,
                             len: copy.slot_len,
+                            tail: 0,
                             arena: None,
                             zero_buf: true,
                         });
@@ -7701,5 +7787,44 @@ mod retire_and_carded_tests {
             None,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn unfilled_tail_and_oom_fallback_guard_placed_copies() {
+        assert_eq!(super::unfilled_tail(65536, 4096), 61440);
+        assert_eq!(super::unfilled_tail(65536, 65536), 0);
+        assert_eq!(super::unfilled_tail(1024, 4096), 0);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let kept = super::in_place_of_unfilled(
+            "committed",
+            false,
+            || {
+                events.borrow_mut().push("zeroed");
+                Some("replacement")
+            },
+            |_| events.borrow_mut().push("let_go"),
+        );
+        assert_eq!(kept, Some("committed"));
+        assert!(events.borrow().is_empty());
+
+        let replaced = super::in_place_of_unfilled(
+            "placed",
+            true,
+            || {
+                events.borrow_mut().push("zeroed");
+                Some("committed_fallback")
+            },
+            |_| events.borrow_mut().push("let_go"),
+        );
+        assert_eq!(replaced, Some("committed_fallback"));
+        assert_eq!(*events.borrow(), ["let_go", "zeroed"]);
+
+        events.borrow_mut().clear();
+        let failed = super::in_place_of_unfilled("placed", true, || None::<&str>, |_| {
+            events.borrow_mut().push("let_go")
+        });
+        assert_eq!(failed, None);
+        assert_eq!(*events.borrow(), ["let_go"]);
     }
 }

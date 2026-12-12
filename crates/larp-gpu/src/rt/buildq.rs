@@ -271,8 +271,9 @@ pub(crate) struct Pending {
     list: Mutex<Option<HostList>>,
     launched: AtomicBool,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
-    /// `u64::MAX` = dropped without launch).
-    fence: AtomicU64,
+    /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
+    /// by the compute `HostList` can inspect completion without creating a reference cycle.
+    fence: Arc<AtomicU64>,
 }
 
 impl Drop for Pending {
@@ -282,6 +283,30 @@ impl Drop for Pending {
             PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+/// Shared fence handle for a pending async-compute RT list (no ownership cycle with `Pending`).
+pub(super) fn fence_handle(p: &Pending) -> Arc<AtomicU64> {
+    Arc::clone(&p.fence)
+}
+
+/// Non-blocking check: true iff the compute-queue work for `fence` was launched and has
+/// completed on the GPU. Never blocks or waits (safe under `rt::MAP` read locks).
+pub(super) fn is_fence_done(fence: &AtomicU64) -> bool {
+    let v = fence.load(Ordering::Acquire);
+    if v == 0 || v == u64::MAX {
+        return false;
+    }
+    let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
+        return false;
+    };
+    // SAFETY: plain fence query.
+    unsafe { q.fence.GetCompletedValue() >= v }
+}
+
+/// Non-blocking check: true iff `p`'s async-compute list was launched and has completed on the GPU.
+pub(super) fn is_pending_done(p: &Pending) -> bool {
+    is_fence_done(&p.fence)
 }
 
 struct ThreadEvent(HANDLE);
@@ -388,7 +413,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
     let p = Arc::new(Pending {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
-        fence: AtomicU64::new(0),
+        fence: Arc::new(AtomicU64::new(0)),
     });
     after.rt_launch_before(p.clone());
     Some(p)

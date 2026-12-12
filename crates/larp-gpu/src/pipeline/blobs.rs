@@ -363,7 +363,7 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
+/// (`super::created::save`), flushes the warm manifest, and says so.
 pub(crate) fn save_created() {
     super::opening::save_slow();
     match super::created::save() {
@@ -372,6 +372,11 @@ pub(crate) fn save_created() {
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
+    }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
     }
 }
 
@@ -526,6 +531,26 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The blob name of the pipeline [`pipeline`] (or the `SHADOWS` cache)
+    /// last saw on this thread ([`take_last_name`]), for `super::manifest`.
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records the blob name for this thread's last pipeline creation or shadow
+/// cache hit (`super::host::HostPipeline::new`), for `super::manifest`.
+pub(crate) fn note_last_name(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+}
+
+/// Takes the blob name of the pipeline last described on this thread
+/// (returns `None` until another pipeline is described).
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|last| last.borrow_mut().take())
+}
+
+/// The scoped directory where this run's pipeline blobs are stored on disk.
+pub(super) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -810,6 +835,35 @@ pub(crate) fn pipeline(
     )
 }
 
+/// Once, on the first cached graphics/mesh pipeline loaded from its blob during
+/// startup warmup on native Windows NVIDIA, compiles the same pipeline once
+/// without its blob and discards it so NVIDIA's driver maps `%LOCALAPPDATA%\NVIDIA\DXCache`
+/// at the menu instead of stalling 2+ s on the first cold draw mid-gameplay
+/// (`gimzzy-larp-src` `LARP_DRIVER_CACHE_OPEN=0` to disable).
+fn open_driver_cache<T>(create: &impl Fn(Option<&[u8]>) -> windows::core::Result<T>) {
+    if OFFLINE.load(Relaxed)
+        || !super::make::bulk_building()
+        || crate::host::on_wine()
+        || !crate::host::host().is_some_and(|h| h.adapter_vendor() == Some(0x10DE))
+    {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("LARP_DRIVER_CACHE_OPEN").as_deref() == Ok("0") {
+            return;
+        }
+        let began = Instant::now();
+        let made = create(None).is_ok();
+        tracing::info!(
+            made,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: one pipeline compiled without its blob at the start, for the driver to open its disk cache \
+             before play (LARP_DRIVER_CACHE_OPEN)"
+        );
+    });
+}
+
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -817,15 +871,18 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    note_last_name(name);
     if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            if cfg!(not(test)) && KINDS[kind] != "compute" {
+                open_driver_cache(&create);
+            }
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -1207,7 +1264,11 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && !super::opening::slow_waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting()
+        && !super::opening::slow_waiting()
+        && !super::manifest::has_unsaved()
+        && WRITTEN.load(Relaxed) == written
+    {
         return;
     }
     CREATED_WANTED.store(true, Release);
@@ -1221,7 +1282,7 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    if super::created::waiting() || super::opening::slow_waiting() {
+    if super::created::waiting() || super::opening::slow_waiting() || super::manifest::has_unsaved() {
         save_created();
     }
     let began = Instant::now();

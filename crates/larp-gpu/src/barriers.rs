@@ -88,6 +88,7 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32;
 const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_VERTEX_SHADING: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
 const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
@@ -102,6 +103,54 @@ const SYNC_NON_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u3
 const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
+
+/// Expands hierarchical D3D12 `D3D12_BARRIER_SYNC` umbrella bits (`DRAW`,
+/// `ALL_SHADING`, `NON_PIXEL_SHADING`) into the concrete stage bits they cover
+/// so cross-sync barrier subsumption (`#1485`, OceanDrive `58d4718`) works
+/// without false positives or negatives.
+#[inline]
+fn expand_sync(mut s: u32) -> u32 {
+    if s & SYNC_DRAW != 0 {
+        s |= SYNC_INDEX_INPUT
+            | SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_DEPTH_STENCIL
+            | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_COMPUTE_SHADING
+            | SYNC_RAYTRACING
+            | SYNC_NON_PIXEL_SHADING;
+    }
+    if s & SYNC_NON_PIXEL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    s
+}
+
+#[inline]
+fn sync_covers(have: u32, need: u32) -> bool {
+    if have & SYNC_ALL != 0 || need == SYNC_NONE {
+        return true;
+    }
+    if need & SYNC_ALL != 0 {
+        return false;
+    }
+    (expand_sync(need) & !expand_sync(have)) == 0
+}
+
+#[inline]
+fn access_covers(have: u32, need: u32) -> bool {
+    if need == ACCESS_NO_ACCESS {
+        return have == ACCESS_NO_ACCESS;
+    }
+    if have == ACCESS_COMMON {
+        return true;
+    }
+    need != ACCESS_COMMON && (need & !have) == 0
+}
 
 /// Per-list active shader stage bits (`P12A`, ReVIctory `4a2872c`/`2f5a326`).
 pub(crate) const STAGE_COMPUTE: u8 = 1 << 0;
@@ -134,14 +183,19 @@ pub(crate) fn global_subsumed_by(g: Global, prev: Global) -> bool {
     if g == prev || prev == FULL {
         return true;
     }
-    let sync_ok = |need: u32, have: u32| have == SYNC_ALL || (need & !have) == 0;
-    let access_ok = |need: u32, have: u32| {
-        have == ACCESS_COMMON || (need != ACCESS_COMMON && need != ACCESS_NO_ACCESS && (need & !have) == 0)
-    };
-    sync_ok(g.sync[0], prev.sync[0])
-        && sync_ok(g.sync[1], prev.sync[1])
-        && access_ok(g.access[0], prev.access[0])
-        && access_ok(g.access[1], prev.access[1])
+    sync_covers(prev.sync[0], g.sync[0])
+        && sync_covers(prev.sync[1], g.sync[1])
+        && access_covers(prev.access[0], g.access[0])
+        && access_covers(prev.access[1], g.access[1])
+}
+
+#[inline]
+fn buffer_subsumed_by(b: Buffer, prev: Buffer) -> bool {
+    b.resource == prev.resource
+        && sync_covers(prev.sync[0], b.sync[0])
+        && sync_covers(prev.sync[1], b.sync[1])
+        && access_covers(prev.access[0], b.access[0])
+        && access_covers(prev.access[1], b.access[1])
 }
 
 fn narrow_barriers_enabled() -> bool {
@@ -267,6 +321,25 @@ fn narrow_buffer_sync_before(mut b: Buffer, st: u8) -> (Buffer, bool) {
         b.sync[0] = s;
     }
     (b, changed)
+}
+
+/// Safe lock-free texture `SyncBefore` narrowing (Extra-5C-4): narrows shader-only
+/// `SyncBefore` on compute-compatible before-layouts when per-list stage tracking
+/// proves no graphics shader work is in flight and `access[0]` is explicit (not
+/// `ACCESS_COMMON`). Never introduces global barriers or defers barrier emission.
+fn narrow_texture_sync_before(mut t: Texture, st: u8) -> (Texture, bool) {
+    let compute_before_layout = matches!(
+        t.layout[0],
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ
+    );
+    if !compute_before_layout || t.access[0] == ACCESS_COMMON {
+        return (t, false);
+    }
+    let (s, changed) = narrow_sync_before_raw(t.sync[0], t.access[0], st);
+    if changed {
+        t.sync[0] = s;
+    }
+    (t, changed)
 }
 
 /// Advances a list's in-flight stage mask after emitting a GLOBAL barrier `g`.
@@ -1199,10 +1272,10 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates identical global barriers and merges entries sharing the
-    /// exact same `(SyncBefore, SyncAfter)` pair whenever D3D12 accepts their
-    /// combined access masks ([`Global::global_takes`]), cutting redundant
-    /// global barriers per `Barrier()` call with identical synchronization.
+    /// Deduplicates identical/subsumed global barriers (including cross-sync
+    /// hierarchical subsumption, `#1485` / OceanDrive `58d4718`) and merges
+    /// entries sharing the exact same `(SyncBefore, SyncAfter)` pair whenever
+    /// D3D12 accepts their combined access masks ([`Global::global_takes`]).
     fn coalesce_globals(&mut self) {
         if self.kept.len() <= 1 {
             return;
@@ -1217,7 +1290,12 @@ impl Read {
             let g = self.kept[i];
             let mut merged = false;
             for dst in &mut self.kept[..out_len] {
-                if *dst == g {
+                if global_subsumed_by(g, *dst) {
+                    merged = true;
+                    break;
+                }
+                if global_subsumed_by(*dst, g) {
+                    *dst = g;
                     merged = true;
                     break;
                 }
@@ -1248,9 +1326,10 @@ impl Read {
         self.kept.truncate(out_len);
     }
 
-    /// Deduplicates identical buffer barriers and merges entries on the exact
-    /// same `(resource, SyncBefore, SyncAfter)` by unioning their buffer access
-    /// masks (if `FULL` is already in `self.kept`, all buffer barriers are subsumed).
+    /// Deduplicates identical/subsumed buffer barriers (including cross-sync
+    /// hierarchical subsumption on the same `resource`) and merges entries on
+    /// the exact same `(resource, SyncBefore, SyncAfter)` by unioning their
+    /// buffer access masks.
     fn coalesce_buffers(&mut self) {
         if self.buffers.is_empty() {
             return;
@@ -1268,7 +1347,12 @@ impl Read {
             let b = self.buffers[i];
             let mut merged = false;
             for dst in &mut self.buffers[..out_len] {
-                if *dst == b {
+                if buffer_subsumed_by(b, *dst) {
+                    merged = true;
+                    break;
+                }
+                if buffer_subsumed_by(*dst, b) {
+                    *dst = b;
                     merged = true;
                     break;
                 }
@@ -2002,7 +2086,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         read.coalesce_globals();
         read.coalesce_buffers();
-        if narrow_barriers_enabled() && (!read.kept.is_empty() || !read.buffers.is_empty()) {
+        if narrow_barriers_enabled()
+            && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
+        {
             let mut st = list.stage_state();
             for g in &mut read.kept {
                 let (ng, _) = narrow_sync_before(*g, st);
@@ -2011,6 +2097,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             for b in &mut read.buffers {
                 let (nb, _) = narrow_buffer_sync_before(*b, st);
                 *b = nb;
+            }
+            for t in &mut read.textures {
+                let (nt, _) = narrow_texture_sync_before(*t, st);
+                *t = nt;
             }
             for g in &read.kept {
                 st = advance_stage_state_on_global(st, *g);

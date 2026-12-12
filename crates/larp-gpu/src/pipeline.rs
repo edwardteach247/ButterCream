@@ -632,9 +632,7 @@ fn translate(
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -688,13 +686,67 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// Single-pass GFX10 instruction decode computing `(stores, stores_by_address,
+/// stores_images)` across `programs` instead of decoding every program three
+/// times (`VIctory-xmem` `c7878cd`, adapted to ButterCreme's exact 3 flags).
+fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool) {
+    use larp_shader::gfx10::{Encoding, decode};
+    if programs.is_empty() {
+        return (true, true, true);
+    }
+    let mut flags = (false, false, false);
+    for program in programs {
+        let Ok(code) = decode(&program.code) else {
+            return (true, true, true);
+        };
+        for i in &code {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Mubuf | Encoding::Mtbuf => {
+                    if !flags.0
+                        && name.is_none_or(|n| {
+                            (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                        })
+                    {
+                        flags.0 = true;
+                    }
+                }
+                Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                    if (!flags.0 || !flags.1)
+                        && name.is_none_or(|n| {
+                            (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                        })
+                    {
+                        flags.0 = true;
+                        flags.1 = true;
+                    }
+                }
+                Encoding::Mimg => {
+                    if !flags.2
+                        && name.is_none_or(|n| n.contains("store") || n.contains("atomic"))
+                    {
+                        flags.2 = true;
+                    }
+                }
+                Encoding::Sop1 => {
+                    if (!flags.0 || !flags.1)
+                        && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    {
+                        flags.0 = true;
+                        flags.1 = true;
+                    }
+                }
+                _ => {}
+            }
+            if flags == (true, true, true) {
+                return flags;
+            }
+        }
+    }
+    flags
+}
+
+#[cfg(test)]
 fn stores(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -716,9 +768,7 @@ fn stores(program: &larp_shader::NativeProgram) -> bool {
     })
 }
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
+#[cfg(test)]
 fn stores_images(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -729,11 +779,7 @@ fn stores_images(program: &larp_shader::NativeProgram) -> bool {
     })
 }
 
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
+#[cfg(test)]
 fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -1234,9 +1280,11 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 pub(crate) mod opening;
 pub(crate) mod roots;
 pub use make::set_distant_rt_shadows;
@@ -1258,6 +1306,11 @@ pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
+}
+
+/// Periodic 1-second hook for `LARP_PIPELINES_RELEASE` memory-pressure PSO release.
+pub(crate) fn pressure_pass() {
+    make::pressure_pass();
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -1410,5 +1463,51 @@ mod stream_tests {
         assert_eq!(subobject_end(0, 336, 332, 333), None);
         assert_eq!(subobject_end(0, 16, 12, 15), None);
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn classify_stores_matches_reference_passes() {
+        use larp_shader::{HwStage, NativeProgram, native::StageIo};
+        let prog = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let check = |programs: &[NativeProgram]| {
+            let expected = (
+                programs.is_empty() || programs.iter().any(super::stores),
+                programs.is_empty() || programs.iter().any(super::stores_by_address),
+                programs.is_empty() || programs.iter().any(super::stores_images),
+            );
+            assert_eq!(super::classify_stores(programs), expected);
+        };
+        check(&[]);
+        // s_endpgm
+        check(&[prog(&[0xBF81_0000])]);
+        // MUBUF buffer_store_dword + s_endpgm
+        check(&[prog(&[0xE070_0000, 0, 0xBF81_0000])]);
+        // GLOBAL store + s_endpgm
+        check(&[prog(&[0xDC70_8000, 0, 0xBF81_0000])]);
+        // MIMG image_store + s_endpgm
+        check(&[prog(&[0xF020_0000, 0, 0xBF81_0000])]);
+        // SOP1 s_setpc_b64 + s_endpgm
+        check(&[prog(&[0xBE80_1D00, 0xBF81_0000])]);
+        // Combined multi-program
+        check(&[prog(&[0xE070_0000, 0, 0xBF81_0000]), prog(&[0xF020_0000, 0, 0xBF81_0000])]);
+        // Truncated/undecodable code
+        let bad = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: vec![0xFF, 0xFF],
+        };
+        check(&[bad]);
     }
 }

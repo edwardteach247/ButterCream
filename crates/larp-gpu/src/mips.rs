@@ -2319,8 +2319,8 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    /// Keeps the memory mapped (`#4448`: cloned outside `MIPS` lock for `level_image`).
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -2408,7 +2408,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2704,7 +2704,7 @@ pub(crate) fn sent_many(handles: &[u64]) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2730,28 +2730,20 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                // Clone buffer handle and release `MIPS` lock before copying upload bytes (`#4448`).
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2761,7 +2753,14 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: cloned `buffer` keeps the persistent upload mapping alive even if
+            // the handle is sent or released; footprints name an immutable upload cut.
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2899,6 +2898,17 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         height: (d.Height >> host_level).max(1),
         depth,
     })
+}
+
+/// Substitute the detiler's offsets and pitches without changing slice order (`#4448`).
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
 }
 
 /// The pieces `parts` (footprints from `base`) as one plain image: per

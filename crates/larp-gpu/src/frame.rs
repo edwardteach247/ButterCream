@@ -104,6 +104,11 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The frame clock's current interval (for profile captures).
+pub(crate) fn clock_interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -195,6 +200,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    crate::profile::role(crate::profile::FRAME_EVENTS);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, interval) = next_tick(kind);

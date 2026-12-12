@@ -15,7 +15,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -46,6 +46,38 @@ const FFT_SIZE: usize = 2048;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 #[cfg(test)]
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
+
+/// Upper bound on cached IR spectra so synthetic per-call responses cannot grow
+/// memory without bound (the title uses ~50 distinct responses in a session).
+const IR_CACHE_LIMIT: usize = 256;
+
+type IrCacheKey = (usize, [u8; 32]);
+
+static IR_CACHE: Mutex<Option<HashMap<IrCacheKey, Arc<convolve::IrSpectrum>>>> = Mutex::new(None);
+
+fn parse_cached_ir(raw: &[f32], block: usize) -> Option<Arc<convolve::IrSpectrum>> {
+    // SAFETY: `raw` is a valid aligned slice of `f32`s; viewing its bytes is sound for hashing.
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(raw)) };
+    let key = (block, *blake3::hash(bytes).as_bytes());
+    if let Some(hit) = IR_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key).cloned())
+    {
+        return Some(hit);
+    }
+    let parsed = convolve::IrSpectrum::parse(raw, block)?;
+    let mut guard = IR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&key) {
+        return Some(Arc::clone(existing));
+    }
+    if map.len() < IR_CACHE_LIMIT {
+        map.insert(key, Arc::clone(&parsed));
+    }
+    Some(parsed)
+}
 
 struct ConvolutionState {
     block: usize,
@@ -100,12 +132,12 @@ impl ConvolutionState {
         let (left_spec, right_spec) = if stereo_ir {
             let stride = ir_floats as usize;
             let raw = unsafe { std::slice::from_raw_parts(ir, stride * 2) };
-            let l = convolve::IrSpectrum::parse(&raw[..per_chan_floats], block)?;
-            let r = convolve::IrSpectrum::parse(&raw[stride..stride + per_chan_floats], block)?;
+            let l = parse_cached_ir(&raw[..per_chan_floats], block)?;
+            let r = parse_cached_ir(&raw[stride..stride + per_chan_floats], block)?;
             (l, Some(r))
         } else {
             let raw = unsafe { std::slice::from_raw_parts(ir, per_chan_floats) };
-            let l = convolve::IrSpectrum::parse(raw, block)?;
+            let l = parse_cached_ir(raw, block)?;
             let r = (channels == 2).then(|| Arc::clone(&l));
             (l, r)
         };
@@ -906,5 +938,20 @@ mod tests {
             assert_eq!(XDspDeactivate(stream), S_OK);
         }
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn cached_ir_reuses_spectrum_across_activations() {
+        let ir = convolve::layout_for(&[0.5, -0.25, 0.125], BLOCK_512);
+        let desc = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &ir);
+        let a = ConvolutionState::from_desc(&desc).expect("first parse");
+        let b = ConvolutionState::from_desc(&desc).expect("cached parse");
+        assert_eq!(a.left.spectrum_ptr(), b.left.spectrum_ptr());
+
+        let mut modified = ir.clone();
+        modified[2] += 0.25;
+        let desc_mod = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &modified);
+        let c = ConvolutionState::from_desc(&desc_mod).expect("distinct parse");
+        assert_ne!(a.left.spectrum_ptr(), c.left.spectrum_ptr());
     }
 }

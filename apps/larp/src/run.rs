@@ -241,6 +241,7 @@ pub fn run(
     unsafe { larp_loader::rt_bvh_heap::apply_asked(image.base(), image.info().size_of_image as usize) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::tintfix::install(&hash, image.base());

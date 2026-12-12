@@ -128,13 +128,34 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds (8 exact chunks per 32 MiB `CardGeometry` heap so heaps
-/// empty cleanly without trapping fragmented 256 KiB islands).
-const CHUNK: u64 = 4 << 20;
+/// Default sparse geometry chunk size: 4 MiB on >= 10 GiB GPUs (minimal
+/// `UpdateTileMappings` traffic; 8 exact chunks per 32 MiB `CardGeometry` heap)
+/// and 1 MiB on < 10 GiB GPUs (cuts wasted sparse geometry footprint on 8 GB cards).
+/// Override with `LARP_GEOMETRY_CHUNK_MB` (`1`, `2`, `4`, or `8` MiB).
+const SMALL_CARD_THRESHOLD: u64 = 10 << 30;
+
+fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64) -> u64 {
+    if let Some(mb) = raw.and_then(|v| v.trim().parse::<u64>().ok())
+        && matches!(mb, 1 | 2 | 4 | 8)
+    {
+        return mb << 20;
+    }
+    if vram_bytes > 0 && vram_bytes < SMALL_CARD_THRESHOLD {
+        1 << 20
+    } else {
+        4 << 20
+    }
+}
+
+fn chunk_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram);
+        tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, "pieces: sparse geometry chunk size");
+        bytes
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -441,7 +462,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_bytes(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1783,5 +1804,22 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_chunk_scales_by_vram_and_honors_override() {
+        assert_eq!(parse_chunk_bytes(None, 8 << 30), 1 << 20);
+        assert_eq!(parse_chunk_bytes(None, 12 << 30), 4 << 20);
+        assert_eq!(parse_chunk_bytes(None, 0), 4 << 20);
+        assert_eq!(parse_chunk_bytes(Some("1"), 12 << 30), 1 << 20);
+        assert_eq!(parse_chunk_bytes(Some("2"), 8 << 30), 2 << 20);
+        assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30), 4 << 20);
+        assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30), 8 << 20);
+        assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30), 1 << 20);
     }
 }

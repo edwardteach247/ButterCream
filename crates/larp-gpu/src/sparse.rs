@@ -79,16 +79,40 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 const IDLE_PRESSURE_US: u64 = 500_000;
+/// Critical VRAM pressure (>=95%, clears below 90%): unmap idle chunks after 250 ms.
+const IDLE_CRITICAL_US: u64 = 250_000;
 
-fn current_idle_us() -> u64 {
-    if crate::cardmem::over_target()
-        || crate::cardmem::low_vram()
-        || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 90)
-    {
+static CRITICAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+fn idle_us_for(pct: Option<u64>, over_target: bool, low_vram: bool, was_critical: bool) -> (u64, bool) {
+    let critical = match pct {
+        Some(p) if p >= 95 => true,
+        Some(p) if p < 90 => false,
+        Some(_) => was_critical,
+        None => false,
+    };
+    let us = if critical {
+        IDLE_CRITICAL_US
+    } else if over_target || low_vram || pct.is_some_and(|p| p >= 90) {
         IDLE_PRESSURE_US
     } else {
         IDLE_US
+    };
+    (us, critical)
+}
+
+fn current_idle_us() -> u64 {
+    let was = CRITICAL_PRESSURE.load(Ordering::Relaxed);
+    let (us, critical) = idle_us_for(
+        crate::cardmem::used_target_percent().map(u64::from),
+        crate::cardmem::over_target(),
+        crate::cardmem::low_vram(),
+        was,
+    );
+    if critical != was {
+        CRITICAL_PRESSURE.store(critical, Ordering::Relaxed);
     }
+    us
 }
 
 /// What a buffer is for, for the counts.
@@ -780,5 +804,17 @@ mod tests {
         assert!(geometry_whole_fits(16_064 << 20));
         assert!(geometry_whole_fits(16_338 << 20));
         assert!(geometry_whole_fits(24 << 30));
+    }
+
+    #[test]
+    fn critical_vram_pressure_uses_250ms_with_95_90_hysteresis() {
+        assert_eq!(idle_us_for(Some(80), false, false, false), (IDLE_US, false));
+        assert_eq!(idle_us_for(Some(92), false, false, false), (IDLE_PRESSURE_US, false));
+        assert_eq!(idle_us_for(Some(95), false, false, false), (IDLE_CRITICAL_US, true));
+        // Stays critical inside the 90..95% hysteresis band.
+        assert_eq!(idle_us_for(Some(92), false, false, true), (IDLE_CRITICAL_US, true));
+        assert_eq!(idle_us_for(Some(90), false, false, true), (IDLE_CRITICAL_US, true));
+        // Exits critical below 90%.
+        assert_eq!(idle_us_for(Some(89), false, false, true), (IDLE_US, false));
     }
 }
