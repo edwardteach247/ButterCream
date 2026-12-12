@@ -93,10 +93,17 @@ fn now() -> u64 {
 }
 
 /// `what` happens now.
+#[inline(always)]
 pub(crate) fn happened(what: Then) {
     if !crate::cardzones::sums() {
         return;
     }
+    happened_slow(what);
+}
+
+#[cold]
+#[inline(never)]
+fn happened_slow(what: Then) {
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
     AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
 }

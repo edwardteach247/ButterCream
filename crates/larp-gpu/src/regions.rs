@@ -803,7 +803,7 @@ const OWNED_ENTRY_SPAN: u8 = 2;
 
 struct OwnedTlsCache {
     epoch: u64,
-    next: usize,
+    len: u8,
     slots: [(u8, u8, usize, usize); OWNED_TLS_SLOTS],
 }
 
@@ -811,14 +811,14 @@ impl OwnedTlsCache {
     const fn new() -> Self {
         Self {
             epoch: u64::MAX,
-            next: 0,
+            len: 0,
             slots: [(OWNED_ENTRY_EMPTY, 0, 0, 0); OWNED_TLS_SLOTS],
         }
     }
 }
 
 thread_local! {
-    /// Per-thread 16-entry interval cache for `OWNED` slow-path queries (caching
+    /// Per-thread 16-entry MRU interval cache for `OWNED` slow-path queries (caching
     /// both whole owned spans and maximal unowned gaps), invalidated lock-free
     /// by `OWNED_GEN`.
     static OWNED_TLS: std::cell::UnsafeCell<OwnedTlsCache> = const {
@@ -833,17 +833,28 @@ fn owned_tls_store(g: u64, kind: u8, owner: u8, start: usize, end: usize) {
         let c = unsafe { &mut *cell.get() };
         if c.epoch != g {
             c.epoch = g;
-            c.next = 0;
-            c.slots = [(OWNED_ENTRY_EMPTY, 0, 0, 0); OWNED_TLS_SLOTS];
+            c.len = 0;
         }
-        for &(k, _, s, e) in &c.slots {
+        let n = c.len as usize;
+        for i in 0..n {
+            let (k, _, s, e) = c.slots[i];
             if k == kind && s == start && e == end {
+                if i > 0 {
+                    c.slots.swap(0, i);
+                }
                 return;
             }
         }
-        let idx = c.next & (OWNED_TLS_SLOTS - 1);
-        c.slots[idx] = (kind, owner, start, end);
-        c.next = c.next.wrapping_add(1);
+        if n < OWNED_TLS_SLOTS {
+            c.slots[n] = (kind, owner, start, end);
+            c.len = (n + 1) as u8;
+            if n > 0 {
+                c.slots.swap(0, n);
+            }
+        } else {
+            c.slots.copy_within(0..OWNED_TLS_SLOTS - 1, 1);
+            c.slots[0] = (kind, owner, start, end);
+        }
     });
 }
 
@@ -852,14 +863,26 @@ fn owned_tls_ownership(at: usize, end: usize) -> Option<(bool, bool)> {
     let g = OWNED_GEN.load(Acquire);
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
-        let c = unsafe { &*cell.get() };
+        let c = unsafe { &mut *cell.get() };
         if c.epoch != g {
             return None;
         }
-        for &(k, _, s, e) in &c.slots {
+        let n = c.len as usize;
+        for i in 0..n {
+            let (k, _, s, e) = c.slots[i];
             match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => return Some((false, false)),
-                OWNED_ENTRY_SPAN if s < end && at < e => return Some((s <= at && end <= e, true)),
+                OWNED_ENTRY_GAP if s <= at && end <= e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some((false, false));
+                }
+                OWNED_ENTRY_SPAN if s < end && at < e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some((s <= at && end <= e, true));
+                }
                 _ => {}
             }
         }
@@ -872,15 +895,32 @@ fn owned_tls_touches_taken(at: usize, end: usize) -> Option<bool> {
     let g = OWNED_GEN.load(Acquire);
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
-        let c = unsafe { &*cell.get() };
+        let c = unsafe { &mut *cell.get() };
         if c.epoch != g {
             return None;
         }
-        for &(k, owner, s, e) in &c.slots {
+        let n = c.len as usize;
+        for i in 0..n {
+            let (k, owner, s, e) = c.slots[i];
             match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => return Some(false),
-                OWNED_ENTRY_SPAN if owner == 1 && s < end && at < e => return Some(true),
-                OWNED_ENTRY_SPAN if owner == 0 && s <= at && end <= e => return Some(false),
+                OWNED_ENTRY_GAP if s <= at && end <= e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some(false);
+                }
+                OWNED_ENTRY_SPAN if owner == 1 && s < end && at < e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some(true);
+                }
+                OWNED_ENTRY_SPAN if owner == 0 && s <= at && end <= e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some(false);
+                }
                 _ => {}
             }
         }
@@ -893,14 +933,26 @@ fn owned_tls_in_taken(at: usize, end: usize) -> Option<bool> {
     let g = OWNED_GEN.load(Acquire);
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
-        let c = unsafe { &*cell.get() };
+        let c = unsafe { &mut *cell.get() };
         if c.epoch != g {
             return None;
         }
-        for &(k, owner, s, e) in &c.slots {
+        let n = c.len as usize;
+        for i in 0..n {
+            let (k, owner, s, e) = c.slots[i];
             match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => return Some(false),
-                OWNED_ENTRY_SPAN if s < end && at < e => return Some(owner == 1 && s <= at && end <= e),
+                OWNED_ENTRY_GAP if s <= at && end <= e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some(false);
+                }
+                OWNED_ENTRY_SPAN if s < end && at < e => {
+                    if i > 0 {
+                        c.slots.swap(0, i);
+                    }
+                    return Some(owner == 1 && s <= at && end <= e);
+                }
                 _ => {}
             }
         }

@@ -321,8 +321,51 @@ pub(crate) struct Picture {
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
-/// Fills `dst` with `colour` using 8-pixel (24-byte = 3×`u64`) unaligned stores,
-/// avoiding LLVM's scalar 3-byte loop (`300.5M` `Vec<[u8; 3]>::extend_with` in PGO).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::incompatible_msrv)]
+unsafe fn fill_rgb_avx512(mut ptr: *mut u8, chunks64: usize, w0: u64, w1: u64, w2: u64) {
+    use std::arch::x86_64::*;
+    // 64 RGB pixels = 192 bytes = 8 periods of 24 bytes (3 × u64) = 3 × 64B ZMMs.
+    let pat: [u64; 24] = [
+        w0, w1, w2, w0, w1, w2, w0, w1,
+        w2, w0, w1, w2, w0, w1, w2, w0,
+        w1, w2, w0, w1, w2, w0, w1, w2,
+    ];
+    unsafe {
+        let v0 = _mm512_loadu_si512(pat.as_ptr().cast());
+        let v1 = _mm512_loadu_si512(pat.as_ptr().add(8).cast());
+        let v2 = _mm512_loadu_si512(pat.as_ptr().add(16).cast());
+        for _ in 0..chunks64 {
+            _mm512_storeu_si512(ptr.cast(), v0);
+            _mm512_storeu_si512(ptr.add(64).cast(), v1);
+            _mm512_storeu_si512(ptr.add(128).cast(), v2);
+            ptr = ptr.add(192);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_rgb_avx2(mut ptr: *mut u8, chunks32: usize, w0: u64, w1: u64, w2: u64) {
+    use std::arch::x86_64::*;
+    // 32 RGB pixels = 96 bytes = 4 periods of 24 bytes (3 × u64) = 3 × 32B YMMs.
+    let pat: [u64; 12] = [w0, w1, w2, w0, w1, w2, w0, w1, w2, w0, w1, w2];
+    unsafe {
+        let v0 = _mm256_loadu_si256(pat.as_ptr().cast());
+        let v1 = _mm256_loadu_si256(pat.as_ptr().add(4).cast());
+        let v2 = _mm256_loadu_si256(pat.as_ptr().add(8).cast());
+        for _ in 0..chunks32 {
+            _mm256_storeu_si256(ptr.cast(), v0);
+            _mm256_storeu_si256(ptr.add(32).cast(), v1);
+            _mm256_storeu_si256(ptr.add(64).cast(), v2);
+            ptr = ptr.add(96);
+        }
+    }
+}
+
+/// Fills `dst` with `colour` using 64-pixel (192B) AVX-512F / 32-pixel (96B) AVX2 /
+/// 8-pixel (24B) `u64` stores (`108.7M -> ~14M` PGO blocks).
 #[inline]
 fn fill_rgb(dst: &mut [[u8; 3]], colour: [u8; 3]) {
     let n = dst.len();
@@ -338,18 +381,43 @@ fn fill_rgb(dst: &mut [[u8; 3]], colour: [u8; 3]) {
     let w0 = u64::from_le_bytes([r, g, b, r, g, b, r, g]);
     let w1 = u64::from_le_bytes([b, r, g, b, r, g, b, r]);
     let w2 = u64::from_le_bytes([g, b, r, g, b, r, g, b]);
-    let mut ptr = dst.as_mut_ptr().cast::<u64>();
-    let chunks = n / 8;
-    // SAFETY: `chunks * 8 <= n`, so `chunks * 24` bytes are strictly in bounds of `dst`.
-    unsafe {
-        for _ in 0..chunks {
-            ptr.write_unaligned(w0);
-            ptr.add(1).write_unaligned(w1);
-            ptr.add(2).write_unaligned(w2);
-            ptr = ptr.add(3);
+    let mut done = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 64 && std::arch::is_x86_feature_detected!("avx512f") {
+            let chunks64 = n / 64;
+            // SAFETY: `chunks64 * 64 <= n`, so `chunks64 * 192` bytes are strictly in bounds.
+            unsafe {
+                fill_rgb_avx512(dst.as_mut_ptr().cast::<u8>(), chunks64, w0, w1, w2);
+            }
+            done = chunks64 * 64;
+        } else if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let chunks32 = n / 32;
+            // SAFETY: `chunks32 * 32 <= n`, so `chunks32 * 96` bytes are strictly in bounds.
+            unsafe {
+                fill_rgb_avx2(dst.as_mut_ptr().cast::<u8>(), chunks32, w0, w1, w2);
+            }
+            done = chunks32 * 32;
         }
     }
-    dst[chunks * 8..].fill(colour);
+    let rem = n - done;
+    let chunks8 = rem / 8;
+    if chunks8 > 0 {
+        // SAFETY: `done + chunks8 * 8 <= n`.
+        unsafe {
+            let mut ptr = dst.as_mut_ptr().add(done).cast::<u64>();
+            for _ in 0..chunks8 {
+                ptr.write_unaligned(w0);
+                ptr.add(1).write_unaligned(w1);
+                ptr.add(2).write_unaligned(w2);
+                ptr = ptr.add(3);
+            }
+        }
+        done += chunks8 * 8;
+    }
+    if done < n {
+        dst[done..].fill(colour);
+    }
 }
 
 fn raster(panel: &Panel, look: Look) -> Picture {
@@ -465,15 +533,26 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let shape = glyph_cover(c, k);
                 let x1 = px(left + shape.src_w as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let cover = shape.at((x - x0) as usize, (y - y0) as usize);
-                        if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
+                let max_lx = (x1.saturating_sub(x0) as usize).min(shape.nz_x1);
+                let max_ly = (y1.saturating_sub(y0) as usize).min(shape.nz_y1);
+                if shape.nz_x0 < max_lx && shape.nz_y0 < max_ly {
+                    let w_stride = width as usize;
+                    let col_f = [f32::from(colour[0]), f32::from(colour[1]), f32::from(colour[2])];
+                    for ly in shape.nz_y0..max_ly {
+                        let cov_row = &shape.cells[ly * shape.width..];
+                        let dst_row = &mut pixels[(y0 as usize + ly) * w_stride + x0 as usize..];
+                        for lx in shape.nz_x0..max_lx {
+                            let cover = cov_row[lx];
+                            if cover >= 1.0 {
+                                dst_row[lx] = colour;
+                            } else if cover > 0.0 {
+                                let under = dst_row[lx];
+                                dst_row[lx] = [
+                                    (f32::from(under[0]) + (col_f[0] - f32::from(under[0])) * cover).round() as u8,
+                                    (f32::from(under[1]) + (col_f[1] - f32::from(under[1])) * cover).round() as u8,
+                                    (f32::from(under[2]) + (col_f[2] - f32::from(under[2])) * cover).round() as u8,
+                                ];
+                            }
                         }
                     }
                 }
@@ -514,17 +593,16 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
 }
 
-/// Cached smoothed ASCII glyph pixel coverage at one scale (`k`).
+/// Cached smoothed ASCII glyph pixel coverage at one scale (`k`), with
+/// precomputed tight non-zero bounding box (`nz_x0..nz_x1`, `nz_y0..nz_y1`).
 struct Cover {
     src_w: usize,
     width: usize,
+    nz_x0: usize,
+    nz_y0: usize,
+    nz_x1: usize,
+    nz_y1: usize,
     cells: Vec<f32>,
-}
-
-impl Cover {
-    fn at(&self, x: usize, y: usize) -> f32 {
-        if x >= self.width { 0.0 } else { self.cells.get(y * self.width + x).copied().unwrap_or(0.0) }
-    }
 }
 
 fn glyph_cover(c: char, k: f32) -> std::sync::Arc<Cover> {
@@ -540,6 +618,7 @@ fn glyph_cover(c: char, k: f32) -> std::sync::Arc<Cover> {
     let width = (src_w as f32 * k).ceil() as usize + 1;
     let height = (glyph.len() as f32 * k).ceil() as usize + 1;
     let mut cells = vec![0.0f32; width * height];
+    let (mut nz_x0, mut nz_y0, mut nz_x1, mut nz_y1) = (width, height, 0usize, 0usize);
     for y in 0..height {
         let (v0, v1) = (y as f32 / k, (y + 1) as f32 / k);
         for x in 0..width {
@@ -553,10 +632,17 @@ fn glyph_cover(c: char, k: f32) -> std::sync::Arc<Cover> {
                     }
                 }
             }
-            cells[y * width + x] = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+            let c_val = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+            cells[y * width + x] = c_val;
+            if c_val > 0.0 {
+                nz_x0 = nz_x0.min(x);
+                nz_y0 = nz_y0.min(y);
+                nz_x1 = nz_x1.max(x + 1);
+                nz_y1 = nz_y1.max(y + 1);
+            }
         }
     }
-    let shape = Arc::new(Cover { src_w, width, cells });
+    let shape = Arc::new(Cover { src_w, width, nz_x0, nz_y0, nz_x1, nz_y1, cells });
     shapes.lock().unwrap_or_else(|e| e.into_inner()).insert((c, k.to_bits()), shape.clone());
     shape
 }

@@ -174,7 +174,7 @@ static INTERN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 fn state_hash(g: &GraphicsState) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = crate::descriptor::stage::KeyHasher::default();
     g.blend.AlphaToCoverageEnable.0.hash(&mut h);
     g.blend.IndependentBlendEnable.0.hash(&mut h);
     for rt in &g.blend.RenderTarget {

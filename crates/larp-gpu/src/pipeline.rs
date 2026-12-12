@@ -737,58 +737,82 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// Single-pass GFX10 instruction decode computing `(stores, stores_by_address,
 /// stores_images)` across `programs` instead of decoding every program three
 /// times (`VIctory-xmem` `c7878cd`, adapted to ButterCreme's exact 3 flags).
+/// Memoized per program bytecode hash so shared shaders across pipelines and
+/// quad-mask/space0 variants are decoded at most once.
 fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
+    static CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<[u8; 32], u8>>> = OnceLock::new();
     if programs.is_empty() {
         return (true, true, true);
     }
+    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()));
     let mut flags = (false, false, false);
     for program in programs {
-        let Ok(code) = decode(&program.code) else {
-            return (true, true, true);
+        // SAFETY: `program.code` is a contiguous slice of plain integer words.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                program.code.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(program.code.as_slice()),
+            )
         };
-        for i in &code {
-            let name = i.name();
-            match i.encoding {
-                Encoding::Mubuf | Encoding::Mtbuf => {
-                    if !flags.0
-                        && name.is_none_or(|n| {
-                            (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                        })
-                    {
-                        flags.0 = true;
+        let key = *blake3::hash(bytes).as_bytes();
+        let bits = if let Some(&cached) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            cached
+        } else {
+            let mut b = 0u8;
+            if let Ok(code) = decode(&program.code) {
+                for i in &code {
+                    let name = i.name();
+                    match i.encoding {
+                        Encoding::Mubuf | Encoding::Mtbuf => {
+                            if (b & 1) == 0
+                                && name.is_none_or(|n| {
+                                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                                })
+                            {
+                                b |= 1;
+                            }
+                        }
+                        Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                            if (b & 3) != 3
+                                && name.is_none_or(|n| {
+                                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                                })
+                            {
+                                b |= 3;
+                            }
+                        }
+                        Encoding::Mimg => {
+                            if (b & 4) == 0
+                                && name.is_none_or(|n| n.contains("store") || n.contains("atomic"))
+                            {
+                                b |= 4;
+                            }
+                        }
+                        Encoding::Sop1 => {
+                            if (b & 3) != 3
+                                && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                            {
+                                b |= 3;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if b == 7 {
+                        break;
                     }
                 }
-                Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                    if (!flags.0 || !flags.1)
-                        && name.is_none_or(|n| {
-                            (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                        })
-                    {
-                        flags.0 = true;
-                        flags.1 = true;
-                    }
-                }
-                Encoding::Mimg => {
-                    if !flags.2
-                        && name.is_none_or(|n| n.contains("store") || n.contains("atomic"))
-                    {
-                        flags.2 = true;
-                    }
-                }
-                Encoding::Sop1 => {
-                    if (!flags.0 || !flags.1)
-                        && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
-                    {
-                        flags.0 = true;
-                        flags.1 = true;
-                    }
-                }
-                _ => {}
+            } else {
+                b = 7;
             }
-            if flags == (true, true, true) {
-                return flags;
-            }
+            cache.write().unwrap_or_else(|e| e.into_inner()).insert(key, b);
+            b
+        };
+        flags.0 |= (bits & 1) != 0;
+        flags.1 |= (bits & 2) != 0;
+        flags.2 |= (bits & 4) != 0;
+        if flags == (true, true, true) {
+            return flags;
         }
     }
     flags

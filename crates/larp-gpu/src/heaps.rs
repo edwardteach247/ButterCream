@@ -425,7 +425,7 @@ const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -
 #[inline]
 fn tight_card_vram(kind: usize) -> bool {
     is_card_idx(kind)
-        && (crate::cardmem::low_vram() || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 85))
+        && (crate::cardmem::low_vram() || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 78))
 }
 
 #[inline]

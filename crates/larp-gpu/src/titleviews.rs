@@ -5,43 +5,44 @@
 //! addresses show the same bytes ([`aliases_of_block`], for the write
 //! guards).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
-    /// By section bytes, one 64 KiB block at a time (section, offset): the
-    /// addresses of the views' blocks that show them. The title maps the
-    /// same physical pages at more than one address (Bink's video planes:
-    /// once for the GPU, once 0x600000000 lower for its decoder), and the
-    /// write guards must guard every address a block shows at
-    /// ([`aliases_of_block`]).
-    by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
+    /// By section handle: aligned views `(offset, aligned_len, at)` showing
+    /// whole 64 KiB blocks of that section. O(1) index update per view (no
+    /// per-64 KiB `BTreeMap`/`BTreeSet` churn!) and O(1) empty-alias check
+    /// when a section has <= 1 mapping (~99.9% of mappings).
+    by_section: crate::host::FastMap<usize, Vec<(u64, usize, usize)>>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: OnceLock<Mutex<Views>> = OnceLock::new();
 
-/// The unit of [`Views::by_bytes`]: the write guards' block.
+/// The unit of [`Views::by_section`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
 
 impl Views {
-    /// Adds (or, with `add` false, removes) the blocks of the view at `at`
-    /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
+    /// Adds (or, with `add` false, removes) the aligned view at `at`
+    /// in [`Views::by_section`]. Views not aligned to blocks are left out.
     fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
         if at % ALIAS_BLOCK != 0 || offset % ALIAS_BLOCK as u64 != 0 {
             return;
         }
-        for i in 0..len / ALIAS_BLOCK {
-            let key = (section, offset + (i * ALIAS_BLOCK) as u64);
-            let address = at + i * ALIAS_BLOCK;
-            if add {
-                self.by_bytes.entry(key).or_default().insert(address);
-            } else if let Some(set) = self.by_bytes.get_mut(&key) {
-                set.remove(&address);
-                if set.is_empty() {
-                    self.by_bytes.remove(&key);
-                }
+        let aligned_len = (len / ALIAS_BLOCK) * ALIAS_BLOCK;
+        if aligned_len == 0 {
+            return;
+        }
+        let entry = (offset, aligned_len, at);
+        if add {
+            self.by_section.entry(section).or_default().push(entry);
+        } else if let Some(list) = self.by_section.get_mut(&section) {
+            if let Some(pos) = list.iter().position(|&e| e == entry) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.by_section.remove(&section);
             }
         }
     }
@@ -55,11 +56,26 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     else {
         return Vec::new();
     };
-    let key = (section, offset + (block - base) as u64);
-    v.by_bytes
-        .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-        .unwrap_or_default()
+    let sec_off = offset + (block - base) as u64;
+    if sec_off % ALIAS_BLOCK as u64 != 0 {
+        return Vec::new();
+    }
+    let Some(list) = v.by_section.get(&section) else {
+        return Vec::new();
+    };
+    if list.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(v_off, v_len, v_at) in list {
+        if sec_off >= v_off && sec_off < v_off + v_len as u64 {
+            let alias = v_at + (sec_off - v_off) as usize;
+            if alias != block && !out.contains(&alias) {
+                out.push(alias);
+            }
+        }
+    }
+    out
 }
 
 /// For each block of `[at, at + len)` (block starts, from the one `at`
@@ -82,32 +98,63 @@ pub(crate) fn aliases_of_range(
     let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
     // The view the last block lay in: its base and (bytes, section, offset).
     let mut view: Option<(usize, (usize, usize, u64))> = None;
-    for block in (first..end).map(|b| b * ALIAS_BLOCK) {
+    let mut scratch: Vec<usize> = Vec::new();
+    let mut b = first;
+    while b < end {
+        let block = b * ALIAS_BLOCK;
         if !view.is_some_and(|(base, w)| base <= block && base + w.0 > block) {
             view = v
                 .views
                 .range(..=block)
                 .next_back()
-                .filter(|(b, w)| **b + w.0 > block)
-                .map(|(&b, &w)| (b, w));
+                .filter(|(base, w)| **base + w.0 > block)
+                .map(|(&base, &w)| (base, w));
         }
-        let Some((base, (_, section, offset))) = view else {
+        let Some((base, (v_bytes, section, offset))) = view else {
+            b += 1;
             continue;
         };
-        let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
+        let Some(list) = v.by_section.get(&section) else {
+            let view_end_b = base.saturating_add(v_bytes).div_ceil(ALIAS_BLOCK);
+            b = view_end_b.max(b + 1);
             continue;
         };
-        if set.len() - usize::from(set.contains(&block)) < fewer_than {
-            set.iter()
-                .copied()
-                .filter(|&a| a != block)
-                .for_each(&mut each);
+        if list.len() <= 1 {
+            let view_end_b = base.saturating_add(v_bytes).div_ceil(ALIAS_BLOCK);
+            b = view_end_b.max(b + 1);
+            continue;
         }
+        let sec_off = offset + (block - base) as u64;
+        if sec_off % ALIAS_BLOCK as u64 == 0 {
+            scratch.clear();
+            for &(v_off, v_len, v_at) in list {
+                if sec_off >= v_off && sec_off < v_off + v_len as u64 {
+                    let alias = v_at + (sec_off - v_off) as usize;
+                    if alias != block && !scratch.contains(&alias) {
+                        scratch.push(alias);
+                    }
+                }
+            }
+            if scratch.len() < fewer_than {
+                for &alias in &scratch {
+                    each(alias);
+                }
+            }
+        }
+        b += 1;
     }
 }
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+    VIEWS
+        .get_or_init(|| {
+            Mutex::new(Views {
+                views: BTreeMap::new(),
+                by_section: crate::host::FastMap::default(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from

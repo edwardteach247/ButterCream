@@ -3108,6 +3108,7 @@ mod state {
     }
 }
 
+#[inline(always)]
 fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.

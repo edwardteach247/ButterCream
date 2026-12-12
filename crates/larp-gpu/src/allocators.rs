@@ -210,9 +210,9 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                     .spawn(move || {
                         unsafe {
                             use windows::Win32::System::Threading::{
-                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
                             };
-                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                         }
                         loop {
                             let next = {

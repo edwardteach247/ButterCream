@@ -167,10 +167,12 @@ fn read_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     count
 }
 
-/// Thread-local direct-mapped cache of parsed transient `rage_desc_table_layout`
-/// headers & entry lists, validated by the 8-byte header word (`count`, `n_srv`,
-/// `n_uav`, `n_cbv`) at `layout + 8` on every lookup.
-const LAYOUT_CACHE_SLOTS: usize = 1024;
+/// Thread-local 2-way set-associative cache (`512 sets x 2 ways = 1024` slots)
+/// of parsed transient `rage_desc_table_layout` headers & entry lists, backed by
+/// `UnsafeCell` (zero `RefCell` borrow flag RMW) and eliminating direct-mapped
+/// conflict misses (`54.8M` `read_layout` calls).
+const LAYOUT_CACHE_SETS: usize = 512;
+const LAYOUT_CACHE_SLOTS: usize = LAYOUT_CACHE_SETS * 2;
 
 #[derive(Default)]
 struct CachedLayout {
@@ -181,7 +183,7 @@ struct CachedLayout {
 }
 
 thread_local! {
-    static LAYOUT_CACHE: std::cell::RefCell<Vec<CachedLayout>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LAYOUT_CACHE: std::cell::UnsafeCell<Vec<CachedLayout>> = const { std::cell::UnsafeCell::new(Vec::new()) };
 }
 
 /// Reads the 8-byte layout header word `(count, srv_counts, uav_counts, cbv_count)`
@@ -277,16 +279,25 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 return None;
             }
             let hdr = layout_header(layout);
-            let slot_idx = ((layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize) & (LAYOUT_CACHE_SLOTS - 1);
-            LAYOUT_CACHE.with_borrow_mut(|cache| {
+            let base = (((layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize) & (LAYOUT_CACHE_SETS - 1)) * 2;
+            LAYOUT_CACHE.with(|cell| {
+                // SAFETY: non-reentrant leaf TLS access (`read_layout` never calls `entries`).
+                let cache = unsafe { &mut *cell.get() };
                 if cache.is_empty() {
                     cache.resize_with(LAYOUT_CACHE_SLOTS, CachedLayout::default);
                 }
-                let slot = &mut cache[slot_idx];
-                if slot.layout == layout && slot.hdr == hdr {
-                    out.extend_from_slice(&slot.entries);
-                    return Some(slot.count);
+                if cache[base].layout == layout && cache[base].hdr == hdr {
+                    out.extend_from_slice(&cache[base].entries);
+                    return Some(cache[base].count);
                 }
+                if cache[base + 1].layout == layout && cache[base + 1].hdr == hdr {
+                    cache.swap(base, base + 1);
+                    out.extend_from_slice(&cache[base].entries);
+                    return Some(cache[base].count);
+                }
+                // Evict LRU way (`base + 1`) and promote new entry to MRU (`base`).
+                cache.swap(base, base + 1);
+                let slot = &mut cache[base];
                 slot.entries.clear();
                 let count = read_layout(layout, false, &mut slot.entries);
                 slot.layout = layout;

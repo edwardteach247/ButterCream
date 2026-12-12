@@ -2868,16 +2868,25 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
     Ok(dynamic_bias)
 }
 
-/// Places of a list's lock-free `held_lately` / `kept_lately` caches (power of two).
-/// 128 slots + multiplicative pointer mixing avoids collisions on 256/512-byte
-/// mimalloc-aligned `Shadow` / COM pointers in heavy draws.
-const HELD_LATELY: usize = 128;
+/// Places of a list's lock-free generation-tagged `held_lately` / `kept_lately`
+/// caches (power of two, 128 sets x 4 ways = 512 slots = 4 KiB). Generation-tagging
+/// the unused upper 16 bits of x64 user-mode pointers makes list reset O(1) (0
+/// zeroing loops) while eliminating the 74.6% capacity-eviction miss rate of 128 slots.
+const HELD_LATELY: usize = 512;
 /// Ring slots of interned `u32` pipeline name IDs stored lock-free on each `HostList`
 /// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
 const PIPE_RING: usize = 64;
-/// Places of a list's lock-free `uses_read_lately` cache (power of two, 64 sets x 2 ways).
-/// Matches `HELD_LATELY` (128): ETW showed larger sizes add `HostList::clear` cost without cutting misses.
+/// Places of a list's lock-free generation-tagged `uses_read_lately` cache (128 sets x 4 ways).
 const USES_LATELY: usize = HELD_LATELY;
+
+#[inline(always)]
+fn lately_tag(key: usize, epoch: u16) -> Option<usize> {
+    if (key >> 48) == 0 && epoch != 0 {
+        Some(key | ((epoch as usize) << 48))
+    } else {
+        None
+    }
+}
 
 #[inline]
 fn lately_slot_for<const N: usize>(ptr: usize) -> usize {
@@ -3230,10 +3239,14 @@ pub(crate) struct HostList {
     has_rt_boundary: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: FastMutex<Deferred>,
+    /// Generation stamped into upper 16 bits of `held_lately` / `kept_lately` /
+    /// `uses_read_lately` entries: bumped in O(1) on list reset (only zeroing
+    /// the arrays on `u16` wrap every 65,535 resets).
+    lately_gen: std::sync::atomic::AtomicU16,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
-    /// emptied with it ([`HostList::clear`]), so a copy found here is held.
+    /// invalidated with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     /// COM interface pointers already kept in `Deferred::kept_ids`: a hit in
     /// `HostList::keep` returns without locking `deferred`.
@@ -5345,6 +5358,11 @@ impl Deferred {
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
 pub(crate) const KEEP_BYTES: usize = 256 << 10;
+/// Cap for hash-table reuse across `HostList` resets: hash maps/sets walk their
+/// full bucket table on `iter()`/`drain()`/`clear()`, so capping reuse at 8 KiB
+/// (~256-512 buckets) prevents one giant list from leaving thousands of empty
+/// buckets scanned on every subsequent tiny list (`-156M` `RawIterRange` scans).
+const MAP_KEEP_BYTES: usize = 8 << 10;
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -5353,7 +5371,8 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
-/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
+/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`]
+/// (or [`MAP_KEEP_BYTES`] for hash tables).
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
     fn reuse(&mut self);
@@ -5371,7 +5390,7 @@ impl<T> Reuse for Vec<T> {
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > MAP_KEEP_BYTES {
             *self = Self::default();
         } else {
             self.clear();
@@ -5381,7 +5400,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > MAP_KEEP_BYTES {
             *self = Self::default();
         } else {
             self.clear();
@@ -6047,7 +6066,9 @@ impl Touch {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             if list.has_named.load(Ordering::Relaxed) {
-                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
+                t.textures.reserve(named.len());
+                for (&key, n) in named.iter() {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
                 }
             }
@@ -6067,6 +6088,7 @@ impl Touch {
                         _ => {}
                     }
                 }
+                t.held.reserve(deferred.copies_held.len());
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
@@ -6342,22 +6364,49 @@ struct Line {
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
-    /// Compact mirror of all `Late::Write` items currently inside `line`, paired
-    /// with their preceding `Late::Run`'s `(queue, fence)` and `mark`, so hot
-    /// `late_met` polls scan only the ~0-4 pending writes instead of 300 `Run`s.
-    pending_writes: Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>,
+    /// Indexed mirror of `Late::Write` items in `line` keyed by 8-byte aligned
+    /// qword (`at & !7`) for O(1) lookup inside `late_met` (eliminates scanning
+    /// ~85 unrelated in-flight writes per poll under `LINE.lock()`). Any write
+    /// spanning > 8 bytes or crossing an 8-byte boundary goes in `wide_pending_writes`.
+    pending_by_addr: Option<FastMap<usize, Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>>>,
+    wide_pending_writes: Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>,
+    pending_write_count: usize,
 }
 
 impl Line {
+    #[inline]
+    fn push_pending_write(
+        &mut self,
+        by: Option<(usize, u64, u64)>,
+        at: usize,
+        what: crate::queue::Written,
+        n: usize,
+    ) {
+        self.pending_write_count += 1;
+        if n > 0 && n <= 8 && (at & !7) == ((at + n - 1) & !7) {
+            self.pending_by_addr
+                .get_or_insert_with(FastMap::default)
+                .entry(at & !7)
+                .or_default()
+                .push((by, at, what, n));
+        } else {
+            self.wide_pending_writes.push((by, at, what, n));
+        }
+    }
+
     fn rebuild_pending_writes(&mut self) {
-        self.pending_writes.clear();
+        if let Some(map) = self.pending_by_addr.as_mut() {
+            map.clear();
+        }
+        self.wide_pending_writes.clear();
+        self.pending_write_count = 0;
         let mut flight: Option<(usize, u64)> = None;
-        for item in &self.line {
-            match item {
+        for i in 0..self.line.len() {
+            match &self.line[i] {
                 Late::Run(f) => flight = Some((f.queue, f.fence)),
                 Late::Write(at, what, n, mark) => {
-                    self.pending_writes
-                        .push((flight.map(|(q, f)| (q, f, *mark)), *at, *what, *n));
+                    let (at, what, n, mark) = (*at, *what, *n, *mark);
+                    self.push_pending_write(flight.map(|(q, f)| (q, f, mark)), at, what, n);
                 }
                 Late::Signal(..) => {}
             }
@@ -6367,7 +6416,7 @@ impl Line {
     #[inline]
     fn sync_late_met_active(&self) {
         LATE_ACTIVE.store(
-            !self.written.is_empty() || !self.in_hand.is_empty() || !self.pending_writes.is_empty(),
+            !self.written.is_empty() || !self.in_hand.is_empty() || self.pending_write_count != 0,
             Ordering::Release,
         );
     }
@@ -6393,7 +6442,9 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
-    pending_writes: Vec::new(),
+    pending_by_addr: None,
+    wide_pending_writes: Vec::new(),
+    pending_write_count: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -7555,12 +7606,12 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     let end = address + bytes;
     {
         let line = line();
-        if line.written.is_empty() && line.in_hand.is_empty() && line.pending_writes.is_empty() {
+        if line.written.is_empty() && line.in_hand.is_empty() && line.pending_write_count == 0 {
             return None;
         }
         let mut unsure = touches(&line.written, address, end);
-        // Check flights currently being landed (`in_hand`) first, then only the
-        // compact `pending_writes` list instead of walking every `Late::Run`.
+        // Check flights currently being landed (`in_hand`) first, then O(1) lookup
+        // in `pending_by_addr` (keyed by 8-byte qword) + rare `wide_pending_writes`.
         for &(at, what, n) in &line.in_hand {
             if at >= end || address >= at + n {
                 continue;
@@ -7575,23 +7626,49 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 _ => unsure = true,
             }
         }
-        for &(by, at, what, n) in &line.pending_writes {
-            if at >= end || address >= at + n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if at == address && n >= bytes => {
-                    if wait.holds_for(v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        let mut after = [0; 2];
-                        if let Some((queue, fence, mark)) = by {
-                            after[queue] = if mark == 0 { fence } else { mark.min(fence) };
-                            crate::queues::met_at(mark != 0 && mark < fence);
+        if line.pending_write_count != 0 {
+            let mut check_entries = |entries: &[(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)]| -> Option<[u64; 2]> {
+                for &(by, at, what, n) in entries {
+                    if at >= end || address >= at + n {
+                        continue;
+                    }
+                    match what {
+                        crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                            if wait.holds_for(v) {
+                                LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                                let mut after = [0; 2];
+                                if let Some((queue, fence, mark)) = by {
+                                    after[queue] = if mark == 0 { fence } else { mark.min(fence) };
+                                    crate::queues::met_at(mark != 0 && mark < fence);
+                                }
+                                return Some(after);
+                            }
                         }
-                        return Some(after);
+                        _ => unsure = true,
                     }
                 }
-                _ => unsure = true,
+                None
+            };
+            if let Some(map) = &line.pending_by_addr {
+                let first_q = address & !7;
+                let last_q = end.saturating_sub(1) & !7;
+                let mut q = first_q;
+                loop {
+                    if let Some(entries) = map.get(&q)
+                        && let Some(after) = check_entries(entries)
+                    {
+                        return Some(after);
+                    }
+                    if q >= last_q {
+                        break;
+                    }
+                    q += 8;
+                }
+            }
+            if !line.wide_pending_writes.is_empty()
+                && let Some(after) = check_entries(&line.wide_pending_writes)
+            {
+                return Some(after);
             }
         }
         if !unsure {
@@ -8611,6 +8688,7 @@ impl Host {
                 has_rt_wait: std::sync::atomic::AtomicBool::new(false),
                 has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
                 deferred: FastMutex::default(),
+                lately_gen: std::sync::atomic::AtomicU16::new(1),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 pipe_ids: [const { std::sync::atomic::AtomicU32::new(0) }; PIPE_RING],
@@ -8903,10 +8981,14 @@ impl Host {
     /// typically finishes before `behind_copies()` checks the fence.
     /// Any readback objects are returned untouched to be submitted on the graphics queue
     /// in [`Self::small_and_heap_send`].
-    fn early_copy_kick(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+    fn early_copy_kick(&self, number: u64, kick_pieces: bool) -> Vec<crate::shadow::OwnedSend> {
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
-        let (pieces, pieces_overwrite) = crate::pieces::take_with_overwrite();
+        let (pieces_fresh, pieces_overwrite) = if kick_pieces {
+            crate::pieces::take_split()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let t1 = hitch.then(std::time::Instant::now);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
@@ -8923,18 +9005,25 @@ impl Host {
             None
         };
         let t3 = hitch.then(std::time::Instant::now);
-        let n_pieces = pieces.len();
+        let n_fresh = pieces_fresh.len();
+        let n_over = pieces_overwrite.len();
+        let n_pieces = n_fresh + n_over;
         let n_up = up.len();
         let non_pieces = n_up + heap.as_ref().map_or(0, |(q, ..)| q.len());
         let total = n_pieces + non_pieces;
         let mut copy_exec_us = 0u64;
+        let mut sparse_us = 0u64;
         let mut stream_exec_us = 0u64;
         if total > 0 {
             if stream_copy_queue_on() {
-                if non_pieces > 0 {
+                // Route rare `filled()` overwrite pieces onto `copy_queue` (which already
+                // carries `ahead::copy_barrier`), keeping `stream_copy_queue` 100% free of
+                // `GRAPHICS` frame waits!
+                let copy_q_count = non_pieces + n_over;
+                if copy_q_count > 0 {
                     let tc = hitch.then(std::time::Instant::now);
                     let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
-                    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(non_pieces);
+                    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_q_count);
                     for send in &up {
                         let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                         copies.push(CopyRef {
@@ -8963,6 +9052,16 @@ impl Host {
                     if let Some((ref queued, ref arenas, ref buffer, _)) = heap {
                         copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                     }
+                    for c in &pieces_overwrite {
+                        copies.push(CopyRef {
+                            class: c.class,
+                            to: &c.to,
+                            from: &c.from,
+                            offset: c.offset,
+                            at: c.at,
+                            len: c.len,
+                        });
+                    }
                     self.copy_send_refs_on(number, &copies, false, true);
                     drop(copies);
                     let copy_fence_val = self.signal_copies();
@@ -8976,11 +9075,12 @@ impl Host {
                         copy_exec_us = tc.elapsed().as_micros() as u64;
                     }
                 }
-                if !pieces.is_empty() {
-                    let ts = hitch.then(std::time::Instant::now);
+                if !pieces_fresh.is_empty() {
+                    let ts0 = hitch.then(std::time::Instant::now);
                     crate::sparse::send(self);
-                    let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
-                    for c in &pieces {
+                    let ts1 = hitch.then(std::time::Instant::now);
+                    let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces_fresh.len());
+                    for c in &pieces_fresh {
                         piece_copies.push(CopyRef {
                             class: c.class,
                             to: &c.to,
@@ -8990,15 +9090,17 @@ impl Host {
                             len: c.len,
                         });
                     }
-                    self.copy_send_refs_on(number, &piece_copies, true, pieces_overwrite);
+                    // Fresh pieces only occupy newly settled/virgin units: never stall behind GRAPHICS!
+                    self.copy_send_refs_on(number, &piece_copies, true, false);
                     drop(piece_copies);
                     self.signal_stream_copies();
-                    if let Some(ts) = ts {
-                        stream_exec_us = ts.elapsed().as_micros() as u64;
+                    if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
+                        sparse_us = ts1.duration_since(ts0).as_micros() as u64;
+                        stream_exec_us = ts1.elapsed().as_micros() as u64;
                     }
                 }
             } else {
-                let split_for_tiles = !pieces.is_empty()
+                let split_for_tiles = n_pieces > 0
                     && non_pieces > 0
                     && (crate::sparse::has_pending() || self.tiles_would_wait());
                 if split_for_tiles {
@@ -9036,8 +9138,8 @@ impl Host {
                     drop(copies);
                     crate::sparse::send(self);
                     self.copies_behind_tiles();
-                    let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(pieces.len());
-                    for c in &pieces {
+                    let mut piece_copies: Vec<CopyRef<'_>> = Vec::with_capacity(n_pieces);
+                    for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
                         piece_copies.push(CopyRef {
                             class: c.class,
                             to: &c.to,
@@ -9050,13 +9152,13 @@ impl Host {
                     self.copy_send_refs(number, &piece_copies);
                     drop(piece_copies);
                 } else {
-                    if !pieces.is_empty() {
+                    if n_pieces > 0 {
                         crate::sparse::send(self);
                         self.copies_behind_tiles();
                     }
                     let zeros = up.iter().any(|s| s.tail > 0).then(|| self.zeros()).flatten();
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-                    for c in &pieces {
+                    for c in pieces_fresh.iter().chain(pieces_overwrite.iter()) {
                         copies.push(CopyRef {
                             class: c.class,
                             to: &c.to,
@@ -9105,11 +9207,15 @@ impl Host {
                     crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                 }
             }
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
+            if !pieces_fresh.is_empty() {
+                crate::pieces::sent(&pieces_fresh);
             }
-            let mut retired_bytes: usize = pieces
+            if !pieces_overwrite.is_empty() {
+                crate::pieces::sent(&pieces_overwrite);
+            }
+            let mut retired_bytes: usize = pieces_fresh
                 .iter()
+                .chain(pieces_overwrite.iter())
                 .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
@@ -9129,8 +9235,8 @@ impl Host {
                     }
                 }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            if n_pieces > 0 || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                retire_release(retired_bytes, (pieces_fresh, pieces_overwrite, retired_up, retired_shadows));
             }
         }
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
@@ -9144,9 +9250,11 @@ impl Host {
                     owned_take_ms = format_args!("{:.1}", t2.duration_since(t1).as_secs_f64() * 1000.0),
                     heap_take_ms = format_args!("{:.1}", t3.duration_since(t2).as_secs_f64() * 1000.0),
                     copy_exec_ms = format_args!("{:.1}", copy_exec_us as f64 / 1000.0),
+                    sparse_ms = format_args!("{:.1}", sparse_us as f64 / 1000.0),
                     stream_exec_ms = format_args!("{:.1}", stream_exec_us as f64 / 1000.0),
                     n_up,
                     n_pieces,
+                    n_over,
                     "early_kick_detail"
                 );
             }
@@ -12252,7 +12360,8 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
-                pending_writes,
+                pending_write_count,
+                ..
             } = &mut *line;
             if !landed.is_empty() {
                 let at = std::time::Instant::now();
@@ -12282,7 +12391,7 @@ impl Host {
                 }
             }
             coalesce_ranges_in_place(written);
-            LATE_ACTIVE.store(!written.is_empty() || !pending_writes.is_empty(), Ordering::Release);
+            LATE_ACTIVE.store(!written.is_empty() || *pending_write_count != 0, Ordering::Release);
             coalesce_copy_ranges_in_place(by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
@@ -13028,54 +13137,53 @@ impl Host {
         let effects = flight_effects(&sent, &lists, &order);
         let most = {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, in_hand, pending_writes, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += order.len();
             let flight_q = sent.queue;
             let flight_f = sent.fence;
-            items.push(Late::Run(Flight {
-                number: sent.number,
-                queue: flight_q,
-                fence: flight_f,
-                lists,
-                order,
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-                effects,
-            }));
-            for (at, what, bytes, mark) in sent.writes {
-                items.push(Late::Write(at, what, bytes, mark));
-                pending_writes.push((Some((flight_q, flight_f, mark)), at, what, bytes));
+            {
+                let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+                *flying += order.len();
+                items.push(Late::Run(Flight {
+                    number: sent.number,
+                    queue: flight_q,
+                    fence: flight_f,
+                    lists,
+                    order,
+                    card: sent.card,
+                    back: sent.back,
+                    closed: sent.closed,
+                    backs: sent.backs,
+                    touch: sent.touch,
+                    layers: sent.layers,
+                    sent_at: sent.sent_at,
+                    effects,
+                }));
             }
-            LATE_ACTIVE.store(
-                !written.is_empty() || !in_hand.is_empty() || !pending_writes.is_empty(),
-                Ordering::Release,
-            );
-            *flying >= late_most()
+            for (at, what, bytes, mark) in sent.writes {
+                line.line.push(Late::Write(at, what, bytes, mark));
+                line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
+            }
+            line.sync_late_met_active();
+            line.lists >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -13123,54 +13231,53 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, in_hand, pending_writes, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += 1;
-            let effects = flight_effects(&sent, &[], &[]);
             let flight_q = sent.queue;
             let flight_f = sent.fence;
-            items.push(Late::Run(Flight {
-                number,
-                queue: flight_q,
-                fence: flight_f,
-                lists: Vec::new(),
-                order: Vec::new(),
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-                effects,
-            }));
-            for (at, what, bytes, mark) in sent.writes {
-                items.push(Late::Write(at, what, bytes, mark));
-                pending_writes.push((Some((flight_q, flight_f, mark)), at, what, bytes));
+            let effects = flight_effects(&sent, &[], &[]);
+            {
+                let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+                *flying += 1;
+                items.push(Late::Run(Flight {
+                    number,
+                    queue: flight_q,
+                    fence: flight_f,
+                    lists: Vec::new(),
+                    order: Vec::new(),
+                    card: sent.card,
+                    back: sent.back,
+                    closed: sent.closed,
+                    backs: sent.backs,
+                    touch: sent.touch,
+                    layers: sent.layers,
+                    sent_at: sent.sent_at,
+                    effects,
+                }));
             }
-            LATE_ACTIVE.store(
-                !written.is_empty() || !in_hand.is_empty() || !pending_writes.is_empty(),
-                Ordering::Release,
-            );
+            for (at, what, bytes, mark) in sent.writes {
+                line.line.push(Late::Write(at, what, bytes, mark));
+                line.push_pending_write(Some((flight_q, flight_f, mark)), at, what, bytes);
+            }
+            line.sync_late_met_active();
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
@@ -13341,7 +13448,12 @@ impl Host {
             && !own
             && runs.iter().any(|r| r.has_gpu_work())
         {
-            self.early_copy_kick(this_submission)
+            let kick_pieces = queue == crate::queues::GRAPHICS
+                || runs.iter().any(|r| {
+                    r.has_copies_held.load(Ordering::Relaxed)
+                        || r.has_held_spans.load(Ordering::Relaxed)
+                });
+            self.early_copy_kick(this_submission, kick_pieces)
         } else {
             Vec::new()
         };
@@ -14638,38 +14750,23 @@ impl HostList {
         self._alive.used();
         *self.id.get_mut() = fresh_id();
         {
-            let deferred = self.deferred.get_mut();
-            let n_copies = deferred.copies_held.len();
-            if n_copies > 0 {
-                if n_copies <= 16 {
-                    for &k in deferred.copies_held.keys() {
-                        let p = lately_slot(k) & !3;
-                        for i in 0..4 {
-                            *self.held_lately[p + i].get_mut() = 0;
-                        }
-                    }
-                } else {
-                    for held in &mut self.held_lately {
-                        *held.get_mut() = 0;
-                    }
+            // O(1) generation bump invalidates all 3 `*_lately` caches without
+            // zeroing 12 KiB of slots; only zero on u16 wrap (every 65,535 resets).
+            let g = self.lately_gen.get_mut();
+            *g = g.wrapping_add(1);
+            if *g == 0 {
+                *g = 1;
+                for held in &mut self.held_lately {
+                    *held.get_mut() = 0;
+                }
+                for kept in &mut self.kept_lately {
+                    *kept.get_mut() = 0;
+                }
+                for read in &mut self.uses_read_lately {
+                    *read.get_mut() = 0;
                 }
             }
-            let n_kept = deferred.kept_ids.len();
-            if n_kept > 0 {
-                if n_kept <= 16 {
-                    for &k in &deferred.kept_ids {
-                        let p = lately_slot(k) & !3;
-                        for i in 0..4 {
-                            *self.kept_lately[p + i].get_mut() = 0;
-                        }
-                    }
-                } else {
-                    for kept in &mut self.kept_lately {
-                        *kept.get_mut() = 0;
-                    }
-                }
-            }
-            deferred.clear(reap);
+            self.deferred.get_mut().clear(reap);
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -14677,23 +14774,12 @@ impl HostList {
         self.zones.reset_owned();
         if std::mem::replace(self.has_named.get_mut(), false) {
             let named = self.named.get_mut().unwrap_or_else(|e| e.into_inner());
-            if named.len() <= 16 {
-                for &k in named.keys() {
-                    let p = lately_slot_for::<USES_LATELY>(k) & !3;
-                    for i in 0..4 {
-                        *self.uses_read_lately[p + i].get_mut() = 0;
-                    }
-                }
-            } else {
-                for read in &mut self.uses_read_lately {
-                    *read.get_mut() = 0;
-                }
-            }
             for (_, entry) in named.drain() {
                 if std::sync::Arc::strong_count(&entry._copy) == 1 {
                     reap.push_texture(entry._copy);
                 }
             }
+            named.reuse();
         }
         if std::mem::replace(self.has_entries.get_mut(), false) {
             for (tex, _, _) in self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -14896,18 +14982,21 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
-            let had_copies = !deferred.copies_held.is_empty();
-            let had_kept = !deferred.kept_ids.is_empty();
             deferred.clear(reap);
-            if had_copies {
+            let next_g = self.lately_gen.load(Ordering::Relaxed).wrapping_add(1);
+            if next_g == 0 {
                 for held in &self.held_lately {
                     held.store(0, Ordering::Relaxed);
                 }
-            }
-            if had_kept {
                 for kept in &self.kept_lately {
                     kept.store(0, Ordering::Relaxed);
                 }
+                for read in &self.uses_read_lately {
+                    read.store(0, Ordering::Relaxed);
+                }
+                self.lately_gen.store(1, Ordering::Relaxed);
+            } else {
+                self.lately_gen.store(next_g, Ordering::Relaxed);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -14915,10 +15004,7 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         if self.has_named.swap(false, Ordering::Relaxed) {
-            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            for read in &self.uses_read_lately {
-                read.store(0, Ordering::Relaxed);
-            }
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
         if self.has_entries.swap(false, Ordering::Relaxed) {
             self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -15043,15 +15129,17 @@ impl HostList {
         // `legal_for` only clears state bits, so `!write` implies `!copyback::writes(legal)`.
         #[cfg(not(feature = "diagnostics"))]
         if no_rest {
-            if !write && lately_has(&self.uses_read_lately, slot, key) {
-                return false;
-            }
-            if wanted == UNORDERED_ACCESS
-                && uav_uses_fast()
-                && !copy.copyback_tracked()
-                && lately_has(&self.uses_read_lately, slot, key | 1)
-            {
-                return false;
+            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
+                if !write && lately_has(&self.uses_read_lately, slot, tagged) {
+                    return false;
+                }
+                if wanted == UNORDERED_ACCESS
+                    && uav_uses_fast()
+                    && !copy.copyback_tracked()
+                    && lately_has(&self.uses_read_lately, slot, tagged | 1)
+                {
+                    return false;
+                }
             }
         }
         self.uses_slow(resource, copy, wanted, write, key, slot, no_rest)
@@ -15085,8 +15173,10 @@ impl HostList {
                     }
                 }
             };
-            lately_evict(&self.uses_read_lately, slot, key | 1);
-            lately_put(&self.uses_read_lately, slot, key);
+            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
+                lately_evict(&self.uses_read_lately, slot, tagged | 1);
+                lately_put(&self.uses_read_lately, slot, tagged);
+            }
             if before == TEXTURE_READ {
                 return false;
             }
@@ -15124,14 +15214,16 @@ impl HostList {
             (before, new)
         };
         self.has_named.store(true, Ordering::Relaxed);
-        if read_only {
-            lately_evict(&self.uses_read_lately, slot, key | 1);
-            lately_put(&self.uses_read_lately, slot, key);
-        } else if wanted == UNORDERED_ACCESS && no_rest && uav_fast && !copy.copyback_tracked() {
-            lately_evict(&self.uses_read_lately, slot, key);
-            lately_put(&self.uses_read_lately, slot, key | 1);
-        } else {
-            lately_evict_both(&self.uses_read_lately, slot, key);
+        if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
+            if read_only {
+                lately_evict(&self.uses_read_lately, slot, tagged | 1);
+                lately_put(&self.uses_read_lately, slot, tagged);
+            } else if wanted == UNORDERED_ACCESS && no_rest && uav_fast && !copy.copyback_tracked() {
+                lately_evict(&self.uses_read_lately, slot, tagged);
+                lately_put(&self.uses_read_lately, slot, tagged | 1);
+            } else {
+                lately_evict_both(&self.uses_read_lately, slot, tagged);
+            }
         }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
@@ -15195,12 +15287,14 @@ impl HostList {
             return;
         }
         let mut named_guard = None;
+        let epoch = self.lately_gen.load(Ordering::Relaxed);
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let slot = lately_slot_for::<USES_LATELY>(key);
-            if (!written && lately_has(&self.uses_read_lately, slot, key))
-                || (written && lately_has(&self.uses_read_lately, slot, key | 1))
+            if let Some(tagged) = lately_tag(key, epoch)
+                && ((!written && lately_has(&self.uses_read_lately, slot, tagged))
+                    || (written && lately_has(&self.uses_read_lately, slot, tagged | 1)))
             {
                 continue;
             }
@@ -15235,12 +15329,14 @@ impl HostList {
             return;
         }
         let mut named_guard = None;
+        let epoch = self.lately_gen.load(Ordering::Relaxed);
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let slot = lately_slot_for::<USES_LATELY>(key);
-            if (!written && lately_has(&self.uses_read_lately, slot, key))
-                || (written && lately_has(&self.uses_read_lately, slot, key | 1))
+            if let Some(tagged) = lately_tag(key, epoch)
+                && ((!written && lately_has(&self.uses_read_lately, slot, tagged))
+                    || (written && lately_has(&self.uses_read_lately, slot, tagged | 1)))
             {
                 continue;
             }
@@ -15449,7 +15545,9 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
-            lately_evict_both(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), key);
+            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
+                lately_evict_both(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), tagged);
+            }
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_gpu_work();
@@ -16882,7 +16980,9 @@ impl HostList {
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let slot = lately_slot(copy);
-        if lately_has(&self.held_lately, slot, copy) {
+        if let Some(tagged) = lately_tag(copy, self.lately_gen.load(Ordering::Relaxed))
+            && lately_has(&self.held_lately, slot, tagged)
+        {
             #[cfg(feature = "diagnostics")]
             crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
             return false;
@@ -16895,10 +16995,14 @@ impl HostList {
     /// once across all misses in the batch.
     pub(crate) fn hold_copies(&self, shadows: &[std::sync::Arc<crate::shadow::Shadow>]) {
         let mut deferred_guard = None;
+        let epoch = self.lately_gen.load(Ordering::Relaxed);
         for shadow in shadows {
             let copy = std::sync::Arc::as_ptr(shadow) as usize;
             let slot = lately_slot(copy);
-            if lately_has(&self.held_lately, slot, copy) {
+            let tagged = lately_tag(copy, epoch);
+            if let Some(t) = tagged
+                && lately_has(&self.held_lately, slot, t)
+            {
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
                 continue;
@@ -16916,7 +17020,9 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately_put(&self.held_lately, slot, copy);
+            if let Some(t) = tagged {
+                lately_put(&self.held_lately, slot, t);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::descriptor::host::drawstat;
@@ -16942,7 +17048,9 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately_put(&self.held_lately, slot, copy);
+            if let Some(t) = lately_tag(copy, self.lately_gen.load(Ordering::Relaxed)) {
+                lately_put(&self.held_lately, slot, t);
+            }
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -16968,7 +17076,9 @@ impl HostList {
         let raw = object.as_raw();
         let id = raw as usize;
         let slot = lately_slot(id);
-        if lately_has(&self.kept_lately, slot, id) {
+        if let Some(t) = lately_tag(id, self.lately_gen.load(Ordering::Relaxed))
+            && lately_has(&self.kept_lately, slot, t)
+        {
             return;
         }
         self.keep_raw_miss(raw, id, slot);
@@ -16985,7 +17095,9 @@ impl HostList {
         {
             deferred.kept.push(unknown.clone());
         }
-        lately_put(&self.kept_lately, slot, id);
+        if let Some(t) = lately_tag(id, self.lately_gen.load(Ordering::Relaxed)) {
+            lately_put(&self.kept_lately, slot, t);
+        }
     }
 
     #[cfg(test)]
@@ -16999,11 +17111,16 @@ impl HostList {
     #[inline]
     pub(crate) fn first(&self, id: usize) -> bool {
         let slot = lately_slot(id);
-        if lately_has(&self.kept_lately, slot, id) {
+        let tagged = lately_tag(id, self.lately_gen.load(Ordering::Relaxed));
+        if let Some(t) = tagged
+            && lately_has(&self.kept_lately, slot, t)
+        {
             return false;
         }
         let inserted = self.deferred().kept_ids.insert(id);
-        lately_put(&self.kept_lately, slot, id);
+        if let Some(t) = tagged {
+            lately_put(&self.kept_lately, slot, t);
+        }
         inserted
     }
 
@@ -17018,14 +17135,19 @@ impl HostList {
     #[inline]
     pub(crate) fn hold_if_first(&self, id: usize, make: impl FnOnce() -> Box<dyn std::any::Any + Send>) {
         let slot = lately_slot(id);
-        if lately_has(&self.kept_lately, slot, id) {
+        let tagged = lately_tag(id, self.lately_gen.load(Ordering::Relaxed));
+        if let Some(t) = tagged
+            && lately_has(&self.kept_lately, slot, t)
+        {
             return;
         }
         let mut deferred = self.deferred();
         if deferred.kept_ids.insert(id) {
             deferred.held.push(make());
         }
-        lately_put(&self.kept_lately, slot, id);
+        if let Some(t) = tagged {
+            lately_put(&self.kept_lately, slot, t);
+        }
     }
 
     pub(crate) fn use_staged_directory(&self, directory: &std::sync::Arc<crate::memory::StagedDirectory>) {

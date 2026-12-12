@@ -538,13 +538,9 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// view, since the last frame-rate line.
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Combined element stride and integer/signed kind bits (`stride | kind`) for
-/// `SLOT_STRIDES`, computing `view_elements` only once; `None` if `view` is
-/// not a buffer view.
 #[inline]
-fn view_stride_and_kind(view: &View) -> Option<u32> {
+fn view_stride_and_kind_from_elements(stride: u32, raw: bool, format: u32) -> u32 {
     use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    let (stride, raw, format) = view_elements(view)?;
     let (elem, kind) = if stride > 0 {
         (stride, 0)
     } else if raw {
@@ -558,7 +554,34 @@ fn view_stride_and_kind(view: &View) -> Option<u32> {
         };
         (elem, kind)
     };
-    Some(elem | kind)
+    elem | kind
+}
+
+/// Combined element stride and integer/signed kind bits (`stride | kind`) for
+/// `SLOT_STRIDES`, computing `view_elements` only once; `None` if `view` is
+/// not a buffer view.
+#[inline]
+fn view_stride_and_kind(view: &View) -> Option<u32> {
+    let (stride, raw, format) = view_elements(view)?;
+    Some(view_stride_and_kind_from_elements(stride, raw, format))
+}
+
+#[inline]
+fn placed_buffer_stride_and_kind(unordered: bool, words: &[u32; 10]) -> u32 {
+    let format = crate::resource::pc_format(words[0]);
+    if unordered {
+        view_stride_and_kind_from_elements(
+            words[5],
+            (words[8] as i32) & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+            format,
+        )
+    } else {
+        view_stride_and_kind_from_elements(
+            words[7],
+            (words[8] as i32) & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+            format,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2449,14 +2472,14 @@ impl HostHeap {
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
                 } else {
                     null_for(view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                     self.set_shift(index, 0);
                     self.keep(index, None);
+                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
                 }
                 #[cfg(feature = "diagnostics")]
                 self.set_null_why(index, 0);
@@ -2543,15 +2566,15 @@ impl HostHeap {
                 }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
                 } else {
                     let view = View::Placed(false, *resource, *desc);
                     null_for(&view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                     self.set_shift(index, 0);
                     self.keep(index, None);
+                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
                 }
                 #[cfg(feature = "diagnostics")]
                 self.set_null_why(index, 0);
@@ -2692,7 +2715,9 @@ impl HostHeap {
         }
         // Lock-free fast-return for `mirror_by_discard` (`CopyDescriptors` / write
         // callers): skip `make_ahead` + `fetch_ahead` + `stripe.lock()` when this
-        // non-registry slot already holds the exact live key (or is null-to-null).
+        // non-registry slot already holds the exact live key, is null-to-null, or
+        // already holds the exact matching buffer null descriptor (`CBV` / placed
+        // buffer `SRV`/`UAV`).
         if !need_view && !again && !for_draw {
             let reg_word = (index as usize) >> 6;
             let reg_bit = 1u64 << (index & 63);
@@ -2705,14 +2730,57 @@ impl HostHeap {
                 let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
                 if tag == VIEW_TAG {
                     let key = u64::from(generation) << 32 | u64::from(i);
+                    let kind = generation >> super::KIND_SHIFT;
                     if key != 0
                         && prev == key
                         && (super::key_never_expires(i, generation)
                             || (Self::copy_run_fast_enabled()
-                                && (generation >> super::KIND_SHIFT) == 0
+                                && kind == 0
                                 && super::stage::table_entry_live(i, generation)))
                     {
                         return None;
+                    }
+                    if prev == 0 && !self.sampler && Self::copy_run_fast_enabled() {
+                        if kind == super::CONSTANT
+                            && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == NULL_KIND_CBV
+                            && self
+                                .is_buffer
+                                .get(reg_word)
+                                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit == 0)
+                        {
+                            if crate::bufahead::on() {
+                                let (addr, size) = super::constant_range(i, generation);
+                                if !self.in_heap_view(addr, u64::from(size)) {
+                                    crate::bufahead::written(addr, u64::from(size));
+                                }
+                            }
+                            return None;
+                        }
+                        if kind == super::PLACED
+                            && let Some((unordered, address, resource, rest)) =
+                                super::placed_buffer_shape(i, generation)
+                        {
+                            let wanted = if unordered { NULL_KIND_BUF_UAV } else { NULL_KIND_BUF_SRV };
+                            if self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+                                && self
+                                    .is_buffer
+                                    .get(reg_word)
+                                    .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0)
+                            {
+                                let stride_val = placed_buffer_stride_and_kind(unordered, rest);
+                                self.write_stride_lockfree(index, stride_val);
+                                if mark_changed {
+                                    self.changed.mark(index);
+                                }
+                                if crate::bufahead::on() {
+                                    let len = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                                    if !self.in_heap_view(address, len) {
+                                        crate::bufahead::written(address, len);
+                                    }
+                                }
+                                return None;
+                            }
+                        }
                     }
                 } else if prev == 0 && Self::copy_run_fast_enabled() {
                     return None;
@@ -3037,20 +3105,21 @@ impl HostHeap {
             };
             let mut skip_keep_none = false;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
+            let mut publish_null_kind: Option<u8> = None;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     skip_keep_none = true;
                 } else {
                     stand_in = neutral_for(&view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                    publish_null_kind = Some(wanted);
                 }
             } else if kept.is_some() {
-                self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -3085,6 +3154,11 @@ impl HostHeap {
                         }
                     }
                 }
+            }
+            if let Some(wanted) = publish_null_kind {
+                // Publish `null_kind` AFTER `set_shift(0)` + `keep(None)` so lock-free
+                // `Acquire` observers see a fully-nulled slot.
+                self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
             }
             if final_made != 0 {
                 self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
