@@ -4489,21 +4489,22 @@ pub(crate) struct Bounded {
     pub(crate) copy: Arc<Shadow>,
 }
 
-/// Lightweight TLS lookup for [`existing_single_copy`] that checks the
-/// exact `[from, until)` non-overlapping span without cloning `k.object`.
-fn kept_single_copy(address: u64, end: u64) -> Option<Arc<Shadow>> {
+/// Lightweight TLS lookup for [`existing_copies_with`] that borrows the cached
+/// `&Arc<Shadow>` directly without cloning/dropping cross-core `Arc` refcounts.
+fn kept_single_copy_with(address: u64, end: u64, on_copy: &mut impl FnMut(&Arc<Shadow>)) -> bool {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow_mut(|cache| {
         if cache.opened != opened {
             cache.reset(opened);
-            return None;
+            return false;
         }
         if let Some(k) = &cache.fed
             && k.from <= address
             && end <= k.until
             && end <= k.end
         {
-            return Some(Arc::clone(&k.copy));
+            on_copy(&k.copy);
+            return true;
         }
         for i in 0..cache.other.len() {
             let k = &cache.other[i];
@@ -4515,14 +4516,23 @@ fn kept_single_copy(address: u64, end: u64) -> Option<Arc<Shadow>> {
                     if i > 0 {
                         cache.other.swap(0, i);
                     }
-                    return Some(Arc::clone(&cache.other[0].copy));
+                    on_copy(&cache.other[0].copy);
+                    return true;
                 }
                 cache.other.swap_remove(i);
-                return None;
+                return false;
             }
         }
-        None
+        false
     })
+}
+
+/// Lightweight TLS lookup for [`existing_single_copy`] that checks the
+/// exact `[from, until)` non-overlapping span without cloning `k.object`.
+fn kept_single_copy(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let mut found = None;
+    kept_single_copy_with(address, end, &mut |s| found = Some(Arc::clone(s)));
+    found
 }
 
 fn kept_bounded(address: u64, end: u64) -> Option<Bounded> {
@@ -5544,7 +5554,13 @@ impl BarrierCopyCache {
         }
     }
 
-    fn lookup(&mut self, opened: u64, address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> Option<ExistingCopies> {
+    fn lookup_with(
+        &mut self,
+        opened: u64,
+        address: u64,
+        len: u64,
+        on_copy: &mut impl FnMut(&Arc<Shadow>),
+    ) -> Option<ExistingCopies> {
         self.sync(opened);
         let pos = self.entries.iter().position(|e| e.address == address && e.len == len)?;
         if pos > 0 {
@@ -5554,7 +5570,9 @@ impl BarrierCopyCache {
         if e.none_backed {
             Some(ExistingCopies::NoneBacked)
         } else {
-            out.extend(e.copies.iter().cloned());
+            for shadow in &e.copies {
+                on_copy(shadow);
+            }
             Some(ExistingCopies::Scoped(e.copies.len()))
         }
     }
@@ -5642,52 +5660,57 @@ fn collect_overlapping_entries<S: Clone>(
 }
 
 /// Resolves all existing backing host [`Shadow`]s overlapping `[address, address + len)`
-/// WITHOUT creating new shadows or mutating tables, for scoped `D3D12_BUFFER_BARRIER`
-/// emission (`crate::barriers`, `crate::list`).
-pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> ExistingCopies {
-    out.clear();
+/// WITHOUT creating new shadows or mutating tables, invoking `on_copy` directly by
+/// borrow on all fast paths (fed heap, TLS `KEPT_ANSWERS`, TLS `BARRIER_COPY_CACHE`)
+/// so hot barrier calls never bounce cross-core `Arc<Shadow>` refcounts.
+pub(crate) fn existing_copies_with(
+    address: u64,
+    len: u64,
+    scratch: &mut Vec<Arc<Shadow>>,
+    mut on_copy: impl FnMut(&Arc<Shadow>),
+) -> ExistingCopies {
     if len == 0 {
         return ExistingCopies::Fallback;
     }
     let Some(end) = address.checked_add(len) else {
         return ExistingCopies::Fallback;
     };
-    // Lock-free fast paths first (fed graphics heap, streamed pieces, TLS cache).
+    // Lock-free zero-clone fast paths first (fed graphics heap, streamed pieces, TLS caches).
     if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        out.push(Arc::clone(fed));
+        on_copy(fed);
         return ExistingCopies::Scoped(1);
     }
     if crate::pieces::holds(address, len) {
         return match crate::pieces::answer(address) {
             Some(s) => {
-                out.push(s);
+                on_copy(&s);
                 ExistingCopies::Scoped(1)
             }
             None => ExistingCopies::Fallback,
         };
     }
-    if let Some(copy) = kept_single_copy(address, end) {
-        out.push(copy);
+    if kept_single_copy_with(address, end, &mut on_copy) {
         return ExistingCopies::Scoped(1);
     }
     let use_cache = barrier_copy_cache_enabled();
     let loose_zero = LOOSE_COUNT.load(Ordering::Acquire) == 0;
     let opened = if use_cache && loose_zero {
         let o = OPENED.load(Ordering::Acquire);
-        if let Some(hit) = BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup(o, address, len, out)) {
+        if let Some(hit) = BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup_with(o, address, len, &mut on_copy)) {
             return hit;
         }
         Some(o)
     } else {
         None
     };
+    scratch.clear();
     let same_raw = |a: &Arc<Shadow>, b: &Arc<Shadow>| -> bool {
         use windows::core::Interface;
         a.buffer.as_raw() == b.buffer.as_raw()
     };
     let Some(found_enclosing) = ({
         let map = buffers();
-        collect_overlapping_entries(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, out)
+        collect_overlapping_entries(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
     }) else {
         return ExistingCopies::Fallback;
     };
@@ -5698,24 +5721,28 @@ pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>
             if k.0 + k.1 <= address {
                 continue;
             }
-            if out.iter().any(|existing| same_raw(existing, s)) {
+            if scratch.iter().any(|existing| same_raw(existing, s)) {
                 continue;
             }
-            if out.len() >= MAX_SCOPED_BARRIER_COPIES {
-                out.clear();
+            if scratch.len() >= MAX_SCOPED_BARRIER_COPIES {
+                scratch.clear();
                 return ExistingCopies::Fallback;
             }
-            out.push(Arc::clone(s));
+            scratch.push(Arc::clone(s));
         }
     }
-    if !out.is_empty() {
+    if !scratch.is_empty() {
+        let n = scratch.len();
         if let Some(o) = opened
             && OPENED.load(Ordering::Acquire) == o
             && LOOSE_COUNT.load(Ordering::Acquire) == 0
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, false, out));
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, false, scratch));
         }
-        ExistingCopies::Scoped(out.len())
+        for shadow in scratch.drain(..) {
+            on_copy(&shadow);
+        }
+        ExistingCopies::Scoped(n)
     } else if found_enclosing && !crate::pager::in_arena(address as usize, len as usize) {
         if let Some(o) = opened
             && OPENED.load(Ordering::Acquire) == o
@@ -5727,6 +5754,16 @@ pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>
     } else {
         ExistingCopies::Fallback
     }
+}
+
+/// Resolves all existing backing host [`Shadow`]s overlapping `[address, address + len)`
+/// WITHOUT creating new shadows or mutating tables, for scoped `D3D12_BUFFER_BARRIER`
+/// emission (`crate::barriers`, `crate::list`).
+#[allow(dead_code)]
+pub(crate) fn existing_copies(address: u64, len: u64, out: &mut Vec<Arc<Shadow>>) -> ExistingCopies {
+    out.clear();
+    let mut scratch = Vec::new();
+    existing_copies_with(address, len, &mut scratch, |s| out.push(Arc::clone(s)))
 }
 
 /// Resolves the single existing backing host [`Shadow`] covering the entire
