@@ -243,6 +243,11 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
+        tracing::debug!(
+            brush = format_args!("{brush:#x}"),
+            "title window: its class's background brush (erased black instead)"
+        );
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
@@ -304,6 +309,10 @@ extern "system" fn window_proc(
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    // Never the title class's brush (often white) under the picture.
+    if larp_gpu::erase_background(hwnd, message, wparam) {
+        return 1;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
@@ -437,5 +446,97 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+        GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITE_BRUSH, WHITENESS,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    extern "system" fn default_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: the system's default procedure for the test window.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn a_title_window_with_a_white_class_brush_is_erased_black() {
+        // SAFETY: a class and a hidden window of this test's thread, a
+        // memory device context, all released before the test ends.
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = w!("larp-test-white-brush");
+            let class = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(default_proc),
+                hInstance: instance,
+                hbrBackground: GetStockObject(WHITE_BRUSH),
+                lpszClassName: class_name,
+                ..std::mem::zeroed()
+            };
+            assert_ne!(wm::RegisterClassExW(&class), 0);
+            let hwnd = super::CreateWindowExW(
+                0,
+                class_name,
+                w!("larp test"),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                96,
+                72,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_eq!(
+                wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC),
+                window_proc as *const () as isize,
+                "the layer's CreateWindowExW hooked the window"
+            );
+            let title = wm::GetPropW(hwnd, TITLE_PROC) as isize;
+            assert_eq!(title, default_proc as *const () as isize);
+            let screen = GetDC(hwnd);
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 96, 72);
+            let old = SelectObject(dc, bitmap);
+
+            assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
+            let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
+            assert_ne!(
+                wm::CallWindowProcW(title, hwnd, wm::WM_ERASEBKGND, dc as usize, 0),
+                0
+            );
+            assert_ne!(
+                GetPixel(dc, 4, 4),
+                0,
+                "the title's own procedure paints its class's (white) brush"
+            );
+
+            assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_ERASEBKGND, dc as usize, 0), 1);
+            assert_eq!(
+                GetPixel(dc, 4, 4),
+                0,
+                "erased black through the layer's procedure"
+            );
+
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(hwnd, screen);
+            wm::DestroyWindow(hwnd);
+            wm::UnregisterClassW(class_name, instance);
+        }
     }
 }

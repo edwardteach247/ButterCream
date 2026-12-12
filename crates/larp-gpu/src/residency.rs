@@ -186,12 +186,33 @@ fn flag_on(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether residency priorities are enabled (`LARP_RESIDENCY_PRIORITY`, default on).
+/// Dedicated VRAM threshold (12.5 GiB): cards at or below this default
+/// `LARP_RESIDENCY_PRIORITY` off because raising RT/depth/UAV residency
+/// priority under tight VRAM pressure can evict streamed textures and slow
+/// frames (`05-larp-dilih`). Explicit `LARP_RESIDENCY_PRIORITY=1` overrides.
+const SMALL_CARD_MB: u32 = 12_800;
+
+fn on_by_card(asked: Option<&str>, own_mb: u32) -> bool {
+    match asked.map(str::trim) {
+        Some("") | None => own_mb == 0 || own_mb > SMALL_CARD_MB,
+        Some(v) => flag_on(Some(v)),
+    }
+}
+
+/// Whether residency priorities are enabled (`LARP_RESIDENCY_PRIORITY`:
+/// default on above 12.5 GiB VRAM, default off at or below 12.5 GiB).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = flag_on(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref());
-        tracing::info!(on, "residency: card memory priorities by kind (LARP_RESIDENCY_PRIORITY)");
+        let asked = std::env::var("LARP_RESIDENCY_PRIORITY").ok();
+        let own_mb = crate::vendor::own_mb();
+        let on = on_by_card(asked.as_deref(), own_mb);
+        tracing::info!(
+            on,
+            own_mb,
+            threshold_mb = SMALL_CARD_MB,
+            "residency: card memory priorities by kind (LARP_RESIDENCY_PRIORITY)"
+        );
         on
     })
 }
@@ -280,6 +301,12 @@ mod tests {
         for off in ["0", "off", "OFF", "false", "no", " 0 ", "off\r\n"] {
             assert!(!flag_on(Some(off)), "{off:?}");
         }
+        assert!(super::on_by_card(None, 0));
+        assert!(super::on_by_card(None, 16_384));
+        assert!(!super::on_by_card(None, 12_288));
+        assert!(!super::on_by_card(None, 8_192));
+        assert!(super::on_by_card(Some("1"), 8_192));
+        assert!(!super::on_by_card(Some("0"), 24_576));
     }
 
     #[test]

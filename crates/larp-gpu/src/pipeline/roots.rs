@@ -47,10 +47,30 @@ pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<
 
 fn listed(device: &ID3D12Device) -> Roots {
     let mut made = HashMap::new();
-    let Some(path) = super::blobs::dir().map(|dir| dir.join(FILE)) else {
+    let Some(dir) = super::blobs::dir() else {
         return Roots { made, file: None };
     };
-    let bytes = std::fs::read(&path).unwrap_or_default();
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!(
+            error = %e,
+            dir = %dir.display(),
+            "host root signatures: cache directory could not be created"
+        );
+        return Roots { made, file: None };
+    }
+    let path = dir.join(FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "host root signatures: existing list could not be read; preserving file on disk without truncating"
+            );
+            return Roots { made, file: None };
+        }
+    };
     let (mut whole, mut refused) = (0usize, 0u32);
     if let Some(mut rest) = bytes.strip_prefix(TAG) {
         whole = TAG.len();
@@ -59,6 +79,9 @@ fn listed(device: &ID3D12Device) -> Roots {
             let Some((root, after)) = after.split_at_checked(len) else { break };
             whole += 4 + len;
             rest = after;
+            if len == 0 {
+                continue;
+            }
             // SAFETY: a serialized root signature written whole by an earlier run.
             let again: windows::core::Result<ID3D12RootSignature> = unsafe { device.CreateRootSignature(0, root) };
             match again {

@@ -13,11 +13,12 @@ pub fn check(own_exe: Option<&std::path::Path>) {
         return;
     }
 
-    // 1. NVIDIA shader heap check (use pre-masking own_exe so LARP_HOST_NAME does not hide larp.exe)
+    // 1. NVIDIA shader heap check (use pre-masking full exe path so NVIDIA App
+    //    full-path profiles and LARP_HOST_NAME masking are resolved accurately).
     let fallback = std::env::current_exe().ok();
     let exe = own_exe.or(fallback.as_deref());
     let own = exe
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "larp.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {

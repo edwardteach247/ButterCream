@@ -271,14 +271,24 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.borrow_mut();
-    if crate::rt::buildq::trace_needs_cut(list) && guard.traces_structures() {
-        drop(guard);
-        if !rt_trace_cut(this) {
-            crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
+    if crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
+        && !list.rt_waits_before()
+        && guard.traces_structures()
+    {
+        if crate::rt::buildq::has_any_work() {
+            drop(guard);
+            if !rt_trace_cut(this) {
+                crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
+            }
+            let Some(after) = ensure_host(this) else { return };
+            list = after;
+            guard = state.borrow_mut();
+        } else {
+            // Parallel recording safety: another recording thread may record an
+            // async RT build ahead of this list in submission order; wait at
+            // submit time only if unwaited RT build work actually exists then.
+            list.rt_wait_before(Vec::new());
         }
-        let Some(after) = ensure_host(this) else { return };
-        list = after;
-        guard = state.borrow_mut();
     }
     f(list, &mut guard);
     drop(guard);

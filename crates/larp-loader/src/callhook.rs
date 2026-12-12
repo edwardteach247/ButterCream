@@ -182,6 +182,9 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
+    if !crate::detour::whole_instructions(prologue) {
+        bail!("prologue of {} bytes at {entry:#x} splits an x86-64 instruction", prologue.len());
+    }
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
     if found != prologue {

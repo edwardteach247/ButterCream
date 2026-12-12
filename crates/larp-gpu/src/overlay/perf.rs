@@ -428,13 +428,6 @@ mod sampler {
         fn panel(&self) -> Panel {
             let panel_mode = mode();
             let advisor_on = ADVISOR.load(Ordering::Acquire);
-            let each = crate::dlssfg::generated_each();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                }
-                _ => None,
-            };
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -444,6 +437,24 @@ mod sampler {
             }
             let avg_ms = if n > 0 { sum / n as f32 } else { 0.0 };
             let avg_fps = if n > 0 { n as f32 * 1000.0 / sum } else { 0.0 };
+            let each = crate::dlssfg::generated_each();
+            let sl_mult = if crate::slfg::live() {
+                crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame())
+            } else {
+                1
+            };
+            let shown = if sl_mult > 1 && n > 0 {
+                Some(f64::from(avg_fps) * f64::from(sl_mult))
+            } else {
+                match (self.presents.front(), self.presents.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1)))
+                        if (each > 0 || crate::xefg::on()) && t1 > t0 =>
+                    {
+                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    }
+                    _ => None,
+                }
+            };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let [busy, copied, prep] = [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let vram = crate::host::host().and_then(|h| h.video_memory_groups());

@@ -68,6 +68,9 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
+    if blocks == 0 || d1 > 0x1FFF_FFFF {
+        return 0;
+    }
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;

@@ -125,9 +125,72 @@ static MOST: AtomicU32 = AtomicU32::new(1);
 struct Given {
     on: bool,
     count: u32,
+    generated: u32,
+    last_size: [u32; 2],
+    last_set: i32,
 }
 
-static GIVEN: Mutex<Given> = Mutex::new(Given { on: false, count: 0 });
+static GIVEN: Mutex<Given> = Mutex::new(Given {
+    on: false,
+    count: 0,
+    generated: 0,
+    last_size: [0, 0],
+    last_set: 0,
+});
+static RECOVERY: Mutex<crate::dlssfg::StreamlineRecovery> = Mutex::new(crate::dlssfg::StreamlineRecovery::new());
+static WATCH: Mutex<crate::fgresume::Watch> = Mutex::new(crate::fgresume::Watch::new());
+
+fn dlssg_result_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || (crate::fgresume::on() && code == abi::RESULT_WARN_OUT_OF_VRAM)
+}
+
+fn note_watch(why: Option<crate::fgresume::Why>, world: bool) {
+    use crate::fgresume::{Said, Why};
+    let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let said = watch.see(std::time::Instant::now(), why, world);
+    let counts = matches!(said, Said::StillOff { .. }).then(|| watch.counts());
+    drop(watch);
+    match said {
+        Said::Nothing => {}
+        Said::Paused(reason) => {
+            tracing::info!(reason = %reason.says(), "Skodar: DLSS Frame Generation paused");
+            if reason == Why::NoWorld && crate::fgresume::on() {
+                RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).reset();
+            }
+        }
+        Said::Resumed { after, presents } => {
+            tracing::info!(
+                after_ms = after.as_millis() as u64,
+                presents,
+                "Skodar: DLSS Frame Generation resumed"
+            );
+        }
+        Said::StillOff { why: reason, world } => {
+            tracing::warn!(
+                reason = %reason.says(),
+                world_secs = world.as_secs(),
+                counts = ?counts.unwrap_or([0; Why::COUNT]),
+                "Skodar: DLSS Frame Generation stayed off while world frames were drawn"
+            );
+        }
+    }
+}
+
+fn picture_in(
+    bars: Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT>,
+    size: [u32; 2],
+) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| {
+        let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+        let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+        abi::Extent {
+            top,
+            left,
+            width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+            height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+        }
+    })
+}
 
 fn given() -> std::sync::MutexGuard<'static, Given> {
     GIVEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -320,6 +383,13 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
     if text.contains("was not requested by the host") {
+        return;
+    }
+    if crate::host::on_wine() && text.contains("setDynamicMFGParams failed") {
+        static SAID_WINE_MFG: std::sync::Once = std::sync::Once::new();
+        SAID_WINE_MFG.call_once(|| {
+            tracing::warn!(target: "skodar", "Wine/vkd3d-proton dynamic MFG log noise suppressed: {text}");
+        });
         return;
     }
     match kind {
@@ -718,9 +788,11 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
             let mut hudless_res = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
             let hudless_ptr = hudless_res.as_mut().map_or(std::ptr::null_mut(), |r| r as *mut _);
+            let picture = picture_in(crate::planes::aspect_viewport(size), size);
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
                 abi::ResourceTag::new(hudless_ptr, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
             ];
             // SAFETY: tags of live textures in the state they are in at the
@@ -749,8 +821,13 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         _ => {
             if given.on {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                let tags = [
+                    abi::BUFFER_DEPTH,
+                    abi::BUFFER_MOTION_VECTORS,
+                    abi::BUFFER_BACKBUFFER,
+                    abi::BUFFER_HUDLESS_COLOR,
+                ]
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             }
@@ -759,7 +836,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     };
     let on = tagged && count > 0;
     let wanted = if on { count } else { 0 };
-    if on != given.on || wanted != given.count {
+    if on != given.on || wanted != given.count || (on && size != given.last_size) {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers;
@@ -772,17 +849,27 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let mut state = abi::DlssgState::default();
             // SAFETY: a structure to fill, with the options it reads.
             let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, &options) };
-            let most = if code == abi::RESULT_OK { state.num_frames_to_generate_max.max(1) } else { 1 };
+            if code == abi::RESULT_WARN_OUT_OF_VRAM {
+                once!(
+                    warn,
+                    estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    max_gen = state.num_frames_to_generate_max,
+                    "Skodar: slDLSSGGetState returned eWarnOutOfVRAM (39); accepting reported state"
+                );
+            }
+            let most = if dlssg_result_ok(code) { state.num_frames_to_generate_max.max(1) } else { 1 };
             MOST.store(most, Relaxed);
             let max_gen = if crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded() {
                 most.max(5)
             } else {
                 most
             };
+            let max_gen = crate::dlssfg::cap_generated(crate::dlssfg::Generator::Skodar, max_gen);
             options.num_frames_to_generate = crate::mfg_unlock::allowed(count.min(max_gen)).max(1);
         }
         // SAFETY: filled options for the viewport, on the presenting thread.
         let code = unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        given.last_set = code;
         tracing::info!(
             on,
             generated_each = if on { options.num_frames_to_generate } else { 0 },
@@ -790,15 +877,32 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             result = abi::result_name(code),
             "Streamline frame generation switched"
         );
-        if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+        if dlssg_result_ok(code) {
             given.on = on;
             given.count = wanted;
+            given.generated = if on { options.num_frames_to_generate } else { 0 };
+            given.last_size = size;
             if !on {
                 SHOWN.store(0, Relaxed);
             }
         }
     }
-    if given.on {
+    let active = given.on;
+    let last_set = given.last_set;
+    drop(given);
+    if count > 0 && !active {
+        let why = if frame.is_none() {
+            crate::fgresume::Why::NoWorld
+        } else if !tagged {
+            crate::fgresume::Why::Failed
+        } else if !dlssg_result_ok(last_set) {
+            crate::fgresume::Why::Refused(last_set)
+        } else {
+            crate::fgresume::Why::Failed
+        };
+        note_watch(Some(why), frame.is_some());
+    }
+    if active {
         let presents = PRESENTS_ON.fetch_add(1, Relaxed) + 1;
         if (presents == 1 || presents == 240)
             && let Some(host) = crate::host::host()
@@ -810,7 +914,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             });
         }
     }
-    given.on
+    active
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -842,12 +946,28 @@ pub(crate) fn presented(swap_chain: &IDXGISwapChain3) -> Option<(u32, Option<Inp
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    if code != abi::RESULT_OK {
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        once!(
+            warn,
+            estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+            presented = state.num_frames_actually_presented,
+            "Skodar: post-present slDLSSGGetState returned eWarnOutOfVRAM (39); keeping live state and completion fence"
+        );
+    }
+    if !dlssg_result_ok(code) {
+        note_watch(Some(crate::fgresume::Why::NoState(code)), true);
         return None;
     }
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
-    // The panel's shown rate (F9) counts the frames Streamline added to the present.
-    let generated = state.num_frames_actually_presented.saturating_sub(1);
+    if state.num_frames_actually_presented > 1 {
+        note_watch(None, true);
+    } else {
+        note_watch(Some(crate::fgresume::Why::OneFrame), true);
+    }
+    // The panel's shown rate (F9) counts the frames Streamline added to the present;
+    // floor with `given().generated + 1` for drivers that report 1 while active.
+    let mult = state.num_frames_actually_presented.max(given().generated + 1);
+    let generated = mult.saturating_sub(1);
     crate::overlay::perf::presented_more(u64::from(generated));
     if state.num_frames_to_generate_max > 0 {
         MOST.store(state.num_frames_to_generate_max, Relaxed);
@@ -867,14 +987,34 @@ pub(crate) fn presented(swap_chain: &IDXGISwapChain3) -> Option<(u32, Option<Inp
         fence: fence.clone(),
         value: state.last_present_inputs_processing_completion_fence_value,
     });
-    static RECOVERY: Mutex<crate::dlssfg::StreamlineRecovery> = Mutex::new(crate::dlssfg::StreamlineRecovery::new());
     if RECOVERY.lock().unwrap_or_else(|e| e.into_inner())
         .retry(swap_chain, state.num_frames_actually_presented, state.status)
     {
-        tracing::info!("Skodar: generation stopped adding frames in the foreground; restarting DLSS-G");
-        resizing();
+        tracing::info!("Skodar: generation stopped adding frames in the foreground; re-arming DLSS-G");
+        rearm();
     }
     Some((generated, completion))
+}
+
+/// Soft 2-frame re-arm on foreground stall recovery: retains DLSS-G VRAM
+/// allocations across the off/on cycle instead of tearing them down.
+fn rearm() {
+    if !ready() {
+        return;
+    }
+    let Some(functions) = FUNCTIONS.get() else { return };
+    let mut given = given();
+    if given.on {
+        let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let viewport = abi::ViewportHandle::new(VIEWPORT);
+        // SAFETY: filled options.
+        unsafe { (functions.dlssg_set_options)(&viewport, &options) };
+        given.on = false;
+        given.count = 0;
+        given.generated = 0;
+        SHOWN.store(0, Relaxed);
+    }
 }
 
 /// The host's swap chain buffers are about to be made again: frame
@@ -893,6 +1033,8 @@ pub(crate) fn resizing() {
         unsafe { (functions.dlssg_set_options)(&viewport, &options) };
         given.on = false;
         given.count = 0;
+        given.generated = 0;
+        given.last_size = [0, 0];
         SHOWN.store(0, Relaxed);
     }
 }

@@ -1726,19 +1726,43 @@ fn record(
     if crate::queues::compute_queue() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         let globals: Vec<Global> = globals
             .iter()
-            .map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) })
+            .filter_map(|g| {
+                let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
+                let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
+                if s0 == SYNC_NONE && s1 == SYNC_NONE {
+                    None
+                } else {
+                    Some(Global { sync: [s0, s1], access: [a0, a1] })
+                }
+            })
             .collect();
         let buffers: Vec<Buffer> = buffers
             .iter()
-            .map(|b| Buffer { sync: b.sync.map(compute_sync), access: b.access.map(compute_access), ..*b })
+            .filter_map(|b| {
+                let (s0, a0) = compute_global_side(b.sync[0], b.access[0]);
+                let (s1, a1) = compute_global_side(b.sync[1], b.access[1]);
+                if s0 == SYNC_NONE && s1 == SYNC_NONE {
+                    None
+                } else {
+                    Some(Buffer { sync: [s0, s1], access: [a0, a1], ..*b })
+                }
+            })
             .collect();
         let mut kept = Vec::with_capacity(textures.len());
         for t in textures {
-            if !t.layout.iter().all(|&l| compute_layout(l)) {
+            let (Some((s0, a0, l0)), Some((s1, a1, l1))) = (
+                compute_texture_side(t.sync[0], t.access[0], t.layout[0]),
+                compute_texture_side(t.sync[1], t.access[1], t.layout[1]),
+            ) else {
                 crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
                 continue;
-            }
-            kept.push(Texture { sync: t.sync.map(compute_sync), access: t.access.map(compute_access), ..*t });
+            };
+            kept.push(Texture {
+                sync: [s0, s1],
+                access: [a0, a1],
+                layout: [l0, l1],
+                ..*t
+            });
         }
         if !globals.is_empty() || !buffers.is_empty() || !kept.is_empty() {
             record_plain(list7, &globals, &buffers, &kept);
@@ -1748,63 +1772,172 @@ fn record(
     record_plain(list7, globals, buffers, textures);
 }
 
-const GRAPHICS_SYNC: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32
-    | D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32
-    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32
+const COMPUTE_VALID_SYNC: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32
+    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_RAYTRACING.0 as u32
+    | D3D12_BARRIER_SYNC_COPY.0 as u32
+    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32
+    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32
+    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+    | D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+
+const COMPUTE_SHADING_SOURCES: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32
     | D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32
-    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32
-    | D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32
-    | D3D12_BARRIER_SYNC_RESOLVE.0 as u32
     | D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32
     | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
 
+const COMPUTE_VALID_ACCESS: u32 = D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32
+    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32
+    | D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32
+    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32
+    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32
+    | D3D12_BARRIER_ACCESS_PREDICATION.0 as u32
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+
 fn compute_sync(sync: u32) -> u32 {
-    if sync & GRAPHICS_SYNC == 0 {
+    if sync == SYNC_NONE {
+        return SYNC_NONE;
+    }
+    if sync & D3D12_BARRIER_SYNC_ALL.0 as u32 != 0 {
+        // `SYNC_ALL` cannot be OR'd with any other bit.
+        return D3D12_BARRIER_SYNC_ALL.0 as u32;
+    }
+    if sync & !COMPUTE_VALID_SYNC == 0 {
         return sync;
     }
     crate::queues::guard(crate::queues::WIDENED);
     if sync & D3D12_BARRIER_SYNC_DRAW.0 as u32 != 0 {
         return D3D12_BARRIER_SYNC_ALL.0 as u32;
     }
-    (sync & !GRAPHICS_SYNC) | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
-}
-
-const GRAPHICS_ACCESS: u32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32
-    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32
-    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32
-    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32
-    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32
-    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32
-    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32
-    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32
-    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
-
-fn compute_access(access: u32) -> u32 {
-    if access & D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 != 0 || access & GRAPHICS_ACCESS == 0 {
-        return access;
+    let kept = sync & COMPUTE_VALID_SYNC;
+    if sync & COMPUTE_SHADING_SOURCES != 0 {
+        kept | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+    } else {
+        kept
     }
-    crate::queues::guard(crate::queues::WIDENED);
-    access & !GRAPHICS_ACCESS
 }
 
-fn compute_layout(layout: u32) -> bool {
-    [
-        D3D12_BARRIER_LAYOUT_UNDEFINED,
-        D3D12_BARRIER_LAYOUT_COMMON,
-        D3D12_BARRIER_LAYOUT_GENERIC_READ,
-        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
-        D3D12_BARRIER_LAYOUT_COPY_DEST,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
-        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST,
-    ]
-    .iter()
-    .any(|l| l.0 as u32 == layout)
+/// Paired `(sync, access)` sanitization for compute command lists: guarantees
+/// `SYNC_NONE` always pairs with `ACCESS_NO_ACCESS`, and purely graphics-only
+/// accesses never degrade to `0 == ACCESS_COMMON`.
+fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    let common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+    let s = compute_sync(sync);
+    if s == SYNC_NONE {
+        return (SYNC_NONE, no_access);
+    }
+    if access == no_access || access == common {
+        return (s, access);
+    }
+    let kept = access & COMPUTE_VALID_ACCESS;
+    if kept != access {
+        crate::queues::guard(crate::queues::WIDENED);
+    }
+    if kept == 0 {
+        (SYNC_NONE, no_access)
+    } else {
+        (s, kept)
+    }
+}
+
+fn compute_layout(layout: u32) -> Option<u32> {
+    match layout {
+        x if x == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMMON.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32 =>
+        {
+            Some(x)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32)
+        }
+        x if x == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32 => {
+            Some(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32)
+        }
+        _ => None,
+    }
+}
+
+fn compute_texture_side(sync: u32, access: u32, layout: u32) -> Option<(u32, u32, u32)> {
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    let layout = compute_layout(layout)?;
+    if layout == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 {
+        return Some((SYNC_NONE, no_access, layout));
+    }
+    let (s, a) = compute_global_side(sync, access);
+    if s == SYNC_NONE || a == no_access {
+        return Some((SYNC_NONE, no_access, layout));
+    }
+    if layout == D3D12_BARRIER_LAYOUT_COMMON.0 as u32
+        || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON.0 as u32
+    {
+        return Some((s, a, layout));
+    }
+    let allowed = match layout {
+        x if x == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32 =>
+        {
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32
+        }
+        x if x == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32 =>
+        {
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32
+        }
+        x if x == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32 =>
+        {
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32 =>
+        {
+            D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32
+        }
+        x if x == D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32
+            || x == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32 =>
+        {
+            D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32
+        }
+        _ => COMPUTE_VALID_ACCESS,
+    };
+    let a = if a == D3D12_BARRIER_ACCESS_COMMON.0 as u32 {
+        allowed
+    } else {
+        a & allowed
+    };
+    if a == 0 {
+        Some((SYNC_NONE, no_access, layout))
+    } else {
+        Some((s, a, layout))
+    }
 }
 
 fn record_plain(

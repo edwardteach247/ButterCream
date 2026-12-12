@@ -129,11 +129,18 @@ pub fn ready(library: ffx::Library) -> bool {
 static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// The version that answers: the one the last context made runs, else the
-/// newest the runtime offers (the one it picks).
+/// newest the runtime offers (cached per library so overlay/menu polling
+/// never calls `ffx::versions()` repeatedly on the display thread).
 pub fn version(library: ffx::Library) -> Option<String> {
     let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+    static OFFERED: [OnceLock<Option<String>>; 2] = [const { OnceLock::new() }; 2];
     running.or_else(|| {
-        if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
+        if !ready(library) {
+            return None;
+        }
+        OFFERED[library as usize]
+            .get_or_init(|| ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+            .clone()
     })
 }
 

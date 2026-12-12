@@ -1040,6 +1040,29 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
 }
 
+fn rebound_text(current: &str, name: &str) -> String {
+    let mut parts: Vec<String> = current
+        .split(',')
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty()
+                && !p.eq_ignore_ascii_case("none")
+                && !p.eq_ignore_ascii_case("unbound")
+                && !p.eq_ignore_ascii_case("(unbound)")
+        })
+        .map(str::to_owned)
+        .collect();
+    if parts.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        return parts.join(", ");
+    }
+    if parts.is_empty() {
+        name.to_owned()
+    } else {
+        parts[0] = name.to_owned();
+        parts.join(", ")
+    }
+}
+
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
     let meta = CONTROLS
         .iter()
@@ -1047,14 +1070,22 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
     let name = vk_name(vk);
+    let mut updated = String::new();
     let path = mutate_and_save(|s| {
+        let current = std::iter::once(meta.key)
+            .chain(meta.aliases.iter().copied())
+            .find_map(|k| s.entries.get(k))
+            .map(String::as_str)
+            .unwrap_or(meta.default_text);
+        let text = rebound_text(current, &name);
         for &alias in meta.aliases {
             s.entries.remove(alias);
         }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        s.entries.insert(meta.key.to_owned(), text.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &text);
+        updated = text;
     })?;
-    Ok((name, path))
+    Ok((updated, path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {

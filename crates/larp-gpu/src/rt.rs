@@ -2000,23 +2000,30 @@ struct CachedDecodeEntry {
     bias: u64,
     triangles: u32,
     swap: bool,
+    src_bytes: u32,
     limit: u32,
     gpu: u64,
 }
 
 #[inline]
+fn decode_mode(swap: bool, src_bytes: u32) -> u32 {
+    (u32::from(swap) << 31) | (src_bytes & 0x7FFF_FFFC)
+}
+
+#[inline]
 fn cached_decodes_match(
     entries: &[CachedDecodeEntry],
-    decodes: &[(usize, (u64, u64), u32, bool)],
+    decodes: &[(usize, (u64, u64), u32, bool, u32)],
     limit_for: impl Fn(usize) -> u32,
 ) -> bool {
     entries.len() == decodes.len()
-        && entries.iter().zip(decodes).all(|(e, &(geom, (source, bias), triangles, swap))| {
+        && entries.iter().zip(decodes).all(|(e, &(geom, (source, bias), triangles, swap, src_bytes))| {
             e.geom == geom
                 && e.source == source
                 && e.bias == bias
                 && e.triangles == triangles
                 && e.swap == swap
+                && e.src_bytes == src_bytes
                 && e.limit == limit_for(geom)
         })
 }
@@ -2039,7 +2046,7 @@ unsafe impl Send for CachedDecodes {}
 unsafe impl Sync for CachedDecodes {}
 
 impl CachedDecodes {
-    fn take(decodes: &[(usize, (u64, u64), u32, bool)], limit_for: impl Fn(usize) -> u32) -> Option<Arc<Self>> {
+    fn take(decodes: &[(usize, (u64, u64), u32, bool, u32)], limit_for: impl Fn(usize) -> u32) -> Option<Arc<Self>> {
         let total: u64 = decodes.iter().map(|d| decoded_indices(d.2)).sum();
         if total == 0 {
             return None;
@@ -2083,13 +2090,14 @@ impl CachedDecodes {
         };
         let mut off = 0u64;
         let mut entries = Vec::with_capacity(decodes.len());
-        for &(geom, (source, bias), triangles, swap) in decodes {
+        for &(geom, (source, bias), triangles, swap, src_bytes) in decodes {
             entries.push(CachedDecodeEntry {
                 geom,
                 source,
                 bias,
                 triangles,
                 swap,
+                src_bytes,
                 limit: limit_for(geom),
                 gpu: base_gpu + off,
             });
@@ -2732,6 +2740,17 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
+/// On AMD GPUs, dispatches that walk unbuilt console BVH structures read
+/// unmapped/zero title addresses and fault GPUVM (`09-darner` `6ec4dfb1`).
+/// Drop them by default on AMD unless `LARP_KEEP_UNBUILT_WALKS=1`.
+pub(crate) fn drop_unbuilt_walks() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var_os("LARP_KEEP_UNBUILT_WALKS").is_some_and(|v| v == "1")
+    });
+    !keep && crate::vendor::vendor() == crate::vendor::AMD
+}
+
 pub(crate) fn walks_unbuilt(hash: &str) {
     {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -2782,7 +2801,7 @@ struct Job {
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -3478,8 +3497,8 @@ fn job_from_header(dest: u64, w: [u32; 6]) -> Option<Job> {
             };
             match res {
                 Ok((g, decode, positions, transform, seen)) => {
-                    if let Some((source, triangles, swap)) = decode {
-                        job.decodes.push((job.geometries.len(), source, triangles, swap));
+                    if let Some((source, triangles, swap, src_bytes)) = decode {
+                        job.decodes.push((job.geometries.len(), source, triangles, swap, src_bytes));
                     }
                     if let Some((source, stride)) = positions {
                         // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -3990,7 +4009,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -4007,7 +4026,7 @@ fn geometry_from_words(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -4082,12 +4101,19 @@ fn geometry_from_words(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
-            let gpu = copy_of(ib, len)?;
+            let c = crate::shadow::find(ib, len).ok_or(Refusal::NoCopy)?;
+            let left = c.left(ib);
+            if left < len {
+                return Err(Refusal::NoCopy);
+            }
+            let gpu = c.gpu(ib);
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
+            let src_bytes = (left.min(0x7FFF_FFFC) as u32) & !3u32;
+            copies.push((c, ib, len));
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, src_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -4368,7 +4394,12 @@ fn record_jobs(
                         l.mark_gpu_work();
                         // SAFETY: open list; source copy is held by list and decode slab is in UAV state.
                         unsafe {
-                            let constants = [entry.triangles, u32::from(entry.swap), entry.bias as u32, entry.limit];
+                            let constants = [
+                                entry.triangles,
+                                decode_mode(entry.swap, entry.src_bytes),
+                                entry.bias as u32,
+                                entry.limit,
+                            ];
                             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                             l.list.SetComputeRootShaderResourceView(1, entry.source);
                             l.list.SetComputeRootUnorderedAccessView(2, entry.gpu);
@@ -4429,11 +4460,16 @@ fn record_jobs(
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, src_bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 l.mark_gpu_work();
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, decode_limit(job, g)];
+                    let constants = [
+                        triangles,
+                        decode_mode(swap, src_bytes),
+                        bias as u32,
+                        decode_limit(job, g),
+                    ];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -5001,6 +5037,13 @@ fn record_jobs(
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let mut active_has_top = false;
+        let mut active_has_bottom = false;
+        static FORCE_ALL_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_all = *FORCE_ALL_BARRIERS.get_or_init(|| {
+            std::env::var_os("LARP_RT_BUILD_BARRIERS").is_some_and(|v| v == "1")
+        });
+        let mut built_any = false;
         for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
                 Ok(title) => title,
@@ -5009,9 +5052,19 @@ fn record_jobs(
             let s_range = (s_addr, s_addr.saturating_add(need));
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            let (scratch_overlap, dest_overlap) =
-                batch_overlap_kind(&mut active_scratch, &mut active_dest, s_range, d_range);
-            if dest_overlap {
+            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            let hazard = batch_overlap_kind(
+                &mut active_scratch,
+                &mut active_dest,
+                &mut active_has_top,
+                &mut active_has_bottom,
+                s_range,
+                d_range,
+                is_top,
+            );
+            let need_dest = hazard.dest || hazard.top || hazard.bottom || (force_all && built_any);
+            let need_scratch = hazard.scratch || (force_all && built_any);
+            if need_dest {
                 static SCOPED_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let scoped = *SCOPED_UAV.get_or_init(|| {
                     !std::env::var("LARP_RT_SCOPED_UAV").is_ok_and(|v| {
@@ -5024,7 +5077,7 @@ fn record_jobs(
                     for res in &built_resources {
                         barriers.push(uav_barrier_for(res));
                     }
-                    if scratch_overlap {
+                    if need_scratch {
                         if let Some((scratch_res, _)) = &scratch
                             && at.is_err()
                         {
@@ -5037,7 +5090,7 @@ fn record_jobs(
                 } else {
                     l4.ResourceBarrier(&[uav_barrier()]);
                 }
-            } else if scratch_overlap {
+            } else if need_scratch {
                 if let Some((scratch_res, _)) = &scratch
                     && at.is_err()
                 {
@@ -5052,6 +5105,7 @@ fn record_jobs(
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            built_any = true;
         }
         // Targeted UAV barriers on only the built acceleration structures (+ positions pool
         // if written), avoiding a full-GPU NULL UAV pipeline stall.
@@ -5399,21 +5453,51 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BuildHazard {
+    scratch: bool,
+    dest: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl BuildHazard {
+    fn any(self) -> bool {
+        self.scratch || self.dest || self.top || self.bottom
+    }
+}
+
 fn batch_overlap_kind(
     active_scratch: &mut Vec<(u64, u64)>,
     active_dest: &mut Vec<(u64, u64)>,
+    active_has_top: &mut bool,
+    active_has_bottom: &mut bool,
     scratch: (u64, u64),
     dest: (u64, u64),
-) -> (bool, bool) {
-    let scratch_overlap = active_scratch.iter().any(|&r| ranges_overlap(scratch, r));
-    let dest_overlap = active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    if scratch_overlap || dest_overlap {
+    is_top: bool,
+) -> BuildHazard {
+    let hazard = BuildHazard {
+        scratch: active_scratch.iter().any(|&r| ranges_overlap(scratch, r)),
+        dest: active_dest.iter().any(|&r| ranges_overlap(dest, r)),
+        // TLAS reads BLASes built earlier in the same call; BLAS after TLAS
+        // may overwrite a BLAS that the TLAS reads.
+        top: is_top && *active_has_bottom,
+        bottom: !is_top && *active_has_top,
+    };
+    if hazard.any() {
         active_scratch.clear();
         active_dest.clear();
+        *active_has_top = false;
+        *active_has_bottom = false;
     }
     active_scratch.push(scratch);
     active_dest.push(dest);
-    (scratch_overlap, dest_overlap)
+    if is_top {
+        *active_has_top = true;
+    } else {
+        *active_has_bottom = true;
+    }
+    hazard
 }
 
 #[cfg(test)]
@@ -5423,8 +5507,8 @@ fn batch_needs_barrier(
     scratch: (u64, u64),
     dest: (u64, u64),
 ) -> bool {
-    let (s, d) = batch_overlap_kind(active_scratch, active_dest, scratch, dest);
-    s || d
+    let (mut top, mut bottom) = (false, false);
+    batch_overlap_kind(active_scratch, active_dest, &mut top, &mut bottom, scratch, dest, false).any()
 }
 
 #[inline]
@@ -5599,26 +5683,34 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint limit; };
+cbuffer C : register(b0) { uint triangles; uint mode; uint bias; uint limit; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
-uint u16at(uint o) {
+uint u16at(uint o, uint src_bytes) {
+    if (o + 2u > src_bytes) return 0u;
     uint a = bias + o;
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words, uint blocks) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint swap, uint src_bytes) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    if (first + 4u * t + 4u > src_bytes) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    if (limit != 0u && (tri >> 21) >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint mid = tri >> 21;
+    if (mid >= blocks || 12u + 16u * mid + 8u > src_bytes) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * mid);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint at = first + 4u * words;
+    if (at > src_bytes) return uint3(0u, 0u, 0u);
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint3 v = uint3(
+        u16at(at + 2u * (base + c0), src_bytes),
+        u16at(at + 2u * (base + c1), src_bytes),
+        u16at(at + 2u * (base + c2), src_bytes)
+    );
     if (limit != 0u && (v.x >= limit || v.y >= limit || v.z >= limit)) return uint3(0u, 0u, 0u);
     return v;
 }
@@ -5626,11 +5718,25 @@ uint3 corners(uint t, uint first, uint words, uint blocks) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
+    uint swap = mode >> 31;
+    uint src_bytes = mode & 0x7FFFFFFCu;
+    if (src_bytes < 12u) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
+    if (blocks == 0u || words > 0x1FFFFFFFu) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words, blocks);
-    uint3 b = corners(2u * p + 1u, first, words, blocks);
+    if (first > src_bytes) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint3 a = corners(2u * p, first, words, blocks, swap, src_bytes);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, swap, src_bytes);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -6914,16 +7020,17 @@ mod live_parts_tests {
     #[test]
     fn cached_decodes_match_checks_geometry_source_count_and_swap() {
         let entries = [
-            CachedDecodeEntry { geom: 0, source: 0x1000, bias: 4, triangles: 120, swap: false, limit: 0, gpu: 0x9000 },
-            CachedDecodeEntry { geom: 2, source: 0x2000, bias: 8, triangles: 64, swap: true, limit: 0, gpu: 0x9400 },
+            CachedDecodeEntry { geom: 0, source: 0x1000, bias: 4, triangles: 120, swap: false, src_bytes: 0x1000, limit: 0, gpu: 0x9000 },
+            CachedDecodeEntry { geom: 2, source: 0x2000, bias: 8, triangles: 64, swap: true, src_bytes: 0x800, limit: 0, gpu: 0x9400 },
         ];
-        let exact = [(0, (0x1000, 4), 120, false), (2, (0x2000, 8), 64, true)];
+        let exact = [(0, (0x1000, 4), 120, false, 0x1000), (2, (0x2000, 8), 64, true, 0x800)];
         assert!(cached_decodes_match(&entries, &exact, |_| 0));
         assert!(!cached_decodes_match(&entries, &exact, |_| 1));
         assert!(!cached_decodes_match(&entries, &exact[..1], |_| 0));
-        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 120, false), (2, (0x2000, 8), 64, false)], |_| 0));
-        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 121, false), (2, (0x2000, 8), 64, true)], |_| 0));
-        assert!(!cached_decodes_match(&entries, &[(0, (0x1010, 4), 120, false), (2, (0x2000, 8), 64, true)], |_| 0));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 120, false, 0x1000), (2, (0x2000, 8), 64, false, 0x800)], |_| 0));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 121, false, 0x1000), (2, (0x2000, 8), 64, true, 0x800)], |_| 0));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1010, 4), 120, false, 0x1000), (2, (0x2000, 8), 64, true, 0x800)], |_| 0));
+        assert!(!cached_decodes_match(&entries, &[(0, (0x1000, 4), 120, false, 0x0FF0), (2, (0x2000, 8), 64, true, 0x800)], |_| 0));
     }
 
     #[test]

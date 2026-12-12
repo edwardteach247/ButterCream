@@ -347,6 +347,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     struct One {
         address: usize,
+        bytes: u64,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
@@ -391,6 +392,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One {
             address,
+            bytes: (m.end - address) as u64,
             desc: m.desc,
             size,
             alignment,
@@ -399,18 +401,23 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let mut common: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &(i, va_i, s_i, e_i) in there {
             for &(j, va_j, s_j, e_j) in there {
                 if i != j && page_entries_alias(va_i, s_i, e_i, va_j, s_j, e_j) {
                     shares[i][j] = true;
+                    let shared = e_i.min(e_j).saturating_sub(s_i.max(s_j)) as u64;
+                    common[i][j] = common[i][j].saturating_add(shared);
                 }
             }
         }
     }
+    let limit_overlap = alias_overlap_limit();
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // with it (and, when `LARP_ALIAS_OVERLAP_LIMIT` is on, overlaps by no more
+    // host bytes than the title's shared physical bytes allow).
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -423,7 +430,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    if to <= at || from >= at + one.size {
+                        return true;
+                    }
+                    if !shares[i][j] {
+                        return false;
+                    }
+                    if !limit_overlap {
+                        return true;
+                    }
+                    let overlap = to.min(at + one.size) - from.max(at);
+                    overlap <= allowed_overlap(common[i][j], one.bytes, one.size, ones[j].bytes, ones[j].size)
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -504,7 +525,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     if !twin_ones.is_empty() {
         let mut torder: Vec<usize> = (0..twin_ones.len()).collect();
         torder.sort_by_key(|&k| (std::cmp::Reverse(twin_ones[k].size), twin_ones[k].address));
-        let mut tplaced: Vec<(u64, u64, usize)> = Vec::new();
+        let mut tplaced: Vec<(u64, u64, usize, u64)> = Vec::new();
         let mut tends: Vec<u64> = vec![0];
         let mut toffsets = vec![0u64; twin_ones.len()];
         for &k in &torder {
@@ -513,10 +534,31 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let at = tends
                 .iter()
                 .map(|&end| end.next_multiple_of(t.alignment))
-                .find(|&at| tplaced.iter().all(|&(from, to, j)| to <= at || from >= at + t.size || shares[i][j]))
+                .find(|&at| {
+                    tplaced.iter().all(|&(from, to, j, j_size)| {
+                        if to <= at || from >= at + t.size {
+                            return true;
+                        }
+                        if !shares[i][j] {
+                            return false;
+                        }
+                        if !limit_overlap {
+                            return true;
+                        }
+                        let overlap = to.min(at + t.size) - from.max(at);
+                        overlap
+                            <= allowed_overlap(
+                                common[i][j],
+                                ones[i].bytes,
+                                t.size,
+                                ones[j].bytes,
+                                j_size,
+                            )
+                    })
+                })
                 .unwrap_or(0);
             toffsets[k] = at;
-            tplaced.push((at, at + t.size, i));
+            tplaced.push((at, at + t.size, i, t.size));
             let end = at + t.size;
             if let Err(spot) = tends.binary_search(&end) {
                 tends.insert(spot, end);
@@ -1017,9 +1059,42 @@ pub(crate) mod shared_depth {
     }
 }
 
+/// `LARP_ALIAS_OVERLAP_LIMIT` (default ON; `=0` disables): bounds host-heap
+/// overlap between partially-sharing alias-pool members by the proportion of
+/// console physical bytes they actually share (`larpcity/larp#1816`).
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Maximum host-heap bytes two members with `common` shared physical bytes
+/// (out of `bytes_a`/`bytes_b` console bytes and `size_a`/`size_b` host bytes)
+/// may overlap without clobbering unshared retained pages.
+fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scaled = |bytes: u64, size: u64| {
+        if bytes == 0 {
+            0
+        } else {
+            (u128::from(common.min(bytes)) * u128::from(size) / u128::from(bytes)) as u64
+        }
+    };
+    scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{page_entries_alias, shared_depth};
+    use super::{allowed_overlap, page_entries_alias, shared_depth};
+
+    #[test]
+    fn partial_page_sharing_caps_host_overlap_proportionally() {
+        const MIB: u64 = 1 << 20;
+        // Two 4 MiB textures sharing 1 MiB physically can overlap by at most 1 MiB on host.
+        assert_eq!(allowed_overlap(MIB, 4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB), MIB);
+        // Full sharing allows full overlap up to the smaller host allocation.
+        assert_eq!(allowed_overlap(4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB, 6 * MIB), 4 * MIB);
+        // Zero common bytes allows zero overlap.
+        assert_eq!(allowed_overlap(0, 4 * MIB, 4 * MIB, 4 * MIB, 4 * MIB), 0);
+    }
 
     #[test]
     fn sub_page_disjoint_siblings_do_not_alias() {

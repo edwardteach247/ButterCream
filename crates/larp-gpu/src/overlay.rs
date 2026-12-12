@@ -1045,7 +1045,15 @@ mod copy {
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+                let Some((resource, data)) =
+                    host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))
+                else {
+                    return if d.blend {
+                        blended(host, list, back, format, width, height, d)
+                    } else {
+                        copied(list, back, width, height, d, place)
+                    };
+                };
                 // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1064,10 +1072,17 @@ mod copy {
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d);
             }
-            d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let Some((resource, data)) =
+                host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))
+            else {
+                return if d.blend {
+                    blended(host, list, back, format, width, height, d)
+                } else {
+                    copied(list, back, width, height, d, place)
+                };
+            };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1084,10 +1099,22 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
+            d.blend = false;
         }
         if d.blend {
             return blended(host, list, back, format, width, height, d);
         }
+        copied(list, back, width, height, d, place)
+    }
+
+    fn copied(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        d: &Drawn,
+        place: Place,
+    ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let inset = d.inset;

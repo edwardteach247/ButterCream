@@ -77,6 +77,34 @@ pub(super) fn note_graphics_error(error: &windows::core::Error) {
 const LOW_COMMIT: u64 = 6 << 30;
 const RESUME_COMMIT: u64 = 10 << 30;
 
+/// Real available commit and physical RAM `(ullAvailPageFile, ullAvailPhys)`
+/// without hypothetical page-file growth, for the compile-memory OOM throttle.
+fn memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    Some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// Caps default concurrent pipeline compile workers by host physical RAM so
+/// 16-32 GB machines do not spawn 30 compiler threads simultaneously at boot
+/// (`01-vodka` `901ec6c`). Explicit `LARP_PIPELINE_WORKERS` still overrides.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(0..=16) => 4,
+        Some(17..=24) => 6,
+        Some(25..=32) => 8,
+        Some(33..=64) => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
 /// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
 /// capped by each drive's own free space).
 fn commit_left() -> Option<u64> {
@@ -359,6 +387,9 @@ pub(crate) struct Pending {
     /// so a foreground draw blocking in [`wait_for`] or [`until_made`] can boost a
     /// `THREAD_PRIORITY_LOWEST` background worker and avoid multi-second priority inversion.
     maker_tid: AtomicU32,
+    /// Non-opening compute PSO (`04-jaxe` `735b23a`): warmed onto disk at boot
+    /// so first dispatch never stalls on cold compile, then released until asked.
+    lazy: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -452,6 +483,7 @@ impl Pending {
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
+            lazy: AtomicBool::new(false),
         }
     }
 
@@ -485,6 +517,7 @@ impl Pending {
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
+            lazy: AtomicBool::new(false),
         }
     }
 
@@ -540,7 +573,8 @@ impl Pending {
         OUT_OF_MEMORY.set(false);
         let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
         let resident = !offline && self.keep_resident.load(Ordering::Relaxed);
-        let warming = !self.computes() && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let lazy = self.lazy.load(Ordering::Relaxed);
+        let warming = (!self.computes() || lazy) && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let defer = warming && !offline && defer_warmup();
         let (mut made, passed) = if defer { (None, true) } else { super::blobs::unless_on_disk(warming, host) };
         if passed || (warming && made.is_none() && DEFER_GRAPHICS_WARMUP.load(Ordering::Relaxed)) {
@@ -585,7 +619,7 @@ impl Pending {
                 "pipeline: made after refusals for want of memory"
             );
         }
-        let compute = made.is_some() && self.computes();
+        let compute = made.is_some() && self.computes() && !self.lazy.load(Ordering::Relaxed);
         let keep = !offline
             && (made.is_none() || compute || resident || {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1357,6 +1391,7 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
     if let Err(payload) = result {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
+        warm::unsaved(1);
         if p.made.set(None).is_ok() {
             notify_done();
         }
@@ -1553,7 +1588,10 @@ fn queue(p: &Arc<Pending>, from_title: bool) -> bool {
         && let Some(opening) = super::opening::previous()
         && !opening.contains(p.key())
     {
-        return false;
+        // Warm non-opening compute PSOs onto disk at boot (skipped if already on
+        // disk, released immediately after saving blob) so first dispatch loads
+        // from blob in ~1 ms instead of stalling on a multi-second cold compile.
+        p.lazy.store(true, Ordering::Relaxed);
     }
     if warm::defers(p) {
         return false;
@@ -1608,7 +1646,7 @@ fn listed() {
         let began = Instant::now();
         if warm::mode() == warm::WarmMode::Off {
             tracing::info!("pipelines: none of the listed ones made at the start (LARP_WARM=0)");
-            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            LISTED_QUEUED.store(true, Ordering::Release);
             return;
         }
         let bytes = super::created::container_bytes();
@@ -1701,11 +1739,12 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        warm::unsaved(1);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1783,27 +1822,43 @@ fn waits() -> bool {
 const STUCK_LEFT: u64 = 16;
 const STUCK_AFTER: Duration = Duration::from_secs(90);
 
-/// Commit-headroom OOM guard (inspired by EdwardTeach247 `compilemem.rs`):
-/// while `>= 1` pipeline compile is already active, pause starting additional
-/// concurrent compiles if remaining Windows commit headroom falls below 4 GiB
+/// Commit + physical RAM OOM guard (`01-vodka` `901ec6c` / `03-gimzzy` `159e75f`):
+/// workers `0..2` always keep making progress, while workers `>= 2` pause with
+/// hysteresis when either available commit `< 4 GiB` or available physical RAM
+/// `< 2 GiB`, resuming once commit `>= 6 GiB` and physical RAM `>= 3 GiB`
 /// (`LARP_COMPILE_MEMORY=0` disables).
-fn compile_memory_wait() {
+fn compile_memory_wait(pool_idx: usize) {
+    if pool_idx < 2 {
+        return;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LARP_COMPILE_MEMORY").is_none_or(|v| v != "0")) {
         return;
     }
-    const MIN_COMMIT_HEADROOM: u64 = 4u64 << 30;
-    let mut waited_ms = 0u32;
-    while BUSY.load(Ordering::Relaxed) >= 1
-        && IN_WAIT.load(Ordering::Relaxed) == 0
-        && waited_ms < 5_000
-    {
-        if commit_left().is_none_or(|left| left >= MIN_COMMIT_HEADROOM) {
+    const PAUSE_COMMIT: u64 = 4u64 << 30;
+    const RESUME_COMMIT: u64 = 6u64 << 30;
+    const PAUSE_PHYS: u64 = 2u64 << 30;
+    const RESUME_PHYS: u64 = 3u64 << 30;
+    let Some((commit, phys)) = memory_headroom() else {
+        return;
+    };
+    if commit >= PAUSE_COMMIT && phys >= PAUSE_PHYS {
+        return;
+    }
+    while IN_WAIT.load(Ordering::Relaxed) == 0 {
+        std::thread::sleep(Duration::from_millis(150));
+        let Some((commit, phys)) = memory_headroom() else {
+            break;
+        };
+        if commit >= RESUME_COMMIT && phys >= RESUME_PHYS {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
-        waited_ms += 100;
     }
+}
+
+/// True while startup hold, phase warmup, or offline precompile is running.
+pub(super) fn bulk_building() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed) || OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -2321,17 +2376,17 @@ fn progress() {
                     base_empty_since = None;
                 }
             } else {
-                let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Relaxed)
+                let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Acquire)
                     && empty_since.is_some_and(|s| s.elapsed() >= HOLD_EMPTY);
                 if hold && warm::start_extra(ready, waiting) {
                     empty_since = None;
                 } else if waiting == 0 {
                     let since = *empty_since.get_or_insert_with(Instant::now);
-                    if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                        HOLD.store(false, Ordering::Release);
-                        wake_workers_after_hold();
+                    if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                         warm::warm_over();
                         warm::complete();
+                        HOLD.store(false, Ordering::Release);
+                        wake_workers_after_hold();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2765,10 +2820,12 @@ fn worker_count() -> usize {
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
+    let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
+    let ram_cap = memory_cap(ram_gib);
     let default_workers = if vendor == Some(0x1002) {
-        (logical / 2).clamp(2, 6)
+        (logical / 2).clamp(2, 6).min(ram_cap)
     } else {
-        (logical * 3 / 4).clamp(2, 24)
+        (logical * 3 / 4).clamp(2, 24).min(ram_cap)
     };
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
@@ -2778,7 +2835,7 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
         None => default_workers,
     };
-    tracing::info!(workers, vendor, "host pipeline workers: started");
+    tracing::info!(workers, ram_gib, ram_cap, vendor, "host pipeline workers: started");
     workers
 }
 
@@ -2804,7 +2861,13 @@ fn workers() -> bool {
         let in_play = worker_count();
         IN_PLAY_WORKERS.store(in_play, Ordering::Relaxed);
         let logical = crate::cpus::usable();
-        let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, 30);
+        let explicit_workers = std::env::var_os("LARP_PIPELINE_WORKERS")
+            .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
+            .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
+            .is_some();
+        let ram_cap = memory_cap(crate::host::total_physical_ram().map(|b| b >> 30));
+        let startup_cap = if explicit_workers { 30 } else { ram_cap.max(in_play) };
+        let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, startup_cap);
         let urgent_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
             in_play,
@@ -2892,7 +2955,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
                 }
             }
             if !priority_only {
-                compile_memory_wait();
+                compile_memory_wait(pool_idx);
             }
             let asked = Instant::now();
             let (p, requested) = next(slot, priority_only);

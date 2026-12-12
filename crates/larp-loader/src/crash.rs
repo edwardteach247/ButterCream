@@ -361,6 +361,67 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Known benign title `int3` assertion sites whose `int3; jmp short` (`0xcc 0xeb`)
+/// sequence recovers cleanly when stepped over (`09-darner` `ab62c477`).
+/// ButterCreme names the prepared image `larp-image-<hash16>.dll`.
+const BENIGN_ASSERTS: &[(&str, &str)] = &[
+    ("larp-image-b99f876b74d4a77f", "+0x2279daa"),
+];
+
+/// Whether the byte following `int3` begins a recovery jump (`jmp rel8`, `jmp rel32`,
+/// `mov`, `xor`, etc.) when `LARP_SKIP_TITLE_ASSERTS=1` is explicitly enabled.
+fn goes_on_after(next: u8) -> bool {
+    matches!(next, 0xeb | 0xe9)
+}
+
+/// Steps past a known benign title watchdog `int3` (`0xcc 0xeb`) before fatal
+/// reporting, preventing 1-minute soft-hang watchdog kills during long shader
+/// compiles (`+0x2279daa`).
+///
+/// # Safety
+/// `info` is a live `EXCEPTION_POINTERS` delivered by Windows VEH.
+unsafe fn skip_title_assert(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: `info` and its record/context pointers are valid for the VEH call.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = context.Rip as usize;
+    if !readable(at, 2) {
+        return false;
+    }
+    // SAFETY: `readable(at, 2)` confirmed `[at, at + 2)` is committed readable memory.
+    let code = unsafe { [*(at as *const u8), *((at + 1) as *const u8)] };
+    if code[0] != 0xcc {
+        return false;
+    }
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    let known = code[1] == 0xeb
+        && BENIGN_ASSERTS
+            .iter()
+            .any(|(image, offset)| site.starts_with(image) && site.ends_with(offset));
+    let forced = !known
+        && goes_on_after(code[1])
+        && site.starts_with("larp-image-")
+        && std::env::var_os("LARP_SKIP_TITLE_ASSERTS").is_some_and(|v| v == "1");
+    if !known && !forced {
+        return false;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            site = %site,
+            bytes = format_args!("{:#04x} {:#04x}", code[0], code[1]),
+            known,
+            "crash: stepped over recoverable title int3 watchdog assert"
+        );
+    }
+    context.Rip = (at as u64).wrapping_add(1);
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
@@ -373,6 +434,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { skip_title_assert(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

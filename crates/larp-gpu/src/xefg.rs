@@ -143,15 +143,18 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
 fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var("LARP_XESS_FG")
-            .or_else(|_| std::env::var("JAXE_XESS_FG"))
-            .ok()
-            .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
-            .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0)
-    })
+    if let Ok(v) = std::env::var("LARP_XESS_FG").or_else(|_| std::env::var("JAXE_XESS_FG")) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .trim_end_matches(['x', 'X'])
+                .parse()
+                .ok()
+                .filter(|n| (2..=4).contains(n))
+                .unwrap_or(0);
+        }
+    }
+    crate::dlssfg::asked_xess_multiplier()
 }
 
 pub(crate) fn on() -> bool {
@@ -160,6 +163,10 @@ pub(crate) fn on() -> bool {
 
 pub(crate) fn presents() -> bool {
     CHAIN_PRESENTS.load(Relaxed)
+}
+
+pub(crate) fn shown_each() -> u32 {
+    SHOWN_EACH.load(Relaxed).max(1)
 }
 
 static CHAIN_PRESENTS: AtomicBool = AtomicBool::new(false);
@@ -373,6 +380,10 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
+    // SAFETY: SDK hands out an owned IDXGISwapChain4 reference; commit state
+    // only after `.cast()` succeeds so a fallback plain swap chain never sees
+    // `CHAIN_PRESENTS == true`.
+    let chain = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
     *held() = Some(Running {
         fg,
         xell,
@@ -383,8 +394,7 @@ pub(crate) fn swap_chain(
     });
     CHAIN_PRESENTS.store(true, Relaxed);
     SHOWN_EACH.store(0, Relaxed);
-    // SAFETY: SDK hands out an owned IDXGISwapChain4 reference.
-    unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
+    Some(chain)
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {

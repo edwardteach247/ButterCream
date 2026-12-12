@@ -317,14 +317,53 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let entries = match std::fs::read_dir(old) {
+            Ok(rd) => rd,
+            Err(err) => {
+                tracing::warn!(
+                    container = name,
+                    path = %old.display(),
+                    %err,
+                    "game save: failed to list legacy container during migration; keeping old files"
+                );
+                return None;
+            }
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::warn!(
+                        container = name,
+                        path = %old.display(),
+                        %err,
+                        "game save: failed to read directory entry during migration; keeping old files"
+                    );
+                    return None;
+                }
+            };
+            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(blob) = decode(&file_name) else {
+                continue;
+            };
+            let data = match std::fs::read(entry.path()) {
+                Ok(data) => data,
+                Err(err) => {
+                    tracing::warn!(
+                        container = name,
+                        blob,
+                        path = %entry.path().display(),
+                        %err,
+                        "game save: failed to read legacy blob during migration; keeping old files"
+                    );
+                    return None;
+                }
+            };
+            blobs.push((blob, data));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -970,3 +1009,55 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-xgamesave-migrate-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migrate_moves_readable_legacy_container_intact() {
+        let root = temp_root("ok");
+        let name = "save0";
+        let old = root.join(file_name(name));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(".display"), "Slot 0").unwrap();
+        std::fs::write(old.join(file_name("data")), b"hello-save").unwrap();
+
+        let moved = migrate(&root, name, &old).expect("migration succeeds");
+        assert!(!old.exists(), "legacy folder removed after commit");
+        let v = current_named(&moved, name).unwrap().expect("version 1 committed");
+        assert_eq!(v.blobs, ["data"]);
+        assert_eq!(std::fs::read(v.blob(0)).unwrap(), b"hello-save");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_aborts_and_preserves_old_dir_when_any_blob_unreadable() {
+        let root = temp_root("failclosed");
+        let name = "save1";
+        let old = root.join(file_name(name));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(file_name("good")), b"keep-me").unwrap();
+        // A directory with an encoded blob name makes `std::fs::read` fail reliably.
+        std::fs::create_dir_all(old.join(file_name("broken"))).unwrap();
+
+        assert!(migrate(&root, name, &old).is_none());
+        assert!(old.exists(), "legacy folder MUST be preserved on read error");
+        assert_eq!(std::fs::read(old.join(file_name("good"))).unwrap(), b"keep-me");
+        assert!(
+            current_named(&container_dir(&root, name), name).unwrap().is_none(),
+            "no partial versioned container committed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

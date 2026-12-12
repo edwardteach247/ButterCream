@@ -29,6 +29,7 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
+use std::f32::consts::TAU;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -70,6 +71,215 @@ static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// True while WASAPI playback is actively streaming on the 4-ch USB DualSense endpoint.
+static STREAMING: AtomicBool = AtomicBool::new(false);
+/// Latest scalar rumble levels from `SetRumbleState`, packed as `(low_u16 | (high_u16 << 16))`.
+static RUMBLE_LEVELS: AtomicU32 = AtomicU32::new(0);
+
+/// True while USB DualSense haptics audio is actively playing on channels 3 & 4.
+pub(super) fn is_streaming() -> bool {
+    STREAMING.load(Ordering::Acquire)
+}
+
+/// Records the latest scalar `SetRumbleState` motor levels so `RumbleSynth`
+/// can synthesize them into the USB audio stream without switching the pad
+/// back to HID rumble mode.
+pub(super) fn set_rumble(low: f32, high: f32) {
+    let lo = (low.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u32;
+    let hi = (high.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u32;
+    RUMBLE_LEVELS.store(lo | (hi << 16), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn rumble_levels() -> (f32, f32) {
+    let packed = RUMBLE_LEVELS.load(Ordering::Relaxed);
+    let inv = 1.0 / f32::from(u16::MAX);
+    ((packed & 0xFFFF) as f32 * inv, (packed >> 16) as f32 * inv)
+}
+
+const DEFAULT_RUMBLE_MIX: f32 = 0.65;
+
+#[cfg(windows)]
+fn rumble_mix_from_env() -> f32 {
+    match std::env::var("LARP_HAPTICS_RUMBLE_MIX") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") || t == "0" {
+                0.0
+            } else {
+                t.parse::<f32>()
+                    .ok()
+                    .filter(|m| m.is_finite() && *m >= 0.0)
+                    .map_or(DEFAULT_RUMBLE_MIX, |m| m.min(2.0))
+            }
+        }
+        Err(_) => DEFAULT_RUMBLE_MIX,
+    }
+}
+
+/// C1 soft-knee limiter (linear below 0.75, smooth tanh saturation above).
+fn soft_limit(x: f32) -> f32 {
+    const LIMITER_KNEE: f32 = 0.75;
+    const LIMITER_HEADROOM: f32 = 1.0 - LIMITER_KNEE;
+    let a = x.abs();
+    if a <= LIMITER_KNEE {
+        x
+    } else {
+        let y = LIMITER_KNEE + LIMITER_HEADROOM * ((a - LIMITER_KNEE) / LIMITER_HEADROOM).tanh();
+        y.copysign(x)
+    }
+}
+
+/// Band-limited stereo VCM waveform synthesizer that fuses scalar
+/// `SetRumbleState` levels into the 48 kHz DualSense actuator stream,
+/// sidechain-ducked when authored `PadHaptics` is loud (`10-revictory`).
+struct RumbleSynth {
+    phase_low: f32,
+    phase_high: f32,
+    phase_high2: f32,
+    env_low: f32,
+    env_high: f32,
+    pad_env: f32,
+}
+
+impl RumbleSynth {
+    fn new() -> Self {
+        Self {
+            phase_low: 0.0,
+            phase_high: 0.0,
+            phase_high2: 0.0,
+            env_low: 0.0,
+            env_high: 0.0,
+            pad_env: 0.0,
+        }
+    }
+
+    fn is_active(&self, target_low: f32, target_high: f32, mix: f32) -> bool {
+        mix > 0.0
+            && (target_low > 0.0
+                || target_high > 0.0
+                || self.env_low >= 1e-4
+                || self.env_high >= 1e-4)
+    }
+
+    fn process_frame(
+        &mut self,
+        pad: [f32; 2],
+        pad_gain: f32,
+        target_low: f32,
+        target_high: f32,
+        mix: f32,
+    ) -> [f32; 2] {
+        const ATTACK: f32 = 0.005_195;
+        const RELEASE: f32 = 0.001_157;
+        const PAD_ATTACK: f32 = 0.010_363;
+        const PAD_RELEASE: f32 = 0.000_417;
+
+        let c_low = if target_low > self.env_low { ATTACK } else { RELEASE };
+        let c_high = if target_high > self.env_high { ATTACK } else { RELEASE };
+        self.env_low += (target_low - self.env_low) * c_low;
+        self.env_high += (target_high - self.env_high) * c_high;
+        if self.env_low < 1e-5 && target_low == 0.0 {
+            self.env_low = 0.0;
+        }
+        if self.env_high < 1e-5 && target_high == 0.0 {
+            self.env_high = 0.0;
+        }
+
+        let pad_l = pad[0] * pad_gain;
+        let pad_r = pad[1] * pad_gain;
+        let pad_mag = pad_l.abs().max(pad_r.abs());
+        let c_pad = if pad_mag > self.pad_env { PAD_ATTACK } else { PAD_RELEASE };
+        self.pad_env += (pad_mag - self.pad_env) * c_pad;
+
+        if mix <= 0.0 || (self.env_low < 1e-4 && self.env_high < 1e-4) {
+            return [soft_limit(pad_l), soft_limit(pad_r)];
+        }
+
+        let duck = 1.0 - 0.65 * (self.pad_env / 0.35).clamp(0.0, 1.0);
+        let inv_rate = 1.0 / RATE as f32;
+
+        let f_low = 52.0 + 16.0 * self.env_low;
+        self.phase_low = (self.phase_low + f_low * inv_rate).fract();
+        let w_low =
+            ((TAU * self.phase_low).sin() + 0.30 * (2.0 * TAU * self.phase_low).sin()) * 0.78;
+
+        let f_high = 145.0 + 40.0 * self.env_high;
+        self.phase_high = (self.phase_high + f_high * inv_rate).fract();
+        self.phase_high2 = (self.phase_high2 + (f_high * 1.62) * inv_rate).fract();
+        let w_high =
+            ((TAU * self.phase_high).sin() + 0.28 * (TAU * self.phase_high2).sin()) * 0.78;
+
+        let s_low = self.env_low * w_low;
+        let s_high = self.env_high * w_high;
+        let scale = mix * duck;
+        let synth_l = (s_low * 1.0 + s_high * 0.80) * scale;
+        let synth_r = (s_low * 0.85 + s_high * 1.0) * scale;
+
+        [soft_limit(pad_l + synth_l), soft_limit(pad_r + synth_r)]
+    }
+}
+
+/// Stateful linear resampler for endpoints whose Windows shared-mode mix rate
+/// differs from 48 kHz (`10-revictory`).
+struct Resampler {
+    step: f64,
+    pos: f64,
+    prev: [f32; 2],
+    has_prev: bool,
+}
+
+impl Resampler {
+    fn new(out_rate: u32) -> Self {
+        let step = if out_rate == 0 {
+            1.0
+        } else {
+            f64::from(RATE) / f64::from(out_rate)
+        };
+        Self {
+            step,
+            pos: 0.0,
+            prev: [0.0; 2],
+            has_prev: false,
+        }
+    }
+
+    fn process(&mut self, input: &[[f32; 2]], out: &mut [[f32; 2]]) -> usize {
+        if input.is_empty() || out.is_empty() {
+            return 0;
+        }
+        let mut written = 0;
+        while written < out.len() {
+            let idx = self.pos.floor() as isize;
+            if idx >= input.len() as isize {
+                break;
+            }
+            let frac = (self.pos - idx as f64) as f32;
+            let a = if idx < 0 {
+                if self.has_prev { self.prev } else { input[0] }
+            } else {
+                input[idx as usize]
+            };
+            let next_idx = idx + 1;
+            let b = if next_idx < 0 {
+                a
+            } else if (next_idx as usize) < input.len() {
+                input[next_idx as usize]
+            } else {
+                break;
+            };
+            out[written] = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+            written += 1;
+            self.pos += self.step;
+        }
+        if let Some(last) = input.last() {
+            self.prev = *last;
+            self.has_prev = true;
+        }
+        self.pos = (self.pos - input.len() as f64).max(-1.0);
+        written
+    }
+}
 
 /// Stereo frames from the mixer to the player.
 struct Ring {
@@ -229,9 +439,15 @@ unsafe fn take(group: usize) {
         if left.is_null() || right.is_null() {
             return;
         }
+        if !STREAMING.load(Ordering::Relaxed) {
+            return;
+        }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        // Never block the title's real-time audio mixer thread on the player's mutex.
+        if let Ok(mut guard) = RING_STATE.try_lock()
+            && let Some(ring) = guard.as_mut()
+        {
             ring.push(left, right);
         }
     }
@@ -289,9 +505,25 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, interleave, lock};
+    use super::{
+        BACKLOG, FRAME, GAIN, LOG, RATE, Resampler, RumbleSynth, STREAMING, interleave, lock,
+        rumble_levels, rumble_mix_from_env,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    struct StreamingGuard;
+    impl StreamingGuard {
+        fn enter() -> Self {
+            STREAMING.store(true, Ordering::Release);
+            Self
+        }
+    }
+    impl Drop for StreamingGuard {
+        fn drop(&mut self) {
+            STREAMING.store(false, Ordering::Release);
+        }
+    }
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -327,29 +559,47 @@ mod player {
             return;
         }
         let mut announced = false;
+        let mut since = Instant::now();
         loop {
-            // SAFETY: COM calls with parameters built here.
-            match unsafe { find() } {
-                Ok(Some((device, name))) => {
-                    announced = false;
-                    // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) } {
-                        tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+            let seen = super::super::hidwatch::changes();
+            let usb_dualsense = super::super::hidwatch::paths(Duration::from_secs(1))
+                .iter()
+                .any(|p| {
+                    let lower = String::from_utf16_lossy(p).to_ascii_lowercase();
+                    !lower.contains("{00001124-")
+                        && super::super::playstation::in_path(&lower)
+                            == Some(super::super::playstation::Sony::DualSense)
+                });
+            if usb_dualsense {
+                // SAFETY: COM calls with parameters built here.
+                match unsafe { find() } {
+                    Ok(Some((device, name))) => {
+                        announced = false;
+                        // SAFETY: as above.
+                        if let Err(e) = unsafe { play(&device, &name) } {
+                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        }
+                        since = Instant::now();
                     }
+                    Ok(None) if !announced => {
+                        tracing::warn!(
+                            "haptics: no 4-channel DualSense audio endpoint (connect it by USB); waiting for HID changes"
+                        );
+                        announced = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
                 }
-                Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
-                    );
-                    announced = true;
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
-            std::thread::sleep(Duration::from_secs(3));
+            if super::super::hidwatch::wait(
+                seen,
+                super::super::hidwatch::pace(Duration::from_secs(3), since.elapsed()),
+            ) {
+                since = Instant::now();
+            }
         }
     }
 
@@ -428,25 +678,33 @@ mod player {
                 return Ok(());
             }
             if rate != RATE {
-                tracing::warn!(
+                tracing::info!(
                     rate,
-                    "haptics: the controller's rate is not 48 kHz; haptics will play off pitch"
+                    "haptics: controller mix rate differs from 48 kHz; linear resampling active"
                 );
             }
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            let _streaming = StreamingGuard::enter();
+            let mix = rumble_mix_from_env();
             tracing::info!(
                 name,
                 channels,
                 rate,
                 bits,
                 buffer = size,
+                rumble_mix = mix,
                 "haptics: playing on the controller's channels 3 and 4"
             );
-            let target = TARGET_FRAMES.min(size);
-            let mut frames = vec![[0f32; 2]; size as usize];
+            let target = (rate / 1000 * 25).max(TARGET_FRAMES.min(size)).min(size);
+            let in_cap = ((size as u64 * u64::from(RATE) / u64::from(rate.max(1))) as usize + 16)
+                .max(size as usize);
+            let mut frames = vec![[0f32; 2]; in_cap];
+            let mut resampled = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut synth = RumbleSynth::new();
+            let mut resampler = Resampler::new(rate);
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             loop {
@@ -455,14 +713,20 @@ mod player {
                 if padding >= target {
                     continue;
                 }
-                let want = (target - padding) as usize;
-                let (got, stats) = {
+                let want_out = (target - padding) as usize;
+                let want_in = if rate == RATE {
+                    want_out
+                } else {
+                    ((want_out as f64 * f64::from(RATE) / f64::from(rate)).ceil() as usize)
+                        .min(frames.len())
+                };
+                let (mut got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
                     };
                     ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
+                    let got = ring.pop_into(&mut frames[..want_in]);
                     let stats = (ring.frames, ring.dropped, ring.peak);
                     if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                         ring.frames = 0;
@@ -471,23 +735,44 @@ mod player {
                     }
                     (got, stats)
                 };
-                // Nothing to play: let the endpoint run dry (it plays silence)
-                // rather than add latency ahead of the next haptic sound.
+                let (low, high) = rumble_levels();
+                let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                if got == 0 && synth.is_active(low, high, mix) {
+                    let synth_n = want_in.min(FRAME);
+                    frames[..synth_n].fill([0.0, 0.0]);
+                    got = synth_n;
+                }
                 if got > 0 {
-                    let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-                    let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
-                    if float {
-                        std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
-                    } else {
-                        let data = std::slice::from_raw_parts_mut(data.cast::<i16>(), out.len());
-                        for (d, &s) in data.iter_mut().zip(out.iter()) {
-                            *d = (s * 32767.0) as i16;
-                        }
+                    for f in &mut frames[..got] {
+                        *f = synth.process_frame(*f, gain, low, high, mix);
                     }
-                    render.ReleaseBuffer(got as u32, 0)?;
-                    played += got as u64;
+                    let (to_write, out_frames) = if rate == RATE {
+                        let n = got.min(want_out);
+                        (&frames[..n], n)
+                    } else {
+                        let n = resampler.process(&frames[..got], &mut resampled[..want_out]);
+                        (&resampled[..n], n)
+                    };
+                    if out_frames > 0 {
+                        let data = render.GetBuffer(out_frames as u32)?;
+                        let out = &mut mixed[..out_frames * channels];
+                        interleave(to_write, 1.0, channels, out);
+                        if float {
+                            std::ptr::copy_nonoverlapping(
+                                out.as_ptr(),
+                                data.cast::<f32>(),
+                                out.len(),
+                            );
+                        } else {
+                            let data =
+                                std::slice::from_raw_parts_mut(data.cast::<i16>(), out.len());
+                            for (d, &s) in data.iter_mut().zip(out.iter()) {
+                                *d = (s * 32767.0) as i16;
+                            }
+                        }
+                        render.ReleaseBuffer(out_frames as u32, 0)?;
+                        played += out_frames as u64;
+                    }
                 } else if padding == 0 {
                     starved += 1;
                 }

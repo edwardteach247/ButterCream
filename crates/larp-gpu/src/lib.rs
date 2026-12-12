@@ -27,6 +27,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod background;
+mod fgresume;
 mod texheap;
 mod barriers;
 mod byteviews;
@@ -161,7 +163,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_bulk_thread, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+pub use host::{
+    alt_enter, erase_background, on_bulk_thread, on_every_report, on_failure, on_frame_thread,
+    on_report, set_borderless,
+};
 pub use stall::our_wait_open;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

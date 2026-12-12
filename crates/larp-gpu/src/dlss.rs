@@ -1077,6 +1077,20 @@ fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], a
         && f.ctx_flags == ctx_flags
 }
 
+/// Reusing a stashed `SPARE` feature across upscaler mode changes requires an
+/// exact render-size match so a larger feature's preset/history is never reused
+/// for a lower-resolution mode (which breaks Ray Reconstruction).
+fn taken_fits(
+    f: &Feature,
+    ctx_flags: u32,
+    wanted_render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+    rr: bool,
+) -> bool {
+    f.render == wanted_render && spare_fits(f, ctx_flags, wanted_render, output, auto_exposure, rr)
+}
+
 /// Only the dispatch following a successful evaluation can reproject from
 /// the feature's history: the title's motion vectors span one frame. One
 /// that never reached NGX (no host list or inputs) leaves the next to
@@ -1843,7 +1857,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 None
             } else {
                 let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-                let at = spares.iter().position(|f| spare_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
+                let at = spares.iter().position(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, rr));
                 at.map(|i| spares.remove(i))
             };
             if fits {
@@ -2182,5 +2196,24 @@ mod crop_tests {
         assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], true, true));
         assert!(!spare_fits(&f, 0x10, [1712, 960], [2560, 1440], false, false));
         assert!(!spare_fits(&f, 0x11, [1712, 960], [2560, 1440], false, true));
+    }
+
+    #[test]
+    fn a_feature_taken_again_is_only_the_same_size() {
+        use super::{Feature, History, Mutex, taken_fits};
+        let f = Feature {
+            handle: 0,
+            params: 0,
+            render: [1712, 960],
+            output: [2560, 1440],
+            auto_exposure: false,
+            rr: true,
+            camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+            history: History::default(),
+            ctx_flags: 0x10,
+        };
+        assert!(taken_fits(&f, 0x10, [1712, 960], [2560, 1440], false, true));
+        assert!(!taken_fits(&f, 0x10, [1280, 720], [2560, 1440], false, true));
+        assert!(!taken_fits(&f, 0x10, [1920, 1080], [2560, 1440], false, true));
     }
 }

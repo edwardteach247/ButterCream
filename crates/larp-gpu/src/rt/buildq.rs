@@ -141,7 +141,7 @@ pub(super) fn movable(jobs: &[super::Job]) -> bool {
 static PENDING_UNLAUNCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
-fn has_any_work() -> bool {
+pub(crate) fn has_any_work() -> bool {
     if PENDING_UNLAUNCHED.load(Ordering::Acquire) > 0 {
         return true;
     }
@@ -153,20 +153,62 @@ fn has_any_work() -> bool {
     })
 }
 
+/// True when the RT build compute queue has signaled work that `queue_idx`
+/// has not yet issued a GPU `Wait` on.
 #[inline]
-pub(crate) fn trace_needs_cut(host: &HostList) -> bool {
-    mode() == COMPUTE && !host.rt_waits_before() && has_any_work()
+pub(crate) fn has_unwaited_on(queue_idx: usize) -> bool {
+    QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| {
+        let sig = q.signaled.load(Ordering::Acquire);
+        sig > 0 && sig > q.waited[queue_idx.min(1)].load(Ordering::Acquire)
+    })
 }
 
 /// A title-queue reader of host acceleration structures (TLAS build, compacted-size build,
-/// or AS copy): cut the list before it with a wait on the RT build compute queue.
+/// or AS copy): cut the list before it with a wait on the RT build compute queue if work
+/// is already in flight, or mark the list to wait at submission time if another parallel
+/// recording thread later records an RT build ahead of this list.
 pub(super) fn reader(list: usize) {
     if mode() != COMPUTE {
         return;
     }
     let Some(host) = crate::list::host_list(list as crate::object::This) else { return };
-    if trace_needs_cut(host) && !crate::list::rt_trace_cut(list as crate::object::This) {
-        guard(TRACE_UNCUT);
+    if host.rt_waits_before() {
+        return;
+    }
+    if has_any_work() {
+        if !crate::list::rt_trace_cut(list as crate::object::This) {
+            guard(TRACE_UNCUT);
+        }
+    } else {
+        host.rt_wait_before(Vec::new());
+    }
+}
+
+/// Ensures `queue` waits on all signaled work on the RT build compute queue
+/// before executing commands (e.g. `UpdateTileMappings` on sparse RT resources).
+pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
+    if mode() != COMPUTE {
+        return;
+    }
+    let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
+        return;
+    };
+    let value = q.signaled.load(Ordering::Acquire);
+    let slot = queue_idx.min(1);
+    if value == 0 || value <= q.waited[slot].load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: plain fence query.
+    if unsafe { q.fence.GetCompletedValue() } >= value {
+        q.waited[slot].store(value, Ordering::Release);
+        return;
+    }
+    // SAFETY: our queue and compute build queue's fence at an already-signalled value.
+    if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
+        guard(TRACE_EARLY);
+        tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
+    } else {
+        q.waited[slot].store(value, Ordering::Release);
     }
 }
 
@@ -178,6 +220,9 @@ struct Queue {
     /// Highest RT-compute fence value each host title queue (`GRAPHICS`, `COMPUTE`)
     /// has already executed a `Wait` on, avoiding redundant GPU pipeline flushes.
     waited: [AtomicU64; 2],
+    /// Highest host queue (`GRAPHICS`, `COMPUTE`) fence value the RT build compute
+    /// queue has already executed a `Wait` on.
+    waited_src: [AtomicU64; 2],
 }
 
 // SAFETY: D3D12 command queues and fences are free-threaded.
@@ -209,6 +254,7 @@ fn queue() -> Option<&'static Queue> {
                         value: Mutex::new(0),
                         signaled: AtomicU64::new(0),
                         waited: [AtomicU64::new(0), AtomicU64::new(0)],
+                        waited_src: [AtomicU64::new(0), AtomicU64::new(0)],
                     })
                 }
                 Err(e) => {
@@ -354,36 +400,55 @@ pub(super) fn with_list<R>(p: &Pending, f: impl FnOnce(&HostList) -> R) -> Optio
 }
 
 /// Executes launches and/or places the wait at a submission boundary on `queue`.
-pub(crate) fn boundary(queue_idx: usize, queue: &ID3D12CommandQueue, fence: &ID3D12Fence, mark: Option<u64>, b: &Boundary) {
+/// `fences` and `signalled` cover both host queues (`GRAPHICS`, `COMPUTE`) so RT
+/// builds wait for earlier sparse `UpdateTileMappings`, inline RT builds, and
+/// `counts`/positions writes regardless of which host queue launched them.
+pub(crate) fn boundary(
+    queue_idx: usize,
+    queue: &ID3D12CommandQueue,
+    fences: &[ID3D12Fence; 2],
+    mark: Option<u64>,
+    signalled: [u64; 2],
+    b: &Boundary,
+) {
     let Some(q) = self::queue() else {
         if !b.launches.is_empty() {
             guard(WRONG_QUEUE);
         }
         return;
     };
+    let mut wait_vals = signalled;
+    let slot = queue_idx.min(1);
+    if let Some(m) = mark {
+        wait_vals[slot] = wait_vals[slot].max(m);
+    }
     for p in &b.launches {
-        launch(q, p, fence, mark);
+        launch(q, p, fences, wait_vals);
     }
     if b.wait {
         if b.own.iter().any(|p| !p.launched.load(Ordering::Acquire)) {
             guard(TRACE_EARLY);
         }
         let value = *q.value.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = queue_idx.min(1);
         if value > 0 && value > q.waited[slot].load(Ordering::Acquire) {
-            // SAFETY: our queue and compute build queue's fence at an already-signalled value.
-            if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
-                guard(TRACE_EARLY);
-                tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
-            } else {
+            // SAFETY: plain fence query.
+            if unsafe { q.fence.GetCompletedValue() } >= value {
                 q.waited[slot].store(value, Ordering::Release);
+            } else {
+                // SAFETY: our queue and compute build queue's fence at an already-signalled value.
+                if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
+                    guard(TRACE_EARLY);
+                    tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
+                } else {
+                    q.waited[slot].store(value, Ordering::Release);
+                }
             }
         }
     }
     retire(q);
 }
 
-fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
+fn launch(q: &Queue, p: &Pending, fences: &[ID3D12Fence; 2], wait_vals: [u64; 2]) {
     if p.launched.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -397,11 +462,20 @@ fn launch(q: &Queue, p: &Pending, fence: &ID3D12Fence, mark: Option<u64>) {
         guard(WRONG_QUEUE);
     }
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: closed compute list; `mark` was signalled on `fence` ahead of this call.
+    // SAFETY: closed compute list; `wait_vals` were signalled on `fences` ahead of this call.
     let sent = (|| -> windows::core::Result<()> {
         unsafe {
-            if let Some(m) = mark {
-                q.queue.Wait(fence, m)?;
+            for src in 0..2 {
+                if src == crate::queues::COMPUTE && !crate::queues::compute_queue() {
+                    continue;
+                }
+                let target = wait_vals[src];
+                if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
+                    if fences[src].GetCompletedValue() < target {
+                        q.queue.Wait(&fences[src], target)?;
+                    }
+                    q.waited_src[src].store(target, Ordering::Release);
+                }
             }
             q.queue.ExecuteCommandLists(&[Some(list.list.clone().into())]);
             q.queue.Signal(&q.fence, *value + 1)
@@ -454,9 +528,10 @@ fn retire(q: &Queue) {
 /// Fallback if a synchronous submission ever carries RT build boundaries.
 pub(crate) fn sync_sent(fence: &ID3D12Fence, value: u64, boundaries: &[(usize, Boundary)]) {
     let Some(q) = queue() else { return };
+    let fences = [fence.clone(), fence.clone()];
     for (_, b) in boundaries {
         for p in &b.launches {
-            launch(q, p, fence, Some(value));
+            launch(q, p, &fences, [value, 0]);
         }
         if b.wait {
             guard(TRACE_EARLY);

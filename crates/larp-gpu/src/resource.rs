@@ -953,21 +953,66 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain fields followed
+/// immediately by a sampler feedback mip region (width, height, depth) inside
+/// the 4 bytes of trailing padding that `ResourceDesc` leaves at the end.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
+    assert!(
+        std::mem::offset_of!(ResourceDesc1, flags)
+            == std::mem::offset_of!(D3D12_RESOURCE_DESC1, Flags)
+    );
+    assert!(
+        std::mem::offset_of!(ResourceDesc1, mip_region)
+            == std::mem::offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+    );
+};
+
+impl ResourceDesc1 {
+    fn plain(self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -984,13 +1029,11 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let count = if descs.is_null() { 0 } else { count as usize };
+    // SAFETY: the title passes `count` 64-byte `D3D12_RESOURCE_DESC1` values;
+    // `read_unaligned` handles 4-byte-aligned title buffers safely.
+    let descs = (0..count).map(|i| unsafe { descs.add(i).read_unaligned() }.plain());
+    let total = place(descs, |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1003,8 +1046,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -1012,7 +1055,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -3794,3 +3837,79 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod desc1_tests {
+    use super::*;
+
+    fn buf_desc1(width: u64) -> ResourceDesc1 {
+        ResourceDesc1 {
+            dimension: BUFFER,
+            alignment: 0,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+            mip_region: [0; 3],
+        }
+    }
+
+    #[test]
+    fn newer_descriptions_lie_64_bytes_apart() {
+        let pair = [buf_desc1(0x1_0000), buf_desc1(0x2_0000)];
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let mut each = [AllocationInfo1 { offset: 0, alignment: 0, size: 0 }; 2];
+        allocation_info2(
+            &mut out,
+            std::ptr::null_mut(),
+            0,
+            2,
+            pair.as_ptr(),
+            each.as_mut_ptr(),
+        );
+        assert_eq!(out.size, 0x3_0000);
+        assert_eq!(out.alignment, KIB_64);
+        assert_eq!(each[0], AllocationInfo1 { offset: 0, alignment: KIB_64, size: 0x1_0000 });
+        assert_eq!(each[1], AllocationInfo1 { offset: 0x1_0000, alignment: KIB_64, size: 0x2_0000 });
+
+        // Unaligned 4-byte-shifted input + null `each` must not UB or misread element 1.
+        let mut unaligned = vec![0u8; 4 + 2 * size_of::<ResourceDesc1>()];
+        // SAFETY: `pair` is plain data copied into an unaligned byte buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pair.as_ptr().cast::<u8>(),
+                unaligned.as_mut_ptr().add(4),
+                2 * size_of::<ResourceDesc1>(),
+            );
+        }
+        let mut out2 = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info2(
+            &mut out2,
+            std::ptr::null_mut(),
+            0,
+            2,
+            unsafe { unaligned.as_ptr().add(4).cast::<ResourceDesc1>() },
+            std::ptr::null_mut(),
+        );
+        assert_eq!(out2.size, 0x3_0000);
+        assert_eq!(out2.alignment, KIB_64);
+
+        // Null `descs` must return an empty 64 KiB-aligned footprint cleanly.
+        let mut out3 = AllocationInfo { size: 99, alignment: 0 };
+        allocation_info2(
+            &mut out3,
+            std::ptr::null_mut(),
+            0,
+            4,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(out3.size, 0);
+        assert_eq!(out3.alignment, KIB_64);
+    }
+}

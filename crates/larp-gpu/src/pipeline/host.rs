@@ -1406,13 +1406,17 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
-            super::blobs::label(format!("{shaders:?}"));
+            if !warming || !super::blobs::has_blob_on_disk(&name) {
+                super::blobs::label(format!("{shaders:?}"));
+            }
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = compute_pipeline(&host.device, &desc, &name, has_any_static_samplers, cache);
             let pso = match made {
                 Ok(pso) => pso,
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     super::make::note_graphics_error(&e);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1425,7 +1429,13 @@ impl HostPipeline {
             let name: Arc<str> = Arc::from(format!("{shaders:?}"));
             let name_id = crate::host::intern_pipe_name(&name);
             let stages = build_stages(stage_bindings);
-            let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+            let traces_structures = stages.iter().any(|s| {
+                s.heap_structures
+                    || s.plan.structures
+                    || s.root_uavs
+                        .iter()
+                        .any(|&(slot, _)| crate::rt::is_positions_slot(slot) || slot == larp_shader::emit::sites::SLOT_RT_COUNTS)
+            });
             let any_stores = stages.iter().any(|s| s.translated().stores);
             let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
             let group_base = stages.first().and_then(|stage| {
@@ -1532,7 +1542,13 @@ impl HostPipeline {
             let name: Arc<str> = Arc::from(format!("{shaders:?}"));
             let name_id = crate::host::intern_pipe_name(&name);
             let stages = build_stages(stage_bindings);
-            let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+            let traces_structures = stages.iter().any(|s| {
+                s.heap_structures
+                    || s.plan.structures
+                    || s.root_uavs
+                        .iter()
+                        .any(|&(slot, _)| crate::rt::is_positions_slot(slot) || slot == larp_shader::emit::sites::SLOT_RT_COUNTS)
+            });
             let any_stores = stages.iter().any(|s| s.translated().stores);
             let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
             return Some(HostPipeline {
@@ -1706,7 +1722,13 @@ impl HostPipeline {
         let name: Arc<str> = Arc::from(format!("{shaders:?}"));
         let name_id = crate::host::intern_pipe_name(&name);
         let stages = build_stages(stage_bindings);
-        let traces_structures = stages.iter().any(|s| s.heap_structures || s.plan.structures);
+        let traces_structures = stages.iter().any(|s| {
+            s.heap_structures
+                || s.plan.structures
+                || s.root_uavs
+                    .iter()
+                    .any(|&(slot, _)| crate::rt::is_positions_slot(slot) || slot == larp_shader::emit::sites::SLOT_RT_COUNTS)
+        });
         let any_stores = stages.iter().any(|s| s.translated().stores);
         let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
         Some(HostPipeline {
