@@ -17,7 +17,8 @@
 param(
     [string]$PgoDir = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-data',
     [string]$TrainOutRoot = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-train-runs',
-    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache',
+    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache-highfps3',
+    [string]$WarmMode = 'used_only',
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiagAndTracy
 )
@@ -69,6 +70,7 @@ try {
         Write-Host '[build-pgo] Training 1/3: tour-city maxfps (144 Hz)...'
         & $benchScript -Tour city -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-city-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
+            LARP_WARM         = $WarmMode
             LARP_FRAME_RATE   = '144'
             LLVM_PROFILE_FILE = $profPat
         }
@@ -77,6 +79,7 @@ try {
         Write-Host '[build-pgo] Training 2/3: tour-city 1440p...'
         & $benchScript -Tour city -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-city-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
+            LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
@@ -84,6 +87,7 @@ try {
         Write-Host '[build-pgo] Training 3/3: tour-standard 1440p...'
         & $benchScript -Tour standard -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-std-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
+            LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 3 failed (exit $LASTEXITCODE)." }
@@ -97,6 +101,8 @@ try {
         & $profdata merge -o $merged ($raws | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed (exit $LASTEXITCODE)." }
         & $profdata show $merged
+        # Prune raw .profraw files after merge to preserve disk space
+        Remove-Item -Path (Join-Path $PgoDir '*.profraw') -Force -ErrorAction SilentlyContinue
     } elseif (-not (Test-Path -LiteralPath $merged -PathType Leaf)) {
         throw "-SkipTrain requested, but '$merged' does not exist."
     }
