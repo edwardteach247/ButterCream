@@ -1055,7 +1055,12 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
+#[allow(dead_code)]
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+    read_into(None, count, groups, read);
+}
+
+fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.buffers.clear();
     read.buffer_copies.clear();
@@ -1125,27 +1130,33 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 crate::resource::buffer_bytes(r.resource as crate::object::This)
                         {
                             if scoped_multi {
-                                match crate::shadow::existing_copies(ptr as u64, len, &mut read.copy_scratch) {
+                                match crate::shadow::existing_copies_with(
+                                    ptr as u64,
+                                    len,
+                                    &mut read.copy_scratch,
+                                    |shadow| {
+                                        let raw = shadow.buffer.as_raw();
+                                        if let Some(list) = list {
+                                            list.hold_copy(shadow);
+                                        } else if !read
+                                            .buffer_copies
+                                            .iter()
+                                            .any(|s| std::sync::Arc::ptr_eq(s, shadow))
+                                        {
+                                            read.buffer_copies.push(std::sync::Arc::clone(shadow));
+                                        }
+                                        read.buffers.push(Buffer {
+                                            sync: r.sync,
+                                            access: r.access,
+                                            resource: raw,
+                                            offset: 0,
+                                            size: u64::MAX,
+                                        });
+                                    },
+                                ) {
                                     crate::shadow::ExistingCopies::Scoped(_) => {
                                         if g.orders_indirect() {
                                             read.orders_indirect = true;
-                                        }
-                                        for shadow in read.copy_scratch.drain(..) {
-                                            let raw = shadow.buffer.as_raw();
-                                            if !read
-                                                .buffer_copies
-                                                .iter()
-                                                .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
-                                            {
-                                                read.buffer_copies.push(shadow);
-                                            }
-                                            read.buffers.push(Buffer {
-                                                sync: r.sync,
-                                                access: r.access,
-                                                resource: raw,
-                                                offset: 0,
-                                                size: u64::MAX,
-                                            });
                                         }
                                         continue;
                                     }
@@ -1156,7 +1167,9 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 }
                             } else if let Some(shadow) = crate::shadow::existing_single_copy(ptr as u64, len) {
                                 let raw = shadow.buffer.as_raw();
-                                if !read
+                                if let Some(list) = list {
+                                    list.hold_copy(&shadow);
+                                } else if !read
                                     .buffer_copies
                                     .iter()
                                     .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
@@ -2079,7 +2092,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        self::read(count, groups, read);
+        read_into(Some(list), count, groups, read);
         if !scoped_indirect_widen_enabled() {
             read.widen();
         }

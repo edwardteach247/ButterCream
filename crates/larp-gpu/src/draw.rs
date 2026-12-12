@@ -209,6 +209,8 @@ fn stage_cache_ways() -> usize {
     }
 }
 
+const MADE_INLINE_SLOTS: usize = 16;
+
 #[inline]
 fn find_made_offset(made: &[(u8, u32)], slot: u8) -> Option<u32> {
     for &(s, off) in made {
@@ -244,9 +246,6 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 
 thread_local! {
-    /// While a stage's tables are walked (`State::bind`): whether that
-    /// stage's shader can store to buffers (`Translated::stores`).
-    static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The grid of pixels last read after a draw on this thread
     /// (`State::cells_after`): the host list, the target and the grid's
     /// first slot. The next draw there takes it as its "before".
@@ -692,6 +691,13 @@ pub(crate) struct State {
     /// for fed-heap `built.bytes` entries (`(heap_key, raw_record) -> (slot, last_list_id)`),
     /// eliminating duplicate `CreateShaderResourceView` calls across draws in the same list.
     byte_views: crate::host::FastMap<(usize, [u64; 4]), (u32, u64)>,
+    /// Per-submission memo of single-slot SRVs created for on-card `Constants::Card`
+    /// views (`(heap_key, buffer_raw, offset, aligned_size) -> slot`), eliminating
+    /// duplicate `CreateShaderResourceView` calls and dynamic slot allocations.
+    const_views: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// O(1) per-heap cache of the zero-reading dynamic slot for null constant views
+    /// (`(heap_key, slot)`), replacing linear `list_views` scans.
+    null_const_slot: (usize, u32),
     /// `HostList::id()` on which this state has already held the single fed-heap
     /// `Shadow` via `bytes_word_from` / `table_constants`, avoiding repeat `hold_copy` calls.
     fed_held_list: u64,
@@ -724,6 +730,9 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffers (4-entry MRU)
     /// for `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: [Option<RectIndirectCache>; RECT_INDIRECT_CACHE_SLOTS],
+    /// Fast 1-byte guard avoiding a 4-slot loop in `clear_rect_indirect_cache()`
+    /// across all `dispatch` and `execute_indirect` calls when no rect cache entry exists.
+    has_rect_indirect_cache: bool,
 }
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
@@ -2258,7 +2267,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::Scratch(buffer.as_raw(), offset))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -2267,9 +2276,14 @@ enum Constants {
     /// In the heap view (`HostHeap::heap_view`), at this offset in units of
     /// 16 bytes: the card reads the fed heap's bytes where they are.
     InHeap(u32),
-    /// At this byte of a buffer of the host's, on 256 bytes with room for
-    /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    /// In an existing host card buffer held by `list` (`shadow.buffer.as_raw()`),
+    /// on 256 bytes with room for the view: cached per list in `State::const_views`.
+    Card(*mut std::ffi::c_void, u64),
+    /// In one-shot scratch upload memory held by `list` (`buffer.as_raw()`),
+    /// on 256 bytes: unique per draw, zero `ID3D12Resource` COM refcount churn.
+    Scratch(*mut std::ffi::c_void, u64),
+    /// Owned resource returned by `list.card_constants_at`.
+    Owned(ID3D12Resource, u64),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -2298,16 +2312,13 @@ fn table_constants(
     if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
         if let Some(units) = host.heap_view(address, size) {
             hold_fed_list(list, fed_held_list, shadow, address, u64::from(size), Who::TableCbv);
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
-            }
             return Some(Constants::InHeap(units));
         }
         if shadow.room(address) >= u64::from(size).next_multiple_of(256)
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             hold_fed_list(list, fed_held_list, shadow, address, u64::from(size), Who::TableCbv);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -2329,7 +2340,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
         }
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
     }
@@ -2365,7 +2376,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -2383,7 +2394,7 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::Owned(buffer, at))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -2408,7 +2419,7 @@ fn table_constants(
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::Scratch(buffer.as_raw(), offset))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -2845,6 +2856,7 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 static ASYNC_HEAP_CLAIMED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_HEAP_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_HEAP_PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ASYNC_HEAP_LAST_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct AsyncHeapState {
     queue: std::collections::VecDeque<(usize, u64, u64)>,
@@ -4554,6 +4566,8 @@ impl State {
             lent,
             singles,
             byte_views,
+            const_views,
+            null_const_slot,
             fed_held_list,
             list_views,
             last_list_view,
@@ -4566,6 +4580,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            has_rect_indirect_cache,
         } = self;
         if !dynamic.is_empty() {
             crate::descriptor::release_dynamic_batch(dynamic);
@@ -4660,6 +4675,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         byte_views.reuse();
+        const_views.reuse();
+        *null_const_slot = (0, 0);
         *fed_held_list = 0;
         list_views.reuse();
         *last_list_view = (0, 0, 0);
@@ -4676,8 +4693,11 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
-        for slot in rect_indirect_cache.iter_mut() {
-            *slot = None;
+        if *has_rect_indirect_cache {
+            for slot in rect_indirect_cache.iter_mut() {
+                *slot = None;
+            }
+            *has_rect_indirect_cache = false;
         }
     }
 
@@ -4705,6 +4725,7 @@ impl State {
             + retained_vec_bytes(&self.built_pool)
             + retained_vec_bytes(&self.singles.1)
             + retained_map_bytes(&self.byte_views)
+            + retained_map_bytes(&self.const_views)
             + retained_vec_bytes(&self.list_views)
             + retained_vec_bytes(&self.upload_blocks)
             + retained_vec_bytes(&self.scratch.values)
@@ -4979,9 +5000,13 @@ impl State {
 
     #[inline]
     fn clear_rect_indirect_cache(&mut self) {
+        if !self.has_rect_indirect_cache {
+            return;
+        }
         for slot in &mut self.rect_indirect_cache {
             *slot = None;
         }
+        self.has_rect_indirect_cache = false;
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -6190,20 +6215,15 @@ impl State {
                     return false;
                 }
             }
-            let touches_tables = plan.lists || !plan.table_used.is_empty();
-            let flipped_stores = touches_tables && !t.stores;
-            if flipped_stores {
-                STORES.set(false);
-            }
+            let stage_stores = t.stores;
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             let mut made_mask = 0u64;
-            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
-            let mut made_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
-            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
-            let mut made_len: usize = 0;
-            #[cfg_attr(feature = "diagnostics", allow(unused_mut))]
-            let mut use_made_inline = false;
+            let mut made_offsets = [0u32; MADE_INLINE_SLOTS];
+            #[cfg(not(feature = "diagnostics"))]
+            let mut made_cache_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
+            #[cfg(not(feature = "diagnostics"))]
+            let mut made_cache_len: usize = 0;
             let mut lists_failed = false;
             let list_view = if plan.lists {
                 let bl = match bound_lists {
@@ -6293,9 +6313,17 @@ impl State {
                                         }
                                         if p_ok {
                                             made_mask = c.made_mask;
-                                            made_len = usize::from(c.made_len);
-                                            made_inline[..made_len].copy_from_slice(&c.made[..made_len]);
-                                            use_made_inline = true;
+                                            made_cache_len = usize::from(c.made_len);
+                                            if !self.scratch.made.is_empty() {
+                                                self.scratch.made.clear();
+                                            }
+                                            for &(slot, off) in &c.made[..made_cache_len] {
+                                                if (slot as usize) < MADE_INLINE_SLOTS {
+                                                    made_offsets[slot as usize] = off;
+                                                } else {
+                                                    self.scratch.made.push((slot, off));
+                                                }
+                                            }
                                             cache_hit = Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: c.list_view_ptr });
                                             hit_way = Some(way);
                                             break;
@@ -6314,89 +6342,112 @@ impl State {
                             Some(view)
                         } else {
                             let _zm = larp_tracy::zone_fine!("bind: tables_miss");
-                            let mut made_vec = std::mem::take(&mut self.scratch.made);
-                            made_vec.clear();
-                            let view = self.table_lists(list, bl, t, plan, compute, &mut made_vec, &mut stage_counts);
+                            if !self.scratch.made.is_empty() {
+                                self.scratch.made.clear();
+                            }
+                            let view = self.table_lists(
+                                list,
+                                bl,
+                                t,
+                                plan,
+                                compute,
+                                stage_stores,
+                                &mut made_offsets,
+                                &mut made_mask,
+                                &mut stage_counts,
+                            );
                             if let Some(_v) = view {
-                                for &(slot, _) in &made_vec {
-                                    if (slot as usize) < 64 {
-                                        made_mask |= 1u64 << slot;
-                                    }
-                                }
                                 #[cfg(not(feature = "diagnostics"))]
                                 if cache_ways > 0
-                                    && made_vec.len() <= STAGE_BIND_MADE_MAX
                                     && let Some(now) = stage_counts
                                 {
-                                    for &(slot, off) in &made_vec {
-                                        if (slot as usize) < 64 {
-                                            made_inline[made_len] = (slot, off);
-                                            made_len += 1;
+                                    let mut fits = true;
+                                    let mut bits = made_mask;
+                                    while bits != 0 {
+                                        let slot = bits.trailing_zeros() as u8;
+                                        bits &= bits - 1;
+                                        if made_cache_len >= STAGE_BIND_MADE_MAX {
+                                            fits = false;
+                                            break;
                                         }
-                                    }
-                                    let v = _v;
-                                    let mut p_len = 0usize;
-                                    let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
-                                    let mut p_fits = true;
-                                    let mut has_indexed = false;
-                                    let slots_ref = &self.table_slots[bind_idx];
-                                    let roots_ref = self.roots_ref(compute);
-                                    for tp in &plan.tables {
-                                        if !tp.indexed.is_empty() {
-                                            has_indexed = true;
-                                        }
-                                        if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
-                                            && bl.heap.index(table).is_some()
-                                            && let Some(s) = slots_ref.get(usize::from(tp.slot)).filter(|s| s.table == table)
-                                            && let Described::Persistent(pi) = s.described
-                                        {
-                                            if p_len < STAGE_BIND_PERSISTENT_MAX {
-                                                p_arr[p_len] = (pi, crate::tablefill::writes(pi));
-                                                p_len += 1;
-                                            } else {
-                                                p_fits = false;
-                                                break;
+                                        let off = if (slot as usize) < MADE_INLINE_SLOTS {
+                                            made_offsets[slot as usize]
+                                        } else {
+                                            match find_made_offset(&self.scratch.made, slot) {
+                                                Some(off) => off,
+                                                None => {
+                                                    fits = false;
+                                                    break;
+                                                }
                                             }
-                                        }
-                                    }
-                                    if p_fits {
-                                        let cache = self
-                                            .stage_bind_cache
-                                            .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
-                                        let set = &mut cache[bind_idx][stage_idx];
-                                        if cache_ways > 1 {
-                                            // Evict an existing slot for the same PSO if present, else shift LRU.
-                                            let slot = (0..cache_ways)
-                                                .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
-                                                .unwrap_or(cache_ways - 1);
-                                            for w in (1..=slot).rev() {
-                                                set[w] = set[w - 1];
-                                            }
-                                        }
-                                        set[0] = StageBindCache {
-                                            list_id,
-                                            part: self.part,
-                                            live: self.live.serial(),
-                                            heap_key: bl.heap_key,
-                                            pso_raw,
-                                            stage_idx: stage_idx as u8,
-                                            table_gen: self.table_gen[bind_idx],
-                                            constants_gen: self.constants_gen[bind_idx],
-                                            has_indexed,
-                                            counts: now,
-                                            persistent_len: p_len as u8,
-                                            persistent: p_arr,
-                                            list_view_ptr: v.ptr,
-                                            made_mask,
-                                            made_len: made_len as u8,
-                                            made: made_inline,
                                         };
+                                        made_cache_inline[made_cache_len] = (slot, off);
+                                        made_cache_len += 1;
+                                    }
+                                    if fits {
+                                        let v = _v;
+                                        let mut p_len = 0usize;
+                                        let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
+                                        let mut p_fits = true;
+                                        let mut has_indexed = false;
+                                        let slots_ref = &self.table_slots[bind_idx];
+                                        let roots_ref = self.roots_ref(compute);
+                                        for tp in &plan.tables {
+                                            if !tp.indexed.is_empty() {
+                                                has_indexed = true;
+                                            }
+                                            if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
+                                                && bl.heap.index(table).is_some()
+                                                && let Some(s) = slots_ref.get(usize::from(tp.slot)).filter(|s| s.table == table)
+                                                && let Described::Persistent(pi) = s.described
+                                            {
+                                                if p_len < STAGE_BIND_PERSISTENT_MAX {
+                                                    p_arr[p_len] = (pi, crate::tablefill::writes(pi));
+                                                    p_len += 1;
+                                                } else {
+                                                    p_fits = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if p_fits {
+                                            let cache = self
+                                                .stage_bind_cache
+                                                .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
+                                            let set = &mut cache[bind_idx][stage_idx];
+                                            if cache_ways > 1 {
+                                                // Evict an existing slot for the same PSO if present, else shift LRU.
+                                                let slot = (0..cache_ways)
+                                                    .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
+                                                    .unwrap_or(cache_ways - 1);
+                                                for w in (1..=slot).rev() {
+                                                    set[w] = set[w - 1];
+                                                }
+                                            }
+                                            set[0] = StageBindCache {
+                                                list_id,
+                                                part: self.part,
+                                                live: self.live.serial(),
+                                                heap_key: bl.heap_key,
+                                                pso_raw,
+                                                stage_idx: stage_idx as u8,
+                                                table_gen: self.table_gen[bind_idx],
+                                                constants_gen: self.constants_gen[bind_idx],
+                                                has_indexed,
+                                                counts: now,
+                                                persistent_len: p_len as u8,
+                                                persistent: p_arr,
+                                                list_view_ptr: v.ptr,
+                                                made_mask,
+                                                made_len: made_cache_len as u8,
+                                                made: made_cache_inline,
+                                            };
+                                        }
                                     }
                                 }
                             } else {
                                 lists_failed = true;
                             }
-                            self.scratch.made = made_vec;
                             view
                         }
                     }
@@ -6407,15 +6458,12 @@ impl State {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
                 if !plan.table_used.is_empty() {
-                    self.sampler_tables(list, &plan.table_used, compute);
+                    self.sampler_tables(list, &plan.table_used, compute, stage_stores);
                 }
                 None
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
-            if flipped_stores {
-                STORES.set(true);
-            }
             if lists_failed {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
@@ -6477,13 +6525,12 @@ impl State {
                                 }
                                 RootType::Table => {
                                     if (u.slot as usize) < 64 && (made_mask & (1u64 << u.slot)) != 0 {
-                                        let made_slice = if use_made_inline {
-                                            &made_inline[..made_len]
+                                        if (u.slot as usize) < MADE_INLINE_SLOTS {
+                                            made_offsets[u.slot as usize]
                                         } else {
-                                            &self.scratch.made
-                                        };
-                                        find_made_offset(made_slice, u.slot)
-                                            .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                                            find_made_offset(&self.scratch.made, u.slot)
+                                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                                        }
                                     } else {
                                         self.user_value(compute, u.slot, RootType::Table, u.dword)
                                     }
@@ -6950,6 +6997,7 @@ impl State {
                     st.queue.push_back((heap_this as usize, stamp, frame));
                     if st.last_heap != heap_this as usize {
                         crate::object::add_ref(heap_this);
+                        ASYNC_HEAP_LAST_HEAP.store(heap_this as usize, Ordering::Release);
                         std::mem::replace(&mut st.last_heap, heap_this as usize)
                     } else {
                         0
@@ -6959,7 +7007,14 @@ impl State {
                     crate::descriptor::release_heap(old_last as This);
                 }
                 worker.work_cond.notify_one();
-            } else if view_pass_catchup_enabled() && host.has_buffer_changes() {
+            } else if view_pass_catchup_enabled()
+                && ASYNC_HEAP_LAST_HEAP.load(Ordering::Acquire) != heap_this as usize
+                && host.has_buffer_changes()
+            {
+                // When the active view heap matches `st.last_heap` (the 100% common single-heap
+                // case), `wait_async_heap_pass_for_submit` batches `heap_catch_up` right before
+                // `plan_card_order` / `steps` / `ExecuteCommandLists`, eliminating ~21k fragmented
+                // recording-thread catch-up lock acquisitions per 1k frames.
                 Self::heap_catch_up(heap, host, list, false);
             }
             return Some(gpu);
@@ -7184,34 +7239,28 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.clear_rect_indirect_cache();
         list.bump_indirect_epoch();
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        let Some(p) = crate::pipeline::resolve_ready(self.pipeline as This) else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return;
-        }
-        // The console's structure builder never runs (`crate::bvh`): reached only with its
-        // calls not hooked.
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_why_of(
-                self.pipeline as This,
-                "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
-            );
-            return;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
-            );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
+            if crate::pipeline::is_skipped(self.pipeline as This) {
+                #[cfg(feature = "diagnostics")]
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+            } else if crate::pipeline::is_builder(self.pipeline as This) {
+                once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why_of(
+                    self.pipeline as This,
+                    "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
+                );
+            } else {
+                once!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    "dispatch: dropped, no host pipeline"
+                );
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    self.list_dropped_roots([x, y, z]);
+                }
             }
             return;
         };
@@ -8205,7 +8254,7 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool, stores: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -8226,7 +8275,7 @@ impl State {
                 let why = if now != 0 { now } else { host.null_why(index) };
                 crate::nullviews::note(why, u.slot, u.table_offset_dwords, &view);
             }
-            readable(list, u.kind, &view, None);
+            readable(list, u.kind, &view, None, stores);
             #[cfg(feature = "diagnostics")]
             if crate::descriptor::host::is_texture_view(&view) {
                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
@@ -8255,7 +8304,7 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
-    fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool, stores: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -8267,7 +8316,7 @@ impl State {
                 continue;
             };
             if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+                self.table_entry(list, u, compute, stores);
             }
         }
     }
@@ -8275,11 +8324,12 @@ impl State {
     /// The view tables the stage of `t` reads, as lists of host view slots
     /// in the host list's scratch memory ([`Built`]). Returns the handle of
     /// the raw view of the scratch chunk that holds them (`t<SLOT_TABLES>`)
-    /// and puts into `made`, by root parameter, each table's user-data
-    /// dword: its list's byte offset in the chunk times 8. None if the stage
-    /// cannot run (no view heap, a table nothing described, no scratch
-    /// memory, no single slot); `made` is then as it was. `plan`: the
-    /// stage's tables, as its host pipeline laid them out.
+    /// and writes each table's user-data dword (its list's byte offset in the
+    /// chunk times 8) into `made_offsets` / `made_mask` (with `self.scratch.made`
+    /// overflow for slots `>= MADE_INLINE_SLOTS`). None if the stage cannot run
+    /// (no view heap, a table nothing described, no scratch memory, no single
+    /// slot). `plan`: the stage's tables, as its host pipeline laid them out.
+    #[allow(clippy::too_many_arguments)]
     fn table_lists(
         &mut self,
         list: &HostList,
@@ -8287,7 +8337,9 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        made: &mut Vec<(u8, u32)>,
+        stores: bool,
+        made_offsets: &mut [u32; MADE_INLINE_SLOTS],
+        made_mask: &mut u64,
         stage_counts: &mut Option<Counts>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -8297,7 +8349,7 @@ impl State {
         let mut ls = self.scratch.lists.take().unwrap_or_default();
         ls.words.clear();
         ls.starts.clear();
-        let handle = self.stage_lists(list, bl, t, plan, compute, made, stage_counts, &mut ls);
+        let handle = self.stage_lists(list, bl, t, plan, compute, stores, made_offsets, made_mask, stage_counts, &mut ls);
         self.scratch.lists = Some(ls);
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -8330,7 +8382,9 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        made: &mut Vec<(u8, u32)>,
+        stores: bool,
+        made_offsets: &mut [u32; MADE_INLINE_SLOTS],
+        made_mask: &mut u64,
         stage_counts: &mut Option<Counts>,
         ls: &mut ListScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -8378,7 +8432,7 @@ impl State {
             let Some(first) = heap.index(table) else {
                 for u in &table_plan.used {
                     if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
+                        self.table_entry(list, u, compute, stores);
                     }
                 }
                 continue;
@@ -8533,7 +8587,7 @@ impl State {
             } else {
                 let lent = self.lent.take().unwrap_or_default();
                 let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, &mut built);
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, reads, stores, &mut built);
                 let stood_placed = if stood.is_some()
                     && (!needs_slot_views || built.bytes.is_empty())
                     && table_plan.half_dwords.is_empty()
@@ -8662,7 +8716,7 @@ impl State {
                         let Some(kind) = kind else {
                             continue;
                         };
-                        let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                        let word = self.twin_entry(list, host, heap_key, view, twin, kind, stores)?;
                         if let Some(w) = words.get_mut(start + *k as usize) {
                             *w = word;
                         }
@@ -8672,7 +8726,7 @@ impl State {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
                 for &(k, kind, raw) in viewed.iter() {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, raw)?;
+                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, raw, stores)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
@@ -8812,7 +8866,19 @@ impl State {
             }
         };
         if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+            for p in starts.iter() {
+                let off = (p.offset * 8) as u32;
+                let s = p.slot as usize;
+                if s < MADE_INLINE_SLOTS {
+                    made_offsets[s] = off;
+                    *made_mask |= 1u64 << p.slot;
+                } else {
+                    self.scratch.made.push((p.slot, off));
+                    if s < 64 {
+                        *made_mask |= 1u64 << p.slot;
+                    }
+                }
+            }
         }
         Some(host.gpu_handle(view))
     }
@@ -8843,13 +8909,15 @@ impl State {
         (table, first, described, writes): (u64, u32, Described, u64),
         now: Counts,
         reads: Reads<'_>,
+        stores: bool,
         built: &mut Built,
     ) -> Option<bool> {
         use crate::tablefill::{self, N};
         let mut touched_counts = false;
+        let list_id = list.id();
         let stands = built.made
             && built.part == self.part
-            && built.list == list.id()
+            && built.list == list_id
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
@@ -8859,6 +8927,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            let stage_ctx = crate::descriptor::stage::StageLookupCtx::capture(now.moved);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -8873,7 +8942,7 @@ impl State {
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
-                && built.list == list.id()
+                && built.list == list_id
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved
@@ -9011,22 +9080,49 @@ impl State {
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
                         None => {
-                            let mut entry_touched = false;
-                            let e = self.list_entry(
-                                list,
-                                in_range,
-                                host,
-                                heap_key,
-                                staged_here,
-                                handle(k),
-                                entry_kind(old),
-                                read_k,
-                                kept,
-                                Some(parsed),
-                                Some(&mut entry_touched),
-                            )?;
-                            touched_counts |= entry_touched;
-                            e
+                            #[cfg(not(feature = "diagnostics"))]
+                            let inline_const = match parsed {
+                                crate::descriptor::ParsedRecord::Constant(address, size)
+                                    if address != 0 && size != 0 && self.fed_held_list == list_id =>
+                                {
+                                    hv_range.and_then(|(start, end)| {
+                                        (address >= start
+                                            && address.saturating_add(u64::from(size)) <= end
+                                            && (address - start).is_multiple_of(16))
+                                        .then(|| Entry {
+                                            word: larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32),
+                                            owed: false,
+                                            lasts: Lasts::List,
+                                            own: Own::Place,
+                                        })
+                                    })
+                                }
+                                _ => None,
+                            };
+                            #[cfg(feature = "diagnostics")]
+                            let inline_const: Option<Entry> = None;
+                            if let Some(e) = inline_const {
+                                e
+                            } else {
+                                let mut entry_touched = false;
+                                let e = self.list_entry(
+                                    list,
+                                    in_range,
+                                    host,
+                                    heap_key,
+                                    staged_here,
+                                    handle(k),
+                                    entry_kind(old),
+                                    read_k,
+                                    stores,
+                                    kept,
+                                    Some(parsed),
+                                    stage_ctx,
+                                    Some(&mut entry_touched),
+                                )?;
+                                touched_counts |= entry_touched;
+                                e
+                            }
                         }
                     };
                     if entry.owed {
@@ -9114,19 +9210,48 @@ impl State {
                             built.bytes.push(slot);
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
-                        None => self.list_entry(
-                            list,
-                            in_range,
-                            host,
-                            heap_key,
-                            staged_here,
-                            handle(k),
-                            entry_kind(e),
-                            reads.has(k),
-                            None,
-                            Some(parsed),
-                            None,
-                        )?,
+                        None => {
+                            #[cfg(not(feature = "diagnostics"))]
+                            let inline_const = match parsed {
+                                crate::descriptor::ParsedRecord::Constant(address, size)
+                                    if address != 0 && size != 0 && self.fed_held_list == list_id =>
+                                {
+                                    hv_range.and_then(|(start, end)| {
+                                        (address >= start
+                                            && address.saturating_add(u64::from(size)) <= end
+                                            && (address - start).is_multiple_of(16))
+                                        .then(|| Entry {
+                                            word: larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32),
+                                            owed: false,
+                                            lasts: Lasts::List,
+                                            own: Own::Place,
+                                        })
+                                    })
+                                }
+                                _ => None,
+                            };
+                            #[cfg(feature = "diagnostics")]
+                            let inline_const: Option<Entry> = None;
+                            if let Some(e) = inline_const {
+                                e
+                            } else {
+                                self.list_entry(
+                                    list,
+                                    in_range,
+                                    host,
+                                    heap_key,
+                                    staged_here,
+                                    handle(k),
+                                    entry_kind(e),
+                                    reads.has(k),
+                                    stores,
+                                    None,
+                                    Some(parsed),
+                                    stage_ctx,
+                                    None,
+                                )?
+                            }
+                        }
                     };
                     if entry.owed {
                         let w = k as usize / 64;
@@ -9165,6 +9290,7 @@ impl State {
             built.slot_chunk = 0;
             built.slot_mask = 0;
             tablefill::add(N::Retaken, 1);
+            let stage_ctx = crate::descriptor::stage::StageLookupCtx::capture(now.moved);
             let mut changed = false;
             for (i, e) in built.entries.iter_mut().enumerate() {
                 let k = *e & tablefill::INDEX;
@@ -9194,8 +9320,10 @@ impl State {
                     handle(k),
                     entry_kind(*e),
                     reads.has(k),
+                    stores,
                     kept,
                     pre_parsed,
+                    stage_ctx,
                     None,
                 );
                 let Some(entry) = entry else {
@@ -9272,7 +9400,7 @@ impl State {
                 let e = built.entries[i];
                 worked += 1;
                 let cached_raw = built.records.get(i);
-                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), cached_raw) {
+                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                     built.owed -= 1;
                     cleared |= 1u64 << bit;
@@ -9291,7 +9419,7 @@ impl State {
                 let e = built.entries[i];
                 worked += 1;
                 let cached_raw = built.records.get(i);
-                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), cached_raw) {
+                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                     built.owed -= 1;
                     built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -9339,7 +9467,8 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, None, None)
+            let stage_ctx = crate::descriptor::stage::StageLookupCtx::capture(crate::descriptor::stage::moved());
+            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, true, None, None, stage_ctx, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -9382,6 +9511,7 @@ impl State {
     /// the slot the record gives with one load (`stage::quick`), else the
     /// record's own view. `title`: as for [`State::list_entry`].
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn read_entry(
         &mut self,
         list: &HostList,
@@ -9389,6 +9519,7 @@ impl State {
         word: u32,
         handle: u64,
         kind: ResourceType,
+        stores: bool,
         cached_raw: Option<&[u64; 4]>,
     ) -> Option<Lasts> {
         if title.is_none() {
@@ -9412,16 +9543,18 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let pre_named: Option<bool> = None;
-        self.read_entry_slow(list, word, handle, kind, cached_raw, pre_named)
+        self.read_entry_slow(list, word, handle, kind, stores, cached_raw, pre_named)
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn read_entry_slow(
         &mut self,
         list: &HostList,
         word: u32,
         handle: u64,
         kind: ResourceType,
+        stores: bool,
         cached_raw: Option<&[u64; 4]>,
         pre_named: Option<bool>,
     ) -> Option<Lasts> {
@@ -9452,7 +9585,7 @@ impl State {
                             return Some(lasts);
                         }
                         stage::ReadStaged::Found(taken) => {
-                            return match readable(list, kind, taken.view(), Some(&taken)) {
+                            return match readable(list, kind, taken.view(), Some(&taken), stores) {
                                 Some(steady) if named => {
                                     self.seen.made_ready(list, n, steady);
                                     Some(steady.lasts())
@@ -9465,7 +9598,7 @@ impl State {
                 }
                 match crate::descriptor::view_from_record(&r) {
                     Some(View::Constant(..)) | None => Some(Lasts::List),
-                    Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+                    Some(view) => readable(list, kind, &view, None, stores).map(Steady::lasts),
                 }
             }
             ParsedRecord::Constant(..) | ParsedRecord::Empty => Some(Lasts::List),
@@ -9644,8 +9777,10 @@ impl State {
         handle: u64,
         kind: ResourceType,
         read: bool,
+        stores: bool,
         kept: Option<(Own, u32)>,
         pre_parsed: Option<crate::descriptor::ParsedRecord>,
+        stage_ctx: crate::descriptor::stage::StageLookupCtx,
         mut touched_counts: Option<&mut bool>,
     ) -> Option<Entry> {
         use crate::descriptor::{ParsedRecord, stage::{self, Found, Got}};
@@ -9682,7 +9817,7 @@ impl State {
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+            if read { readable(list, kind, view, staged, stores) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -9696,9 +9831,10 @@ impl State {
         };
         let view = match parsed {
             ParsedRecord::Staged(r) if staged_here => {
-                // Fused single-lookup quick + take: avoids re-hashing `carried_check`
-                // and re-indexing `TABLE`/`PLACED_TABLE` on every first sight or owed read.
-                let got = match stage::quick_or_take(&r, &self.live, |q| {
+                // Fused single-lookup quick + take using pre-captured `stage_ctx`:
+                // avoids re-hashing `carried_check`, re-indexing `TABLE`/`PLACED_TABLE`,
+                // and reloading per-entry global atomics.
+                let got = match stage::quick_or_take_ctx(&r, &self.live, stage_ctx, |q| {
                     let n = stage::numbered(q.index)?;
                     if !self.seen.named.test(n) {
                         return None;
@@ -9840,7 +9976,9 @@ impl State {
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
-                constants(index)
+                // The null constant slot is list-immutable: mark `Own::None` so `from_before`
+                // carries identical null constant records without rebuilding.
+                Some(Entry { word: index, owed: false, lasts: Lasts::List, own: Own::None })
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
@@ -9858,7 +9996,43 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Some(Constants::At(buffer, offset)) => {
+                Some(Constants::Card(raw, offset)) => {
+                    if let Some(t) = touched_counts.as_deref_mut() {
+                        *t = true;
+                    }
+                    let aligned = u64::from(size).next_multiple_of(256);
+                    let key = (heap_key, raw as usize, offset, aligned);
+                    let index = if let Some(&cached) = self.const_views.get(&key) {
+                        cached
+                    } else {
+                        // SAFETY: `raw` is a `Shadow::buffer` held alive by `list` for the submission.
+                        let Some(buffer) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                            return None;
+                        };
+                        let index = self.single(heap_key, host)?;
+                        host.raw_at_held(index, buffer, offset, aligned);
+                        self.const_views.insert(key, index);
+                        index
+                    };
+                    count(constant_kind);
+                    count(constant_made_kind);
+                    constants(index)
+                }
+                Some(Constants::Scratch(raw, offset)) => {
+                    if let Some(t) = touched_counts.as_deref_mut() {
+                        *t = true;
+                    }
+                    // SAFETY: `raw` is a scratch upload buffer held alive by `list` for the submission.
+                    let Some(buffer) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
+                        return None;
+                    };
+                    let index = self.single(heap_key, host)?;
+                    host.raw_at_held(index, buffer, offset, u64::from(size).next_multiple_of(256));
+                    count(constant_kind);
+                    count(constant_made_kind);
+                    constants(index)
+                }
+                Some(Constants::Owned(buffer, offset)) => {
                     if let Some(t) = touched_counts.as_deref_mut() {
                         *t = true;
                     }
@@ -9910,6 +10084,7 @@ impl State {
     /// memory made readable as `kind`, the layout's class of the entry. The
     /// null slot where the record names no view; None if no single slot is
     /// free.
+    #[allow(clippy::too_many_arguments)]
     fn view_entry(
         &mut self,
         list: &HostList,
@@ -9918,6 +10093,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
         raw: [u64; 4],
+        stores: bool,
     ) -> Option<u32> {
         let list_id = list.id();
         let cacheable = raw != NO_RECORD && kind != ResourceType::Uav;
@@ -9932,7 +10108,7 @@ impl State {
                 _ => crate::descriptor::view(handle),
             };
             if let Some(view) = view {
-                let steady = readable(list, kind, &view, None);
+                let steady = readable(list, kind, &view, None, stores);
                 if matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
                     if let Some(entry) = self.byte_views.get_mut(&(heap_key, raw)) {
                         entry.1 = list_id;
@@ -9956,7 +10132,7 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        let steady = readable(list, kind, &view, None);
+        let steady = readable(list, kind, &view, None, stores);
         if cacheable && matches!(steady, Some(Steady::Held { .. } | Steady::Any)) {
             self.byte_views.insert((heap_key, raw), (index, list_id));
         }
@@ -9969,6 +10145,7 @@ impl State {
     /// single slot of the stage's own list; the view's memory made readable
     /// as `kind`, the layout's class of the entry. None if no single slot is
     /// free.
+    #[allow(clippy::too_many_arguments)]
     fn twin_entry(
         &mut self,
         list: &HostList,
@@ -9977,12 +10154,13 @@ impl State {
         view: &View,
         twin: &View,
         kind: ResourceType,
+        stores: bool,
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, view, None);
+        readable(list, kind, view, None, stores);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
     }
@@ -10025,12 +10203,12 @@ impl State {
     /// through. Made at the list's first such entry, held with its other
     /// dynamic slots; kept in `list_views` under no chunk.
     fn null_constants(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if let Some(&(_, _, index)) = self.list_views.iter().find(|&&(h, c, _)| h == heap_key && c == 0) {
-            return Some(index);
+        if self.null_const_slot.0 == heap_key {
+            return Some(self.null_const_slot.1);
         }
         let index = self.single(heap_key, host)?;
         host.null_raw_at_held(index);
-        self.list_views.push((heap_key, 0, index));
+        self.null_const_slot = (heap_key, index);
         Some(index)
     }
 
@@ -10739,6 +10917,7 @@ impl State {
                         offset: off,
                         dst_stride,
                     });
+                    self.has_rect_indirect_cache = true;
                     (Some(buf), raw, off, DRAW, dst_stride)
                 }
             } else if parts.is_some() {
@@ -11268,6 +11447,7 @@ fn readable(
     kind: ResourceType,
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
+    stores: bool,
 ) -> Option<Steady> {
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
@@ -11399,7 +11579,7 @@ fn readable(
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() {
+            if stores {
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

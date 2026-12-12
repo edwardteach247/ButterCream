@@ -49,12 +49,14 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn wanted() -> bool {
+#[inline]
+pub(crate) fn wanted() -> bool {
     (crate::dlssfg::generated_each() > 0 || crate::sharpen::strength() > 0.0) && !crate::dlss::answers()
 }
 
+#[inline]
 pub(crate) fn follows(p: &crate::pipeline::host::HostPipeline) -> bool {
-    p.stages.iter().any(|s| s.shader.taa2) && wanted()
+    wanted() && p.stages.iter().any(|s| s.shader.taa2)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

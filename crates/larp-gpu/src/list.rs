@@ -1609,25 +1609,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 saw_buffer = true;
                 if scoped_on && !need_null_uav && len > 0 {
                     if scoped_multi {
-                        match crate::shadow::existing_copies(addr as u64, len, &mut copy_scratch) {
-                            crate::shadow::ExistingCopies::Scoped(_) => {
-                                use windows::core::Interface;
-                                for shadow in copy_scratch.drain(..) {
-                                    let raw = shadow.buffer.as_raw() as usize;
-                                    if !scoped_bufs.contains(&raw) {
-                                        scoped_bufs.push(raw);
-                                        list.hold_copy(&shadow);
-                                        host.push(Barrier {
-                                            kind: 2,
-                                            flags: 0,
-                                            first: raw as This,
-                                            second: 0,
-                                            last: 0,
-                                        });
-                                    }
-                                }
+                        match crate::shadow::existing_copies_with(addr as u64, len, &mut copy_scratch, |shadow| {
+                            use windows::core::Interface;
+                            let raw = shadow.buffer.as_raw() as usize;
+                            if !scoped_bufs.contains(&raw) {
+                                scoped_bufs.push(raw);
+                                list.hold_copy(shadow);
+                                host.push(Barrier {
+                                    kind: 2,
+                                    flags: 0,
+                                    first: raw as This,
+                                    second: 0,
+                                    last: 0,
+                                });
                             }
-                            crate::shadow::ExistingCopies::NoneBacked => {}
+                        }) {
+                            crate::shadow::ExistingCopies::Scoped(_)
+                            | crate::shadow::ExistingCopies::NoneBacked => {}
                             crate::shadow::ExistingCopies::Fallback => {
                                 need_null_uav = true;
                             }
@@ -2946,13 +2944,17 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        crate::gametaa::dispatching(this);
+        if crate::gametaa::wanted() {
+            crate::gametaa::dispatching(this);
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        crate::gametaa::dispatching(this);
+        if crate::gametaa::wanted() {
+            crate::gametaa::dispatching(this);
+        }
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
