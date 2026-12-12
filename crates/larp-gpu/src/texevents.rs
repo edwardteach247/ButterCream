@@ -188,6 +188,18 @@ impl Shape {
             start < to && start + self.len.max(1) > from
         }
     }
+
+    fn max_end(&self, start: u64) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs
+                .iter()
+                .map(|&(at, len)| start.saturating_add(at).saturating_add(len))
+                .max()
+                .unwrap_or_else(|| start.saturating_add(1))
+        } else {
+            start.saturating_add(self.len.max(1))
+        }
+    }
 }
 
 /// The footprints of the subresources from `first` on of a texture with
@@ -504,7 +516,7 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Undrained off-thread early-prewarmed textures (`make_early`) bounded to prevent
 /// unbounded streaming bursts from spiking VRAM ahead of drains (`larpcity/larp` #3092).
-const EARLY_MAX_COUNT: u64 = 256;
+const EARLY_MAX_COUNT: u64 = 512;
 const EARLY_MAX_BYTES: u64 = 64 << 20;
 static EARLY_UNDRAINED_COUNT: AtomicU64 = AtomicU64::new(0);
 static EARLY_UNDRAINED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -1005,6 +1017,9 @@ impl Registry {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
             self.evicted.push(e);
+            if !crate::mips::is_handle(address) {
+                self.recompute_title_envelope();
+            }
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
@@ -1016,12 +1031,50 @@ impl Registry {
         }
     }
 
+    fn note_title_insert(&self, address: u64, shape: &Shape) {
+        if !crate::mips::is_handle(address) {
+            let end = shape.max_end(address);
+            TITLE_ADDR_MIN.fetch_min(address, Relaxed);
+            TITLE_ADDR_MAX.fetch_max(end, Relaxed);
+            TITLE_ADDR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn recompute_title_envelope(&self) {
+        let mut count = 0usize;
+        let mut min = u64::MAX;
+        let mut max = 0u64;
+        for (&a, e) in &self.entries {
+            if !crate::mips::is_handle(a) {
+                count += 1;
+                if a < min {
+                    min = a;
+                }
+                let end = e.shape.max_end(a);
+                if end > max {
+                    max = end;
+                }
+            }
+        }
+        TITLE_ADDR_MIN.store(min, Relaxed);
+        TITLE_ADDR_MAX.store(max, Relaxed);
+        TITLE_ADDR_COUNT.store(count, std::sync::atomic::Ordering::Release);
+    }
+
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
         let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
         before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
     }
 }
+
+/// Lock-free conservative envelope of non-mip-handle (title memory) entries in
+/// `REGISTRY`: lets `texevents::ours` (called on every DirectStorage write)
+/// skip acquiring the global `REGISTRY` mutex when the written range cannot
+/// intersect any placed title texture (eliminates ~57k locks/5s).
+static TITLE_ADDR_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_ADDR_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static TITLE_ADDR_MAX: AtomicU64 = AtomicU64::new(0);
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
@@ -1863,6 +1916,7 @@ pub(crate) fn placed(view: &View) {
                 old.hosted.leave();
                 r.evicted.push(old);
             }
+            r.note_title_insert(address, &shape);
             told(address);
         } else if let Some(e) = r.entries.get_mut(&address)
             && Arc::ptr_eq(&e.hosted, &hosted)
@@ -3176,8 +3230,16 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    if TITLE_ADDR_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let env_min = TITLE_ADDR_MIN.load(Relaxed);
+    let env_max = TITLE_ADDR_MAX.load(Relaxed);
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
+        if end <= env_min || start >= env_max {
+            continue;
+        }
         with_registry(|r| {
             let hit = r.meeting(start, end);
             if hit.is_empty() {

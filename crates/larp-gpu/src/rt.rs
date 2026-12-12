@@ -597,8 +597,9 @@ struct TransientUavPool {
     total_bytes: u64,
 }
 
-const TRANSIENT_UAV_MAX_ITEMS: usize = 12;
-const TRANSIENT_UAV_MAX_BYTES: u64 = 32 << 20;
+const TRANSIENT_UAV_MAX_ITEMS: usize = 16;
+const TRANSIENT_UAV_MAX_BYTES_LOW: u64 = 32 << 20;
+const TRANSIENT_UAV_MAX_BYTES: u64 = 64 << 20;
 
 static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool {
     items: Vec::new(),
@@ -608,9 +609,14 @@ static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool
 impl Drop for RecycledUav {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
+        let limit = if crate::cardmem::low_vram() {
+            TRANSIENT_UAV_MAX_BYTES_LOW
+        } else {
+            TRANSIENT_UAV_MAX_BYTES
+        };
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.items.len() < TRANSIENT_UAV_MAX_ITEMS
-            && pool.total_bytes.saturating_add(self.cap) <= TRANSIENT_UAV_MAX_BYTES
+            && pool.total_bytes.saturating_add(self.cap) <= limit
         {
             pool.total_bytes += self.cap;
             pool.items.push((self.cap, res));

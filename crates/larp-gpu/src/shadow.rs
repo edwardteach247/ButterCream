@@ -2112,6 +2112,9 @@ pub(crate) fn let_go_idle() {
         SWEEP_LEN.store(nl, Ordering::Relaxed);
         let removed: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         LOOSE_COUNT.store(map.len(), Ordering::Release);
+        if !removed.is_empty() {
+            LOOSE_GEN.fetch_add(1, Ordering::Release);
+        }
         removed
     };
     if !gone.is_empty() {
@@ -5544,74 +5547,174 @@ fn barrier_copy_cache_enabled() -> bool {
     })
 }
 
-const BARRIER_CACHE_CAP: usize = 16;
+/// 512 sets × 2 ways = 1024 entries (covers all ~868 distinct barriered
+/// buffers per frame with 2-way conflict immunity and O(1) lookup).
+const BARRIER_CACHE_SETS: usize = 512;
 
-struct BarrierCacheEntry {
+#[derive(Default)]
+enum CachedCopies {
+    #[default]
+    Empty,
+    Single(Arc<Shadow>),
+    Multi(Vec<Arc<Shadow>>),
+    NoneBacked,
+    Fallback,
+}
+
+#[derive(Default)]
+struct BarrierCacheSlot {
     address: u64,
     len: u64,
-    none_backed: bool,
-    copies: Vec<Arc<Shadow>>,
+    epoch: u32,
+    copies: CachedCopies,
+}
+
+#[derive(Default)]
+struct BarrierCacheSet {
+    ways: [BarrierCacheSlot; 2],
+    lru: u8,
+    has_arcs: bool,
 }
 
 struct BarrierCopyCache {
     opened: u64,
-    entries: Vec<BarrierCacheEntry>,
+    loose_gen: u64,
+    epoch: u32,
+    sets: Option<Box<[BarrierCacheSet]>>,
+    /// Set indices currently holding at least one `Single`/`Multi` `Arc<Shadow>`
+    /// so `sync()` drops stale `Arc`s promptly without scanning all 512 sets.
+    arc_sets: Vec<u16>,
 }
 
 impl BarrierCopyCache {
     const fn new() -> Self {
         Self {
             opened: u64::MAX,
-            entries: Vec::new(),
+            loose_gen: u64::MAX,
+            epoch: 0,
+            sets: None,
+            arc_sets: Vec::new(),
         }
     }
 
-    fn sync(&mut self, opened: u64) {
-        if self.opened != opened {
+    #[inline(always)]
+    fn set_idx(address: u64, len: u64) -> usize {
+        let h = address
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(27);
+        ((h >> 55) as usize) & (BARRIER_CACHE_SETS - 1)
+    }
+
+    #[inline]
+    fn sets_mut(&mut self) -> &mut [BarrierCacheSet] {
+        self.sets.get_or_insert_with(|| {
+            std::iter::repeat_with(BarrierCacheSet::default)
+                .take(BARRIER_CACHE_SETS)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+    }
+
+    #[inline]
+    fn sync(&mut self, opened: u64, loose_gen: u64) {
+        if self.opened != opened || self.loose_gen != loose_gen {
             self.opened = opened;
-            self.entries.clear();
+            self.loose_gen = loose_gen;
+            if let Some(sets) = self.sets.as_deref_mut() {
+                for &idx in &self.arc_sets {
+                    let s = &mut sets[usize::from(idx)];
+                    s.ways[0].copies = CachedCopies::Empty;
+                    s.ways[1].copies = CachedCopies::Empty;
+                    s.has_arcs = false;
+                }
+            }
+            self.arc_sets.clear();
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.epoch = 1;
+                if let Some(sets) = self.sets.as_deref_mut() {
+                    for s in sets.iter_mut() {
+                        s.ways[0].epoch = 0;
+                        s.ways[1].epoch = 0;
+                    }
+                }
+            }
         }
     }
 
+    #[inline]
     fn lookup_with(
         &mut self,
         opened: u64,
+        loose_gen: u64,
         address: u64,
         len: u64,
         on_copy: &mut impl FnMut(&Arc<Shadow>),
     ) -> Option<ExistingCopies> {
-        self.sync(opened);
-        let pos = self.entries.iter().position(|e| e.address == address && e.len == len)?;
-        if pos > 0 {
-            self.entries[..=pos].rotate_right(1);
-        }
-        let e = &self.entries[0];
-        if e.none_backed {
-            Some(ExistingCopies::NoneBacked)
-        } else {
-            for shadow in &e.copies {
-                on_copy(shadow);
+        self.sync(opened, loose_gen);
+        let sets = self.sets.as_deref_mut()?;
+        let ep = self.epoch;
+        let s = &mut sets[Self::set_idx(address, len)];
+        for way in 0..2 {
+            let slot = &s.ways[way];
+            if slot.epoch == ep && slot.address == address && slot.len == len {
+                s.lru = (way ^ 1) as u8;
+                return Some(match &slot.copies {
+                    CachedCopies::Single(shadow) => {
+                        on_copy(shadow);
+                        ExistingCopies::Scoped(1)
+                    }
+                    CachedCopies::Multi(list) => {
+                        for shadow in list {
+                            on_copy(shadow);
+                        }
+                        ExistingCopies::Scoped(list.len())
+                    }
+                    CachedCopies::NoneBacked => ExistingCopies::NoneBacked,
+                    CachedCopies::Fallback => ExistingCopies::Fallback,
+                    CachedCopies::Empty => return None,
+                });
             }
-            Some(ExistingCopies::Scoped(e.copies.len()))
         }
+        None
     }
 
-    fn insert(&mut self, opened: u64, address: u64, len: u64, none_backed: bool, copies: &[Arc<Shadow>]) {
-        self.sync(opened);
-        if let Some(pos) = self.entries.iter().position(|e| e.address == address && e.len == len) {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= BARRIER_CACHE_CAP {
-            self.entries.pop();
+    fn insert(
+        &mut self,
+        opened: u64,
+        loose_gen: u64,
+        address: u64,
+        len: u64,
+        copies: CachedCopies,
+    ) {
+        self.sync(opened, loose_gen);
+        let holds_arc = matches!(copies, CachedCopies::Single(_) | CachedCopies::Multi(_));
+        let ep = self.epoch;
+        let set_i = Self::set_idx(address, len);
+        let sets = self.sets_mut();
+        let s = &mut sets[set_i];
+        let way = if s.ways[0].epoch == ep && s.ways[0].address == address && s.ways[0].len == len {
+            0
+        } else if s.ways[1].epoch == ep && s.ways[1].address == address && s.ways[1].len == len {
+            1
+        } else if s.ways[0].epoch != ep {
+            0
+        } else if s.ways[1].epoch != ep {
+            1
+        } else {
+            (s.lru & 1) as usize
+        };
+        s.ways[way] = BarrierCacheSlot {
+            address,
+            len,
+            epoch: ep,
+            copies,
+        };
+        s.lru = (way ^ 1) as u8;
+        if holds_arc && !s.has_arcs {
+            s.has_arcs = true;
+            self.arc_sets.push(set_i as u16);
         }
-        self.entries.insert(
-            0,
-            BarrierCacheEntry {
-                address,
-                len,
-                none_backed,
-                copies: copies.to_vec(),
-            },
-        );
     }
 }
 
@@ -5712,13 +5815,15 @@ pub(crate) fn existing_copies_with(
         return ExistingCopies::Scoped(1);
     }
     let use_cache = barrier_copy_cache_enabled();
-    let loose_zero = LOOSE_COUNT.load(Ordering::Acquire) == 0;
-    let opened = if use_cache && loose_zero {
+    let cache_key = if use_cache {
         let o = OPENED.load(Ordering::Acquire);
-        if let Some(hit) = BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup_with(o, address, len, &mut on_copy)) {
+        let lg = LOOSE_GEN.load(Ordering::Acquire);
+        if let Some(hit) =
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.lookup_with(o, lg, address, len, &mut on_copy))
+        {
             return hit;
         }
-        Some(o)
+        Some((o, lg))
     } else {
         None
     };
@@ -5731,6 +5836,12 @@ pub(crate) fn existing_copies_with(
         let map = buffers();
         collect_overlapping_entries(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
     }) else {
+        if let Some((o, lg)) = cache_key
+            && OPENED.load(Ordering::Acquire) == o
+            && LOOSE_GEN.load(Ordering::Acquire) == lg
+        {
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+        }
         return ExistingCopies::Fallback;
     };
     // Check loose windows only when at least one window is alive (0 in steady-state gameplay).
@@ -5745,6 +5856,13 @@ pub(crate) fn existing_copies_with(
             }
             if scratch.len() >= MAX_SCOPED_BARRIER_COPIES {
                 scratch.clear();
+                if let Some((o, lg)) = cache_key
+                    && OPENED.load(Ordering::Acquire) == o
+                    && LOOSE_GEN.load(Ordering::Acquire) == lg
+                {
+                    BARRIER_COPY_CACHE
+                        .with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+                }
                 return ExistingCopies::Fallback;
             }
             scratch.push(Arc::clone(s));
@@ -5752,25 +5870,36 @@ pub(crate) fn existing_copies_with(
     }
     if !scratch.is_empty() {
         let n = scratch.len();
-        if let Some(o) = opened
+        if let Some((o, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
-            && LOOSE_COUNT.load(Ordering::Acquire) == 0
+            && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, false, scratch));
+            let cached = if n == 1 {
+                CachedCopies::Single(Arc::clone(&scratch[0]))
+            } else {
+                CachedCopies::Multi(scratch.clone())
+            };
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, cached));
         }
         for shadow in scratch.drain(..) {
             on_copy(&shadow);
         }
         ExistingCopies::Scoped(n)
     } else if found_enclosing && !crate::pager::in_arena(address as usize, len as usize) {
-        if let Some(o) = opened
+        if let Some((o, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
-            && LOOSE_COUNT.load(Ordering::Acquire) == 0
+            && LOOSE_GEN.load(Ordering::Acquire) == lg
         {
-            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, address, len, true, &[]));
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::NoneBacked));
         }
         ExistingCopies::NoneBacked
     } else {
+        if let Some((o, lg)) = cache_key
+            && OPENED.load(Ordering::Acquire) == o
+            && LOOSE_GEN.load(Ordering::Acquire) == lg
+        {
+            BARRIER_COPY_CACHE.with_borrow_mut(|c| c.insert(o, lg, address, len, CachedCopies::Fallback));
+        }
         ExistingCopies::Fallback
     }
 }
@@ -6830,6 +6959,9 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 /// Fast lock-free count of entries in [`LOOSE`] (updated under `LOOSE` lock).
 static LOOSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Monotonic generation bumped on every [`LOOSE`] insert or removal so
+/// `BARRIER_COPY_CACHE` stays active even when loose windows exist.
+static LOOSE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -6904,6 +7036,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         note(&shadow);
         map.insert((start, len), shadow.clone());
         LOOSE_COUNT.store(map.len(), Ordering::Release);
+        LOOSE_GEN.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
@@ -6963,6 +7096,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     crate::cardmem::placeline::note(&shadow);
     map.insert((start, len), shadow.clone());
     LOOSE_COUNT.store(map.len(), Ordering::Release);
+    LOOSE_GEN.fetch_add(1, Ordering::Release);
     crate::descriptor::stage::changed(start, start + len);
     crate::bufahead::note_created();
     Some(shadow)
@@ -6994,6 +7128,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
             }
             let old = map.remove(&(start, len));
             LOOSE_COUNT.store(map.len(), Ordering::Release);
+            LOOSE_GEN.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + len);
             old
         };

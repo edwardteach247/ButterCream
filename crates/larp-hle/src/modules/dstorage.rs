@@ -289,6 +289,13 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// `FILE_FLAG_OVERLAPPED` reopened handle for Win11 `IoRing` reads so all 8
+    /// worker threads execute concurrently without serializing on the Windows
+    /// kernel synchronous `FILE_OBJECT->Lock` (`file` stays synchronous for `seek_read`).
+    overlapped: Option<std::fs::File>,
+    /// Cached OS-immutable file length (`FILE_SHARE_READ` read-only archive):
+    /// avoids per-request `GetFileInformationByHandle` (`metadata().len()`) syscalls.
+    file_len: Option<u64>,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
@@ -303,8 +310,31 @@ impl File {
         // Keep per-worker reopened handles enabled on SSDs and unknown volumes,
         // and only serialize through the shared handle on spinning HDDs (`Some(true)`).
         let hdd = seeks == Some(true);
+        let file_len = file.metadata().ok().map(|m| m.len());
+        let overlapped = if !hdd {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile,
+            };
+            const GENERIC_READ: u32 = 0x8000_0000;
+            // SAFETY: `file` is an open read-only handle; returned handle is owned by us.
+            let handle = unsafe {
+                ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OVERLAPPED)
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                // SAFETY: newly created handle owned solely by `overlapped`.
+                Some(unsafe { std::fs::File::from_raw_handle(handle) })
+            }
+        } else {
+            None
+        };
         Self {
             file,
+            overlapped,
+            file_len,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(hdd),
             id,
@@ -1468,17 +1498,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     } else {
         None
     };
-    if let Some(key) = zlib_only_key
-        && let Some(cached) = zlib_ram_cache().get(&key)
-    {
-        let n = cached.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&cached[..n]);
-                Ok(n)
-            })
-        })?;
-        return Ok(Served::Stored);
+    let mut zlib_admit = false;
+    if let Some(key) = zlib_only_key {
+        match zlib_ram_cache().lookup_or_admit(&key) {
+            ZlibLookup::Hit(cached) => {
+                let n = cached.len().min(size);
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out[..n].copy_from_slice(&cached[..n]);
+                        Ok(n)
+                    })
+                })?;
+                return Ok(Served::Stored);
+            }
+            ZlibLookup::Admit => zlib_admit = true,
+            ZlibLookup::Skip => {}
+        }
     }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
@@ -1493,7 +1528,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         crate::exitgame::patch_inflated(&mut scratch[..n]);
         if let Some(wanted) = &wanted {
             kept = stats::timed(Phase::Store, || wanted.keep(&scratch[..n]));
-        } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
+        } else if zlib_admit && zlib_ram_cache().accepts(n) {
             cache_bytes = Some(Arc::from(&scratch[..n]));
         }
         stats::timed(Phase::Write, || {
@@ -1513,7 +1548,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 }
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-                } else if zlib_only_key.is_some() && zlib_ram_cache().accepts(n) {
+                } else if zlib_admit && zlib_ram_cache().accepts(n) {
                     cache_bytes = Some(Arc::from(&out[..n]));
                 }
                 Ok(n)
@@ -1637,15 +1672,27 @@ fn below_normal() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
-/// Bounded 16-shard in-memory LRU/FIFO cache for hot zlib-only file chunks
-/// (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `128` MiB, `0` disables).
+/// Bounded 16-shard 2-hit-admitted in-memory cache for genuinely repeated
+/// zlib-only file chunks (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `64` MiB,
+/// `0` disables). A per-shard 256-entry key-hash admission ring prevents
+/// one-shot streaming chunks (99.8% of misses) from allocating/copying/evicting
+/// payloads, saving ~378 MB/s heap churn and ~60 MiB RAM.
 const ZLIB_CACHE_SHARDS: usize = 16;
 const ZLIB_CACHE_MAX_ENTRY: usize = 2 << 20;
+const ZLIB_ADMIT_RING: usize = 256;
+
+enum ZlibLookup {
+    Hit(Arc<[u8]>),
+    Admit,
+    Skip,
+}
 
 struct ZlibShard {
     map: std::collections::HashMap<store::Key, Arc<[u8]>>,
     order: std::collections::VecDeque<store::Key>,
     bytes: usize,
+    seen: [u64; ZLIB_ADMIT_RING],
+    seen_pos: u8,
 }
 
 struct ZlibRamCache {
@@ -1663,6 +1710,8 @@ impl ZlibRamCache {
                     map: std::collections::HashMap::new(),
                     order: std::collections::VecDeque::new(),
                     bytes: 0,
+                    seen: [0; ZLIB_ADMIT_RING],
+                    seen_pos: 0,
                 })
             }),
         }
@@ -1678,14 +1727,31 @@ impl ZlibRamCache {
         key.shard_index() & (ZLIB_CACHE_SHARDS - 1)
     }
 
-    fn get(&self, key: &store::Key) -> Option<Arc<[u8]>> {
+    #[inline]
+    fn key_tag(key: &store::Key) -> u64 {
+        let mut h = (key.shard_index() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 30;
+        h.max(1)
+    }
+
+    fn lookup_or_admit(&self, key: &store::Key) -> ZlibLookup {
         if self.shard_budget == 0 {
-            return None;
+            return ZlibLookup::Skip;
         }
-        let shard = self.shards[Self::shard_of(key)]
+        let mut shard = self.shards[Self::shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        shard.map.get(key).cloned()
+        if let Some(hit) = shard.map.get(key) {
+            return ZlibLookup::Hit(hit.clone());
+        }
+        let tag = Self::key_tag(key);
+        if shard.seen.contains(&tag) {
+            return ZlibLookup::Admit;
+        }
+        let pos = shard.seen_pos as usize;
+        shard.seen[pos] = tag;
+        shard.seen_pos = shard.seen_pos.wrapping_add(1);
+        ZlibLookup::Skip
     }
 
     fn insert(&self, key: store::Key, bytes: Arc<[u8]>) {
@@ -1872,7 +1938,10 @@ fn check_file_range(request: &Request) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = match state.file_len {
+        Some(len) => len,
+        None => state.file.metadata().map_err(|error| from_win32(&error))?.len(),
+    };
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -1914,17 +1983,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let use_ioring = ioring::enabled();
-    let owned = (!use_ioring).then(|| entry.reader()).flatten();
-    let file = owned.as_ref().unwrap_or(&entry.file);
+    let owned = (!use_ioring || entry.overlapped.is_none()).then(|| entry.reader()).flatten();
+    let sync_file = owned.as_ref().unwrap_or(&entry.file);
+    let ioring_file = entry.overlapped.as_ref().unwrap_or(sync_file);
     let mut done = 0;
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
         let read_res = if use_ioring {
-            ioring::read(file, &mut out[done..], request.offset + done as u64)
+            ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..], request.offset + done as u64)
         } else {
-            file.seek_read(&mut out[done..], request.offset + done as u64)
+            sync_file.seek_read(&mut out[done..], request.offset + done as u64)
         };
         match read_res {
             Ok(0) => break Err(END_OF_FILE),
@@ -2113,5 +2183,23 @@ mod queue_tests {
         assert_eq!(order, vec![3, 2, 1, 0]);
         // Virtual-clock advance reflects 10x per priority tier ([1000, 100, 10, 1]).
         assert_eq!(lanes.clock, [64 * 1000, 64 * 100, 64 * 10, 64]);
+    }
+
+    #[test]
+    fn zlib_ram_cache_two_hit_admission_skips_one_shot_chunks() {
+        let cache = ZlibRamCache::new(64 << 20);
+        assert!(cache.accepts(1024));
+        let k1 = store::Key::from_seed(1);
+        let k2 = store::Key::from_seed(2);
+        // First sight is Skip (do not allocate/insert one-shot streaming chunks).
+        assert!(matches!(cache.lookup_or_admit(&k1), ZlibLookup::Skip));
+        assert!(matches!(cache.lookup_or_admit(&k2), ZlibLookup::Skip));
+        // Second sight of k1 promotes to Admit; after insert, third sight Hits.
+        assert!(matches!(cache.lookup_or_admit(&k1), ZlibLookup::Admit));
+        cache.insert(k1, Arc::from([42u8; 1024].as_slice()));
+        match cache.lookup_or_admit(&k1) {
+            ZlibLookup::Hit(data) => assert_eq!(data.len(), 1024),
+            _ => panic!("expected cache hit after 2-hit admission"),
+        }
     }
 }

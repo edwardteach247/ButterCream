@@ -285,6 +285,17 @@ impl OnList {
         m.marks.clear();
         (m.on, m.pix_open, m.closed, m.probed) = (false, false, 0, false);
     }
+
+    /// Lock-free reset for a uniquely owned `HostList` (`HostList::release_owned`).
+    pub(crate) fn reset_owned(&mut self) {
+        if !on() && *self.key.get_mut() == 0 {
+            return;
+        }
+        *self.key.get_mut() = 0;
+        let m = self.marks.get_mut().unwrap_or_else(|e| e.into_inner());
+        m.marks.clear();
+        (m.on, m.pix_open, m.closed, m.probed) = (false, false, 0, false);
+    }
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one

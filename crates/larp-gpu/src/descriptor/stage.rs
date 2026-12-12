@@ -241,6 +241,7 @@ fn heap() -> Option<&'static Heap> {
 
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
+#[allow(dead_code)]
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
@@ -738,6 +739,14 @@ impl Live {
         self.0
     }
 
+    /// Detaches and returns this list's serial (`0` if not live) so a batched
+    /// lander wakeup can retire many serials under one `ORDER` lock via
+    /// [`end_live_batch`].
+    #[inline]
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
         if self.0 == 0 {
@@ -751,6 +760,24 @@ impl Live {
         self.0 = 0;
         let_go(ready);
     }
+}
+
+/// Ends a batch of detached [`Live`] serials under a single `ORDER` lock and
+/// drops any newly ready staged views outside the lock.
+pub(crate) fn end_live_batch(serials: &[u64]) {
+    if serials.is_empty() {
+        return;
+    }
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        for &serial in serials {
+            if serial != 0 {
+                order.live.remove(&serial);
+            }
+        }
+        order.ready()
+    };
+    let_go(ready);
 }
 
 impl Drop for Live {
@@ -1087,6 +1114,9 @@ pub(crate) struct Kept {
     /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
     /// answers no more.
     met: AtomicBool,
+    /// Cached `super::host::is_texture_view(&self.view)` (packs into padding
+    /// next to `met` with zero extra struct size).
+    is_texture: bool,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -1698,8 +1728,10 @@ fn stage_tls_cache_enabled() -> bool {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
             tracing::info!(
                 on,
-                slots = STAGE_TLS_SLOTS,
-                "stage: 2048-entry SoA TLS cache for TABLE + PLACED_TABLE (LARP_STAGE_TLS_CACHE)"
+                sets = STAGE_TLS_SETS,
+                ways = 2,
+                shared_sets = STAGE_TLS_SHARED_SETS,
+                "stage: 2-way 4096-entry cacheline-aligned TLS cache for TABLE + PLACED_TABLE + SHARED (LARP_STAGE_TLS_CACHE)"
             );
             on
         });
@@ -1709,33 +1741,71 @@ fn stage_tls_cache_enabled() -> bool {
     init()
 }
 
-const STAGE_TLS_SLOTS: usize = 2048;
-const STAGE_TLS_SHARED_SLOTS: usize = 64;
+/// 2048 sets × 2 ways = 4096 entries (covers the ~4.1k live kept views in-world
+/// with 2-way conflict immunity); each `TlsSet` is exactly one 64-byte cache line
+/// (`2048 * 64 B = 128 KiB`, fitting easily in Zen 4's 1 MiB private L2).
+const STAGE_TLS_SETS: usize = 2048;
+/// 256 sets × 2 ways = 512 entries (covers the ~195 live `SHARED` views with >2.5×
+/// headroom and 2-way conflict immunity; `256 * 64 B = 16 KiB`).
+const STAGE_TLS_SHARED_SETS: usize = 256;
 /// Refresh every 2 frames (strictly `< IDLE_FRAMES = 4`) so `sweep()` keeps live views warm.
 const STAGE_TLS_FRAME_MASK: u64 = !1;
 const TLS_TEX_BIT: u32 = 1u32 << 31;
 
+/// Single 64-byte cache line holding both ways of a 2-way set (tag, packed
+/// index+texture bit, epoch, `kept` pointer, and 1-bit LRU victim index).
+/// Both `on_quick` and `Found` hit in ONE cache-line access with zero secondary
+/// array lookup.
 #[derive(Clone, Copy)]
-#[repr(C, align(16))]
-struct TlsKey {
-    tag: u64,
-    packed: u32,
-    epoch: u32,
+#[repr(C, align(64))]
+struct TlsSet {
+    tag: [u64; 2],
+    packed: [u32; 2],
+    epoch: [u32; 2],
+    kept: [*const Kept; 2],
+    lru: u8,
 }
 
-impl TlsKey {
-    const EMPTY: Self = Self { tag: 0, packed: 0, epoch: 0 };
+impl TlsSet {
+    const EMPTY: Self = Self {
+        tag: [0; 2],
+        packed: [0; 2],
+        epoch: [0; 2],
+        kept: [std::ptr::null(); 2],
+        lru: 0,
+    };
+}
+
+/// Single 64-byte cache line holding both ways of a 2-way `SHARED` set.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct SharedSet {
+    tag: [u64; 2],
+    epoch: [u32; 2],
+    kept: [*const Kept; 2],
+    lru: u8,
+}
+
+impl SharedSet {
+    const EMPTY: Self = Self {
+        tag: [0; 2],
+        epoch: [0; 2],
+        kept: [std::ptr::null(); 2],
+        lru: 0,
+    };
 }
 
 /// Loop-invariant context captured once per `State::stand` / `read_entry` batch
-/// so per-entry `quick_or_take_ctx` / `read_staged_ctx` avoid reloading 4 global
-/// atomics (`placed_active`, `stage_tls_cache_enabled`, `moved`, `frame::current`)
-/// on every descriptor entry.
+/// so per-entry `quick_or_take_ctx` / `read_staged_ctx` avoid reloading global
+/// atomics (`placed_active`, `stage_tls_cache_enabled`, `moved`, `frame::current`,
+/// and `REGION` `OnceLock` base/slots) on every descriptor entry.
 #[derive(Clone, Copy)]
 pub(crate) struct StageLookupCtx {
-    moved: u64,
+    pub(crate) moved: u64,
     frame_bucket: u64,
-    placed_active: bool,
+    heap_base: u32,
+    heap_slots: u32,
+    pub(crate) placed_active: bool,
     use_tls: bool,
 }
 
@@ -1748,12 +1818,28 @@ impl StageLookupCtx {
         } else {
             0
         };
+        let (heap_base, heap_slots) = match REGION.get() {
+            Some(h) => (h.base, h.slots),
+            None => (0, 0),
+        };
         Self {
             moved: moved_val,
             frame_bucket,
+            heap_base,
+            heap_slots,
             placed_active: super::bound::placed_active(),
             use_tls,
         }
+    }
+
+    /// Fast inline equivalent of [`numbered`] using the pre-captured `REGION`
+    /// `(base, slots)` (avoids `~55k/f` `OnceLock` loads inside `State::stand`).
+    #[inline(always)]
+    pub(crate) fn numbered(&self, index: u32) -> Option<usize> {
+        index
+            .checked_sub(self.heap_base)
+            .filter(|&n| n < self.heap_slots)
+            .map(|n| n as usize)
     }
 }
 
@@ -1761,41 +1847,40 @@ struct StageTlsCache {
     moved: u64,
     frame_bucket: u64,
     epoch: u32,
-    keys: [TlsKey; STAGE_TLS_SLOTS],
-    kepts: [*const Kept; STAGE_TLS_SLOTS],
-    /// 64-entry direct-mapped TLS cache for kept-by-address [`SHARED`] views
-    /// (`take_placed_ctx`, ~3k/f): shares `self.epoch` so `moved_now()` in
-    /// `changed()` and `sweep()` invalidates both tables in O(1).
-    shared_tags: [u64; STAGE_TLS_SHARED_SLOTS],
-    shared_epochs: [u32; STAGE_TLS_SHARED_SLOTS],
-    shared_kepts: [*const Kept; STAGE_TLS_SHARED_SLOTS],
+    sets: [TlsSet; STAGE_TLS_SETS],
+    shared: [SharedSet; STAGE_TLS_SHARED_SETS],
 }
 
 impl StageTlsCache {
-    const fn new() -> Self {
-        Self {
-            moved: u64::MAX,
-            frame_bucket: u64::MAX,
-            epoch: 0,
-            keys: [TlsKey::EMPTY; STAGE_TLS_SLOTS],
-            kepts: [std::ptr::null(); STAGE_TLS_SLOTS],
-            shared_tags: [0; STAGE_TLS_SHARED_SLOTS],
-            shared_epochs: [0; STAGE_TLS_SHARED_SLOTS],
-            shared_kepts: [std::ptr::null(); STAGE_TLS_SHARED_SLOTS],
+    /// Allocates a zero-initialized `StageTlsCache` directly on the heap so the
+    /// ~144 KiB table never sits on the thread stack or bloats TLS `.tbss`.
+    fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `StageTlsCache` is plain integers and raw pointers; all-zero
+        // is a valid initial representation before setting sentinel `moved`/`frame_bucket`.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            (*ptr).moved = u64::MAX;
+            (*ptr).frame_bucket = u64::MAX;
+            (*ptr).epoch = 0;
+            Box::from_raw(ptr)
         }
     }
 
     #[inline(always)]
-    fn slot_idx(words: u64) -> usize {
+    fn set_idx(words: u64) -> usize {
         // Mix both `i` (low 32) and `generation` (high 32) so TABLE and PLACED_TABLE spread evenly.
         let h = words.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 53) as usize) & (STAGE_TLS_SLOTS - 1)
+        ((h >> 53) as usize) & (STAGE_TLS_SETS - 1)
     }
 
     #[inline(always)]
-    fn shared_slot_idx(words: u64) -> usize {
+    fn shared_set_idx(words: u64) -> usize {
         let h = words.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 58) as usize) & (STAGE_TLS_SHARED_SLOTS - 1)
+        ((h >> 56) as usize) & (STAGE_TLS_SHARED_SETS - 1)
     }
 
     #[inline(always)]
@@ -1806,25 +1891,31 @@ impl StageTlsCache {
             self.epoch = self.epoch.wrapping_add(1);
             if self.epoch == 0 {
                 self.epoch = 1;
-                self.keys.fill(TlsKey::EMPTY);
-                self.shared_epochs.fill(0);
+                self.sets.fill(TlsSet::EMPTY);
+                self.shared.fill(SharedSet::EMPTY);
             }
         }
     }
 
     #[inline(always)]
-    fn get_key(&mut self, m: u64, bucket: u64, words: u64) -> Option<(usize, u32, bool)> {
+    fn get(&mut self, m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
         if words == 0 {
             return None;
         }
         self.sync_epoch(m, bucket);
-        let idx = Self::slot_idx(words);
-        let k = self.keys[idx];
-        if k.tag == words && k.epoch == self.epoch {
-            Some((idx, k.packed & !TLS_TEX_BIT, (k.packed & TLS_TEX_BIT) != 0))
-        } else {
-            None
+        let ep = self.epoch;
+        let s = &mut self.sets[Self::set_idx(words)];
+        if s.tag[0] == words && s.epoch[0] == ep {
+            s.lru = 1;
+            let p = s.packed[0];
+            return Some((p & !TLS_TEX_BIT, (p & TLS_TEX_BIT) != 0, s.kept[0]));
         }
+        if s.tag[1] == words && s.epoch[1] == ep {
+            s.lru = 0;
+            let p = s.packed[1];
+            return Some((p & !TLS_TEX_BIT, (p & TLS_TEX_BIT) != 0, s.kept[1]));
+        }
+        None
     }
 
     #[inline(always)]
@@ -1833,15 +1924,32 @@ impl StageTlsCache {
             return;
         }
         self.sync_epoch(m, bucket);
-        let idx = Self::slot_idx(words);
+        let ep = self.epoch;
         let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
-        let k = &mut self.keys[idx];
-        if k.tag != words || k.epoch != self.epoch {
-            *k = TlsKey { tag: words, packed, epoch: self.epoch };
-            self.kepts[idx] = std::ptr::null();
-        } else {
-            k.packed = packed;
+        let s = &mut self.sets[Self::set_idx(words)];
+        if s.tag[0] == words && s.epoch[0] == ep {
+            s.packed[0] = packed;
+            s.lru = 1;
+            return;
         }
+        if s.tag[1] == words && s.epoch[1] == ep {
+            s.packed[1] = packed;
+            s.lru = 0;
+            return;
+        }
+        // Prefer an invalid/stale way before evicting the LRU way.
+        let way = if s.epoch[0] != ep {
+            0
+        } else if s.epoch[1] != ep {
+            1
+        } else {
+            (s.lru & 1) as usize
+        };
+        s.tag[way] = words;
+        s.packed[way] = packed;
+        s.epoch[way] = ep;
+        s.kept[way] = std::ptr::null();
+        s.lru = (way ^ 1) as u8;
     }
 
     #[inline(always)]
@@ -1850,10 +1958,25 @@ impl StageTlsCache {
             return;
         }
         self.sync_epoch(m, bucket);
-        let idx = Self::slot_idx(words);
+        let ep = self.epoch;
         let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
-        self.keys[idx] = TlsKey { tag: words, packed, epoch: self.epoch };
-        self.kepts[idx] = kept;
+        let s = &mut self.sets[Self::set_idx(words)];
+        let way = if s.tag[0] == words && s.epoch[0] == ep {
+            0
+        } else if s.tag[1] == words && s.epoch[1] == ep {
+            1
+        } else if s.epoch[0] != ep {
+            0
+        } else if s.epoch[1] != ep {
+            1
+        } else {
+            (s.lru & 1) as usize
+        };
+        s.tag[way] = words;
+        s.packed[way] = packed;
+        s.epoch[way] = ep;
+        s.kept[way] = kept;
+        s.lru = (way ^ 1) as u8;
     }
 
     #[inline(always)]
@@ -1862,12 +1985,17 @@ impl StageTlsCache {
             return None;
         }
         self.sync_epoch(m, bucket);
-        let idx = Self::shared_slot_idx(key);
-        if self.shared_tags[idx] == key && self.shared_epochs[idx] == self.epoch {
-            Some(self.shared_kepts[idx])
-        } else {
-            None
+        let ep = self.epoch;
+        let s = &mut self.shared[Self::shared_set_idx(key)];
+        if s.tag[0] == key && s.epoch[0] == ep {
+            s.lru = 1;
+            return Some(s.kept[0]);
         }
+        if s.tag[1] == key && s.epoch[1] == ep {
+            s.lru = 0;
+            return Some(s.kept[1]);
+        }
+        None
     }
 
     #[inline(always)]
@@ -1876,65 +2004,91 @@ impl StageTlsCache {
             return;
         }
         self.sync_epoch(m, bucket);
-        let idx = Self::shared_slot_idx(key);
-        self.shared_tags[idx] = key;
-        self.shared_epochs[idx] = self.epoch;
-        self.shared_kepts[idx] = kept;
+        let ep = self.epoch;
+        let s = &mut self.shared[Self::shared_set_idx(key)];
+        let way = if s.tag[0] == key && s.epoch[0] == ep {
+            0
+        } else if s.tag[1] == key && s.epoch[1] == ep {
+            1
+        } else if s.epoch[0] != ep {
+            0
+        } else if s.epoch[1] != ep {
+            1
+        } else {
+            (s.lru & 1) as usize
+        };
+        s.tag[way] = key;
+        s.epoch[way] = ep;
+        s.kept[way] = kept;
+        s.lru = (way ^ 1) as u8;
+    }
+}
+
+struct StageTlsBox(std::cell::UnsafeCell<*mut StageTlsCache>);
+
+impl StageTlsBox {
+    const fn new() -> Self {
+        Self(std::cell::UnsafeCell::new(std::ptr::null_mut()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init(&self) -> *mut StageTlsCache {
+        let raw = Box::into_raw(StageTlsCache::new_boxed());
+        // SAFETY: thread-local cell, only initialized once per thread.
+        unsafe { *self.0.get() = raw };
+        raw
+    }
+
+    #[inline(always)]
+    fn get_mut(&self) -> &mut StageTlsCache {
+        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache` methods.
+        let mut ptr = unsafe { *self.0.get() };
+        if ptr.is_null() {
+            ptr = self.init();
+        }
+        unsafe { &mut *ptr }
+    }
+}
+
+impl Drop for StageTlsBox {
+    fn drop(&mut self) {
+        let ptr = *self.0.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: allocated by `StageTlsCache::new_boxed` via `Box::into_raw`.
+            drop(unsafe { Box::from_raw(ptr) });
+            *self.0.get_mut() = std::ptr::null_mut();
+        }
     }
 }
 
 thread_local! {
-    static STAGE_TLS: std::cell::UnsafeCell<StageTlsCache> =
-        const { std::cell::UnsafeCell::new(StageTlsCache::new()) };
+    static STAGE_TLS: StageTlsBox = const { StageTlsBox::new() };
 }
 
 #[inline(always)]
-fn tls_kept_get_key(m: u64, bucket: u64, words: u64) -> Option<(usize, u32, bool)> {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::get_key`.
-        unsafe { (&mut *cell.get()).get_key(m, bucket, words) }
-    })
-}
-
-#[inline(always)]
-fn tls_kept_ptr(slot: usize) -> *const Kept {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; `slot` was returned by `tls_kept_get_key` on this thread
-        // with no intervening `STAGE_TLS` mutation.
-        unsafe { (&*cell.get()).kepts[slot] }
-    })
+fn tls_kept_get(m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
+    STAGE_TLS.with(|slot| slot.get_mut().get(m, bucket, words))
 }
 
 #[inline(always)]
 fn tls_kept_put_quick(m: u64, bucket: u64, words: u64, index: u32, texture: bool) {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::put_quick`.
-        unsafe { (&mut *cell.get()).put_quick(m, bucket, words, index, texture) }
-    });
+    STAGE_TLS.with(|slot| slot.get_mut().put_quick(m, bucket, words, index, texture));
 }
 
 #[inline(always)]
 fn tls_kept_put(m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept: *const Kept) {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::put_kept`.
-        unsafe { (&mut *cell.get()).put_kept(m, bucket, words, index, texture, kept) }
-    });
+    STAGE_TLS.with(|slot| slot.get_mut().put_kept(m, bucket, words, index, texture, kept));
 }
 
 #[inline(always)]
 fn tls_shared_get(m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::get_shared`.
-        unsafe { (&mut *cell.get()).get_shared(m, bucket, key) }
-    })
+    STAGE_TLS.with(|slot| slot.get_mut().get_shared(m, bucket, key))
 }
 
 #[inline(always)]
 fn tls_shared_put(m: u64, bucket: u64, key: u64, kept: *const Kept) {
-    STAGE_TLS.with(|cell| {
-        // SAFETY: leaf TLS access; no re-entrant calls occur inside `StageTlsCache::put_shared`.
-        unsafe { (&mut *cell.get()).put_shared(m, bucket, key, kept) }
-    });
+    STAGE_TLS.with(|slot| slot.get_mut().put_shared(m, bucket, key, kept));
 }
 
 /// Lock-free check for V2 Loop 2C (`LARP_COPY_RUN_FAST`): returns `true` when
@@ -1980,13 +2134,13 @@ pub(crate) fn carry_kept_view(i: u32, generation: u32) -> [u32; 5] {
 }
 
 #[inline]
-fn carried_kept(r: &Record) -> Option<Quick> {
+fn carried_kept_ctx(r: &Record, moved_val: u64) -> Option<Quick> {
     let [index, m_lo, m_hi, pos, check] = r.carried;
     if check == 0 || (pos & !1) != KEPT_SLOT {
         return None;
     }
     let m = u64::from(m_lo) | (u64::from(m_hi) << 32);
-    if m != moved() {
+    if m != moved_val {
         return None;
     }
     if carried_check(r.i, r.generation, index, m_lo, m_hi, pos) != check {
@@ -2005,6 +2159,13 @@ pub(crate) fn is_carried_bytes(carried: &[u32; 5]) -> bool {
     carried[3] == BYTES && carried[4] != 0
 }
 
+/// Fast check directly on raw 32-byte record words (`[u64; 4]`) before calling
+/// `parse_raw_record` (`raw[3] as u32 == carried[3]`, `raw[3] >> 32 == carried[4]`).
+#[inline(always)]
+pub(crate) fn is_carried_bytes_raw(raw: [u64; 4]) -> bool {
+    raw[3] as u32 == BYTES && (raw[3] >> 32) != 0
+}
+
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 #[inline]
@@ -2018,7 +2179,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
 #[inline]
-pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
+pub(crate) fn carried_bytes_with_placed(r: &Record, placed_active: bool) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
         return None;
@@ -2027,10 +2188,16 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
         return None;
     }
     let at = u64::from(lo) | u64::from(hi) << 32;
-    if r.generation >> KIND_SHIFT == 0 && super::bound::placed_active() {
+    if r.generation >> KIND_SHIFT == 0 && placed_active {
         super::bound::touch(r.i);
     }
     Some((at, len))
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
+    carried_bytes_with_placed(r, super::bound::placed_active())
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
@@ -2156,6 +2323,16 @@ impl Taken {
         }
     }
 
+    /// Cached `is_texture_view(self.view())` computed once when the `Kept` view
+    /// was created (`Framed` views are strictly per-frame buffers).
+    #[inline]
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(_) => false,
+        }
+    }
+
     /// Diagnostics: what the making of the view noted
     /// (`crate::nullviews::last`; 0: nothing).
     #[cfg(feature = "diagnostics")]
@@ -2264,20 +2441,21 @@ pub(crate) enum ReadStaged<R> {
     Miss,
 }
 
-/// Fused `quick` + `find` for `draw::State::read_entry`: computes `carried_check`
-/// and indexes `TABLE`/`PLACED_TABLE` ONCE, calling `is_ready(texture)` before
-/// resolving `Taken` so neither ready hits nor owed reads duplicate work.
+/// Fused `quick` + `find` for `draw::State::read_entry` using a pre-captured
+/// [`StageLookupCtx`]: computes `carried_check` and indexes `TABLE`/`PLACED_TABLE`
+/// ONCE without reloading global atomics per entry.
 #[inline]
-pub(crate) fn read_staged<R>(
+pub(crate) fn read_staged_ctx<R>(
     r: &Record,
     word: u32,
     live: &Live,
+    ctx: StageLookupCtx,
     is_ready: impl FnOnce(bool) -> Option<R>,
 ) -> ReadStaged<R> {
     debug_assert!(live.serial() != 0, "a staged view read for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
-            if super::bound::placed_active() {
+            if ctx.placed_active {
                 if let Some(q) = quick(r)
                     && q.index == word
                 {
@@ -2292,7 +2470,7 @@ pub(crate) fn read_staged<R>(
                 }
                 return ReadStaged::Miss;
             }
-            if let Some(q) = carried_kept(r) {
+            if let Some(q) = carried_kept_ctx(r, ctx.moved) {
                 if q.index != word {
                     return ReadStaged::Miss;
                 }
@@ -2310,22 +2488,17 @@ pub(crate) fn read_staged<R>(
                 }
                 return ReadStaged::Miss;
             }
-            let use_tls = stage_tls_cache_enabled();
+            let use_tls = ctx.use_tls;
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
-            let (m, bucket) = if use_tls {
-                (moved(), crate::frame::current() & STAGE_TLS_FRAME_MASK)
-            } else {
-                (0, 0)
-            };
+            let (m, bucket) = (ctx.moved, ctx.frame_bucket);
             let mut is_ready = Some(is_ready);
-            if use_tls && let Some((tls_slot, hit_index, hit_texture)) = tls_kept_get_key(m, bucket, words) {
+            if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
                 if hit_index != word {
                     return ReadStaged::Miss;
                 }
                 if let Some(ready) = is_ready.take().and_then(|f| f(hit_texture)) {
                     return ReadStaged::Ready(ready, hit_texture);
                 }
-                let kept = tls_kept_ptr(tls_slot);
                 if !kept.is_null() {
                     return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
                 }
@@ -2340,12 +2513,8 @@ pub(crate) fn read_staged<R>(
             let texture = ((key >> 32) as u32) & TEXTURE != 0;
             if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
                 if use_tls && moved() == m {
-                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                        touch(&e.used, now());
-                        tls_kept_put(m, bucket, words, word, texture, kept);
-                    } else {
-                        tls_kept_put_quick(m, bucket, words, word, texture);
-                    }
+                    // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                    tls_kept_put_quick(m, bucket, words, word, texture);
                 }
                 return ReadStaged::Ready(ready, texture);
             }
@@ -2360,7 +2529,7 @@ pub(crate) fn read_staged<R>(
         PLACED => {
             // Check `ENTRY` (~72% of placed views) before `carried(r)` (VODKA `abd2817`).
             if r.carried[3] == ENTRY {
-                return read_staged_placed_entry(r, word, is_ready);
+                return read_staged_placed_entry_ctx(r, word, ctx, is_ready);
             }
             if let Some(c) = carried(r) {
                 if c.index != word {
@@ -2374,38 +2543,34 @@ pub(crate) fn read_staged<R>(
                     _ => ReadStaged::Miss,
                 };
             }
-            read_staged_placed_entry(r, word, is_ready)
+            read_staged_placed_entry_ctx(r, word, ctx, is_ready)
         }
-        MIP => read_staged_placed_entry(r, word, is_ready),
+        MIP => read_staged_placed_entry_ctx(r, word, ctx, is_ready),
         _ => ReadStaged::Miss,
     }
 }
 
 #[inline]
-fn read_staged_placed_entry<R>(
+fn read_staged_placed_entry_ctx<R>(
     r: &Record,
     word: u32,
+    ctx: StageLookupCtx,
     is_ready: impl FnOnce(bool) -> Option<R>,
 ) -> ReadStaged<R> {
     if r.carried[3] != ENTRY {
         return ReadStaged::Miss;
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let use_tls = stage_tls_cache_enabled();
-    let (m, bucket) = if use_tls {
-        (moved(), crate::frame::current() & STAGE_TLS_FRAME_MASK)
-    } else {
-        (0, 0)
-    };
+    let use_tls = ctx.use_tls;
+    let (m, bucket) = (ctx.moved, ctx.frame_bucket);
     let mut is_ready = Some(is_ready);
-    if use_tls && let Some((tls_slot, hit_index, hit_texture)) = tls_kept_get_key(m, bucket, words) {
+    if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
         if hit_index != word {
             return ReadStaged::Miss;
         }
         if let Some(ready) = is_ready.take().and_then(|f| f(hit_texture)) {
             return ReadStaged::Ready(ready, hit_texture);
         }
-        let kept = tls_kept_ptr(tls_slot);
         if !kept.is_null() {
             return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
         }
@@ -2423,12 +2588,8 @@ fn read_staged_placed_entry<R>(
     let texture = ((key >> 32) as u32) & TEXTURE != 0;
     if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
         if use_tls && moved() == m {
-            if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-                touch(&e.used, now());
-                tls_kept_put(m, bucket, words, word, texture, kept);
-            } else {
-                tls_kept_put_quick(m, bucket, words, word, texture);
-            }
+            // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+            tls_kept_put_quick(m, bucket, words, word, texture);
         }
         return ReadStaged::Ready(ready, texture);
     }
@@ -2441,7 +2602,7 @@ fn read_staged_placed_entry<R>(
     }
     if e.generation.load(Acquire) != generation {
         count(N::NamedGone);
-        if let Got::Staged(taken) = take_placed(r.i, r.generation, false)
+        if let Got::Staged(taken) = take_placed_ctx(r.i, r.generation, false, Some(ctx))
             && taken.index() == word
         {
             return ReadStaged::Found(taken);
@@ -2482,7 +2643,7 @@ pub(crate) fn quick_or_take_ctx<R>(
                 return QuickOrTake::Taken(take(r, live));
             }
             let mut on_quick = Some(on_quick);
-            if let Some(q) = carried_kept(r)
+            if let Some(q) = carried_kept_ctx(r, ctx.moved)
                 && let Some(res) = on_quick.take().and_then(|f| f(q))
             {
                 return QuickOrTake::Quick(q, res);
@@ -2490,14 +2651,13 @@ pub(crate) fn quick_or_take_ctx<R>(
             let use_tls = ctx.use_tls;
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
             let (m, bucket) = (ctx.moved, ctx.frame_bucket);
-            if use_tls && let Some((tls_slot, hit_index, hit_texture)) = tls_kept_get_key(m, bucket, words) {
+            if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
                 if let Some(f) = on_quick.take() {
                     let q = Quick { index: hit_index, texture: hit_texture, carried: false };
                     if let Some(res) = f(q) {
                         return QuickOrTake::Quick(q, res);
                     }
                 }
-                let kept = tls_kept_ptr(tls_slot);
                 if !kept.is_null() {
                     return QuickOrTake::Taken(Got::Staged(Taken {
                         shows: Shows::Kept(kept),
@@ -2519,12 +2679,8 @@ pub(crate) fn quick_or_take_ctx<R>(
                         };
                         if let Some(res) = f(q) {
                             if use_tls && moved() == m {
-                                if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                                    touch(&e.used, now());
-                                    tls_kept_put(m, bucket, words, index, texture, kept);
-                                } else {
-                                    tls_kept_put_quick(m, bucket, words, index, texture);
-                                }
+                                // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                                tls_kept_put_quick(m, bucket, words, index, texture);
                             }
                             return QuickOrTake::Quick(q, res);
                         }
@@ -2588,14 +2744,13 @@ fn take_entry_with_quick_ctx<R>(
     let use_tls = ctx.use_tls;
     let (m, bucket) = (ctx.moved, ctx.frame_bucket);
     let mut on_quick = Some(on_quick);
-    if use_tls && let Some((tls_slot, hit_index, hit_texture)) = tls_kept_get_key(m, bucket, words) {
+    if use_tls && let Some((hit_index, hit_texture, kept)) = tls_kept_get(m, bucket, words) {
         if let Some(f) = on_quick.take() {
             let q = Quick { index: hit_index, texture: hit_texture, carried: false };
             if let Some(res) = f(q) {
                 return QuickOrTake::Quick(q, res);
             }
         }
-        let kept = tls_kept_ptr(tls_slot);
         if !kept.is_null() {
             return QuickOrTake::Taken(Got::Staged(Taken {
                 shows: Shows::Kept(kept),
@@ -2622,12 +2777,8 @@ fn take_entry_with_quick_ctx<R>(
             };
             if let Some(res) = f(q) {
                 if use_tls && moved() == m {
-                    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-                        touch(&e.used, now());
-                        tls_kept_put(m, bucket, words, index, texture, kept);
-                    } else {
-                        tls_kept_put_quick(m, bucket, words, index, texture);
-                    }
+                    // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
+                    tls_kept_put_quick(m, bucket, words, index, texture);
                 }
                 return QuickOrTake::Quick(q, res);
             }
@@ -3164,6 +3315,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let is_texture = super::host::is_texture_view(&view);
     let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
     let null_shape = super::host::NullShape::of(&view, is_buffer);
     let staged = Staged {
@@ -3181,6 +3333,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         range,
         stamp,
         met: AtomicBool::new(false),
+        is_texture,
         resolved,
         texture,
         used: AtomicU64::new(0),
@@ -4075,44 +4228,73 @@ mod ranged_tests {
     #[test]
     fn stage_tls_cache_invalidates_on_moved_and_frame_bucket() {
         use super::{KIND_SHIFT, Kept, MIP, PLACED, StageTlsCache};
-        let mut cache = StageTlsCache::new();
+        let mut cache = StageTlsCache::new_boxed();
         let dummy_table = 0x1000usize as *const Kept;
         let dummy_placed = 0x2000usize as *const Kept;
+        let dummy_alt = 0x3000usize as *const Kept;
         let table_words = (7u64 << 32) | 42u64;
         let placed_words = (u64::from((PLACED << KIND_SHIFT) | 3) << 32) | 99u64;
         let mip_words = (u64::from((MIP << KIND_SHIFT) | 5) << 32) | 123u64;
 
         // `put_quick` populates index/texture without requiring `kept` (`null`), then `put_kept` upgrades it.
         cache.put_quick(10, 0, table_words, 1234, true);
-        let (qslot, qidx, qtex) = cache.get_key(10, 0, table_words).expect("quick hit");
+        let (qidx, qtex, qkept) = cache.get(10, 0, table_words).expect("quick hit");
         assert_eq!(qidx, 1234);
         assert!(qtex);
-        assert!(cache.kepts[qslot].is_null());
+        assert!(qkept.is_null());
 
         cache.put_kept(10, 0, table_words, 1234, true, dummy_table);
-        let (kslot, kidx, ktex) = cache.get_key(10, 0, table_words).expect("upgraded kept hit");
+        let (kidx, ktex, kkept) = cache.get(10, 0, table_words).expect("upgraded kept hit");
         assert_eq!(kidx, 1234);
         assert!(ktex);
-        assert_eq!(cache.kepts[kslot], dummy_table);
+        assert_eq!(kkept, dummy_table);
+
+        // Repeat `put_quick` on an existing entry preserves its `kept` pointer.
+        cache.put_quick(10, 0, table_words, 1234, true);
+        assert_eq!(cache.get(10, 0, table_words).expect("preserved kept").2, dummy_table);
 
         // `PLACED` and `MIP` keys coexist cleanly with `TABLE` keys.
         cache.put_kept(10, 0, placed_words, 5678, false, dummy_placed);
         cache.put_quick(10, 0, mip_words, 9101, true);
-        let (pslot, pidx, ptex) = cache.get_key(10, 0, placed_words).expect("PLACED hit");
+        let (pidx, ptex, pkept) = cache.get(10, 0, placed_words).expect("PLACED hit");
         assert_eq!(pidx, 5678);
         assert!(!ptex);
-        assert_eq!(cache.kepts[pslot], dummy_placed);
-        let (mslot, midx, mtex) = cache.get_key(10, 0, mip_words).expect("MIP quick hit");
+        assert_eq!(pkept, dummy_placed);
+        let (midx, mtex, mkept) = cache.get(10, 0, mip_words).expect("MIP quick hit");
         assert_eq!(midx, 9101);
         assert!(mtex);
-        assert!(cache.kepts[mslot].is_null());
+        assert!(mkept.is_null());
 
-        assert!(cache.get_key(10, 0, (8u64 << 32) | 42u64).is_none(), "generation mismatch must miss");
-        assert!(cache.get_key(11, 0, table_words).is_none(), "moved epoch bump must invalidate cache");
+        // 2-way set-associative conflict immunity: two distinct keys mapping to the exact
+        // same set must coexist without evicting each other, and a third evicts LRU.
+        let target_set = StageTlsCache::set_idx(table_words);
+        let mut same_set = Vec::new();
+        for k in 1u64..100_000 {
+            let w = (1u64 << 32) | k;
+            if w != table_words && StageTlsCache::set_idx(w) == target_set {
+                same_set.push(w);
+                if same_set.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set.len(), 2);
+        cache.put_kept(10, 0, same_set[0], 2222, false, dummy_alt);
+        assert!(cache.get(10, 0, table_words).is_some(), "way 0 survives 1 colliding key");
+        assert!(cache.get(10, 0, same_set[0]).is_some(), "way 1 coexists with way 0");
+        // Touch `table_words` so `same_set[0]` becomes LRU, then insert `same_set[1]`.
+        let _ = cache.get(10, 0, table_words);
+        cache.put_quick(10, 0, same_set[1], 3333, true);
+        assert!(cache.get(10, 0, table_words).is_some(), "MRU way survives 3rd colliding key");
+        assert!(cache.get(10, 0, same_set[1]).is_some(), "newly inserted 3rd colliding key hits");
+        assert!(cache.get(10, 0, same_set[0]).is_none(), "LRU way was evicted");
+
+        assert!(cache.get(10, 0, (8u64 << 32) | 42u64).is_none(), "generation mismatch must miss");
+        assert!(cache.get(11, 0, table_words).is_none(), "moved epoch bump must invalidate cache");
         cache.put_kept(11, 0, table_words, 1234, true, dummy_table);
-        assert!(cache.get_key(11, 2, table_words).is_none(), "2-frame bucket advance must invalidate cache");
+        assert!(cache.get(11, 2, table_words).is_none(), "2-frame bucket advance must invalidate cache");
 
-        // Epoch u32 wraparound clears keys and shared cache cleanly without aliasing stale entries.
+        // Epoch u32 wraparound clears sets and shared cache cleanly without aliasing stale entries.
         cache.put_shared(11, 0, placed_words, dummy_placed);
         assert_eq!(cache.get_shared(11, 0, placed_words), Some(dummy_placed));
         assert_eq!(cache.get_shared(12, 0, placed_words), None, "moved bump must invalidate shared cache");
@@ -4120,7 +4302,7 @@ mod ranged_tests {
         cache.put_kept(12, 2, table_words, 1234, true, dummy_table);
         cache.put_shared(12, 2, placed_words, dummy_placed);
         cache.epoch = u32::MAX;
-        assert!(cache.get_key(13, 2, table_words).is_none(), "u32 epoch wrap must clear cache");
+        assert!(cache.get(13, 2, table_words).is_none(), "u32 epoch wrap must clear cache");
         assert!(cache.get_shared(13, 2, placed_words).is_none(), "u32 epoch wrap must clear shared cache");
         assert_eq!(cache.epoch, 1);
     }

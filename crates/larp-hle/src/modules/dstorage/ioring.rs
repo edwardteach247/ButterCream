@@ -414,17 +414,37 @@ fn with_ring<R>(f: impl FnOnce(&mut ThreadRing) -> R) -> Option<R> {
 
 /// Reads `out` starting at `offset` via Win11 kernel `IoRing` v3, falling back
 /// transparently to `File::seek_read` if IoRing is unavailable.
+#[allow(dead_code)]
 pub(super) fn read(file: &File, out: &mut [u8], offset: u64) -> io::Result<usize> {
-    read_with_reg(file, out, offset, register_handles_on())
+    read_with_reg(file, file, out, offset, register_handles_on())
 }
 
-fn read_with_reg(file: &File, out: &mut [u8], offset: u64, use_reg: bool) -> io::Result<usize> {
+/// Reads `out` starting at `offset` via Win11 kernel `IoRing` v3 using `ioring_file`
+/// (which may be opened with `FILE_FLAG_OVERLAPPED` so concurrent workers do not
+/// serialize on Windows kernel `FILE_OBJECT->Lock`), falling back to `fallback_file.seek_read`
+/// (a synchronous handle) if IoRing is unavailable or returns an error.
+pub(super) fn read_with_fallback(
+    ioring_file: &File,
+    fallback_file: &File,
+    out: &mut [u8],
+    offset: u64,
+) -> io::Result<usize> {
+    read_with_reg(ioring_file, fallback_file, out, offset, register_handles_on())
+}
+
+fn read_with_reg(
+    ioring_file: &File,
+    fallback_file: &File,
+    out: &mut [u8],
+    offset: u64,
+    use_reg: bool,
+) -> io::Result<usize> {
     if out.is_empty() {
         return Ok(0);
     }
-    let Some(res) = with_ring(|ring| read_on_ring(ring, file, out, offset, use_reg)) else {
+    let Some(res) = with_ring(|ring| read_on_ring(ring, ioring_file, out, offset, use_reg)) else {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return file.seek_read(out, offset);
+        return fallback_file.seek_read(out, offset);
     };
     match res {
         Ok((n, used_reg)) => {
@@ -437,7 +457,7 @@ fn read_with_reg(file: &File, out: &mut [u8], offset: u64, use_reg: bool) -> io:
         }
         Err(_) => {
             FALLBACKS.fetch_add(1, Ordering::Relaxed);
-            file.seek_read(out, offset)
+            fallback_file.seek_read(out, offset)
         }
     }
 }
@@ -642,12 +662,12 @@ mod tests {
         let mut b1 = vec![0u8; s1.len()];
         let mut b2 = vec![0u8; s2.len()];
         // Register f1, read f1, then dynamically re-register [f1, f2] and read both.
-        assert_eq!(read_with_reg(&f1, &mut b1, 0, true).unwrap(), s1.len());
+        assert_eq!(read_with_reg(&f1, &f1, &mut b1, 0, true).unwrap(), s1.len());
         assert_eq!(b1, s1);
-        assert_eq!(read_with_reg(&f2, &mut b2, 0, true).unwrap(), s2.len());
+        assert_eq!(read_with_reg(&f2, &f2, &mut b2, 0, true).unwrap(), s2.len());
         assert_eq!(b2, s2);
         let mut slice = vec![0u8; 8192];
-        assert_eq!(read_with_reg(&f1, &mut slice, 4096, true).unwrap(), 8192);
+        assert_eq!(read_with_reg(&f1, &f1, &mut slice, 4096, true).unwrap(), 8192);
         assert_eq!(slice, s1[4096..12288]);
         assert!(
             REG_READS_OK.load(Ordering::Relaxed) >= before_reg + 3,
@@ -655,7 +675,7 @@ mod tests {
         );
         // Verify close-epoch invalidation clears registration cleanly without error.
         on_file_closed();
-        assert_eq!(read_with_reg(&f1, &mut slice, 0, true).unwrap(), 8192);
+        assert_eq!(read_with_reg(&f1, &f1, &mut slice, 0, true).unwrap(), 8192);
         assert_eq!(slice, s1[..8192]);
         drop(f1);
         drop(f2);

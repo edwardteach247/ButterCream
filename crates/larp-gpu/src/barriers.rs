@@ -1114,6 +1114,9 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     let scoped_buf = scoped_buffer_barriers();
                     let scoped_multi = scoped_buf && scoped_multi_barriers();
+                    let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
+                    let mut last_res: usize = 0;
+                    let mut last_bytes: Option<(*mut u8, u64)> = None;
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -1121,14 +1124,25 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        if scoped_buf
+                        if r.resource != 0 && (r.resource, r.sync, r.access) == last_key {
+                            continue;
+                        }
+                        last_key = (r.resource, r.sync, r.access);
+                        let bytes = if scoped_buf
                             && r.resource != 0
                             && r.sync[0] != SYNC_NONE
                             && r.sync[1] != SYNC_NONE
                             && buffer_barrier_eligible(r.sync, r.access)
-                            && let Some((ptr, len)) =
-                                crate::resource::buffer_bytes(r.resource as crate::object::This)
                         {
+                            if r.resource != last_res {
+                                last_res = r.resource;
+                                last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
+                            }
+                            last_bytes
+                        } else {
+                            None
+                        };
+                        if let Some((ptr, len)) = bytes {
                             if scoped_multi {
                                 match crate::shadow::existing_copies_with(
                                     ptr as u64,
@@ -1355,11 +1369,61 @@ impl Read {
         if self.buffers.len() <= 1 {
             return;
         }
+        // Order of buffer barriers inside a single `Barrier` call is unordered:
+        // when many buffer barriers appear together, sort by `resource` so we
+        // only compare within each contiguous same-resource run (O(N log N)).
+        if self.buffers.len() > 16 {
+            self.buffers.sort_unstable_by_key(|b| b.resource as usize);
+            let mut out_len = 0usize;
+            let mut run_start = 0usize;
+            for i in 0..self.buffers.len() {
+                let b = self.buffers[i];
+                if out_len > run_start && self.buffers[run_start].resource != b.resource {
+                    run_start = out_len;
+                }
+                let mut merged = false;
+                for dst in &mut self.buffers[run_start..out_len] {
+                    if buffer_subsumed_by(b, *dst) {
+                        merged = true;
+                        break;
+                    }
+                    if buffer_subsumed_by(*dst, b) {
+                        *dst = b;
+                        merged = true;
+                        break;
+                    }
+                    if dst.sync == b.sync {
+                        let a0 = if dst.access[0] == ACCESS_COMMON || b.access[0] == ACCESS_COMMON {
+                            ACCESS_COMMON
+                        } else {
+                            dst.access[0] | b.access[0]
+                        };
+                        let a1 = if dst.access[1] == ACCESS_COMMON || b.access[1] == ACCESS_COMMON {
+                            ACCESS_COMMON
+                        } else {
+                            dst.access[1] | b.access[1]
+                        };
+                        dst.access = [a0, a1];
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    self.buffers[out_len] = b;
+                    out_len += 1;
+                }
+            }
+            self.buffers.truncate(out_len);
+            return;
+        }
         let mut out_len = 0usize;
         for i in 0..self.buffers.len() {
             let b = self.buffers[i];
             let mut merged = false;
             for dst in &mut self.buffers[..out_len] {
+                if dst.resource != b.resource {
+                    continue;
+                }
                 if buffer_subsumed_by(b, *dst) {
                     merged = true;
                     break;
@@ -1369,7 +1433,7 @@ impl Read {
                     merged = true;
                     break;
                 }
-                if dst.resource == b.resource && dst.sync == b.sync {
+                if dst.sync == b.sync {
                     let a0 = if dst.access[0] == ACCESS_COMMON || b.access[0] == ACCESS_COMMON {
                         ACCESS_COMMON
                     } else {
@@ -2126,23 +2190,29 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if narrow_barriers_enabled()
             && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
         {
-            let mut st = list.stage_state();
-            for g in &mut read.kept {
-                let (ng, _) = narrow_sync_before(*g, st);
-                *g = ng;
-            }
-            for b in &mut read.buffers {
-                let (nb, _) = narrow_buffer_sync_before(*b, st);
-                *b = nb;
-            }
-            for t in &mut read.textures {
-                let (nt, _) = narrow_texture_sync_before(*t, st);
-                *t = nt;
+            let prev_st = list.stage_state();
+            let mut st = prev_st;
+            // `narrow_sync_before_raw` can only narrow when GFX stages or CLEAR_UAV are inactive.
+            if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 {
+                for g in &mut read.kept {
+                    let (ng, _) = narrow_sync_before(*g, st);
+                    *g = ng;
+                }
+                for b in &mut read.buffers {
+                    let (nb, _) = narrow_buffer_sync_before(*b, st);
+                    *b = nb;
+                }
+                for t in &mut read.textures {
+                    let (nt, _) = narrow_texture_sync_before(*t, st);
+                    *t = nt;
+                }
             }
             for g in &read.kept {
                 st = advance_stage_state_on_global(st, *g);
             }
-            list.set_stage_state(st);
+            if st != prev_st {
+                list.set_stage_state(st);
+            }
         }
         if !read.buffer_copies.is_empty() {
             list.hold_copies(&read.buffer_copies);
@@ -2240,7 +2310,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if invalidates_twin {
+        if invalidates_twin && !read.twins.is_empty() {
             list.invalidate_twin_contents();
         }
         if do_clears {
