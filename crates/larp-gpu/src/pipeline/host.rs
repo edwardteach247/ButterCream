@@ -814,11 +814,34 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// Precomputed intersection of `slot_views` (`slot_bits`, or all slots when
+    /// `every_slot`) and `named_bits`: eliminates scanning `Built::bytes` on draws
+    /// whose fed-heap byte entries do not intersect any slot-viewed named entry.
+    pub(crate) slot_and_named_bits: Vec<u64>,
+    /// First 4 words (slots `0..256`) of `slot_and_named_bits` stored inline.
+    pub(crate) slot_and_named_inline: [u64; 4],
+    /// Whether `slot_and_named_bits` has any non-zero bit at slot `>= 256` (word `>= 4`).
+    pub(crate) slot_and_named_hi: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+fn compute_slot_and_named(every_slot: bool, slot_bits: &[u64], named_bits: &[u64]) -> (Vec<u64>, [u64; 4], bool) {
+    let bits: Vec<u64> = if every_slot {
+        named_bits.to_vec()
+    } else {
+        let len = slot_bits.len().min(named_bits.len());
+        (0..len).map(|w| slot_bits[w] & named_bits[w]).collect()
+    };
+    let mut inline = [0u64; 4];
+    for (dst, &src) in inline.iter_mut().zip(bits.iter()) {
+        *dst = src;
+    }
+    let hi = bits.iter().skip(4).any(|&w| w != 0);
+    (bits, inline, hi)
 }
 
 impl Plan {
@@ -868,6 +891,20 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let slot_bits = {
+                    let mut bits = Vec::new();
+                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        let at = v.1 as usize / 64;
+                        if bits.len() <= at {
+                            bits.resize(at + 1, 0u64);
+                        }
+                        bits[at] |= 1 << (v.1 % 64);
+                    }
+                    bits
+                };
+                let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
+                let (slot_and_named_bits, slot_and_named_inline, slot_and_named_hi) =
+                    compute_slot_and_named(every_slot, &slot_bits, &named_bits);
                 TablePlan {
                     slot,
                     used,
@@ -876,18 +913,11 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
+                    every_slot,
+                    slot_and_named_bits,
+                    slot_and_named_inline,
+                    slot_and_named_hi,
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -2805,6 +2835,7 @@ static GLOBAL_ROOT_RAWS: [std::sync::atomic::AtomicUsize; 3] = [
     std::sync::atomic::AtomicUsize::new(0),
 ];
 
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn is_global_root_raw(raw: usize) -> bool {
     raw != 0
@@ -3166,5 +3197,27 @@ mod graphics_state_tests {
             }
         );
         assert_eq!(root_cost(&params), (10, 6));
+    }
+
+    #[test]
+    fn table_plan_slot_and_named_inline_masks_and_hi_flag() {
+        // every_slot = false: bitwise AND across min length
+        let (bits, inline, hi) = compute_slot_and_named(false, &[0b1011, 0b1100], &[0b0111, 0b0101, 0b1111]);
+        assert_eq!(bits, vec![0b0011, 0b0100]);
+        assert_eq!(inline, [0b0011, 0b0100, 0, 0]);
+        assert!(!hi);
+
+        // every_slot = true: equals named_bits, sets hi when word >= 4 has bits
+        let named = vec![0xAA, 0, 0, 0x55, 1u64 << 3];
+        let (bits, inline, hi) = compute_slot_and_named(true, &[], &named);
+        assert_eq!(bits, named);
+        assert_eq!(inline, [0xAA, 0, 0, 0x55]);
+        assert!(hi);
+
+        // word >= 4 all zero -> hi = false
+        let (bits, inline, hi) = compute_slot_and_named(false, &[1, 0, 0, 0, 0b10], &[1, 0, 0, 0, 0b01]);
+        assert_eq!(bits, vec![1, 0, 0, 0, 0]);
+        assert_eq!(inline, [1, 0, 0, 0]);
+        assert!(!hi);
     }
 }

@@ -1743,6 +1743,15 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// Pre-detour trampolines `[gfx, compute]` saved by [`descriptor_tables`] for
+/// `larp-recomp`'s direct tablefill bridge (0 if not installed).
+pub fn orig_table_fills() -> [usize; 2] {
+    [
+        TABLE_FILLS[0].load(Ordering::Acquire),
+        TABLE_FILLS[1].load(Ordering::Acquire),
+    ]
+}
+
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread

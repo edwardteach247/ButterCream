@@ -214,9 +214,20 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
         entries,
         overflow,
     }));
+    let new_len = hi.saturating_sub(lo);
+    let old_len = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
-    SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
-    SHADER_HEAPS_LEN.store(hi.saturating_sub(lo), std::sync::atomic::Ordering::Release);
+    if new_len == 0 {
+        SHADER_HEAPS_LEN.store(0, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_MIN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+    } else if old_len == 0 {
+        SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_LEN.store(new_len, std::sync::atomic::Ordering::Release);
+    } else {
+        SHADER_HEAPS_LEN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_LEN.store(new_len, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Whether any shader-visible descriptor heap overlaps `[start, start + len)`.
@@ -225,9 +236,12 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;
     };
-    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
+    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Acquire);
+    if span == 0 {
+        return false;
+    }
     let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
-    if span == 0 || start >= min.saturating_add(span) || end <= min {
+    if start >= min.saturating_add(span) || end <= min {
         return false;
     }
     // SAFETY: null, or a snapshot published for the run.
@@ -252,8 +266,11 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[inline(always)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Acquire);
+    if span == 0 {
+        return None;
+    }
     let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
-    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
     if handle.wrapping_sub(min) >= span {
         return None;
     }
@@ -1054,8 +1071,12 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// index ([`crate::mips::RECORD_BITS`], in the place of the address) and
 /// the number of its shape.
 const KIND_SHIFT: u32 = 30;
-/// Table generations stay below the kind bits (and above 0).
-const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
+/// Mask for the 30 low bits of `generation` carried in inline records
+/// (`CONSTANT`, `PLACED`, `MIP` all carry 62 payload bits = 30 hi + 32 lo).
+const PAYLOAD_HI_MASK: u32 = (1 << KIND_SHIFT) - 1;
+/// Table generations stay below both the kind bits (`30..31`) and the
+/// 4 staging fast-skip flag bits (`28..31`, `stage::KEY_FLAGS_MASK`), and above 0.
+const GENERATIONS: u32 = (1 << 28) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
 const MIP: u32 = 3;
@@ -1492,7 +1513,7 @@ fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
 
 /// The 62 bits two record words carry beside their kind.
 fn payload(i: u32, generation: u32) -> u64 {
-    u64::from(generation & GENERATIONS) << 32 | u64::from(i)
+    u64::from(generation & PAYLOAD_HI_MASK) << 32 | u64::from(i)
 }
 
 /// The record words that name the constant buffer view of `size` bytes at
@@ -2298,6 +2319,13 @@ fn record(handle: u64, view: View) {
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
+    write_words_unstriped(handle, i, generation, carried);
+}
+
+/// Writes a record directly into a descriptor slot proven outside `SHADER_HEAPS`
+/// (`shader_slot(handle).is_none()`), avoiding `writing()`'s striped seqlock atomics.
+#[inline(always)]
+fn write_words_unstriped(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     match carried {
         Some([a, b, c, d, e]) => {
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
@@ -2807,8 +2835,27 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    if handle == 0 {
+        return;
+    }
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        if let Some([i, generation]) = constant_words(address, size) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some((heap, index)) = shader_slot(handle) {
+                write_words(handle, i, generation, Some([0; 5]));
+                if let Some(Some(host)) = heap.host.get() {
+                    let view = View::Constant(address, size);
+                    host.mirror_written_buffer(index, handle, i, generation, &view, false, false);
+                } else {
+                    mirror_slot(heap, index, handle, host::By::Write);
+                }
+            } else {
+                write_words_unstriped(handle, i, generation, Some([0; 5]));
+            }
+            return;
+        }
         record(handle, View::Constant(address, size));
     }
 }
@@ -2883,8 +2930,8 @@ pub(crate) extern "system" fn create_placed_srv(
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let [i, generation] = words_for_placed_buffer_srv_lazy(&resource, &desc, &shape, address);
             let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&resource, &desc, i, generation);
-            write_words(handle, i, generation, Some(carried));
             if let Some((heap, index)) = shader_slot(handle) {
+                write_words(handle, i, generation, Some(carried));
                 if let Some(Some(host)) = heap.host.get() {
                     host.mirror_written_buffer_srv_fast(
                         index,
@@ -2899,6 +2946,8 @@ pub(crate) extern "system" fn create_placed_srv(
                 } else {
                     mirror_slot(heap, index, handle, host::By::Write);
                 }
+            } else {
+                write_words_unstriped(handle, i, generation, Some(carried));
             }
             return;
         }
@@ -3069,7 +3118,37 @@ fn copy_run<'a>(
     cached_heap: &mut Option<(u64, u64, &'a Heap)>,
 ) {
     let len = u64::from(count) * step;
-    if dst == 0 || src == 0 || count == 0 {
+    if dst == 0 || src == 0 || count == 0 || step == 0 {
+        return;
+    }
+    let resolved = if let Some((hs, he, heap)) = *cached_heap
+        && dst >= hs
+        && dst < he
+    {
+        heap.index(dst).map(|base| (heap, base))
+    } else {
+        let found = shader_slot(dst);
+        if let Some((heap, _)) = found {
+            let hs = heap.start;
+            let he = hs + u64::from(heap.desc.count) * step;
+            *cached_heap = Some((hs, he, heap));
+        }
+        found
+    };
+    if resolved.is_none() && !shader_range_overlaps(dst, len) {
+        // Destination is outside all shader-visible heaps (non-shader CPU heap):
+        // skip striped seqlock atomics, host mirroring, and persistent-table tracking.
+        if step == 32 && count == 1 {
+            // SAFETY: both pointers are 32-byte descriptor slots the title owns.
+            unsafe {
+                let raw = (src as *const [u64; 4]).read_unaligned();
+                (dst as *mut [u64; 4]).write_unaligned(raw);
+            }
+        } else {
+            // SAFETY: both ranges are `len` bytes of descriptor slots the title owns;
+            // `ptr::copy` handles both disjoint and overlapping ranges cleanly.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        }
         return;
     }
     // Slot by slot, each write counted in its stripe ([`writing`]); from
@@ -3100,20 +3179,6 @@ fn copy_run<'a>(
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
     }
-    let resolved = if let Some((hs, he, heap)) = *cached_heap
-        && dst >= hs
-        && dst < he
-    {
-        heap.index(dst).map(|base| (heap, base))
-    } else {
-        let found = shader_slot(dst);
-        if let Some((heap, _)) = found {
-            let hs = heap.start;
-            let he = hs + u64::from(heap.desc.count) * step;
-            *cached_heap = Some((hs, he, heap));
-        }
-        found
-    };
     if let Some((heap, base)) = resolved {
         if u64::from(base) + u64::from(count) <= u64::from(heap.desc.count)
             && let Some(host_opt) = heap.host.get()
@@ -3138,7 +3203,7 @@ fn copy_run<'a>(
                 mirror(dst + i * step, host::By::Write);
             }
         }
-    } else if shader_range_overlaps(dst, len) {
+    } else {
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }

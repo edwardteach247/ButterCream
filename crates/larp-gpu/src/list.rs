@@ -225,6 +225,18 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// One descriptor-table bind entry passed by `larp-recomp`'s direct tablefill
+/// bridge (`layout == 0` denotes an unfilled/persistent table; non-zero denotes
+/// a freshly filled transient table with that title layout address).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DirectTableEntry {
+    pub slot: u32,
+    pub _pad: u32,
+    pub handle: u64,
+    pub layout: u64,
+}
+
 /// Direct Rust function-pointer table for `larp-recomp` to bypass D3D12.X
 /// inline ring checks (`put == 0`) and COM vtable double-dereferences on hot
 /// render-thread calls (`LARP_RECOMP_DIRECT_LIST=1`).
@@ -236,6 +248,8 @@ pub struct DirectListHooks {
     pub set_pipeline: usize,
     pub set_cmp_table: usize,
     pub set_gfx_table: usize,
+    pub set_cmp_tables_batch: usize,
+    pub set_gfx_tables_batch: usize,
     pub set_cmp_constants: usize,
     pub set_gfx_constants: usize,
     pub set_cmp_srv: usize,
@@ -247,8 +261,8 @@ pub struct DirectListHooks {
     pub execute_indirect_gfx_buf: usize,
 }
 
-/// Returns the verified vtable pointers and direct `extern "system"` entry
-/// points of `larp-gpu::list` for `larp-recomp::render`.
+/// Returns the verified vtable pointers and direct `extern "system"` /
+/// `extern "C"` entry points of `larp-gpu::list` for `larp-recomp::render`.
 pub fn direct_list_hooks() -> DirectListHooks {
     DirectListHooks {
         vtable_std: LIST_FUNCTIONS.0.as_ptr() as usize,
@@ -256,6 +270,8 @@ pub fn direct_list_hooks() -> DirectListHooks {
         set_pipeline: set_pipeline as *const () as usize,
         set_cmp_table: state::compute_table as *const () as usize,
         set_gfx_table: state::graphics_table as *const () as usize,
+        set_cmp_tables_batch: state::compute_tables_batch as *const () as usize,
+        set_gfx_tables_batch: state::graphics_tables_batch as *const () as usize,
         set_cmp_constants: state::compute_constants as *const () as usize,
         set_gfx_constants: state::graphics_constants as *const () as usize,
         set_cmp_srv: state::compute_srv as *const () as usize,
@@ -281,8 +297,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let state = unsafe { &(*this.cast::<List>()).state };
     let mut guard = state.borrow_mut();
     if crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
-        && guard.traces_structures()
         && !list.rt_waits_before()
+        && guard.traces_structures()
     {
         if crate::rt::buildq::has_any_work() {
             drop(guard);
@@ -2728,13 +2744,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
-    let mut changed = true;
     with_state_only(this, |state| {
-        changed = state.set_pipeline(pipeline);
+        let _ = state.set_pipeline(pipeline);
     });
-    if changed {
-        crate::pipeline::bound(pipeline);
-    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2875,6 +2887,31 @@ mod state {
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state_only(this, |s| s.set_table(false, slot, handle));
+    }
+    #[inline]
+    fn tables_batch(this: This, compute: bool, entries: *const super::DirectTableEntry, count: usize) {
+        if entries.is_null() || count == 0 {
+            return;
+        }
+        // SAFETY: `larp-recomp` passes a valid stack slice of `count` `DirectTableEntry` items.
+        let slice = unsafe { std::slice::from_raw_parts(entries, count) };
+        with_state_only(this, |s| s.set_tables_batch(compute, slice));
+    }
+    pub(super) extern "C" fn compute_tables_batch(
+        this: This,
+        entries: *const super::DirectTableEntry,
+        count: usize,
+    ) {
+        let _zone = larp_tracy::zone_fine!("list: tables batch");
+        tables_batch(this, true, entries, count);
+    }
+    pub(super) extern "C" fn graphics_tables_batch(
+        this: This,
+        entries: *const super::DirectTableEntry,
+        count: usize,
+    ) {
+        let _zone = larp_tracy::zone_fine!("list: tables batch");
+        tables_batch(this, false, entries, count);
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state_only(this, |s| s.set_constants(true, slot, &[value], offset));

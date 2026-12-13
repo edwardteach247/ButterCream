@@ -150,9 +150,19 @@ pub(crate) fn meets_window(at: u64, len: u64) -> bool {
     size != 0 && at < base + size && base < at.saturating_add(len.max(1))
 }
 
+/// The arena's `(base, len)` in bytes (`(0, 0)` before [`open`]).
+#[inline]
+pub(crate) fn arena_range() -> (usize, usize) {
+    let len = ARENA[1].load(Ordering::Acquire);
+    if len == 0 {
+        return (0, 0);
+    }
+    (ARENA[0].load(Relaxed), len)
+}
+
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    let (base, size) = arena_range();
     size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
 }
 
@@ -304,7 +314,7 @@ pub fn open(base: usize, len: usize) {
     let pages = (len / PAGE) as u32;
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
-    ARENA[1].store(pages as usize * PAGE, Relaxed);
+    ARENA[1].store(pages as usize * PAGE, Ordering::Release);
     *state() = Some(State::new(base, pages));
     lower_budget();
     tracing::debug!(

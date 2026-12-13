@@ -29,9 +29,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
-#[cfg(feature = "diagnostics")]
-use std::sync::Weak;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -57,8 +55,9 @@ pub(crate) struct Readback {
     coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
-    /// Its copy on the card, once made (the check's compares).
-    #[cfg(feature = "diagnostics")]
+    /// Whether `copy` currently holds a cached `Weak<Shadow>`.
+    has_copy: AtomicBool,
+    /// Its copy on the card, once made (used by [`closing`] and the check's compares).
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
@@ -107,12 +106,26 @@ impl Readback {
 
     /// Its copy on the card is `shadow` (`crate::shadow`, when it is made).
     pub(crate) fn copy_made(&self, shadow: &Arc<Shadow>) {
-        #[cfg(feature = "diagnostics")]
-        {
-            *self.copy.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(shadow);
+        let mut slot = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Arc::downgrade(shadow);
+        self.has_copy.store(true, Ordering::Release);
+    }
+
+    /// Clears the cached `Weak<Shadow>` when this readback is released, overwritten,
+    /// or its backing copy is evicted from the buffer table (`shadow::place_move`).
+    pub(crate) fn invalidate_copy(&self) {
+        let mut slot = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_copy.store(false, Ordering::Release);
+        *slot = Weak::new();
+    }
+
+    /// Upgrades the cached `Weak<Shadow>` if published and still alive.
+    #[inline]
+    pub(crate) fn cached_copy(&self) -> Option<Arc<Shadow>> {
+        if !self.has_copy.load(Ordering::Acquire) {
+            return None;
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shadow;
+        self.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
     }
 
     /// A read-back buffer of its size that no submission in the air uses,
@@ -292,7 +305,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
-        #[cfg(feature = "diagnostics")]
+        has_copy: AtomicBool::new(false),
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
         in_air: Mutex::default(),
@@ -325,6 +338,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     for s in over {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
+            old.invalidate_copy();
             add(OVER, 1);
         }
     }
@@ -364,6 +378,7 @@ pub(crate) fn released(start: usize) -> bool {
     let mut map = objects_mut();
     let Some(rb) = map.remove(&start) else { return false };
     *rb.lock_alive() = false;
+    rb.invalidate_copy();
     add(RELEASED, 1);
     true
 }
@@ -471,7 +486,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         let all: Vec<Arc<Readback>> = objects().values().cloned().collect();
         for rb in all {
             let Some(v) = rb.verify.lock().unwrap_or_else(|e| e.into_inner()).take() else { continue };
-            let copy = rb.copy.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+            let copy = rb.cached_copy();
             let Some(shadow) = copy.filter(|_| !out.iter().any(|c| Arc::ptr_eq(&c.rb, &rb))) else {
                 add(VERIFY_SKIPPED, 1);
                 continue;
@@ -854,7 +869,9 @@ pub(crate) fn closing(rb: &Readback) {
     if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
-    if !crate::shadow::readback_written(rb.start as u64) {
+    if let Some(shadow) = rb.cached_copy() {
+        crate::shadow::readback_written_shadow(&shadow);
+    } else if !crate::shadow::readback_written(rb.start as u64) {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }

@@ -894,8 +894,24 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Monotonic invalidation epoch bumped whenever a title pipeline is released
+/// or a host pipeline is evicted (`make::take_back_for_pressure`, `make::trim_unused`).
+/// Allows `draw::State` to validate its cached `HostPipeline` pointer in one load.
+static INVALIDATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn invalidation_epoch() -> u64 {
+    INVALIDATION_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_invalidation_epoch() {
+    INVALIDATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn bound(this: This) {
     if this.is_null() {
@@ -906,6 +922,27 @@ pub(crate) fn bound(this: This) {
         return;
     }
     bound_first(this, p);
+}
+
+/// Single-dereference bind + non-blocking host-pipeline peek for `State::set_pipeline`:
+/// logs first bind via `bound_first`, rejects builder / skipped pipelines, and returns
+/// the ready `HostPipeline` if already asked and made.
+#[inline]
+pub(crate) fn bind_and_peek(this: This) -> Option<&'static host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if !p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        bound_first(this, p);
+    }
+    if p.builder {
+        return None;
+    }
+    if has_skip_pipelines() && skipped_shader(p.host.shaders()).is_some() {
+        return None;
+    }
+    make::peek_for_bind(&p.host)
 }
 
 #[cold]
@@ -1351,7 +1388,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    let remaining = object::release_boxed::<Pipeline>(this);
+    if remaining == 0 {
+        bump_invalidation_epoch();
+    }
+    remaining
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

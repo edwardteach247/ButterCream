@@ -190,6 +190,10 @@ struct Heap {
     /// carries the slot is found by while its owner is the record's set.
     /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
+    /// Per-staging-slot invalidation generation (always odd & non-zero: initialized
+    /// to 1, bumped by `+2` with `Release` at every invalidation site right after
+    /// clearing `e.key` / `kept.met` / `heap.owner` and BEFORE `retire()`).
+    slot_gen: Box<[AtomicU32]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Heap {}
@@ -224,6 +228,7 @@ pub(crate) fn use_region(
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        slot_gen: (0..slots).map(|_| AtomicU32::new(1)).collect(),
     });
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
@@ -238,6 +243,31 @@ pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
 fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
+
+#[inline(always)]
+fn bump_slot_gen_raw(heap: &Heap, slot: u32) {
+    if let Some(g) = heap.slot_gen.get(slot as usize) {
+        g.fetch_add(2, Release);
+    }
+}
+
+#[inline(always)]
+fn bump_slot_gen_slot(slot: u32) {
+    if let Some(heap) = heap() {
+        bump_slot_gen_raw(heap, slot);
+    }
+}
+
+#[inline(always)]
+fn bump_slot_gen_index(index: u32) {
+    if let Some(heap) = heap()
+        && let Some(slot) = index.checked_sub(heap.base)
+    {
+        bump_slot_gen_raw(heap, slot);
+    }
+}
+
+/// Bumps `slot_gen` on invalidation so `KEPT_SLOT` detects slot reuse per-slot.
 
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
@@ -406,6 +436,7 @@ impl Drop for FrameSet {
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
+                bump_slot_gen_raw(heap, slot);
             }
         }
         retire(Ended::Set(inner));
@@ -416,7 +447,7 @@ impl Drop for FrameSet {
 pub(crate) struct Framed {
     view: View,
     null_shape: super::host::NullShape,
-    /// Its staging slot, and the slot's index in its heap.
+    /// Its staging slot and the slot's index in its heap.
     slot: u32,
     index: u32,
     /// The view's memory: a change told that meets it makes the view again.
@@ -828,7 +859,8 @@ pub(crate) fn changed(start: u64, end: u64) {
             if let Some(e) = entry_made(i) {
                 let key = e.key.load(Acquire);
                 if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
+                    bump_slot_gen_index(key as u32);
+                    moved_table_now();
                     count(N::Cleared);
                 }
             }
@@ -842,7 +874,8 @@ pub(crate) fn changed(start: u64, end: u64) {
             if let Some(e) = PLACED_TABLE.made(i) {
                 let key = e.key.load(Acquire);
                 if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                    moved_now();
+                    bump_slot_gen_index(key as u32);
+                    moved_placed_now();
                     count(N::Cleared);
                 }
             }
@@ -860,7 +893,8 @@ pub(crate) fn changed(start: u64, end: u64) {
     if let Some(ranged) = RANGED_PLACED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let (looked, searched) = ranged.meeting(start, end, |_, kept| {
             if !kept.met.swap(true, AcqRel) {
-                moved_now();
+                bump_slot_gen_slot(kept.staged.slot);
+                moved_shared_now();
                 count(N::MetPlaced);
             }
         });
@@ -883,7 +917,8 @@ pub(crate) fn changed(start: u64, end: u64) {
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
-                moved_now();
+                bump_slot_gen_raw(heap, f.slot);
+                moved_shared_now();
                 count(N::Cleared);
             }
         }
@@ -930,7 +965,8 @@ pub(crate) fn changed_points(points: &[u64]) {
                 if let Some(e) = entry_made(i) {
                     let key = e.key.load(Acquire);
                     if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                        moved_now();
+                        bump_slot_gen_index(key as u32);
+                        moved_table_now();
                         count(N::Cleared);
                     }
                 }
@@ -952,7 +988,8 @@ pub(crate) fn changed_points(points: &[u64]) {
                 if let Some(e) = PLACED_TABLE.made(i) {
                     let key = e.key.load(Acquire);
                     if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-                        moved_now();
+                        bump_slot_gen_index(key as u32);
+                        moved_placed_now();
                         count(N::Cleared);
                     }
                 }
@@ -972,7 +1009,8 @@ pub(crate) fn changed_points(points: &[u64]) {
             }
             let (l, s) = ranged.meeting(p, end, |_, kept| {
                 if !kept.met.swap(true, AcqRel) {
-                    moved_now();
+                    bump_slot_gen_slot(kept.staged.slot);
+                    moved_shared_now();
                     count(N::MetPlaced);
                 }
             });
@@ -1006,35 +1044,58 @@ pub(crate) fn changed_points(points: &[u64]) {
             if in_framed.iter().any(|&p| f.range.0 <= p && p < f.range.1)
                 && heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
             {
-                moved_now();
+                bump_slot_gen_raw(heap, f.slot);
+                moved_shared_now();
                 count(N::Cleared);
             }
         }
     }
 }
 
-/// How often a record's staged slot as [`quick`] gives it, or as [`take`]
-/// finds it by the record's words ([`SHARED`]), may have stopped being that
-/// slot: an entry's key cleared or replaced, a slot's set owner cleared, a
-/// view kept by address met by a change ([`changed`]), a view met by a
-/// change while it was made (its bind's word), each counted after the
-/// store. While the count is the same, a slot `quick` gave for a record
-/// is the one it gives, and a view kept by address `take` found answers
-/// still (`crate::draw`'s `Built`: a table's list walked again when it
-/// moved). A set that ends clears its slots' owners uncounted, and a view
-/// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
-/// list named shows the same view until the list ends ([`Live`]), and
-/// nothing met it, so the list's word for it stands.
-static MOVED: AtomicU64 = AtomicU64::new(0);
+/// Domain bitmask flags for [`moved_domains`] and `draw::Built::stage_domains`.
+pub(crate) const DOMAIN_TABLE: u8 = 1 << 0;
+pub(crate) const DOMAIN_PLACED: u8 = 1 << 1;
+pub(crate) const DOMAIN_SHARED_FRAMED: u8 = 1 << 2;
 
-fn moved_now() {
-    MOVED.fetch_add(1, Release);
+/// Domain-split invalidation counters (each on its own 64-byte cache line):
+/// `PLACED` / `SHARED` churn never invalidates `TABLE` TLS entries or `Built`
+/// lists that only touched `TABLE` views.
+static MOVED_TABLE: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+static MOVED_PLACED: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+static MOVED_SHARED: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+
+#[inline(always)]
+fn moved_table_now() {
+    MOVED_TABLE.fetch_add(1, Release);
 }
 
-/// [`MOVED`], read before the [`quick`] loads it is to stand for.
+#[inline(always)]
+fn moved_placed_now() {
+    MOVED_PLACED.fetch_add(1, Release);
+}
+
+#[inline(always)]
+fn moved_shared_now() {
+    MOVED_SHARED.fetch_add(1, Release);
+}
+
+/// Domain-split moved counts `[table, placed, shared_framed]`, loaded with
+/// `Acquire` before lookups they stand for.
+#[inline(always)]
+pub(crate) fn moved_domains() -> [u64; 3] {
+    [
+        MOVED_TABLE.load(Acquire),
+        MOVED_PLACED.load(Acquire),
+        MOVED_SHARED.load(Acquire),
+    ]
+}
+
+/// Aggregate moved count (sum of all 3 domains) for compatibility and diagnostics.
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn moved() -> u64 {
-    MOVED.load(Acquire)
+    let [t, p, s] = moved_domains();
+    t.wrapping_add(p).wrapping_add(s)
 }
 
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
@@ -1142,6 +1203,9 @@ pub(crate) struct Kept {
     /// Cached `super::host::is_texture_view(&self.view)` (packs into padding
     /// next to `met` with zero extra struct size).
     is_texture: bool,
+    /// Precomputed fast-skip & texture flags in bits `28..31` (`KEY_FLAGS_MASK`)
+    /// written into `Entry::key` when this view is published.
+    flags: u32,
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
@@ -1248,9 +1312,16 @@ static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
 static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
-/// The flag of [`Entry::key`] in the generation's kind bits (0 for a
-/// table entry): the view is of a texture.
+/// Flag bits in the top 4 bits (`28..31`) of [`Entry::key`]'s high word
+/// (generations stay `<= super::GENERATIONS = 0x0FFF_FFFF`, leaving bits
+/// `28..31` free), propagated through `TlsSet::packed`, `KEPT_SLOT`, and [`Quick`].
 const TEXTURE: u32 = 1 << 31;
+const LIST_STEADY_TEX: u32 = 1 << 30;
+const FED_HELD_READ: u32 = 1 << 29;
+const OF_NOTHING: u32 = 1 << 28;
+const KEY_FLAGS_MASK: u32 = TEXTURE | LIST_STEADY_TEX | FED_HELD_READ | OF_NOTHING;
+const _: () = assert!(KEY_FLAGS_MASK == 0xF000_0000);
+const _: () = assert!(super::GENERATIONS & KEY_FLAGS_MASK == 0);
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
@@ -1272,7 +1343,7 @@ pub(super) fn entry_used(i: u32) -> u64 {
 /// Whether the entry key `key` answers for records of `generation`.
 #[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
-    key != 0 && (key >> 32) as u32 & !TEXTURE == generation
+    key != 0 && (key >> 32) as u32 & !KEY_FLAGS_MASK == generation
 }
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
@@ -1545,8 +1616,10 @@ pub(crate) fn left(start: u64, end: u64) {
                 // ([`take_entry`]).
                 let generation = e.generation.load(Acquire);
                 e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
+                let was = e.key.swap(0, AcqRel);
+                if was != 0 {
+                    bump_slot_gen_index(was as u32);
+                    moved_placed_now();
                 }
             }
             free.push(i);
@@ -1650,14 +1723,50 @@ fn within(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
     runs.iter().any(|&(from, to)| start >= from && end <= to)
 }
 
-/// What a record's slot is, found with no lookup: its heap slot, whether
-/// it views a texture.
+/// What a record's slot is, found with no lookup: its heap slot, fast-skip
+/// & texture flags, and invalidation domain.
 #[derive(Clone, Copy)]
 pub(crate) struct Quick {
     pub(crate) index: u32,
+    /// Flag bits in `28..31` (`TEXTURE`, `LIST_STEADY_TEX`, `FED_HELD_READ`, `OF_NOTHING`).
+    pub(crate) flags: u32,
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
+    /// Stage invalidation domain bit (`DOMAIN_TABLE`, `DOMAIN_PLACED`, or `DOMAIN_SHARED_FRAMED`).
+    pub(crate) domain: u8,
+}
+
+impl Quick {
+    #[inline(always)]
+    fn from_flags(index: u32, flags: u32, carried: bool, domain: u8) -> Self {
+        let flags = flags & KEY_FLAGS_MASK;
+        Self {
+            index,
+            flags,
+            texture: flags & TEXTURE != 0,
+            carried,
+            domain,
+        }
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn of_nothing(self) -> bool {
+        self.flags & OF_NOTHING != 0
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn list_steady_tex(self) -> bool {
+        self.flags & LIST_STEADY_TEX != 0
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn fed_held_read(self) -> bool {
+        self.flags & FED_HELD_READ != 0
+    }
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -1675,31 +1784,23 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 if guard == super::bound::Guard::On
                     && let Some(c) = carried(r)
                 {
-                    return Some(Quick { index: c.index, texture: false, carried: true });
+                    return Some(Quick::from_flags(c.index, 0, true, DOMAIN_SHARED_FRAMED));
                 }
             }
             let key = entry_made(r.i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+            answers(key, r.generation).then_some(Quick::from_flags(key as u32, flags, false, DOMAIN_TABLE))
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick::from_flags(c.index, 0, true, DOMAIN_SHARED_FRAMED));
             }
             let (i, generation) = carried_entry(r)?;
             let key = PLACED_TABLE.made(i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+            answers(key, generation).then_some(Quick::from_flags(key as u32, flags, false, DOMAIN_PLACED))
         }
         _ => None,
     }
@@ -1714,18 +1815,17 @@ struct Carried {
     position: u32,
 }
 
-/// Computes the 32-bit integrity check word for a record's carried payload.
-/// Uses a fast 3-multiply 64-bit WyHash/splitmix fold (~3 ns vs 3x KeyHasher calls)
-/// executed ~60k times/frame during descriptor list resolution.
+/// Computes the 32-bit non-linear integrity check word for a record's carried payload
+/// using 2 parallel 64-bit multiplies (3 cycles latency on Zen 4, always odd & non-zero).
 #[inline(always)]
 fn carried_check(i: u32, generation: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
-    let a = (u64::from(generation) << 32 | u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let b = (u64::from(w0) | (u64::from(w1) << 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let c = (u64::from(w2) | (u64::from(w3) << 32)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    let mut x = a ^ b.rotate_left(27) ^ c.rotate_left(49);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    ((x ^ (x >> 31)) >> 32) as u32 | 1
+    let k0 = u64::from(generation) << 32 | u64::from(i);
+    let k1 = u64::from(w0) | (u64::from(w1) << 32);
+    let k2 = u64::from(w2) | (u64::from(w3) << 32);
+    let a = k0.wrapping_add(k2.rotate_left(19)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let b = k1.wrapping_add(k2).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = a ^ b.rotate_left(31);
+    ((x ^ (x >> 32)) as u32) | 1
 }
 
 /// The words a record carries for a view of per-frame memory: its staging
@@ -1816,12 +1916,10 @@ const STAGE_TLS_SETS: usize = 2048;
 const STAGE_TLS_SHARED_SETS: usize = 256;
 /// Refresh every 2 frames (strictly `< IDLE_FRAMES = 4`) so `sweep()` keeps live views warm.
 const STAGE_TLS_FRAME_MASK: u64 = !1;
-const TLS_TEX_BIT: u32 = 1u32 << 31;
 
 /// Single 64-byte cache line holding both ways of a 2-way set (tag, packed
-/// index+texture bit, epoch, `kept` pointer, and 1-bit LRU victim index).
-/// Both `on_quick` and `Found` hit in ONE cache-line access with zero secondary
-/// array lookup.
+/// index + 4 flag bits in `28..31`, domain epoch, `kept` pointer, and 1-bit
+/// LRU victim index).
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct TlsSet {
@@ -1862,12 +1960,13 @@ impl SharedSet {
 }
 
 /// Loop-invariant context captured once per `State::stand` / `read_entry` batch
-/// so per-entry `quick_or_take_ctx` / `read_staged_ctx` avoid reloading global
-/// atomics (`placed_active`, `stage_tls_cache_enabled`, `moved`, `frame::current`,
-/// and `REGION` `OnceLock` base/slots) on every descriptor entry.
+/// so per-entry `quick_lookup_ctx` / `finish_take_ctx` / `read_staged_ctx` avoid
+/// reloading global atomics (`placed_active`, `stage_tls_cache_enabled`,
+/// `moved_domains`, `frame::current`, and `REGION` `OnceLock` base/slots) on
+/// every descriptor entry.
 #[derive(Clone, Copy)]
 pub(crate) struct StageLookupCtx {
-    pub(crate) moved: u64,
+    pub(crate) moved: [u64; 3],
     frame_now: u64,
     heap_base: u32,
     heap_slots: u32,
@@ -1881,7 +1980,7 @@ pub(crate) struct StageLookupCtx {
 
 impl StageLookupCtx {
     #[inline(always)]
-    pub(crate) fn capture(moved_val: u64) -> Self {
+    pub(crate) fn capture(moved_val: [u64; 3]) -> Self {
         let frame_now = crate::frame::current();
         let tls = if stage_tls_cache_enabled() {
             let bucket = frame_now & STAGE_TLS_FRAME_MASK;
@@ -1908,10 +2007,11 @@ impl StageLookupCtx {
     }
 
     /// Refreshes a previously captured [`StageLookupCtx`] on the same thread
-    /// when `moved_val` advances, avoiding redundant `STAGE_TLS`/`REGION`/`placed_active`
-    /// lookups across stages inside a single `bind_inner()` call.
+    /// when any domain of `moved_val` advances, avoiding redundant
+    /// `STAGE_TLS`/`REGION`/`placed_active` lookups across stages inside a
+    /// single `bind_inner()` call.
     #[inline(always)]
-    pub(crate) fn refresh_if_moved(&mut self, moved_val: u64) {
+    pub(crate) fn refresh_if_moved(&mut self, moved_val: [u64; 3]) {
         if self.moved != moved_val {
             self.moved = moved_val;
             if !self.tls.is_null() {
@@ -1933,7 +2033,16 @@ impl StageLookupCtx {
     }
 
     #[inline(always)]
-    fn tls_get(&self, words: u64) -> Option<(u32, bool, *const Kept)> {
+    fn domain_moved_matches(&self, words: u64) -> bool {
+        if StageTlsCache::is_table_key(words) {
+            MOVED_TABLE.load(Acquire) == self.moved[0]
+        } else {
+            MOVED_PLACED.load(Acquire) == self.moved[1]
+        }
+    }
+
+    #[inline(always)]
+    fn tls_get(&self, words: u64) -> Option<(u32, u32, *const Kept)> {
         if self.tls.is_null() {
             return None;
         }
@@ -1942,18 +2051,18 @@ impl StageLookupCtx {
     }
 
     #[inline(always)]
-    fn tls_put_quick(&self, words: u64, index: u32, texture: bool) {
-        if !self.tls.is_null() && moved() == self.moved {
+    fn tls_put_quick(&self, words: u64, index: u32, flags: u32) {
+        if !self.tls.is_null() && self.domain_moved_matches(words) {
             // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
-            unsafe { (&mut *self.tls).put_quick_synced(words, index, texture) };
+            unsafe { (&mut *self.tls).put_quick_synced(words, index, flags) };
         }
     }
 
     #[inline(always)]
-    fn tls_put_kept(&self, words: u64, index: u32, texture: bool, kept: *const Kept) {
-        if !self.tls.is_null() && moved() == self.moved {
+    fn tls_put_kept(&self, words: u64, index: u32, flags: u32, kept: *const Kept) {
+        if !self.tls.is_null() && self.domain_moved_matches(words) {
             // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
-            unsafe { (&mut *self.tls).put_kept_synced(words, index, texture, kept) };
+            unsafe { (&mut *self.tls).put_kept_synced(words, index, flags, kept) };
         }
     }
 
@@ -1968,7 +2077,7 @@ impl StageLookupCtx {
 
     #[inline(always)]
     fn tls_put_shared(&self, key: u64, kept: *const Kept) {
-        if !self.tls.is_null() && moved() == self.moved {
+        if !self.tls.is_null() && MOVED_SHARED.load(Acquire) == self.moved[2] {
             // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
             unsafe { (&mut *self.tls).put_shared_synced(key, kept) };
         }
@@ -1976,9 +2085,11 @@ impl StageLookupCtx {
 }
 
 struct StageTlsCache {
-    moved: u64,
+    moved: [u64; 3],
     frame_bucket: u64,
-    epoch: u32,
+    table_epoch: u32,
+    placed_epoch: u32,
+    shared_epoch: u32,
     sets: [TlsSet; STAGE_TLS_SETS],
     shared: [SharedSet; STAGE_TLS_SHARED_SETS],
 }
@@ -1995,11 +2106,28 @@ impl StageTlsCache {
             std::alloc::handle_alloc_error(layout);
         }
         unsafe {
-            (*ptr).moved = u64::MAX;
+            (*ptr).moved = [u64::MAX; 3];
             (*ptr).frame_bucket = u64::MAX;
-            (*ptr).epoch = 0;
+            (*ptr).table_epoch = 0;
+            (*ptr).placed_epoch = 0;
+            (*ptr).shared_epoch = 0;
             Box::from_raw(ptr)
         }
+    }
+
+    #[inline(always)]
+    fn is_table_key(words: u64) -> bool {
+        (words >> (32 + KIND_SHIFT)) == 0
+    }
+
+    #[inline(always)]
+    fn epoch_for(&self, words: u64) -> u32 {
+        if Self::is_table_key(words) { self.table_epoch } else { self.placed_epoch }
+    }
+
+    #[inline(always)]
+    fn way_valid(&self, tag: u64, ep: u32) -> bool {
+        tag != 0 && ep == self.epoch_for(tag)
     }
 
     #[inline(always)]
@@ -2016,42 +2144,65 @@ impl StageTlsCache {
     }
 
     #[inline(always)]
-    fn sync_epoch(&mut self, m: u64, bucket: u64) {
-        if self.moved != m || self.frame_bucket != bucket {
+    fn sync_epoch(&mut self, m: [u64; 3], bucket: u64) {
+        let frame_changed = self.frame_bucket != bucket;
+        if self.moved != m || frame_changed {
+            let table_changed = frame_changed || self.moved[0] != m[0];
+            let placed_changed = frame_changed || self.moved[1] != m[1];
+            let shared_changed = frame_changed || self.moved[2] != m[2];
             self.moved = m;
             self.frame_bucket = bucket;
-            self.epoch = self.epoch.wrapping_add(1);
-            if self.epoch == 0 {
-                self.epoch = 1;
+            let mut clear_sets = false;
+            if table_changed {
+                self.table_epoch = self.table_epoch.wrapping_add(1);
+                if self.table_epoch == 0 {
+                    self.table_epoch = 1;
+                    clear_sets = true;
+                }
+            }
+            if placed_changed {
+                self.placed_epoch = self.placed_epoch.wrapping_add(1);
+                if self.placed_epoch == 0 {
+                    self.placed_epoch = 1;
+                    clear_sets = true;
+                }
+            }
+            if clear_sets {
                 self.sets.fill(TlsSet::EMPTY);
-                self.shared.fill(SharedSet::EMPTY);
+            }
+            if shared_changed {
+                self.shared_epoch = self.shared_epoch.wrapping_add(1);
+                if self.shared_epoch == 0 {
+                    self.shared_epoch = 1;
+                    self.shared.fill(SharedSet::EMPTY);
+                }
             }
         }
     }
 
     #[inline(always)]
-    fn get_synced(&mut self, words: u64) -> Option<(u32, bool, *const Kept)> {
+    fn get_synced(&mut self, words: u64) -> Option<(u32, u32, *const Kept)> {
         if words == 0 {
             return None;
         }
-        let ep = self.epoch;
+        let ep = self.epoch_for(words);
         let s = &mut self.sets[Self::set_idx(words)];
         if s.tag[0] == words && s.epoch[0] == ep {
             s.lru = 1;
             let p = s.packed[0];
-            return Some((p & !TLS_TEX_BIT, (p & TLS_TEX_BIT) != 0, s.kept[0]));
+            return Some((p & !KEY_FLAGS_MASK, p & KEY_FLAGS_MASK, s.kept[0]));
         }
         if s.tag[1] == words && s.epoch[1] == ep {
             s.lru = 0;
             let p = s.packed[1];
-            return Some((p & !TLS_TEX_BIT, (p & TLS_TEX_BIT) != 0, s.kept[1]));
+            return Some((p & !KEY_FLAGS_MASK, p & KEY_FLAGS_MASK, s.kept[1]));
         }
         None
     }
 
     #[cfg(test)]
     #[inline(always)]
-    fn get(&mut self, m: u64, bucket: u64, words: u64) -> Option<(u32, bool, *const Kept)> {
+    fn get(&mut self, m: [u64; 3], bucket: u64, words: u64) -> Option<(u32, u32, *const Kept)> {
         if words == 0 {
             return None;
         }
@@ -2060,13 +2211,19 @@ impl StageTlsCache {
     }
 
     #[inline(always)]
-    fn put_quick_synced(&mut self, words: u64, index: u32, texture: bool) {
+    fn put_quick_synced(&mut self, words: u64, index: u32, flags: u32) {
         if words == 0 {
             return;
         }
-        let ep = self.epoch;
-        let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
-        let s = &mut self.sets[Self::set_idx(words)];
+        debug_assert_eq!(index & KEY_FLAGS_MASK, 0);
+        let ep = self.epoch_for(words);
+        let packed = (index & !KEY_FLAGS_MASK) | (flags & KEY_FLAGS_MASK);
+        let idx = Self::set_idx(words);
+        let (valid0, valid1) = {
+            let s = &self.sets[idx];
+            (self.way_valid(s.tag[0], s.epoch[0]), self.way_valid(s.tag[1], s.epoch[1]))
+        };
+        let s = &mut self.sets[idx];
         if s.tag[0] == words && s.epoch[0] == ep {
             s.packed[0] = packed;
             s.lru = 1;
@@ -2077,10 +2234,10 @@ impl StageTlsCache {
             s.lru = 0;
             return;
         }
-        // Prefer an invalid/stale way before evicting the LRU way.
-        let way = if s.epoch[0] != ep {
+        // Prefer an invalid/stale way before evicting the LRU way (respecting domain epochs!).
+        let way = if !valid0 {
             0
-        } else if s.epoch[1] != ep {
+        } else if !valid1 {
             1
         } else {
             (s.lru & 1) as usize
@@ -2094,29 +2251,35 @@ impl StageTlsCache {
 
     #[cfg(test)]
     #[inline(always)]
-    fn put_quick(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool) {
+    fn put_quick(&mut self, m: [u64; 3], bucket: u64, words: u64, index: u32, flags: u32) {
         if words == 0 {
             return;
         }
         self.sync_epoch(m, bucket);
-        self.put_quick_synced(words, index, texture);
+        self.put_quick_synced(words, index, flags);
     }
 
     #[inline(always)]
-    fn put_kept_synced(&mut self, words: u64, index: u32, texture: bool, kept: *const Kept) {
+    fn put_kept_synced(&mut self, words: u64, index: u32, flags: u32, kept: *const Kept) {
         if words == 0 {
             return;
         }
-        let ep = self.epoch;
-        let packed = (index & !TLS_TEX_BIT) | if texture { TLS_TEX_BIT } else { 0 };
-        let s = &mut self.sets[Self::set_idx(words)];
+        debug_assert_eq!(index & KEY_FLAGS_MASK, 0);
+        let ep = self.epoch_for(words);
+        let packed = (index & !KEY_FLAGS_MASK) | (flags & KEY_FLAGS_MASK);
+        let idx = Self::set_idx(words);
+        let (valid0, valid1) = {
+            let s = &self.sets[idx];
+            (self.way_valid(s.tag[0], s.epoch[0]), self.way_valid(s.tag[1], s.epoch[1]))
+        };
+        let s = &mut self.sets[idx];
         let way = if s.tag[0] == words && s.epoch[0] == ep {
             0
         } else if s.tag[1] == words && s.epoch[1] == ep {
             1
-        } else if s.epoch[0] != ep {
+        } else if !valid0 {
             0
-        } else if s.epoch[1] != ep {
+        } else if !valid1 {
             1
         } else {
             (s.lru & 1) as usize
@@ -2130,12 +2293,12 @@ impl StageTlsCache {
 
     #[cfg(test)]
     #[inline(always)]
-    fn put_kept(&mut self, m: u64, bucket: u64, words: u64, index: u32, texture: bool, kept: *const Kept) {
+    fn put_kept(&mut self, m: [u64; 3], bucket: u64, words: u64, index: u32, flags: u32, kept: *const Kept) {
         if words == 0 {
             return;
         }
         self.sync_epoch(m, bucket);
-        self.put_kept_synced(words, index, texture, kept);
+        self.put_kept_synced(words, index, flags, kept);
     }
 
     #[inline(always)]
@@ -2143,7 +2306,7 @@ impl StageTlsCache {
         if key == 0 {
             return None;
         }
-        let ep = self.epoch;
+        let ep = self.shared_epoch;
         let s = &mut self.shared[Self::shared_set_idx(key)];
         if s.tag[0] == key && s.epoch[0] == ep {
             s.lru = 1;
@@ -2161,7 +2324,7 @@ impl StageTlsCache {
         if key == 0 || kept.is_null() {
             return;
         }
-        let ep = self.epoch;
+        let ep = self.shared_epoch;
         let s = &mut self.shared[Self::shared_set_idx(key)];
         let way = if s.tag[0] == key && s.epoch[0] == ep {
             0
@@ -2182,14 +2345,14 @@ impl StageTlsCache {
 
     #[cfg(test)]
     #[inline(always)]
-    fn get_shared(&mut self, m: u64, bucket: u64, key: u64) -> Option<*const Kept> {
+    fn get_shared(&mut self, m: [u64; 3], bucket: u64, key: u64) -> Option<*const Kept> {
         self.sync_epoch(m, bucket);
         self.get_shared_synced(key)
     }
 
     #[cfg(test)]
     #[inline(always)]
-    fn put_shared(&mut self, m: u64, bucket: u64, key: u64, kept: *const Kept) {
+    fn put_shared(&mut self, m: [u64; 3], bucket: u64, key: u64, kept: *const Kept) {
         self.sync_epoch(m, bucket);
         self.put_shared_synced(key, kept);
     }
@@ -2238,11 +2401,14 @@ pub(super) fn table_entry_live(i: u32, generation: u32) -> bool {
     entry_made(i).is_some_and(|e| answers(e.key.load(Acquire), generation))
 }
 
-/// Phase 12B: embedded staged slot in the unused 20-byte `carried` area of a
+/// Phase 12B / 16-I: embedded staged slot in the unused 20-byte `carried` area of a
 /// 32-byte title CPU descriptor (`kind == 0`, e.g. texture SRV/UAV) when the
-/// view is already staged in `TABLE` at `record()` time. Bit 0 = `is_texture`.
-/// Validated against `stage::moved()` so stale entries fall back to `TABLE`.
+/// view is already staged in `TABLE` at `record()` time. Low 4 bits hold
+/// `flags >> 28` (`TEXTURE`, `LIST_STEADY_TEX`, `FED_HELD_READ`, `OF_NOTHING`).
+/// Validated per-slot via `heap.slot_gen[slot]` so churn in other slots or
+/// domains NEVER invalidates it.
 const KEPT_SLOT: u32 = 0xFFFF_FC00;
+const KEPT_SLOT_MASK: u32 = !0xFu32;
 
 /// Embeds the already-staged host slot for `TABLE[i]` (`generation`) into the
 /// 32-byte title CPU descriptor's `carried` words if it currently answers, else `[0; 5]`.
@@ -2251,6 +2417,9 @@ pub(crate) fn carry_kept_view(i: u32, generation: u32) -> [u32; 5] {
     if generation >> KIND_SHIFT != 0 || super::bound::placed_active() {
         return [0; 5];
     }
+    let Some(heap) = heap() else {
+        return [0; 5];
+    };
     let Some(e) = entry_made(i) else {
         return [0; 5];
     };
@@ -2258,38 +2427,39 @@ pub(crate) fn carry_kept_view(i: u32, generation: u32) -> [u32; 5] {
     if !answers(key, generation) {
         return [0; 5];
     }
-    let m = moved();
-    // Re-check `key` after reading `moved()` so a concurrent eviction that
-    // bumped `moved()` cannot pair an old `m` with a new `key` or vice versa.
+    let index = key as u32;
+    let Some(slot) = index.checked_sub(heap.base).filter(|&s| s < heap.slots) else {
+        return [0; 5];
+    };
+    let slot_gen_val = heap.slot_gen[slot as usize].load(Acquire);
+    if slot_gen_val == 0 {
+        return [0; 5];
+    }
+    // Re-check `key` after reading `slot_gen` so a concurrent invalidation that
+    // cleared `e.key` and bumped `slot_gen` cannot pair the new `slot_gen` with the old `key`.
     if e.key.load(Acquire) != key {
         return [0; 5];
     }
-    let index = key as u32;
-    let tex = u32::from(((key >> 32) as u32) & TEXTURE != 0);
-    let m_lo = m as u32;
-    let m_hi = (m >> 32) as u32;
-    let pos = KEPT_SLOT | tex;
-    [index, m_lo, m_hi, pos, carried_check(i, generation, index, m_lo, m_hi, pos)]
+    let flags_nibble = ((key >> 32) as u32 & KEY_FLAGS_MASK) >> 28;
+    let pos = KEPT_SLOT | flags_nibble;
+    [index, slot_gen_val, slot, pos, carried_check(i, generation, index, slot_gen_val, slot, pos)]
 }
 
 #[inline]
-fn carried_kept_ctx(r: &Record, moved_val: u64) -> Option<Quick> {
-    let [index, m_lo, m_hi, pos, check] = r.carried;
-    if check == 0 || (pos & !1) != KEPT_SLOT {
+fn carried_kept_ctx(r: &Record) -> Option<Quick> {
+    let [index, slot_gen_val, slot, pos, check] = r.carried;
+    if check == 0 || (pos & KEPT_SLOT_MASK) != KEPT_SLOT || slot_gen_val == 0 {
         return None;
     }
-    let m = u64::from(m_lo) | (u64::from(m_hi) << 32);
-    if m != moved_val {
+    if carried_check(r.i, r.generation, index, slot_gen_val, slot, pos) != check {
         return None;
     }
-    if carried_check(r.i, r.generation, index, m_lo, m_hi, pos) != check {
+    let heap = heap()?;
+    if heap.slot_gen.get(slot as usize)?.load(Acquire) != slot_gen_val {
         return None;
     }
-    Some(Quick {
-        index,
-        texture: (pos & 1) != 0,
-        carried: true,
-    })
+    let flags = (pos & 0xF) << 28;
+    Some(Quick::from_flags(index, flags, true, DOMAIN_TABLE))
 }
 
 /// Whether `carried` carries a fed-heap byte range (`BYTES`).
@@ -2343,7 +2513,7 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 #[inline]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES || (position & !1) == KEPT_SLOT {
+    if check == 0 || position == ENTRY || position == BYTES || (position & KEPT_SLOT_MASK) == KEPT_SLOT {
         return None;
     }
     let serial = u64::from(lo) | u64::from(hi) << 32;
@@ -2393,6 +2563,8 @@ pub(crate) struct Taken {
     /// Where it was found ([`Found`]); whether it was made now.
     pub(crate) found: Found,
     pub(crate) made: bool,
+    /// Stage invalidation domain bit (`DOMAIN_TABLE`, `DOMAIN_PLACED`, or `DOMAIN_SHARED_FRAMED`).
+    pub(crate) domain: u8,
 }
 
 /// What a taken slot shows: a kept view or a view of per-frame memory by
@@ -2429,17 +2601,19 @@ pub(crate) enum StagedResolved<'a> {
 }
 
 impl Taken {
-    fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
-        Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }
+    fn kept(kept: &Arc<Kept>, found: Found, made: bool, domain: u8) -> Self {
+        Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made, domain }
     }
 
     fn framed(framed: *const Framed, found: Found, made: bool) -> Self {
-        Taken { shows: Shows::Framed(framed), found, made }
+        Taken { shows: Shows::Framed(framed), found, made, domain: DOMAIN_SHARED_FRAMED }
     }
 
     /// Single-branch fused resolution for `draw::readable`: replaces separate
     /// `answer()`, `is_texture()`, `texture()`, and `view()` calls (and removes
-    /// `Option::zip` overhead).
+    /// `Option::zip` overhead). Checks `k.texture` BEFORE `k.is_texture` so
+    /// `View::Unordered` texture UAVs (`is_texture == false`, `texture == Some`)
+    /// resolve to `StagedResolved::Texture` instead of falling back to `Other`.
     #[inline(always)]
     pub(crate) fn resolve(&self) -> StagedResolved<'_> {
         match &self.shows {
@@ -2451,10 +2625,16 @@ impl Taken {
                         answer: ((copy, *at, *len), k.stamp, range),
                     };
                 }
+                if let Some(tex) = k.texture.as_ref() {
+                    return StagedResolved::Texture {
+                        view: &k.view,
+                        texture: Some(tex),
+                    };
+                }
                 if k.is_texture {
                     return StagedResolved::Texture {
                         view: &k.view,
-                        texture: k.texture.as_ref(),
+                        texture: None,
                     };
                 }
                 StagedResolved::Other { view: &k.view }
@@ -2531,6 +2711,19 @@ impl Taken {
     pub(crate) fn is_texture(&self) -> bool {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(_) => false,
+        }
+    }
+
+    /// Whether this view is any texture view (including `View::Unordered`
+    /// texture UAVs where `k.is_texture` is false but `k.texture` is `Some`).
+    #[inline(always)]
+    pub(crate) fn has_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => {
+                let k = live_ref(*k);
+                k.is_texture || k.texture.is_some()
+            }
             Shows::Framed(_) => false,
         }
     }
@@ -2672,7 +2865,7 @@ pub(crate) fn read_staged_ctx<R>(
                 }
                 return ReadStaged::Miss;
             }
-            if let Some(q) = carried_kept_ctx(r, ctx.moved) {
+            if let Some(q) = carried_kept_ctx(r) {
                 if q.index != word {
                     return ReadStaged::Miss;
                 }
@@ -2685,22 +2878,33 @@ pub(crate) fn read_staged_ctx<R>(
                         && key as u32 == word
                         && let Some(kept) = kept_answering(e, key, r.generation, None)
                     {
-                        return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                        return ReadStaged::Found(Taken {
+                            shows: Shows::Kept(kept),
+                            found: Found::Table,
+                            made: false,
+                            domain: DOMAIN_TABLE,
+                        });
                     }
                 }
                 return ReadStaged::Miss;
             }
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
             let mut is_ready = Some(is_ready);
-            if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
+            if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
                 if hit_index != word {
                     return ReadStaged::Miss;
                 }
+                let hit_texture = hit_flags & TEXTURE != 0;
                 if let Some(ready) = is_ready.take().and_then(|f| f(hit_texture)) {
                     return ReadStaged::Ready(ready, hit_texture);
                 }
                 if !kept.is_null() {
-                    return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                    return ReadStaged::Found(Taken {
+                        shows: Shows::Kept(kept),
+                        found: Found::Table,
+                        made: false,
+                        domain: DOMAIN_TABLE,
+                    });
                 }
             }
             let Some(e) = entry_made(r.i) else {
@@ -2710,17 +2914,23 @@ pub(crate) fn read_staged_ctx<R>(
             if !answers(key, r.generation) || key as u32 != word {
                 return ReadStaged::Miss;
             }
-            let texture = ((key >> 32) as u32) & TEXTURE != 0;
+            let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+            let texture = flags & TEXTURE != 0;
             if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
                 // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                ctx.tls_put_quick(words, word, texture);
+                ctx.tls_put_quick(words, word, flags);
                 return ReadStaged::Ready(ready, texture);
             }
             let Some(kept) = kept_answering(e, key, r.generation, None) else {
                 return ReadStaged::Miss;
             };
-            ctx.tls_put_kept(words, word, texture, kept);
-            ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+            ctx.tls_put_kept(words, word, flags, kept);
+            ReadStaged::Found(Taken {
+                shows: Shows::Kept(kept),
+                found: Found::Table,
+                made: false,
+                domain: DOMAIN_TABLE,
+            })
         }
         PLACED => {
             // Check `ENTRY` (~72% of placed views) before `carried(r)` (VODKA `abd2817`).
@@ -2760,15 +2970,21 @@ fn read_staged_placed_entry_ctx<R>(
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let mut is_ready = Some(is_ready);
-    if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
+    if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
         if hit_index != word {
             return ReadStaged::Miss;
         }
+        let hit_texture = hit_flags & TEXTURE != 0;
         if let Some(ready) = is_ready.take().and_then(|f| f(hit_texture)) {
             return ReadStaged::Ready(ready, hit_texture);
         }
         if !kept.is_null() {
-            return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+            return ReadStaged::Found(Taken {
+                shows: Shows::Kept(kept),
+                found: Found::Table,
+                made: false,
+                domain: DOMAIN_PLACED,
+            });
         }
     }
     let Some((i, generation)) = carried_entry(r) else {
@@ -2781,16 +2997,22 @@ fn read_staged_placed_entry_ctx<R>(
     if !answers(key, generation) || key as u32 != word {
         return ReadStaged::Miss;
     }
-    let texture = ((key >> 32) as u32) & TEXTURE != 0;
+    let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+    let texture = flags & TEXTURE != 0;
     if let Some(ready) = is_ready.take().and_then(|f| f(texture)) {
         // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-        ctx.tls_put_quick(words, word, texture);
+        ctx.tls_put_quick(words, word, flags);
         return ReadStaged::Ready(ready, texture);
     }
     if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
         touch(&e.used, ctx.frame_now);
-        ctx.tls_put_kept(words, word, texture, kept);
-        return ReadStaged::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        ctx.tls_put_kept(words, word, flags, kept);
+        return ReadStaged::Found(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_PLACED,
+        });
     }
     if e.generation.load(Acquire) != generation {
         count(N::NamedGone);
@@ -2803,180 +3025,187 @@ fn read_staged_placed_entry_ctx<R>(
     ReadStaged::Miss
 }
 
-/// Result of a fused [`quick_or_take`] lookup for `draw::State::list_entry`.
-pub(crate) enum QuickOrTake<R> {
-    /// Already named and ready (or unread) in this list; carries `(Quick, result)`.
-    Quick(Quick, R),
-    /// First sight or owed read: resolved `Got` without repeating `carried_check` or table indexing.
-    Taken(Got),
+/// Result of inline [`quick_lookup_ctx`] for `draw::State::list_entry` (replaces
+/// the `on_quick` closure, eliminating out-of-line closure instantiations).
+pub(crate) enum QuickLookup {
+    /// Staged slot + flags resolved inline; `*const Kept` is non-null when the
+    /// `Kept` pointer was already cached in `STAGE_TLS`.
+    Hit(Quick, *const Kept),
+    /// Entry not in quick tables or TLS; caller falls back to [`finish_take_ctx`].
+    Miss,
 }
 
-/// Fused `quick` + `take` for `draw::State::list_entry` using pre-captured
-/// loop-invariant [`StageLookupCtx`]: resolves `r` ONCE, calling `on_quick(q)`
-/// when a quick slot exists; if `on_quick` declines (first sight or owed read),
-/// immediately finishes `take` without re-hashing, re-indexing, or reloading
-/// per-entry global atomics.
+/// Fast inline slot lookup for `draw::State::list_entry`: resolves `r` once via
+/// `KEPT_SLOT` / `STAGE_TLS` / `TABLE` / `PLACED_TABLE` / `carried` with zero
+/// closure calls so `list_entry` can check fast-skip flags and `Seen` inline.
 #[inline]
-pub(crate) fn quick_or_take_ctx<R>(
-    r: &Record,
-    live: &Live,
-    ctx: StageLookupCtx,
-    on_quick: impl FnOnce(Quick) -> Option<R>,
-) -> QuickOrTake<R> {
-    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+pub(crate) fn quick_lookup_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
     match r.generation >> KIND_SHIFT {
         0 => {
             if ctx.placed_active {
-                if let Some(q) = quick(r)
-                    && let Some(res) = on_quick(q)
-                {
-                    return QuickOrTake::Quick(q, res);
-                }
-                return QuickOrTake::Taken(take(r, live));
+                return match quick(r) {
+                    Some(q) => QuickLookup::Hit(q, std::ptr::null()),
+                    None => QuickLookup::Miss,
+                };
             }
-            let mut on_quick = Some(on_quick);
-            if let Some(q) = carried_kept_ctx(r, ctx.moved)
-                && let Some(res) = on_quick.take().and_then(|f| f(q))
-            {
-                return QuickOrTake::Quick(q, res);
+            if let Some(q) = carried_kept_ctx(r) {
+                return QuickLookup::Hit(q, std::ptr::null());
             }
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
-            if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
-                if let Some(f) = on_quick.take() {
-                    let q = Quick { index: hit_index, texture: hit_texture, carried: false };
-                    if let Some(res) = f(q) {
-                        return QuickOrTake::Quick(q, res);
-                    }
-                }
-                if !kept.is_null() {
-                    return QuickOrTake::Taken(Got::Staged(Taken {
-                        shows: Shows::Kept(kept),
-                        found: Found::Table,
-                        made: false,
-                    }));
-                }
+            if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
+                return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_TABLE), kept);
             }
             if let Some(e) = entry_made(r.i) {
                 let key = e.key.load(Acquire);
                 if answers(key, r.generation) {
                     let index = key as u32;
-                    let texture = ((key >> 32) as u32) & TEXTURE != 0;
-                    if let Some(f) = on_quick.take() {
-                        let q = Quick {
-                            index,
-                            texture,
-                            carried: false,
-                        };
-                        if let Some(res) = f(q) {
-                            // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                            ctx.tls_put_quick(words, index, texture);
-                            return QuickOrTake::Quick(q, res);
-                        }
-                    }
-                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                        touch(&e.used, ctx.frame_now);
-                        ctx.tls_put_kept(words, index, texture, kept);
-                        return QuickOrTake::Taken(Got::Staged(Taken {
-                            shows: Shows::Kept(kept),
-                            found: Found::Table,
-                            made: false,
-                        }));
-                    }
+                    let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+                    ctx.tls_put_quick(words, index, flags);
+                    return QuickLookup::Hit(
+                        Quick::from_flags(index, flags, false, DOMAIN_TABLE),
+                        std::ptr::null(),
+                    );
                 }
             }
-            QuickOrTake::Taken(take_kept(r.i, r.generation))
+            QuickLookup::Miss
         }
         PLACED => {
-            let got = if r.carried[3] == ENTRY {
-                take_entry_with_quick_ctx(r, ctx, on_quick)
-            } else if let Some(c) = carried(r) {
-                let q = Quick { index: c.index, texture: false, carried: true };
-                if let Some(res) = on_quick(q) {
-                    return QuickOrTake::Quick(q, res);
-                }
-                if let Some(taken) = take_carried(&c) {
-                    return QuickOrTake::Taken(Got::Staged(taken));
-                }
-                // `carried(r)` guarantees `position != ENTRY`, so skip `carried_entry`.
-                QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)))
-            } else {
-                // `r.carried[3] != ENTRY`, so skip `take_entry_with_quick_ctx`.
-                QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)))
-            };
-            match got {
-                QuickOrTake::Quick(q, res) => QuickOrTake::Quick(q, res),
-                QuickOrTake::Taken(got) => {
-                    if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
-                        super::setnames::note_expired();
-                    }
-                    QuickOrTake::Taken(got)
-                }
+            if r.carried[3] == ENTRY {
+                return quick_lookup_placed_entry_ctx(r, ctx);
             }
+            if let Some(c) = carried(r) {
+                return QuickLookup::Hit(
+                    Quick::from_flags(c.index, 0, true, DOMAIN_SHARED_FRAMED),
+                    std::ptr::null(),
+                );
+            }
+            QuickLookup::Miss
         }
-        MIP => take_entry_with_quick_ctx(r, ctx, on_quick),
-        _ => QuickOrTake::Taken(Got::Gone),
+        MIP => quick_lookup_placed_entry_ctx(r, ctx),
+        _ => QuickLookup::Miss,
     }
 }
 
 #[inline(always)]
-fn take_entry_with_quick_ctx<R>(
-    r: &Record,
-    ctx: StageLookupCtx,
-    on_quick: impl FnOnce(Quick) -> Option<R>,
-) -> QuickOrTake<R> {
+fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
     if r.carried[3] != ENTRY {
-        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
+        return QuickLookup::Miss;
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let mut on_quick = Some(on_quick);
-    if let Some((hit_index, hit_texture, kept)) = ctx.tls_get(words) {
-        if let Some(f) = on_quick.take() {
-            let q = Quick { index: hit_index, texture: hit_texture, carried: false };
-            if let Some(res) = f(q) {
-                return QuickOrTake::Quick(q, res);
-            }
-        }
-        if !kept.is_null() {
-            return QuickOrTake::Taken(Got::Staged(Taken {
-                shows: Shows::Kept(kept),
-                found: Found::Table,
-                made: false,
-            }));
-        }
+    if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
+        return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_PLACED), kept);
     }
     let Some((i, generation)) = carried_entry(r) else {
-        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
+        return QuickLookup::Miss;
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return QuickOrTake::Taken(take_placed_ctx(r.i, r.generation, true, Some(ctx)));
+        return QuickLookup::Miss;
     };
     let key = e.key.load(Acquire);
     if answers(key, generation) {
         let index = key as u32;
-        let texture = ((key >> 32) as u32) & TEXTURE != 0;
-        if let Some(f) = on_quick.take() {
-            let q = Quick {
-                index,
-                texture,
-                carried: false,
-            };
-            if let Some(res) = f(q) {
-                // Avoid dereferencing cold `Kept` L3 cache lines on repeat-sight misses.
-                ctx.tls_put_quick(words, index, texture);
-                return QuickOrTake::Quick(q, res);
-            }
-        }
-        if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-            touch(&e.used, ctx.frame_now);
-            ctx.tls_put_kept(words, index, texture, kept);
-            return QuickOrTake::Taken(Got::Staged(Taken {
-                shows: Shows::Kept(kept),
-                found: Found::Table,
-                made: false,
-            }));
-        }
+        let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+        ctx.tls_put_quick(words, index, flags);
+        return QuickLookup::Hit(
+            Quick::from_flags(index, flags, false, DOMAIN_PLACED),
+            std::ptr::null(),
+        );
     }
-    QuickOrTake::Taken(take_entry_slow(r, i, generation, e, words))
+    QuickLookup::Miss
+}
+
+/// Finishes resolving a staged view when [`quick_lookup_ctx`] missed or when
+/// `draw::State::list_entry` needs `readable()` on a first-sight / owed hit.
+#[inline]
+pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: StageLookupCtx, kept: *const Kept) -> Got {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    if !kept.is_null() {
+        let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
+        return Got::Staged(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Table,
+            made: false,
+            domain,
+        });
+    }
+    finish_take_ctx_slow(r, live, ctx)
+}
+
+#[cold]
+fn finish_take_ctx_slow(r: &Record, live: &Live, ctx: StageLookupCtx) -> Got {
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if ctx.placed_active {
+                return take(r, live);
+            }
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            if let Some(e) = entry_made(r.i) {
+                let key = e.key.load(Acquire);
+                if answers(key, r.generation)
+                    && let Some(kept) = kept_answering(e, key, r.generation, None)
+                {
+                    let index = key as u32;
+                    let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+                    touch(&e.used, ctx.frame_now);
+                    ctx.tls_put_kept(words, index, flags, kept);
+                    return Got::Staged(Taken {
+                        shows: Shows::Kept(kept),
+                        found: Found::Table,
+                        made: false,
+                        domain: DOMAIN_TABLE,
+                    });
+                }
+            }
+            take_kept(r.i, r.generation)
+        }
+        PLACED => {
+            let got = if r.carried[3] == ENTRY {
+                finish_take_placed_entry_ctx(r, ctx)
+            } else if let Some(c) = carried(r) {
+                if let Some(taken) = take_carried(&c) {
+                    return Got::Staged(taken);
+                }
+                take_placed_ctx(r.i, r.generation, true, Some(ctx))
+            } else {
+                take_placed_ctx(r.i, r.generation, true, Some(ctx))
+            };
+            if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
+                super::setnames::note_expired();
+            }
+            got
+        }
+        MIP => finish_take_placed_entry_ctx(r, ctx),
+        _ => Got::Gone,
+    }
+}
+
+fn finish_take_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> Got {
+    if r.carried[3] != ENTRY {
+        return take_placed_ctx(r.i, r.generation, true, Some(ctx));
+    }
+    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+    let Some((i, generation)) = carried_entry(r) else {
+        return take_placed_ctx(r.i, r.generation, true, Some(ctx));
+    };
+    let Some(e) = PLACED_TABLE.made(i) else {
+        return take_placed_ctx(r.i, r.generation, true, Some(ctx));
+    };
+    let key = e.key.load(Acquire);
+    if answers(key, generation)
+        && let Some(kept) = kept_answering(e, key, generation, Some(words))
+    {
+        let index = key as u32;
+        let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+        touch(&e.used, ctx.frame_now);
+        ctx.tls_put_kept(words, index, flags, kept);
+        return Got::Staged(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_PLACED,
+        });
+    }
+    take_entry_slow(r, i, generation, e, words)
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
@@ -2998,7 +3227,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             }
             let e = entry_made(r.i)?;
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
-            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false, domain: DOMAIN_TABLE })
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
@@ -3070,13 +3299,25 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(
+    e: &Entry,
+    held: &mut Option<Arc<Kept>>,
+    kept: &Arc<Kept>,
+    new: u64,
+    now: u64,
+    is_placed: bool,
+) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
-        moved_now();
+        bump_slot_gen_index(was as u32);
+        if is_placed {
+            moved_placed_now();
+        } else {
+            moved_table_now();
+        }
     }
     old
 }
@@ -3097,14 +3338,19 @@ fn take_kept(i: u32, generation: u32) -> Got {
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_TABLE,
+        });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept, Found::Table, false));
+        return Got::Staged(Taken::kept(kept, Found::Table, false, DOMAIN_TABLE));
     }
     let Some(view) = view_at(i, generation) else {
         count(N::Gone);
@@ -3117,30 +3363,27 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    let new = u64::from(generation | kept.flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED.write().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
-        // moved ([`MOVED`]: the list that takes its word is taken again at
+        // moved (`MOVED_TABLE`: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
-            moved_now();
+            bump_slot_gen_slot(kept.staged.slot);
+            moved_table_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            return Got::Staged(Taken::kept(&kept, Found::Table, true, DOMAIN_TABLE));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        let old = put_kept(e, &mut held, &kept, new, now);
+        let old = put_kept(e, &mut held, &kept, new, now, false);
         TABLE.mark_active(i);
         old
     };
@@ -3151,9 +3394,10 @@ fn take_kept(i: u32, generation: u32) -> Got {
     // Its resource released while it was made (`forgot` found its key
     // not yet there): forgotten here.
     if view_at(i, generation).is_none() && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+        bump_slot_gen_slot(kept.staged.slot);
+        moved_table_now();
     }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    Got::Staged(Taken::kept(&kept, Found::Table, true, DOMAIN_TABLE))
 }
 
 /// The staged view of placed record `r`, which carries no slot of a view of
@@ -3171,7 +3415,12 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now());
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_PLACED,
+        });
     }
     if !make {
         // Lock-free fast path for `stage::find`: if the entry moved on to a
@@ -3194,7 +3443,7 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
-        return Got::Staged(Taken::kept(kept, Found::Table, false));
+        return Got::Staged(Taken::kept(kept, Found::Table, false, DOMAIN_PLACED));
     }
     // The entry ended since the record was written ([`left`]): the record
     // names its view by its words.
@@ -3211,30 +3460,27 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
-    let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
+    let new = u64::from(generation | kept.flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED_ENTRIES.write().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
         // this bind uses it, no other finds it, and it ends now, counted as
-        // moved ([`MOVED`]: the list that takes its word is taken again at
+        // moved (`MOVED_PLACED`: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
-            moved_now();
+            bump_slot_gen_slot(kept.staged.slot);
+            moved_placed_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            return Got::Staged(Taken::kept(&kept, Found::Table, true, DOMAIN_PLACED));
         }
         match kept.range {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        let old = put_kept(e, &mut held, &kept, new, now);
+        let old = put_kept(e, &mut held, &kept, new, now, true);
         PLACED_TABLE.mark_active(i);
         old
     };
@@ -3245,9 +3491,10 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
     // The entry ended while its view was made ([`left`] found its key not
     // yet there): forgotten here.
     if e.generation.load(Acquire) != generation && e.key.compare_exchange(new, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
+        bump_slot_gen_slot(kept.staged.slot);
+        moved_placed_now();
     }
-    Got::Staged(Taken::kept(&kept, Found::Table, true))
+    Got::Staged(Taken::kept(&kept, Found::Table, true, DOMAIN_PLACED))
 }
 
 /// Whether `view` is one the list makes itself ([`Got::Other`]).
@@ -3287,7 +3534,12 @@ fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupC
     if let Some(c) = ctx
         && let Some(kept) = c.tls_get_shared(key)
     {
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Fallback, made: false });
+        return Got::Staged(Taken {
+            shows: Shows::Kept(kept),
+            found: Found::Fallback,
+            made: false,
+            domain: DOMAIN_SHARED_FRAMED,
+        });
     }
     // MIP records have no placed address, and placed textures/buffers outside
     // the per-frame graphics heap cannot match `m.heap`: skip locking `MINE`
@@ -3345,7 +3597,7 @@ fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupC
             if let Some(c) = ctx {
                 c.tls_put_shared(key, Arc::as_ptr(found));
             }
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            return Got::Staged(Taken::kept(found, Found::Fallback, false, DOMAIN_SHARED_FRAMED));
         }
     }
     let mut shared = lock.write().unwrap_or_else(|e| e.into_inner());
@@ -3354,7 +3606,7 @@ fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupC
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
             touch(&found.used, now);
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            return Got::Staged(Taken::kept(found, Found::Fallback, false, DOMAIN_SHARED_FRAMED));
         }
         // Out of its map and its index, it ends.
         let stale = shared.remove(&key);
@@ -3378,29 +3630,32 @@ fn take_placed_ctx(i: u32, generation: u32, make: bool, ctx: Option<StageLookupC
                 let mut ranged = RANGED_PLACED.write().unwrap_or_else(|e| e.into_inner());
                 // A change told while it was made (after the stamp) that
                 // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
+                // ends now, counted as moved (`MOVED_SHARED`: the list that takes
                 // its word is taken again at its next bind). (A change told
                 // after this look finds it in `ranged` and says so on it.)
                 if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
-                    moved_now();
+                    bump_slot_gen_slot(kept.staged.slot);
+                    moved_shared_now();
                     count(N::MetWhileMade);
                     retire(Ended::Kept(kept.clone()));
-                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
+                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true, DOMAIN_SHARED_FRAMED));
                 }
                 // (One left in the index under the record's words is in no
                 // map: no look finds it.)
                 let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
                 drop(ranged);
                 if let Some(was) = was {
+                    bump_slot_gen_slot(was.staged.slot);
                     retire(Ended::Kept(was));
                 }
             }
             kept.used.store(now, Relaxed);
             // (None is there: the map was found without one, under its lock.)
             if let Some(was) = shared.insert(key, kept.clone()) {
+                bump_slot_gen_slot(was.staged.slot);
                 retire(Ended::Kept(was));
             }
-            Got::Staged(Taken::kept(&kept, Found::Fallback, true))
+            Got::Staged(Taken::kept(&kept, Found::Fallback, true, DOMAIN_SHARED_FRAMED))
         }
         Err(got) => got,
     }
@@ -3498,13 +3753,39 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     let is_texture = super::host::is_texture_view(&view);
     let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());
     let null_shape = super::host::NullShape::of(&view, is_buffer);
+    #[cfg(feature = "diagnostics")]
+    let why = crate::nullviews::last();
+    #[cfg(not(feature = "diagnostics"))]
+    let why: u8 = 0;
+    let mut flags = 0u32;
+    if is_texture {
+        flags |= TEXTURE;
+    }
+    if why == 0 {
+        if null {
+            flags |= OF_NOTHING;
+        }
+        if matches!(&view, View::Placed(false, r, _) if r[0] != BUFFER)
+            && texture
+                .as_ref()
+                .is_some_and(|t| t.placed.is_none() && t.side.copy.is_none() && t.side.alias.is_none())
+        {
+            flags |= LIST_STEADY_TEX;
+        }
+        if resolved
+            .as_ref()
+            .is_some_and(|(c, ..)| c.fed() && c.only_held() && !c.uploaded())
+        {
+            flags |= FED_HELD_READ;
+        }
+    }
     let staged = Staged {
         slot,
         index: heap.base + slot,
         null_shape,
         resource,
         #[cfg(feature = "diagnostics")]
-        why: crate::nullviews::last(),
+        why,
     };
     Ok(Arc::new(Kept {
         staged,
@@ -3514,6 +3795,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         stamp,
         met: AtomicBool::new(false),
         is_texture,
+        flags,
         resolved,
         texture,
         used: AtomicU64::new(0),
@@ -3853,7 +4135,8 @@ impl Mine {
         // its set's. (A change told after this look finds it in its set.)
         if SEQ.load(SeqCst) != stamp && met_since(stamp, range) {
             if heap.owner[slot as usize].compare_exchange(self.set.serial, 0, AcqRel, Relaxed).is_ok() {
-                moved_now();
+                bump_slot_gen_raw(heap, slot);
+                moved_shared_now();
             }
             count(N::MetWhileMade);
         }
@@ -3898,7 +4181,8 @@ pub(crate) fn forgot(i: u32, generation: u32) {
     if let Some(e) = entry_made(i) {
         let key = e.key.load(Acquire);
         if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
+            bump_slot_gen_index(key as u32);
+            moved_table_now();
             count(N::Cleared);
         }
     }
@@ -3965,7 +4249,10 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+    for (table, ranged, let_go, is_placed) in [
+        (&TABLE, &RANGED, N::LetGo, false),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, true),
+    ] {
         let mut to_unindex: Vec<u32> = Vec::new();
         let mut any_moved = false;
         let mut gone_count = 0u64;
@@ -3993,6 +4280,7 @@ pub(crate) fn sweep() {
                         continue;
                     }
                     if key != 0 {
+                        bump_slot_gen_index(key as u32);
                         any_moved = true;
                     }
                     // (Busy: a making; looked at again next time.)
@@ -4014,7 +4302,11 @@ pub(crate) fn sweep() {
             }
         }
         if any_moved {
-            moved_now();
+            if is_placed {
+                moved_placed_now();
+            } else {
+                moved_table_now();
+            }
         }
         if gone_count > 0 {
             count_n(let_go, gone_count);
@@ -4049,6 +4341,9 @@ pub(crate) fn sweep() {
                 any_shared_moved = true;
                 let mut gone: Vec<Arc<Kept>> = Vec::with_capacity(idle.len());
                 gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+                for view in &gone {
+                    bump_slot_gen_slot(view.staged.slot);
+                }
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.write().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -4062,7 +4357,7 @@ pub(crate) fn sweep() {
     }
     if any_shared_moved {
         // Invalidate `STAGE_TLS` shared cache before retiring any `SHARED` entries.
-        moved_now();
+        moved_shared_now();
     }
     if !retired.is_empty() {
         retire_all(retired);
@@ -4472,8 +4767,10 @@ mod ranged_tests {
     }
 
     #[test]
-    fn stage_tls_cache_invalidates_on_moved_and_frame_bucket() {
-        use super::{KIND_SHIFT, Kept, MIP, PLACED, StageTlsCache};
+    fn stage_tls_cache_invalidates_per_domain_and_frame_bucket() {
+        use super::{
+            FED_HELD_READ, KIND_SHIFT, Kept, LIST_STEADY_TEX, MIP, OF_NOTHING, PLACED, StageTlsCache, TEXTURE,
+        };
         let mut cache = StageTlsCache::new_boxed();
         let dummy_table = 0x1000usize as *const Kept;
         let dummy_placed = 0x2000usize as *const Kept;
@@ -4481,38 +4778,63 @@ mod ranged_tests {
         let table_words = (7u64 << 32) | 42u64;
         let placed_words = (u64::from((PLACED << KIND_SHIFT) | 3) << 32) | 99u64;
         let mip_words = (u64::from((MIP << KIND_SHIFT) | 5) << 32) | 123u64;
+        let m0 = [10u64, 20, 30];
 
-        // `put_quick` populates index/texture without requiring `kept` (`null`), then `put_kept` upgrades it.
-        cache.put_quick(10, 0, table_words, 1234, true);
-        let (qidx, qtex, qkept) = cache.get(10, 0, table_words).expect("quick hit");
+        // `put_quick` populates index + all 4 flag bits without requiring `kept` (`null`), then `put_kept` upgrades it.
+        let tflags = TEXTURE | OF_NOTHING;
+        cache.put_quick(m0, 0, table_words, 1234, tflags);
+        let (qidx, qflags, qkept) = cache.get(m0, 0, table_words).expect("quick hit");
         assert_eq!(qidx, 1234);
-        assert!(qtex);
+        assert_eq!(qflags, tflags);
         assert!(qkept.is_null());
 
-        cache.put_kept(10, 0, table_words, 1234, true, dummy_table);
-        let (kidx, ktex, kkept) = cache.get(10, 0, table_words).expect("upgraded kept hit");
+        cache.put_kept(m0, 0, table_words, 1234, tflags, dummy_table);
+        let (kidx, kflags, kkept) = cache.get(m0, 0, table_words).expect("upgraded kept hit");
         assert_eq!(kidx, 1234);
-        assert!(ktex);
+        assert_eq!(kflags, tflags);
         assert_eq!(kkept, dummy_table);
 
         // Repeat `put_quick` on an existing entry preserves its `kept` pointer.
-        cache.put_quick(10, 0, table_words, 1234, true);
-        assert_eq!(cache.get(10, 0, table_words).expect("preserved kept").2, dummy_table);
+        cache.put_quick(m0, 0, table_words, 1234, tflags);
+        assert_eq!(cache.get(m0, 0, table_words).expect("preserved kept").2, dummy_table);
 
-        // `PLACED` and `MIP` keys coexist cleanly with `TABLE` keys.
-        cache.put_kept(10, 0, placed_words, 5678, false, dummy_placed);
-        cache.put_quick(10, 0, mip_words, 9101, true);
-        let (pidx, ptex, pkept) = cache.get(10, 0, placed_words).expect("PLACED hit");
+        // `PLACED`, `MIP`, and `SHARED` coexist cleanly with `TABLE` keys and preserve all 4 flag bits.
+        cache.put_kept(m0, 0, placed_words, 5678, FED_HELD_READ, dummy_placed);
+        cache.put_quick(m0, 0, mip_words, 9101, TEXTURE | LIST_STEADY_TEX);
+        cache.put_shared(m0, 0, placed_words, dummy_placed);
+        let (pidx, pflags, pkept) = cache.get(m0, 0, placed_words).expect("PLACED hit");
         assert_eq!(pidx, 5678);
-        assert!(!ptex);
+        assert_eq!(pflags, FED_HELD_READ);
         assert_eq!(pkept, dummy_placed);
-        let (midx, mtex, mkept) = cache.get(10, 0, mip_words).expect("MIP quick hit");
+        let (midx, mflags, mkept) = cache.get(m0, 0, mip_words).expect("MIP quick hit");
         assert_eq!(midx, 9101);
-        assert!(mtex);
+        assert_eq!(mflags, TEXTURE | LIST_STEADY_TEX);
         assert!(mkept.is_null());
+        assert_eq!(cache.get_shared(m0, 0, placed_words), Some(dummy_placed));
 
-        // 2-way set-associative conflict immunity: two distinct keys mapping to the exact
-        // same set must coexist without evicting each other, and a third evicts LRU.
+        // Domain isolation: bumping `PLACED` invalidates PLACED/MIP ONLY; TABLE and SHARED survive!
+        let m_placed = [10, 21, 30];
+        assert!(cache.get(m_placed, 0, table_words).is_some(), "PLACED churn must NOT wipe TABLE TLS");
+        assert_eq!(cache.get_shared(m_placed, 0, placed_words), Some(dummy_placed), "PLACED churn must NOT wipe SHARED TLS");
+        assert!(cache.get(m_placed, 0, placed_words).is_none(), "PLACED bump invalidates PLACED");
+        assert!(cache.get(m_placed, 0, mip_words).is_none(), "PLACED bump invalidates MIP");
+
+        // Re-populate PLACED; bumping `SHARED` invalidates SHARED ONLY; TABLE and PLACED survive!
+        cache.put_kept(m_placed, 0, placed_words, 5678, FED_HELD_READ, dummy_placed);
+        let m_shared = [10, 21, 31];
+        assert!(cache.get(m_shared, 0, table_words).is_some(), "SHARED churn must NOT wipe TABLE TLS");
+        assert!(cache.get(m_shared, 0, placed_words).is_some(), "SHARED churn must NOT wipe PLACED TLS");
+        assert_eq!(cache.get_shared(m_shared, 0, placed_words), None, "SHARED bump invalidates SHARED");
+
+        // Re-populate SHARED; bumping `TABLE` invalidates TABLE ONLY; PLACED and SHARED survive!
+        cache.put_shared(m_shared, 0, placed_words, dummy_placed);
+        let m_table = [11, 21, 31];
+        assert!(cache.get(m_table, 0, table_words).is_none(), "TABLE bump invalidates TABLE");
+        assert!(cache.get(m_table, 0, placed_words).is_some(), "TABLE churn must NOT wipe PLACED TLS");
+        assert_eq!(cache.get_shared(m_table, 0, placed_words), Some(dummy_placed), "TABLE churn must NOT wipe SHARED TLS");
+
+        // 2-way set-associative conflict immunity & LRU eviction within TABLE domain.
+        cache.put_kept(m_table, 0, table_words, 1234, tflags, dummy_table);
         let target_set = StageTlsCache::set_idx(table_words);
         let mut same_set = Vec::new();
         for k in 1u64..100_000 {
@@ -4525,32 +4847,168 @@ mod ranged_tests {
             }
         }
         assert_eq!(same_set.len(), 2);
-        cache.put_kept(10, 0, same_set[0], 2222, false, dummy_alt);
-        assert!(cache.get(10, 0, table_words).is_some(), "way 0 survives 1 colliding key");
-        assert!(cache.get(10, 0, same_set[0]).is_some(), "way 1 coexists with way 0");
-        // Touch `table_words` so `same_set[0]` becomes LRU, then insert `same_set[1]`.
-        let _ = cache.get(10, 0, table_words);
-        cache.put_quick(10, 0, same_set[1], 3333, true);
-        assert!(cache.get(10, 0, table_words).is_some(), "MRU way survives 3rd colliding key");
-        assert!(cache.get(10, 0, same_set[1]).is_some(), "newly inserted 3rd colliding key hits");
-        assert!(cache.get(10, 0, same_set[0]).is_none(), "LRU way was evicted");
+        cache.put_kept(m_table, 0, same_set[0], 2222, 0, dummy_alt);
+        assert!(cache.get(m_table, 0, table_words).is_some(), "way 0 survives 1 colliding key");
+        assert!(cache.get(m_table, 0, same_set[0]).is_some(), "way 1 coexists with way 0");
+        let _ = cache.get(m_table, 0, table_words);
+        cache.put_quick(m_table, 0, same_set[1], 3333, TEXTURE);
+        assert!(cache.get(m_table, 0, table_words).is_some(), "MRU way survives 3rd colliding key");
+        assert!(cache.get(m_table, 0, same_set[1]).is_some(), "newly inserted 3rd colliding key hits");
+        assert!(cache.get(m_table, 0, same_set[0]).is_none(), "LRU way was evicted");
 
-        assert!(cache.get(10, 0, (8u64 << 32) | 42u64).is_none(), "generation mismatch must miss");
-        assert!(cache.get(11, 0, table_words).is_none(), "moved epoch bump must invalidate cache");
-        cache.put_kept(11, 0, table_words, 1234, true, dummy_table);
-        assert!(cache.get(11, 2, table_words).is_none(), "2-frame bucket advance must invalidate cache");
+        assert!(cache.get(m_table, 0, (8u64 << 32) | 42u64).is_none(), "generation mismatch must miss");
+        // 2-frame bucket advance invalidates all 3 domains.
+        assert!(cache.get(m_table, 2, table_words).is_none(), "2-frame bucket advance invalidates TABLE");
+        assert!(cache.get(m_table, 2, placed_words).is_none(), "2-frame bucket advance invalidates PLACED");
+        assert_eq!(cache.get_shared(m_table, 2, placed_words), None, "2-frame bucket advance invalidates SHARED");
 
         // Epoch u32 wraparound clears sets and shared cache cleanly without aliasing stale entries.
-        cache.put_shared(11, 0, placed_words, dummy_placed);
-        assert_eq!(cache.get_shared(11, 0, placed_words), Some(dummy_placed));
-        assert_eq!(cache.get_shared(12, 0, placed_words), None, "moved bump must invalidate shared cache");
+        cache.put_kept(m_table, 2, table_words, 1234, tflags, dummy_table);
+        cache.put_shared(m_table, 2, placed_words, dummy_placed);
+        cache.table_epoch = u32::MAX;
+        cache.shared_epoch = u32::MAX;
+        let m_wrap = [12, 21, 32];
+        assert!(cache.get(m_wrap, 2, table_words).is_none(), "u32 table_epoch wrap must clear sets");
+        assert_eq!(cache.get_shared(m_wrap, 2, placed_words), None, "u32 shared_epoch wrap must clear shared");
+        assert_eq!(cache.table_epoch, 1);
+        assert_eq!(cache.shared_epoch, 1);
+    }
 
-        cache.put_kept(12, 2, table_words, 1234, true, dummy_table);
-        cache.put_shared(12, 2, placed_words, dummy_placed);
-        cache.epoch = u32::MAX;
-        assert!(cache.get(13, 2, table_words).is_none(), "u32 epoch wrap must clear cache");
-        assert!(cache.get_shared(13, 2, placed_words).is_none(), "u32 epoch wrap must clear shared cache");
-        assert_eq!(cache.epoch, 1);
+    #[test]
+    fn carried_check_is_nonzero_bit_sensitive_and_nonlinear() {
+        use super::carried_check;
+        let zero = carried_check(0, 0, 0, 0, 0, 0);
+        assert_ne!(zero, 0);
+        assert_eq!(zero & 1, 1);
+
+        let base = carried_check(17, 42, 0x1234_5678, 0x9ABC_DEF0, 0x55AA_33CC, 0xFFFF_FC03);
+        assert_eq!(base & 1, 1);
+        // Flipping any single bit across all 6 words must change the digest.
+        for bit in 0..32u32 {
+            let m = 1u32 << bit;
+            assert_ne!(carried_check(17 ^ m, 42, 0x1234_5678, 0x9ABC_DEF0, 0x55AA_33CC, 0xFFFF_FC03), base);
+            assert_ne!(carried_check(17, 42 ^ m, 0x1234_5678, 0x9ABC_DEF0, 0x55AA_33CC, 0xFFFF_FC03), base);
+            assert_ne!(carried_check(17, 42, 0x1234_5678 ^ m, 0x9ABC_DEF0, 0x55AA_33CC, 0xFFFF_FC03), base);
+            assert_ne!(carried_check(17, 42, 0x1234_5678, 0x9ABC_DEF0 ^ m, 0x55AA_33CC, 0xFFFF_FC03), base);
+            assert_ne!(carried_check(17, 42, 0x1234_5678, 0x9ABC_DEF0, 0x55AA_33CC ^ m, 0xFFFF_FC03), base);
+            assert_ne!(carried_check(17, 42, 0x1234_5678, 0x9ABC_DEF0, 0x55AA_33CC, 0xFFFF_FC03 ^ m), base);
+        }
+        // Non-linearity check: f(a) ^ f(b) ^ f(0) != f(a ^ b).
+        let fa = carried_check(1, 0, 0x100, 0, 0, 0);
+        let fb = carried_check(2, 0, 0x200, 0, 0, 0);
+        let fab = carried_check(3, 0, 0x300, 0, 0, 0);
+        assert_ne!(fa ^ fb ^ zero, fab);
+    }
+
+    #[test]
+    fn domain_moved_and_slot_gen_stay_isolated_and_odd() {
+        use super::{moved, moved_domains, moved_placed_now, moved_shared_now, moved_table_now};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // Per-slot generation starts at 1, increments by +2, stays odd and non-zero across u32 wrap.
+        let slot_gen = AtomicU32::new(1);
+        assert_eq!(slot_gen.fetch_add(2, Ordering::Release), 1);
+        assert_eq!(slot_gen.load(Ordering::Acquire), 3);
+        slot_gen.store(u32::MAX, Ordering::Release);
+        let prev = slot_gen.fetch_add(2, Ordering::Release);
+        assert_eq!(prev, u32::MAX);
+        assert_eq!(slot_gen.load(Ordering::Acquire), 1);
+
+        // Domain-split MOVED counters advance independently while `moved()` reflects their sum.
+        let before = moved_domains();
+        moved_table_now();
+        let after_t = moved_domains();
+        assert!(after_t[0] > before[0]);
+        assert_eq!(after_t[1], before[1]);
+        assert_eq!(after_t[2], before[2]);
+
+        moved_placed_now();
+        let after_p = moved_domains();
+        assert_eq!(after_p[0], after_t[0]);
+        assert!(after_p[1] > after_t[1]);
+        assert_eq!(after_p[2], after_t[2]);
+
+        moved_shared_now();
+        let after_s = moved_domains();
+        assert_eq!(after_s[0], after_p[0]);
+        assert_eq!(after_s[1], after_p[1]);
+        assert!(after_s[2] > after_p[2]);
+        assert_eq!(moved(), after_s[0].wrapping_add(after_s[1]).wrapping_add(after_s[2]));
+    }
+
+    #[test]
+    fn taken_resolve_and_has_texture_include_unordered_textures() {
+        use super::{DOMAIN_TABLE, Found, Kept, Shows, Staged, StagedResolved, Taken, View};
+        use crate::descriptor::host::{NullShape, TextureSide, TextureUse};
+        use std::mem::ManuallyDrop;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let make = |view: View, is_texture: bool, has_tex_use: bool| {
+            ManuallyDrop::new(Kept {
+                staged: Staged {
+                    slot: 7,
+                    index: 1007,
+                    null_shape: NullShape::TexSrv2D,
+                    resource: None,
+                    #[cfg(feature = "diagnostics")]
+                    why: 0,
+                },
+                view,
+                key: 1,
+                range: None,
+                stamp: 0,
+                met: AtomicBool::new(false),
+                is_texture,
+                flags: 0,
+                resolved: None,
+                texture: has_tex_use.then(|| TextureUse {
+                    placed: None,
+                    side: TextureSide::default(),
+                }),
+                used: AtomicU64::new(0),
+            })
+        };
+
+        // View::Unordered texture UAV: `is_texture == false` (SRV-only), `texture == Some`.
+        // Must resolve as `StagedResolved::Texture { texture: Some(_) }` and report `has_texture() == true`.
+        let uav_tex = make(View::Unordered(0x1234, 0, None), false, true);
+        let taken_uav = Taken {
+            shows: Shows::Kept(&*uav_tex as *const Kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_TABLE,
+        };
+        assert!(!taken_uav.is_texture());
+        assert!(taken_uav.has_texture());
+        assert!(matches!(
+            taken_uav.resolve(),
+            StagedResolved::Texture { texture: Some(_), .. }
+        ));
+
+        // SRV texture without cached TextureUse (`is_texture == true`, `texture == None`).
+        let srv_tex = make(View::Shader(0x5678, None), true, false);
+        let taken_srv = Taken {
+            shows: Shows::Kept(&*srv_tex as *const Kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_TABLE,
+        };
+        assert!(taken_srv.has_texture());
+        assert!(matches!(
+            taken_srv.resolve(),
+            StagedResolved::Texture { texture: None, .. }
+        ));
+
+        // Non-texture entry without resolved buffer falls into `StagedResolved::Other`.
+        let other = make(View::Unordered(0, 0, None), false, false);
+        let taken_other = Taken {
+            shows: Shows::Kept(&*other as *const Kept),
+            found: Found::Table,
+            made: false,
+            domain: DOMAIN_TABLE,
+        };
+        assert!(!taken_other.has_texture());
+        assert!(matches!(taken_other.resolve(), StagedResolved::Other { .. }));
     }
 
     #[test]
