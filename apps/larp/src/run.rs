@@ -356,6 +356,7 @@ pub fn run(
                 set_gfx_uav: dl.set_gfx_uav,
                 execute_indirect: dl.execute_indirect,
                 execute_indirect_gfx_va: dl.execute_indirect_gfx_va,
+                execute_indirect_gfx_buf: dl.execute_indirect_gfx_buf,
             });
             larp_recomp::apply_asked(
                 image.base(),

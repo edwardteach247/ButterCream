@@ -2906,10 +2906,11 @@ fn lately_slot(ptr: usize) -> usize {
 #[inline(always)]
 fn lately_has<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
     let p = slot & !3;
-    cache[p].load(Ordering::Relaxed) == key
-        || cache[p + 1].load(Ordering::Relaxed) == key
-        || cache[p + 2].load(Ordering::Relaxed) == key
-        || cache[p + 3].load(Ordering::Relaxed) == key
+    let s = &cache[p..p + 4];
+    (s[0].load(Ordering::Relaxed) == key)
+        | (s[1].load(Ordering::Relaxed) == key)
+        | (s[2].load(Ordering::Relaxed) == key)
+        | (s[3].load(Ordering::Relaxed) == key)
 }
 
 /// 4-way MRU insert into a `*_lately` cache set.
@@ -3310,6 +3311,14 @@ pub(crate) struct HostList {
     /// Per-list active shader stage mask (`crate::barriers::STAGE_*`), initialized
     /// to `STAGE_ALL` on creation & reset so barriers never under-sync prior lists.
     stage_state: std::sync::atomic::AtomicU8,
+    /// Per-list barrier stage epochs & per-resource tracker for Phase 15B
+    /// (`LARP_EXACT_BARRIER_SYNC=1`).
+    cs_epoch: std::sync::atomic::AtomicU32,
+    gfx_read_epoch: std::sync::atomic::AtomicU32,
+    gfx_uav_epoch: std::sync::atomic::AtomicU32,
+    all_stages_gen: std::sync::atomic::AtomicU32,
+    has_barrier_tracker: std::sync::atomic::AtomicBool,
+    barrier_tracker: FastMutex<crate::barriers::ListBarrierTracker>,
     /// Immediately preceding pure global barrier with zero intervening GPU
     /// commands (`last_global_valid == true`), used to elide back-to-back
     /// redundant global pipeline stalls.
@@ -3351,6 +3360,11 @@ pub(crate) struct HostList {
     has_copies: std::sync::atomic::AtomicBool,
     has_watched_refreshes: std::sync::atomic::AtomicBool,
     has_copies_held: std::sync::atomic::AtomicBool,
+    /// Lock-free hold slot for the process-lifetime fed-heap `Shadow` pointer
+    /// (`0` = not held by this list, else `Arc::as_ptr(shadow) as usize`),
+    /// avoiding `held_lately` hashing and `Deferred::copies_held` traffic on
+    /// `HostList::hold_copy` for the fed heap.
+    fed_held_ptr: std::sync::atomic::AtomicUsize,
     has_direct_held: std::sync::atomic::AtomicBool,
     has_held_spans: std::sync::atomic::AtomicBool,
     /// Monotonic `HeapPass` stamp required before this list may execute on the GPU
@@ -6085,6 +6099,10 @@ impl Touch {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
                 }
             }
+            let fed_ptr = list.fed_held_ptr.load(Ordering::Relaxed);
+            if fed_ptr != 0 {
+                t.held.insert(fed_ptr);
+            }
             if list.has_copies.load(Ordering::Relaxed)
                 || list.has_copies_held.load(Ordering::Relaxed)
                 || list.has_held_spans.load(Ordering::Relaxed)
@@ -8719,6 +8737,12 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 stage_state: std::sync::atomic::AtomicU8::new(crate::barriers::STAGE_ALL),
+                cs_epoch: std::sync::atomic::AtomicU32::new(0),
+                gfx_read_epoch: std::sync::atomic::AtomicU32::new(0),
+                gfx_uav_epoch: std::sync::atomic::AtomicU32::new(0),
+                all_stages_gen: std::sync::atomic::AtomicU32::new(1),
+                has_barrier_tracker: std::sync::atomic::AtomicBool::new(false),
+                barrier_tracker: FastMutex::default(),
             last_global_valid: std::sync::atomic::AtomicBool::new(false),
             last_global: [const { std::sync::atomic::AtomicU32::new(0) }; 4],
                 synced_twin: Mutex::new(None),
@@ -8745,6 +8769,7 @@ impl Host {
                 has_copies: std::sync::atomic::AtomicBool::new(false),
                 has_watched_refreshes: std::sync::atomic::AtomicBool::new(false),
                 has_copies_held: std::sync::atomic::AtomicBool::new(false),
+                fed_held_ptr: std::sync::atomic::AtomicUsize::new(0),
                 has_direct_held: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
@@ -13511,6 +13536,7 @@ impl Host {
                 || runs.iter().any(|r| {
                     r.has_copies_held.load(Ordering::Relaxed)
                         || r.has_held_spans.load(Ordering::Relaxed)
+                        || r.fed_held_ptr.load(Ordering::Relaxed) != 0
                 });
             self.early_copy_kick(this_submission, kick_pieces)
         } else {
@@ -14857,6 +14883,13 @@ impl HostList {
         *self.dirty.get_mut() = false;
         *self.gpu_work.get_mut() = GPU_EMPTY;
         *self.stage_state.get_mut() = crate::barriers::STAGE_ALL;
+        *self.cs_epoch.get_mut() = 0;
+        *self.gfx_read_epoch.get_mut() = 0;
+        *self.gfx_uav_epoch.get_mut() = 0;
+        *self.all_stages_gen.get_mut() = 1;
+        if std::mem::replace(self.has_barrier_tracker.get_mut(), false) {
+            self.barrier_tracker.get_mut().clear();
+        }
         *self.last_global_valid.get_mut() = false;
         *self.indirect_epoch.get_mut() = 0;
         if std::mem::replace(self.has_synced_twin.get_mut(), false) {
@@ -14931,6 +14964,7 @@ impl HostList {
         *self.has_copies.get_mut() = false;
         *self.has_watched_refreshes.get_mut() = false;
         *self.has_copies_held.get_mut() = false;
+        *self.fed_held_ptr.get_mut() = 0;
         *self.has_direct_held.get_mut() = false;
         *self.has_held_spans.get_mut() = false;
         *self.heap_pass_stamp.get_mut() = 0;
@@ -15074,6 +15108,13 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        self.cs_epoch.store(0, Ordering::Relaxed);
+        self.gfx_read_epoch.store(0, Ordering::Relaxed);
+        self.gfx_uav_epoch.store(0, Ordering::Relaxed);
+        self.all_stages_gen.store(1, Ordering::Relaxed);
+        if self.has_barrier_tracker.swap(false, Ordering::Relaxed) {
+            self.barrier_tracker.lock().clear();
+        }
         self.last_global_valid.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         if self.has_synced_twin.swap(false, Ordering::Relaxed) {
@@ -15133,6 +15174,7 @@ impl HostList {
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
         self.has_copies_held.store(false, Ordering::Relaxed);
+        self.fed_held_ptr.store(0, Ordering::Relaxed);
         self.has_direct_held.store(false, Ordering::Relaxed);
         self.has_held_spans.store(false, Ordering::Relaxed);
         self.heap_pass_stamp.store(0, Ordering::Relaxed);
@@ -15158,6 +15200,7 @@ impl HostList {
         self.rt_write.store(true, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
         self.note_all_stages();
+        self.bump_indirect_epoch();
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -16021,6 +16064,8 @@ impl HostList {
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
         }
+        let next_ep = self.cs_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.cs_epoch.store(next_ep, Ordering::Relaxed);
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_compute(cur);
         if next != cur {
@@ -16035,6 +16080,12 @@ impl HostList {
         self.clear_last_global_barrier();
         if self.gpu_work.load(Ordering::Relaxed) != GPU_COMMANDS {
             self.gpu_work.store(GPU_COMMANDS, Ordering::Relaxed);
+        }
+        let next_read = self.gfx_read_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.gfx_read_epoch.store(next_read, Ordering::Relaxed);
+        if writes_uav {
+            let next_uav = self.gfx_uav_epoch.load(Ordering::Relaxed).wrapping_add(1);
+            self.gfx_uav_epoch.store(next_uav, Ordering::Relaxed);
         }
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_gfx(cur, writes_uav);
@@ -16056,6 +16107,8 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_compute_stage(&self) {
         self.clear_last_global_barrier();
+        let next_ep = self.cs_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.cs_epoch.store(next_ep, Ordering::Relaxed);
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_compute(cur);
         if next != cur {
@@ -16066,6 +16119,12 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_gfx_stage(&self, writes_uav: bool) {
         self.clear_last_global_barrier();
+        let next_read = self.gfx_read_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.gfx_read_epoch.store(next_read, Ordering::Relaxed);
+        if writes_uav {
+            let next_uav = self.gfx_uav_epoch.load(Ordering::Relaxed).wrapping_add(1);
+            self.gfx_uav_epoch.store(next_uav, Ordering::Relaxed);
+        }
         let cur = self.stage_state.load(Ordering::Relaxed);
         let next = crate::barriers::stage_state_after_gfx(cur, writes_uav);
         if next != cur {
@@ -16077,6 +16136,33 @@ impl HostList {
     pub(crate) fn note_all_stages(&self) {
         self.clear_last_global_barrier();
         self.stage_state.store(crate::barriers::STAGE_ALL, Ordering::Relaxed);
+        let next_gen = self.all_stages_gen.load(Ordering::Relaxed).wrapping_add(1);
+        self.all_stages_gen.store(if next_gen == 0 { 1 } else { next_gen }, Ordering::Relaxed);
+    }
+
+    /// Snapshot of `(all_stages_gen, cs_epoch, gfx_read_epoch, gfx_uav_epoch)`
+    /// for Phase 15B per-resource exact barrier tracking.
+    #[inline(always)]
+    pub(crate) fn barrier_epochs(&self) -> (u32, u32, u32, u32) {
+        (
+            self.all_stages_gen.load(Ordering::Relaxed),
+            self.cs_epoch.load(Ordering::Relaxed),
+            self.gfx_read_epoch.load(Ordering::Relaxed),
+            self.gfx_uav_epoch.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Runs `f` with exclusive access to this list's per-resource barrier tracker.
+    #[inline(always)]
+    pub(crate) fn with_barrier_tracker<R>(
+        &self,
+        f: impl FnOnce(&mut crate::barriers::ListBarrierTracker) -> R,
+    ) -> R {
+        if !self.has_barrier_tracker.load(Ordering::Relaxed) {
+            self.has_barrier_tracker.store(true, Ordering::Relaxed);
+        }
+        let mut tracker = self.barrier_tracker.lock();
+        f(&mut tracker)
     }
 
     /// Only known read-only work can retain a synchronized depth region.
@@ -16095,6 +16181,15 @@ impl HostList {
     pub(crate) fn mark_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
         self.bump_indirect_epoch();
+    }
+
+    /// A clamp helper barrier (`barriers::clamp_before` / `clamp_after`)
+    /// recorded natively: updates `gpu_work` and clears `last_global_valid`
+    /// without bumping `indirect_epoch` so clamps do not self-invalidate
+    /// `RectIndirectCache`.
+    #[inline(always)]
+    pub(crate) fn mark_gpu_clamp_work(&self) {
+        self.note_gpu_commands(|| true);
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
@@ -16164,6 +16259,9 @@ impl HostList {
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.fed_held_ptr.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -17042,9 +17140,21 @@ impl HostList {
     /// place in `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        if shadow.fed() {
+            let first = self.fed_held_ptr.load(Ordering::Relaxed) == 0;
+            if first {
+                self.fed_held_ptr.store(copy, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD, 1);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+            }
+            return first;
+        }
         let slot = lately_slot(copy);
         if let Some(tagged) = lately_tag(copy, self.lately_gen.load(Ordering::Relaxed))
             && lately_has(&self.held_lately, slot, tagged)
@@ -17064,6 +17174,17 @@ impl HostList {
         let epoch = self.lately_gen.load(Ordering::Relaxed);
         for shadow in shadows {
             let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            if shadow.fed() {
+                if self.fed_held_ptr.load(Ordering::Relaxed) == 0 {
+                    self.fed_held_ptr.store(copy, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD, 1);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+                }
+                continue;
+            }
             let slot = lately_slot(copy);
             let tagged = lately_tag(copy, epoch);
             if let Some(t) = tagged
@@ -17099,6 +17220,8 @@ impl HostList {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn hold_copy_miss(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, copy: usize, slot: usize) -> bool {
         let first = {
             let mut deferred = self.deferred();
@@ -17131,6 +17254,9 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.fed_held_ptr.load(Ordering::Relaxed) == key {
+            return true;
+        }
         let deferred = self.deferred();
         deferred.copies_held.contains_key(&key)
             || deferred.held_spans.iter().any(|spans| spans.all_ptrs.contains(&key))
@@ -17298,6 +17424,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && self.fed_held_ptr.load(Ordering::Relaxed) == 0
                 && deferred.held_spans.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()

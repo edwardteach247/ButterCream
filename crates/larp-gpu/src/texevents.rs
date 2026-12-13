@@ -95,7 +95,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -368,18 +368,78 @@ fn unaligned_blocks() -> bool {
     })
 }
 
+/// Key for [`SHAPES`] and [`SHAPE_TLS`]: normalized description words, first
+/// level shown, and whether the texture is a mip handle's (`crate::mips`).
+type ShapeKey = ([u32; 14], u32, bool);
+
+/// Direct-mapped per-thread cache size for [`SHAPE_TLS`].
+const SHAPE_TLS_SLOTS: usize = 64;
+const _: () = assert!(SHAPE_TLS_SLOTS == 64);
+type ShapeTlsTable = [Option<(ShapeKey, Option<Arc<Shape>>)>; SHAPE_TLS_SLOTS];
+
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
-/// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+/// the description. Strictly append-only (entries are never removed or
+/// modified after insertion), so [`SHAPE_TLS`] requires no invalidation.
+static SHAPES: RwLock<crate::host::FastMap<ShapeKey, Option<Arc<Shape>>>> =
+    RwLock::new(crate::host::FastMap::with_hasher(crate::host::FastHash::new()));
+
+thread_local! {
+    static SHAPE_TLS: std::cell::RefCell<Option<Box<ShapeTlsTable>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline(always)]
+fn shape_tls_slot(key: &[u32; 14], first: u32, handle: bool) -> usize {
+    let mut h = (u64::from(first) << 1) | u64::from(handle);
+    let mut i = 0;
+    while i < 14 {
+        let w = u64::from(key[i]) | (u64::from(key[i + 1]) << 32);
+        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 2;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    ((h >> 58) as usize) & (SHAPE_TLS_SLOTS - 1)
+}
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
-        return s.clone();
+    let full_key: ShapeKey = (*key, first, handle);
+    let slot = shape_tls_slot(key, first, handle);
+    if let Ok(Some(found)) = SHAPE_TLS.try_with(|cell| {
+        let cache = cell.borrow();
+        if let Some(slots) = cache.as_deref()
+            && let Some((cached_key, cached_val)) = &slots[slot]
+            && *cached_key == full_key
+        {
+            return Some(cached_val.clone());
+        }
+        None
+    }) {
+        return found;
     }
-    let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    let found = SHAPES.read().unwrap_or_else(|e| e.into_inner()).get(&full_key).cloned();
+    let result = if let Some(s) = found {
+        s
+    } else {
+        let made = make_shape(key, first, handle).map(Arc::new);
+        SHAPES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(full_key)
+            .or_insert(made)
+            .clone()
+    };
+    let _ = SHAPE_TLS.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let slots = cache.get_or_insert_with(|| {
+            let boxed: Box<[Option<(ShapeKey, Option<Arc<Shape>>)>]> =
+                vec![None; SHAPE_TLS_SLOTS].into_boxed_slice();
+            Box::<ShapeTlsTable>::try_from(boxed).unwrap_or_else(|_| unreachable!())
+        });
+        slots[slot] = Some((full_key, result.clone()));
+    });
+    result
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
