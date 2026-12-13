@@ -350,6 +350,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    list.note_prior_indirect_hazard();
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));

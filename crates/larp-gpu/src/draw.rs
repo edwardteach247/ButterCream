@@ -953,6 +953,230 @@ pub(crate) struct State {
     /// Per-list batched draw & dispatch counters flushed every 64 calls and on `clear_into`/`Drop`.
     local_drawn: u32,
     local_dispatched: u32,
+    /// Phase 18B: active run of consecutive mergeable `ExecuteIndirect(max=1)` calls
+    /// compacted into a single root-argument `ExecuteIndirect(N)` on flush.
+    mdei_run: MdeiRun,
+}
+
+/// Maximum draws buffered into a single MDEI `ExecuteIndirect(N)` batch.
+const MDEI_MAX_BATCH: usize = 256;
+
+/// One root-constant parameter snapshot captured during MDEI batching.
+#[derive(Clone, Copy)]
+struct MdeiConstSnap {
+    param: u8,
+    len: u8,
+    diff_start: u8,
+    diff_end: u8,
+    words: [u32; SENT_WORDS_INLINE],
+}
+
+impl Default for MdeiConstSnap {
+    fn default() -> Self {
+        Self {
+            param: u8::MAX,
+            len: 0,
+            diff_start: 0,
+            diff_end: 0,
+            words: [0; SENT_WORDS_INLINE],
+        }
+    }
+}
+
+/// Captures root argument changes for Draws #1..#(N-1) inside `Sent` without
+/// mutating `Sent` or emitting D3D12 `Set*Root*` calls onto `list.list`.
+#[derive(Default)]
+struct MdeiRootCapture {
+    srvs: [(u8, u64); 2],
+    srv_len: u8,
+    srv_mask: u64,
+    consts: [MdeiConstSnap; 2],
+    const_len: u8,
+    const_mask: u64,
+    table_changed: bool,
+    incompatible: bool,
+}
+
+/// Extracts up to 2 root parameter indices in strictly ascending order from a
+/// 64-bit parameter bitmask (`SENT_INLINE == 64`).
+#[inline(always)]
+fn unpack_mdei_mask(mut mask: u64) -> ([u8; 2], u8) {
+    let mut out = [0u8; 2];
+    let mut n = 0u8;
+    while mask != 0 && n < 2 {
+        out[n as usize] = mask.trailing_zeros() as u8;
+        n += 1;
+        mask &= mask - 1;
+    }
+    (out, n)
+}
+
+/// Compact reference to a captured root-constant snapshot stored inside
+/// `MdeiRun::const_words` (8 bytes instead of 100 bytes per entry).
+#[derive(Clone, Copy, Default)]
+struct MdeiConstRef {
+    param: u8,
+    len: u8,
+    diff_start: u8,
+    diff_end: u8,
+    words_off: u32,
+}
+
+/// One draw entry stored inside `MdeiRun` (`draws[0]` has empty deltas because
+/// `Sent` holds Draw #0's exact baseline root state until flush!). Fits in 48 B
+/// (single L1 cache line) with captured constant dwords packed flat in
+/// `MdeiRun::const_words`.
+struct MdeiDrawEntry {
+    src_at: u64,
+    srv_addrs: [u64; 2],
+    consts: [MdeiConstRef; 2],
+    src_buf_idx: u16,
+    srv_params: [u8; 2],
+    srv_len: u8,
+    const_len: u8,
+}
+
+#[derive(Default)]
+struct MdeiRun {
+    active: bool,
+    list_id: u64,
+    part: u64,
+    indirect_epoch: u64,
+    pso_raw: usize,
+    root_raw: usize,
+    root_sig: Option<ID3D12RootSignature>,
+    kind: u32,
+    stride: u32,
+    compute: bool,
+    writes_uav: bool,
+    plain_sig_raw: usize,
+    /// Running 64-bit bitmask of varying SRV root parameter indices (`popcnt <= 2`).
+    union_srv_mask: u64,
+    /// Running 64-bit bitmask of varying root-constant parameter indices (`popcnt <= 2`).
+    union_const_mask: u64,
+    bufs: Vec<ID3D12Resource>,
+    draws: Vec<MdeiDrawEntry>,
+    /// Flat packed captured root-constant words referenced by `MdeiConstRef`.
+    const_words: Vec<u32>,
+    /// Reusable scratch buffer for packing prefix dwords at flush time (zero allocs).
+    prefix_scratch: Vec<u32>,
+    /// Reusable scratch buffer for `(src_buf_idx, src_at)` pairs at flush time.
+    entry_scratch: Vec<(u16, u64)>,
+}
+
+impl MdeiRun {
+    #[inline]
+    fn clear_for_reuse(&mut self) {
+        self.active = false;
+        self.root_sig = None;
+        self.union_srv_mask = 0;
+        self.union_const_mask = 0;
+        self.bufs.clear();
+        self.draws.clear();
+        self.const_words.clear();
+    }
+
+    /// Returns true if adding `cap`'s varying SRV and constant parameter indices
+    /// stays within `MdeiSigKey`'s 2-SRV + 2-constant limit (4-instruction `popcnt`).
+    #[inline(always)]
+    fn can_accept_capture(&self, cap: &MdeiRootCapture) -> bool {
+        (self.union_srv_mask | cap.srv_mask).count_ones() <= 2
+            && (self.union_const_mask | cap.const_mask).count_ones() <= 2
+    }
+
+    #[inline(always)]
+    fn record_capture_union(&mut self, cap: &MdeiRootCapture) {
+        self.union_srv_mask |= cap.srv_mask;
+        self.union_const_mask |= cap.const_mask;
+    }
+
+    #[inline]
+    fn push_captured_draw(&mut self, src_buf_idx: u16, src_at: u64, cap: &MdeiRootCapture) {
+        self.record_capture_union(cap);
+        let mut consts = [MdeiConstRef::default(); 2];
+        for i in 0..usize::from(cap.const_len) {
+            let cs = &cap.consts[i];
+            let off = self.const_words.len() as u32;
+            self.const_words
+                .extend_from_slice(&cs.words[..usize::from(cs.len)]);
+            consts[i] = MdeiConstRef {
+                param: cs.param,
+                len: cs.len,
+                diff_start: cs.diff_start,
+                diff_end: cs.diff_end,
+                words_off: off,
+            };
+        }
+        self.draws.push(MdeiDrawEntry {
+            src_at,
+            srv_addrs: [cap.srvs[0].1, cap.srvs[1].1],
+            consts,
+            src_buf_idx,
+            srv_params: [cap.srvs[0].0, cap.srvs[1].0],
+            srv_len: cap.srv_len,
+            const_len: cap.const_len,
+        });
+    }
+
+    fn intern_buf(&mut self, buf: &ID3D12Resource) -> Option<u16> {
+        let raw = buf.as_raw();
+        if let Some(idx) = self.bufs.iter().position(|b| b.as_raw() == raw) {
+            return Some(idx as u16);
+        }
+        if self.bufs.len() >= usize::from(u16::MAX) {
+            return None;
+        }
+        let idx = self.bufs.len() as u16;
+        self.bufs.push(buf.clone());
+        Some(idx)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+mod mdei_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub const BATCHES: usize = 0;
+    pub const DRAWS_BATCHED: usize = 1;
+    pub const CALLS_SAVED: usize = 2;
+    pub const SOLO_RUNS: usize = 3;
+    pub const FALLBACK_SIG: usize = 4;
+    pub const FALLBACK_TABLE: usize = 5;
+    pub const SKIP_PRIOR_WRITE: usize = 6;
+    pub const SKIP_OTHER: usize = 7;
+    pub const LEN: usize = 8;
+
+    static C: [AtomicU64; LEN] = [const { AtomicU64::new(0) }; LEN];
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    pub fn add(i: usize, n: u64) {
+        C[i].fetch_add(n, Relaxed);
+    }
+
+    pub fn maybe_report() {
+        let f = crate::frame::current();
+        let prev = LAST_FRAME.load(Relaxed);
+        if f < prev + 250 {
+            return;
+        }
+        if LAST_FRAME.compare_exchange(prev, f, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let v: [u64; LEN] = std::array::from_fn(|i| C[i].load(Relaxed));
+        if v[BATCHES] == 0 && v[SOLO_RUNS] == 0 && v[SKIP_PRIOR_WRITE] == 0 && v[SKIP_OTHER] == 0 {
+            return;
+        }
+        let avg_batch = if v[BATCHES] > 0 {
+            (v[DRAWS_BATCHED] as f64) / (v[BATCHES] as f64)
+        } else {
+            0.0
+        };
+        tracing::info!(
+            "mdei (LARP_MDEI=1) frame={f}: batches={} draws_batched={} (avg={:.1}/batch) calls_saved={} solo={} table_roll_breaks={} sig_fallbacks={} skip_prior_write={} skip_other={}",
+            v[BATCHES], v[DRAWS_BATCHED], avg_batch, v[CALLS_SAVED], v[SOLO_RUNS], v[FALLBACK_TABLE], v[FALLBACK_SIG], v[SKIP_PRIOR_WRITE], v[SKIP_OTHER]
+        );
+    }
 }
 
 #[cfg(not(feature = "diagnostics"))]
@@ -5341,6 +5565,11 @@ struct Sent {
     extra: [Vec<(u8, u64)>; 2],
     inline_consts: [[InlineConst; SENT_CONST_SLOTS]; 2],
     words: [Vec<Vec<u32>>; 2],
+    /// When `mdei_capture_active` is true, intercepts `set_srv`/`set_table`/
+    /// `set`/`constants`/`begin` into the inline `mdei_capture` buffer without
+    /// zeroing `words` or mutating `Sent` / `list.list`.
+    mdei_capture_active: bool,
+    mdei_capture: MdeiRootCapture,
 }
 
 impl Default for Sent {
@@ -5354,6 +5583,8 @@ impl Default for Sent {
             extra: Default::default(),
             inline_consts: [[InlineConst::default(); SENT_CONST_SLOTS]; 2],
             words: Default::default(),
+            mdei_capture_active: false,
+            mdei_capture: MdeiRootCapture::default(),
         }
     }
 }
@@ -5551,6 +5782,10 @@ impl Sent {
     /// known.
     #[inline]
     fn begin(&mut self, compute: bool) {
+        if self.mdei_capture_active {
+            self.mdei_capture.incompatible = true;
+            return;
+        }
         let c = usize::from(compute);
         self.kinds[c].fill(0);
         if self.const_used[c] != 0 {
@@ -5656,7 +5891,156 @@ impl Sent {
     }
 
     #[inline(always)]
+    fn begin_mdei_capture(&mut self) {
+        self.mdei_capture_active = true;
+        self.mdei_capture.srv_len = 0;
+        self.mdei_capture.srv_mask = 0;
+        self.mdei_capture.const_len = 0;
+        self.mdei_capture.const_mask = 0;
+        self.mdei_capture.table_changed = false;
+        self.mdei_capture.incompatible = false;
+    }
+
+    #[inline(always)]
+    fn end_mdei_capture(&mut self) {
+        self.mdei_capture_active = false;
+    }
+
+    #[inline(always)]
+    fn mdei_capture(&self) -> &MdeiRootCapture {
+        &self.mdei_capture
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn take_mdei_capture(&mut self) -> MdeiRootCapture {
+        self.mdei_capture_active = false;
+        std::mem::take(&mut self.mdei_capture)
+    }
+
+    #[inline]
+    fn baseline_srv(&self, compute: bool, param: u8) -> Option<u64> {
+        let c = usize::from(compute);
+        let p = usize::from(param);
+        if p < SENT_INLINE && self.kinds[c][p] == Arg::Srv as u8 {
+            Some(self.values[c][p])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn baseline_const_words(&self, compute: bool, param: u8) -> Option<&[u32]> {
+        let c = usize::from(compute);
+        let p = usize::from(param);
+        if p >= SENT_INLINE || self.kinds[c][p] != Arg::Constants as u8 {
+            return None;
+        }
+        let s = self.const_slot[c][p];
+        if s == u8::MAX {
+            return None;
+        }
+        let ic = &self.inline_consts[c][s as usize];
+        Some(&ic.words[..usize::from(ic.len)])
+    }
+
+    #[inline]
+    fn capture_srv(&mut self, compute: bool, param: u32, value: u64) {
+        let c = usize::from(compute);
+        let p = param as usize;
+        let same_as_base = p < SENT_INLINE
+            && self.kinds[c][p] == Arg::Srv as u8
+            && self.values[c][p] == value;
+        if same_as_base {
+            return;
+        }
+        let cap = &mut self.mdei_capture;
+        if p >= SENT_INLINE || self.kinds[c][p] != Arg::Srv as u8 {
+            cap.incompatible = true;
+            return;
+        }
+        let p8 = param as u8;
+        for i in 0..usize::from(cap.srv_len) {
+            if cap.srvs[i].0 == p8 {
+                cap.srvs[i].1 = value;
+                return;
+            }
+        }
+        let len = usize::from(cap.srv_len);
+        if len < cap.srvs.len() {
+            cap.srvs[len] = (p8, value);
+            cap.srv_len += 1;
+            cap.srv_mask |= 1u64 << p8;
+        } else {
+            cap.incompatible = true;
+        }
+    }
+
+    #[inline]
+    fn capture_table(&mut self, compute: bool, param: u32, value: u64) {
+        let c = usize::from(compute);
+        let p = param as usize;
+        let same_as_base = if p < SENT_INLINE {
+            self.kinds[c][p] == Arg::Table as u8 && self.values[c][p] == value
+        } else {
+            self.extra[c]
+                .get(p - SENT_INLINE)
+                .is_some_and(|&(k, v)| k == Arg::Table as u8 && v == value)
+        };
+        if !same_as_base {
+            self.mdei_capture.table_changed = true;
+        }
+    }
+
+    #[inline]
+    fn capture_constants(&mut self, compute: bool, param: u32, values: &[u32]) {
+        let c = usize::from(compute);
+        let p = param as usize;
+        if values.len() > SENT_WORDS_INLINE || p >= SENT_INLINE || self.kinds[c][p] != Arg::Constants as u8 {
+            self.mdei_capture.incompatible = true;
+            return;
+        }
+        let slot = self.const_slot[c][p];
+        if slot == u8::MAX {
+            self.mdei_capture.incompatible = true;
+            return;
+        }
+        let ic = &self.inline_consts[c][slot as usize];
+        let base_len = usize::from(ic.len);
+        if values.len() != base_len {
+            self.mdei_capture.incompatible = true;
+            return;
+        }
+        let Some((s, e)) = constant_diff_span(&ic.words[..base_len], values) else {
+            return;
+        };
+        let cap = &mut self.mdei_capture;
+        let p8 = param as u8;
+        let target = if let Some(idx) = (0..usize::from(cap.const_len)).find(|&i| cap.consts[i].param == p8) {
+            idx
+        } else if usize::from(cap.const_len) < cap.consts.len() {
+            let idx = usize::from(cap.const_len);
+            cap.const_len += 1;
+            idx
+        } else {
+            cap.incompatible = true;
+            return;
+        };
+        let dst = &mut cap.consts[target];
+        dst.param = p8;
+        dst.len = values.len() as u8;
+        dst.diff_start = s as u8;
+        dst.diff_end = e as u8;
+        dst.words[..values.len()].copy_from_slice(values);
+        cap.const_mask |= 1u64 << p8;
+    }
+
+    #[inline(always)]
     unsafe fn set_srv(&mut self, list: &HostList, compute: bool, param: u32, value: u64) {
+        if self.mdei_capture_active {
+            self.capture_srv(compute, param, value);
+            return;
+        }
         if self.record_arg(compute, param, Arg::Srv, value) {
             // SAFETY: caller guarantees an open list with `param` in the bound root signature.
             unsafe {
@@ -5671,6 +6055,10 @@ impl Sent {
 
     #[inline(always)]
     unsafe fn set_table(&mut self, list: &HostList, compute: bool, param: u32, value: u64) {
+        if self.mdei_capture_active {
+            self.capture_table(compute, param, value);
+            return;
+        }
         if self.record_arg(compute, param, Arg::Table, value) {
             // SAFETY: caller guarantees an open list with `param` in the bound root signature.
             unsafe {
@@ -5693,6 +6081,31 @@ impl Sent {
     /// heap.
     #[inline(always)]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        if self.mdei_capture_active {
+            match kind {
+                Arg::Srv => self.capture_srv(compute, param, value),
+                Arg::Table => self.capture_table(compute, param, value),
+                Arg::Cbv | Arg::Uav => {
+                    let c = usize::from(compute);
+                    let p = param as usize;
+                    let k = kind as u8;
+                    let same_as_base = if p < SENT_INLINE {
+                        self.kinds[c][p] == k && self.values[c][p] == value
+                    } else {
+                        self.extra[c]
+                            .get(p - SENT_INLINE)
+                            .is_some_and(|&(ek, ev)| ek == k && ev == value)
+                    };
+                    if !same_as_base {
+                        self.mdei_capture.incompatible = true;
+                    }
+                }
+                Arg::Constants => {
+                    self.mdei_capture.incompatible = true;
+                }
+            }
+            return;
+        }
         if !self.record_arg(compute, param, kind, value) {
             return;
         }
@@ -5806,6 +6219,10 @@ impl Sent {
     /// the parameter.
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        if self.mdei_capture_active {
+            self.capture_constants(compute, param, values);
+            return;
+        }
         use crate::tablefill::{N, add};
         let c = usize::from(compute);
         let p = param as usize;
@@ -6140,7 +6557,9 @@ impl State {
             cast_use,
             local_drawn: _,
             local_dispatched: _,
+            mdei_run,
         } = self;
+        mdei_run.clear_for_reuse();
         if *cast_use_dirty {
             *cast_use_dirty = false;
             cast_use.clear();
@@ -7317,6 +7736,8 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        self.flush_mdei(list);
+        list.note_prior_indirect_hazard();
         list.set_bound_view_heap(0);
         list.note_all_stages();
         list.bump_indirect_epoch();
@@ -9104,6 +9525,8 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.flush_mdei(list);
+        list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
             self.clear_rect_indirect_cache();
@@ -9985,6 +10408,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
             self.clear_rect_indirect_cache();
@@ -10022,6 +10446,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list with everything set; `list7` inherits `List6::DispatchMesh`.
+            if p.any_stores {
+                list.note_prior_gpu_write();
+            }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -12593,6 +13020,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.masked_out() {
             return;
@@ -12651,6 +13079,7 @@ impl State {
             // SAFETY: an open list with everything set.
             if prepared.is_some_and(|p| p.any_stores) {
                 list.bump_indirect_epoch();
+                list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
             list.note_draw_work(writes_uav);
@@ -12910,6 +13339,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.masked_out() {
             return;
@@ -12949,6 +13379,7 @@ impl State {
             // SAFETY: an open list with everything set.
             if p.any_stores {
                 list.bump_indirect_epoch();
+                list.note_prior_gpu_write();
                 self.clear_rect_indirect_cache();
             }
             list.note_draw_work(writes_uav);
@@ -13414,6 +13845,7 @@ impl State {
                     let hit_off = c.offset + rec_idx * u64::from(c.dst_stride);
                     (None, raw, hit_off, DRAW, c.dst_stride)
                 } else {
+                    self.flush_mdei(list);
                     // SAFETY: `args_buf_raw` and `counter_raw` stay alive via `list.hold_copy`.
                     let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
                         return IndirectOutcome::Dropped;
@@ -13468,6 +13900,7 @@ impl State {
                     (None, raw, off, DRAW, dst_stride)
                 }
             } else if parts.is_some() {
+                self.flush_mdei(list);
                 ran_compute = true;
                 // SAFETY: `args_buf_raw` is alive via `list.hold_copy(args)` above.
                 let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
@@ -13488,6 +13921,7 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
+                self.flush_mdei(list);
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
                     .is_some_and(|b| crate::indirect::record_check(list, (b, at), tag.unwrap_or(u32::MAX)))
@@ -13496,6 +13930,7 @@ impl State {
             let checked = false;
             // (A clamp, rect expansion, or check bound its own compute pipeline and root.)
             if ran_compute || checked {
+                list.note_prior_indirect_hazard();
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.bump_draw_state();
@@ -13523,6 +13958,107 @@ impl State {
             self.last_indirect_sig = (exec_kind, exec_stride, raw as usize);
             raw
         };
+        let is_compute = exec_kind == DISPATCH;
+        let bind_idx = usize::from(is_compute);
+        let pso_raw_cur = p.pso.as_raw() as usize;
+        let root_raw_cur = p.root.as_raw() as usize;
+        let cur_list_id = list.id();
+        let cur_ind_epoch = list.indirect_epoch();
+        #[cfg(feature = "diagnostics")]
+        let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_capture = false;
+        let prior_indirect_hazard = list.has_prior_indirect_hazard();
+        let mdei_eligible = crate::indirect::mdei_enabled()
+            && (!is_compute || crate::indirect::mdei_compute_enabled())
+            && max == 1
+            && count.is_none()
+            && parts.is_none()
+            && !ran_compute
+            && !prior_indirect_hazard
+            && at.is_multiple_of(4)
+            && at.saturating_add(u64::from(exec_stride)) <= u64::from(u32::MAX)
+            && self.quad_mask.is_none()
+            && self.upload_blocks.is_empty()
+            && !diag_capture;
+        #[cfg(feature = "diagnostics")]
+        if !mdei_eligible && max == 1 && count.is_none() && crate::indirect::mdei_enabled() {
+            if prior_indirect_hazard {
+                mdei_stats::add(mdei_stats::SKIP_PRIOR_WRITE, 1);
+            } else {
+                mdei_stats::add(mdei_stats::SKIP_OTHER, 1);
+            }
+            mdei_stats::maybe_report();
+        }
+
+        // Phase 18B: fast append to an active MDEI run — captures root-SRV and
+        // root-constant deltas inside `Sent` without mutating `Sent` or issuing
+        // `Set*Root*` / `ExecuteIndirect` onto `list.list`.
+        if self.mdei_run.active {
+            let can_try_append = mdei_eligible
+                && self.mdei_run.draws.len() < MDEI_MAX_BATCH
+                && self.mdei_run.list_id == cur_list_id
+                && self.mdei_run.part == self.part
+                && self.mdei_run.indirect_epoch == cur_ind_epoch
+                && self.mdei_run.kind == exec_kind
+                && self.mdei_run.stride == exec_stride
+                && self.mdei_run.pso_raw == pso_raw_cur
+                && self.mdei_run.root_raw == root_raw_cur
+                && self.host_heaps == self.heaps
+                && self.host_pipeline == pso_raw_cur
+                && self.host_roots[bind_idx] == root_raw_cur
+                && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                && (is_compute
+                    || (self.ff_dirty == 0 && self.inputs_still_standing(list, p.slots, exec_kind == INDEXED)));
+            if can_try_append {
+                self.sent.begin_mdei_capture();
+                let bind_ok = self.bind_inner(list, p, is_compute, false);
+                self.sent.end_mdei_capture();
+                if !bind_ok {
+                    why("prepare failed");
+                    return IndirectOutcome::Dropped;
+                }
+                let cap = self.sent.mdei_capture();
+                let table_changed = cap.table_changed;
+                let cap_ok = !cap.incompatible
+                    && !table_changed
+                    && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                    && !list.has_prior_indirect_hazard()
+                    && self.mdei_run.can_accept_capture(cap);
+                if cap_ok {
+                    if let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
+                        && let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf)
+                    {
+                        self.mdei_run.push_captured_draw(src_buf_idx, at, cap);
+                        if !is_compute {
+                            self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
+                            self.targets_used(list);
+                        }
+                        if is_compute
+                            && let Some(trace) = crate::rrspec::trace_of(p)
+                        {
+                            crate::rrspec::traced(trace, &self.table_views(p, true));
+                        }
+                        if is_compute {
+                            self.note_dispatched();
+                        } else {
+                            self.note_drawn();
+                        }
+                        return IndirectOutcome::Ran;
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if table_changed {
+                    mdei_stats::add(mdei_stats::FALLBACK_TABLE, 1);
+                }
+                // Flush Draws #0..#(k-1) cleanly while `Sent` & `list.list` still
+                // hold Draw #0's exact baseline, then fall through to bind Draw #k.
+                self.flush_mdei(list);
+            } else {
+                self.flush_mdei(list);
+            }
+        }
+
         let ran = match exec_kind {
             #[cfg(feature = "diagnostics")]
             DRAW | INDEXED => self.prepare_with_pipeline(list, p, exec_kind == INDEXED),
@@ -13630,6 +14166,47 @@ impl State {
         {
             crate::rrspec::traced(trace, &self.table_views(p, true));
         }
+
+        // Phase 18B: start a new MDEI run at Draw #0 (re-check `has_prior_indirect_hazard`
+        // after `prepare`/`bind` in case an alias copy or foreign pass wrote GPU memory).
+        if mdei_eligible
+            && !list.has_prior_indirect_hazard()
+            && self.host_pipeline == pso_raw_cur
+            && self.host_roots[bind_idx] == root_raw_cur
+            && let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
+        {
+            self.mdei_run.clear_for_reuse();
+            if let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf) {
+                self.mdei_run.active = true;
+                self.mdei_run.list_id = cur_list_id;
+                self.mdei_run.part = self.part;
+                self.mdei_run.indirect_epoch = list.indirect_epoch();
+                self.mdei_run.pso_raw = pso_raw_cur;
+                self.mdei_run.root_raw = root_raw_cur;
+                self.mdei_run.root_sig = Some(p.root.clone());
+                self.mdei_run.kind = exec_kind;
+                self.mdei_run.stride = exec_stride;
+                self.mdei_run.compute = is_compute;
+                self.mdei_run.writes_uav = p.any_uav_writes || p.any_stores;
+                self.mdei_run.plain_sig_raw = signature_raw as usize;
+                self.mdei_run.draws.push(MdeiDrawEntry {
+                    src_at: at,
+                    srv_addrs: [0; 2],
+                    consts: [MdeiConstRef::default(); 2],
+                    src_buf_idx,
+                    srv_params: [0; 2],
+                    srv_len: 0,
+                    const_len: 0,
+                });
+                if is_compute {
+                    self.note_dispatched();
+                } else {
+                    self.note_drawn();
+                }
+                return IndirectOutcome::Ran;
+            }
+        }
+
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -13664,8 +14241,12 @@ impl State {
         // and the signature stays alive in thread-local `MINE`.
         if kind == DISPATCH {
             list.note_compute_work();
+            list.note_prior_indirect_hazard();
         } else {
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
+            if p.any_stores || p.any_uav_writes {
+                list.note_prior_gpu_write();
+            }
         }
         unsafe {
             let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
@@ -13715,6 +14296,386 @@ impl State {
             self.note_drawn();
         }
         IndirectOutcome::Ran
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_pending_mdei(&self) -> bool {
+        self.mdei_run.active
+    }
+
+    /// True if vertex & index buffers currently bound on `list` still match
+    /// `slots` and `indexed` with no refreshes or `set_vertex_buffers`/`set_index_buffer`
+    /// invalidations since Draw #0.
+    #[inline]
+    fn inputs_still_standing(&self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        if slots == 0 && !indexed {
+            return true;
+        }
+        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let vertex_stands = slots == 0 || self.input_vertex == Some((at.0, at.1, at.2, slots));
+        let index_stands = !indexed || self.input_index == Some((at.0, at.1, at.2, 0));
+        vertex_stands && index_stands
+    }
+
+    #[inline]
+    fn mdei_note_standing_inputs(&self, list: &HostList, slots: u32, indexed: bool) {
+        if (slots == 0 && !indexed) || self.input_copies.is_empty() {
+            return;
+        }
+        for (index, shadow, address, len) in &self.input_copies {
+            let (stands, who) = if *index { (indexed, Who::Index) } else { (slots != 0, Who::Vertex) };
+            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
+                shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn flush_mdei(&mut self, list: &HostList) {
+        if !self.mdei_run.active {
+            return;
+        }
+        self.flush_mdei_cold(list);
+    }
+
+    #[inline]
+    fn finish_mdei_flush(&mut self, list: &HostList, kind: u32, compute: bool, writes_uav: bool) {
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        if compute {
+            list.note_prior_indirect_hazard();
+        } else if writes_uav {
+            list.note_prior_gpu_write();
+        }
+        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || writes_uav) {
+            list.bump_indirect_epoch();
+            self.clear_rect_indirect_cache();
+        }
+        self.mdei_run.clear_for_reuse();
+    }
+
+    #[inline(never)]
+    fn flush_mdei_cold(&mut self, list: &HostList) {
+        self.mdei_run.active = false;
+        let n = self.mdei_run.draws.len();
+        if n == 0 {
+            self.mdei_run.clear_for_reuse();
+            return;
+        }
+        if list.id() != self.mdei_run.list_id {
+            once!("mdei: flush called on mismatched HostList; dropping stale run");
+            self.mdei_run.clear_for_reuse();
+            return;
+        }
+        let compute = self.mdei_run.compute;
+        let kind = self.mdei_run.kind;
+        let writes_uav = self.mdei_run.writes_uav;
+        let plain_sig_raw = self.mdei_run.plain_sig_raw as *mut std::ffi::c_void;
+
+        if compute {
+            list.note_compute_work();
+        } else {
+            list.note_draw_work(if precise_gfx_uav_stage() { writes_uav } else { true });
+        }
+
+        // Fast path: solo draw (Draw #0 is already bound verbatim on `list.list` and `self.sent`).
+        if n == 1 {
+            #[cfg(feature = "diagnostics")]
+            {
+                mdei_stats::add(mdei_stats::SOLO_RUNS, 1);
+                mdei_stats::maybe_report();
+            }
+            let d0 = &self.mdei_run.draws[0];
+            let src_buf = &self.mdei_run.bufs[usize::from(d0.src_buf_idx)];
+            // SAFETY: open list, immortal plain signature, live source buffer held by `mdei_run.bufs` & `list.hold_copy`.
+            unsafe {
+                if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                    list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                }
+            }
+            self.finish_mdei_flush(list, kind, compute, writes_uav);
+            return;
+        }
+
+        let min_run = crate::indirect::mdei_min_run();
+        if n >= min_run && self.try_emit_mdei_batch(list, kind, compute) {
+            self.finish_mdei_flush(list, kind, compute, writes_uav);
+            return;
+        }
+
+        // Fallback solo replay (`n < min_run` or rare CommandSignature / scratch failure).
+        // `list.list` and `self.sent` currently hold Draw #0's exact baseline.
+        #[cfg(feature = "diagnostics")]
+        if n >= min_run {
+            mdei_stats::add(mdei_stats::FALLBACK_SIG, 1);
+        }
+        let (union_srv_params, union_srv_len) = unpack_mdei_mask(self.mdei_run.union_srv_mask);
+        let (union_const_params, union_const_len) = unpack_mdei_mask(self.mdei_run.union_const_mask);
+        let mut touched_srvs: [(u8, u64); 2] = [(0, 0); 2];
+        let mut touched_srv_n = 0usize;
+        for &param in &union_srv_params[..usize::from(union_srv_len)] {
+            if let Some(base) = self.sent.baseline_srv(compute, param) {
+                touched_srvs[touched_srv_n] = (param, base);
+                touched_srv_n += 1;
+            }
+        }
+        let mut touched_consts: [(u8, usize, [u32; SENT_WORDS_INLINE]); 2] =
+            [(0, 0, [0; SENT_WORDS_INLINE]); 2];
+        let mut touched_const_n = 0usize;
+        for &param in &union_const_params[..usize::from(union_const_len)] {
+            if let Some(base) = self.sent.baseline_const_words(compute, param) {
+                let mut arr = [0u32; SENT_WORDS_INLINE];
+                arr[..base.len()].copy_from_slice(base);
+                touched_consts[touched_const_n] = (param, base.len(), arr);
+                touched_const_n += 1;
+            }
+        }
+
+        // SAFETY: open list, immortal plain signature, live source buffers.
+        unsafe {
+            if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                let d0 = &self.mdei_run.draws[0];
+                list.list.ExecuteIndirect(
+                    sig,
+                    1,
+                    &self.mdei_run.bufs[usize::from(d0.src_buf_idx)],
+                    d0.src_at,
+                    None,
+                    0,
+                );
+                for idx in 1..n {
+                    let d = &self.mdei_run.draws[idx];
+                    for &(param, base_val) in &touched_srvs[..touched_srv_n] {
+                        let val = (0..usize::from(d.srv_len))
+                            .find(|&i| d.srv_params[i] == param)
+                            .map_or(base_val, |i| d.srv_addrs[i]);
+                        self.sent.set_srv(list, compute, u32::from(param), val);
+                    }
+                    for &(param, base_len, ref base_words) in &touched_consts[..touched_const_n] {
+                        let slice = d.consts[..usize::from(d.const_len)]
+                            .iter()
+                            .find(|c| c.param == param)
+                            .map_or(&base_words[..base_len], |c| {
+                                let woff = c.words_off as usize;
+                                &self.mdei_run.const_words[woff..woff + usize::from(c.len)]
+                            });
+                        self.sent.constants(list, compute, u32::from(param), slice);
+                    }
+                    list.list.ExecuteIndirect(
+                        sig,
+                        1,
+                        &self.mdei_run.bufs[usize::from(d.src_buf_idx)],
+                        d.src_at,
+                        None,
+                        0,
+                    );
+                }
+            }
+        }
+        self.invalidate_last_draw();
+        self.finish_mdei_flush(list, kind, compute, writes_uav);
+    }
+
+    /// Attempts to compact `self.mdei_run.draws` (`n >= min_run`) into ONE
+    /// prelude-hoisted root-argument `ExecuteIndirect(N)`. Returns `true` if
+    /// emitted (and invalidates modified root parameters in `self.sent`).
+    fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool) -> bool {
+        let n = self.mdei_run.draws.len();
+        let Some(root_sig) = self.mdei_run.root_sig.as_ref() else {
+            return false;
+        };
+
+        // 1. Canonical sorted SRV parameters & baseline GPU VAs from `self.sent`.
+        if self.mdei_run.union_srv_mask.count_ones() > 2 || self.mdei_run.union_const_mask.count_ones() > 2 {
+            return false;
+        }
+        let (srv_params, srv_count) = unpack_mdei_mask(self.mdei_run.union_srv_mask);
+        let mut base_srvs = [0u64; 2];
+        for si in 0..usize::from(srv_count) {
+            let Some(v) = self.sent.baseline_srv(compute, srv_params[si]) else {
+                return false;
+            };
+            base_srvs[si] = v;
+        }
+
+        // 2. Canonical sorted root-constant parameters & minimal bounding diff spans.
+        let (const_params, const_count) = unpack_mdei_mask(self.mdei_run.union_const_mask);
+        let mut const_min_s = [u8::MAX; 2];
+        let mut const_max_e = [0u8; 2];
+        for d in &self.mdei_run.draws[1..n] {
+            for cs in &d.consts[..usize::from(d.const_len)] {
+                if let Some(ci) = (0..usize::from(const_count)).find(|&i| const_params[i] == cs.param) {
+                    const_min_s[ci] = const_min_s[ci].min(cs.diff_start);
+                    const_max_e[ci] = const_max_e[ci].max(cs.diff_end);
+                }
+            }
+        }
+        let mut const_offsets = [0u8; 2];
+        let mut const_lens = [0u8; 2];
+        let mut const_base_lens = [0u8; 2];
+        let mut base_consts = [[0u32; SENT_WORDS_INLINE]; 2];
+        for ci in 0..usize::from(const_count) {
+            if const_min_s[ci] >= const_max_e[ci] {
+                return false;
+            }
+            let Some(base) = self.sent.baseline_const_words(compute, const_params[ci]) else {
+                return false;
+            };
+            if usize::from(const_max_e[ci]) > base.len() {
+                return false;
+            }
+            base_consts[ci][..base.len()].copy_from_slice(base);
+            const_base_lens[ci] = base.len() as u8;
+            const_offsets[ci] = const_min_s[ci];
+            const_lens[ci] = const_max_e[ci] - const_min_s[ci];
+        }
+
+        // Keep every `SHADER_RESOURCE_VIEW` (u64 GPU VA) 8-byte aligned when a
+        // preceding `CONSTANT` root param has an odd dword count (widen by 1
+        // adjacent unchanged baseline dword if available).
+        if srv_count > 0 && const_count > 0 {
+            let mut si = 0usize;
+            let mut ci = 0usize;
+            let mut dw = 0u32;
+            let mut last_ci: Option<usize> = None;
+            while si < usize::from(srv_count) || ci < usize::from(const_count) {
+                let take_srv = match (si < usize::from(srv_count), ci < usize::from(const_count)) {
+                    (true, true) => srv_params[si] < const_params[ci],
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => unreachable!(),
+                };
+                if take_srv {
+                    if (dw & 1) != 0
+                        && let Some(pci) = last_ci
+                    {
+                        if const_offsets[pci] + const_lens[pci] < const_base_lens[pci] {
+                            const_lens[pci] += 1;
+                            dw += 1;
+                        } else if const_offsets[pci] > 0 {
+                            const_offsets[pci] -= 1;
+                            const_lens[pci] += 1;
+                            dw += 1;
+                        }
+                    }
+                    dw += 2;
+                    si += 1;
+                } else {
+                    dw += u32::from(const_lens[ci]);
+                    last_ci = Some(ci);
+                    ci += 1;
+                }
+            }
+        }
+
+        let key = crate::indirect::MdeiSigKey {
+            root_raw: self.mdei_run.root_raw,
+            kind,
+            srv_count,
+            srv_params,
+            const_count,
+            const_params,
+            const_offsets,
+            const_lens,
+        };
+        let Some(mdei_sig_raw) = crate::indirect::mdei_command_signature_raw(key, root_sig) else {
+            return false;
+        };
+
+        let stride_dw = key.stride_dwords();
+        let prefix_dw = key.prefix_dwords();
+        let args_dw = key.args_dwords();
+        let Some(total_bytes) = u64::from(key.byte_stride()).checked_mul(n as u64) else {
+            return false;
+        };
+        let align = if srv_count > 0 { 8 } else { 4 };
+        let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
+            return false;
+        };
+        if dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
+            return false;
+        }
+
+        // 3. Pack CPU prefixes in the EXACT canonical ascending `RootParameterIndex`
+        //    order expected by `create_mdei_signature` (`key.merged_args()`).
+        let (merged, merged_n) = key.merged_args();
+        self.mdei_run.prefix_scratch.clear();
+        self.mdei_run
+            .prefix_scratch
+            .reserve(n * (prefix_dw as usize));
+        self.mdei_run.entry_scratch.clear();
+        self.mdei_run.entry_scratch.reserve(n);
+        for d in &self.mdei_run.draws {
+            self.mdei_run.entry_scratch.push((d.src_buf_idx, d.src_at));
+            for &arg in &merged[..merged_n] {
+                match arg {
+                    crate::indirect::MdeiMergedArg::Srv(si) => {
+                        let param = srv_params[si];
+                        let val = (0..usize::from(d.srv_len))
+                            .find(|&i| d.srv_params[i] == param)
+                            .map_or(base_srvs[si], |i| d.srv_addrs[i]);
+                        self.mdei_run.prefix_scratch.push(val as u32);
+                        self.mdei_run.prefix_scratch.push((val >> 32) as u32);
+                    }
+                    crate::indirect::MdeiMergedArg::Const(ci) => {
+                        let param = const_params[ci];
+                        let off = usize::from(const_offsets[ci]);
+                        let len = usize::from(const_lens[ci]);
+                        let src = d.consts[..usize::from(d.const_len)]
+                            .iter()
+                            .find(|c| c.param == param)
+                            .map_or(&base_consts[ci][off..off + len], |c| {
+                                let woff = c.words_off as usize + off;
+                                &self.mdei_run.const_words[woff..woff + len]
+                            });
+                        self.mdei_run.prefix_scratch.extend_from_slice(src);
+                    }
+                }
+            }
+        }
+
+        if !list.push_mdei_run(
+            &dst_buf,
+            dst_off,
+            stride_dw,
+            prefix_dw,
+            args_dw,
+            &self.mdei_run.bufs,
+            &self.mdei_run.entry_scratch,
+            &self.mdei_run.prefix_scratch,
+        ) {
+            return false;
+        }
+
+        // 4. Emit ONE batched `ExecuteIndirect(N)` on `list.list`.
+        // SAFETY: open list, immortal MDEI signature, `dst_buf` held by `push_mdei_run`,
+        // prelude gather runs before this list with a `UAV -> INDIRECT_ARGUMENT` barrier.
+        unsafe {
+            let Some(mdei_sig) = ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) else {
+                return false;
+            };
+            list.list
+                .ExecuteIndirect(mdei_sig, n as u32, &dst_buf, dst_off, None, 0);
+        }
+
+        // 5. D3D12 spec: root arguments modified by `ExecuteIndirect` are UNDEFINED
+        //    afterwards — invalidate every modified root parameter in `self.sent`.
+        for si in 0..usize::from(srv_count) {
+            self.sent.forget(compute, u32::from(srv_params[si]));
+        }
+        for ci in 0..usize::from(const_count) {
+            self.sent.forget(compute, u32::from(const_params[ci]));
+        }
+        self.invalidate_last_draw();
+
+        #[cfg(feature = "diagnostics")]
+        {
+            mdei_stats::add(mdei_stats::BATCHES, 1);
+            mdei_stats::add(mdei_stats::DRAWS_BATCHED, n as u64);
+            mdei_stats::add(mdei_stats::CALLS_SAVED, (n - 1) as u64);
+            mdei_stats::maybe_report();
+        }
+        true
     }
 }
 
@@ -14883,6 +15844,91 @@ mod retained_capacity_tests {
         assert_eq!(find_made_offset(&made, 17), Some(4096));
         assert_eq!(find_made_offset(&made, 3), None);
         assert_eq!(find_made_offset(&[], 0), None);
+    }
+
+    #[test]
+    fn mdei_run_union_accepts_up_to_two_srvs_and_two_consts() {
+        let mut run = MdeiRun::default();
+        let mut c1 = MdeiRootCapture::default();
+        c1.srvs[0] = (6, 0x1000);
+        c1.srv_len = 1;
+        c1.srv_mask = 1u64 << 6;
+        c1.consts[0] = MdeiConstSnap { param: 7, len: 4, diff_start: 1, diff_end: 3, words: [0; SENT_WORDS_INLINE] };
+        c1.const_len = 1;
+        c1.const_mask = 1u64 << 7;
+        assert!(run.can_accept_capture(&c1));
+        run.record_capture_union(&c1);
+        assert_eq!(unpack_mdei_mask(run.union_srv_mask), ([6, 0], 1));
+        assert_eq!(unpack_mdei_mask(run.union_const_mask), ([7, 0], 1));
+
+        // Adding 2nd distinct SRV (p5) and 2nd distinct const (p8) succeeds and unpacks sorted ascending.
+        let mut c2 = MdeiRootCapture::default();
+        c2.srvs[0] = (5, 0x2000);
+        c2.srvs[1] = (6, 0x3000);
+        c2.srv_len = 2;
+        c2.srv_mask = (1u64 << 5) | (1u64 << 6);
+        c2.consts[0] = MdeiConstSnap { param: 8, len: 4, diff_start: 0, diff_end: 2, words: [0; SENT_WORDS_INLINE] };
+        c2.const_len = 1;
+        c2.const_mask = 1u64 << 8;
+        assert!(run.can_accept_capture(&c2));
+        run.record_capture_union(&c2);
+        assert_eq!(unpack_mdei_mask(run.union_srv_mask), ([5, 6], 2));
+        assert_eq!(unpack_mdei_mask(run.union_const_mask), ([7, 8], 2));
+
+        // A 3rd distinct SRV (p4) or 3rd distinct const (p14) is cleanly rejected before appending.
+        let mut c3 = MdeiRootCapture::default();
+        c3.srvs[0] = (4, 0x4000);
+        c3.srv_len = 1;
+        c3.srv_mask = 1u64 << 4;
+        assert!(!run.can_accept_capture(&c3));
+
+        let mut c4 = MdeiRootCapture::default();
+        c4.consts[0] = MdeiConstSnap { param: 14, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
+        c4.const_len = 1;
+        c4.const_mask = 1u64 << 14;
+        assert!(!run.can_accept_capture(&c4));
+    }
+
+    #[test]
+    fn sent_mdei_capture_preserves_baseline_and_tracks_deltas() {
+        let mut sent = Sent::default();
+        // Establish Draw #0 baseline directly in Sent (p6 SRV, p7 constants, p0 table).
+        sent.kinds[0][0] = Arg::Table as u8;
+        sent.values[0][0] = 0xAA00;
+        sent.kinds[0][6] = Arg::Srv as u8;
+        sent.values[0][6] = 0x1000_0000;
+        sent.kinds[0][7] = Arg::Constants as u8;
+        sent.const_slot[0][7] = 0;
+        sent.const_used[0] = 1;
+        sent.inline_consts[0][0].param = 7;
+        sent.inline_consts[0][0].len = 4;
+        sent.inline_consts[0][0].words[..4].copy_from_slice(&[10, 20, 30, 40]);
+
+        sent.begin_mdei_capture();
+        sent.capture_table(false, 0, 0xAA00); // unchanged
+        sent.capture_srv(false, 6, 0x1000_0100); // changed
+        sent.capture_constants(false, 7, &[10, 99, 30, 40]); // word 1 changed
+        let cap = sent.take_mdei_capture();
+
+        assert!(!cap.table_changed);
+        assert!(!cap.incompatible);
+        assert_eq!(cap.srv_len, 1);
+        assert_eq!(cap.srvs[0], (6, 0x1000_0100));
+        assert_eq!(cap.const_len, 1);
+        assert_eq!(cap.consts[0].param, 7);
+        assert_eq!((cap.consts[0].diff_start, cap.consts[0].diff_end), (1, 2));
+        assert_eq!(&cap.consts[0].words[..4], &[10, 99, 30, 40]);
+
+        // Baseline inside Sent must remain 100% untouched.
+        assert_eq!(sent.baseline_srv(false, 6), Some(0x1000_0000));
+        assert_eq!(sent.baseline_const_words(false, 7), Some(&[10, 20, 30, 40][..]));
+
+        // Table change flags `table_changed` cleanly without mutating Sent.
+        sent.begin_mdei_capture();
+        sent.capture_table(false, 0, 0xBB00);
+        let cap2 = sent.take_mdei_capture();
+        assert!(cap2.table_changed);
+        assert_eq!(sent.values[0][0], 0xAA00);
     }
 }
 

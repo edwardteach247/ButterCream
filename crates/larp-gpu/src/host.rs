@@ -4647,6 +4647,19 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// True once `finalize_mdei_uploads` has staged MDEI prelude gather batches
+    /// for `Host::submit` (checked lock-free on every list).
+    has_mdei_pre: std::sync::atomic::AtomicBool,
+    /// True once this recording has emitted any GPU buffer/UAV-writing command
+    /// (compute dispatch, copy, clear UAV, `any_stores` draw, clamp, RT write).
+    /// Gates cross-list prelude hoisting of MDEI argument gathers.
+    has_prior_gpu_write: std::sync::atomic::AtomicBool,
+    /// True once this recording has an earlier GPU buffer producer that could be
+    /// observed by a later `ExecuteIndirect` on THIS SAME `HostList` (compute
+    /// dispatch, buffer copy, clamp, RT build, foreign pass, or a barrier/sync
+    /// following a prior GPU UAV write). In-pass graphics UAV draws without an
+    /// intervening barrier cannot feed an `ExecuteIndirect` on the same list.
+    has_prior_indirect_hazard: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -6371,6 +6384,17 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
+    /// Phase 18B MDEI CPU-written prefix words + packed 5-dword gather job headers.
+    mdei_words: Vec<u32>,
+    /// Unsorted raw gather jobs accumulated during recording; grouped by
+    /// `(src_buf_idx, dst_buf_idx)` inside `HostList::finalize_mdei_uploads`.
+    mdei_raw_jobs: Vec<crate::indirect::MdeiRawJob>,
+    /// Deduplicated indirect source buffers referenced by `mdei_raw_jobs`.
+    mdei_src_bufs: Vec<ID3D12Resource>,
+    /// Deduplicated indirect destination scratch buffers referenced by `mdei_raw_jobs`.
+    mdei_dst_bufs: Vec<ID3D12Resource>,
+    /// Finalized compute gather dispatch batches emitted in `Host::submit`'s prelude.
+    mdei_batches: Vec<crate::indirect::MdeiDispatchBatch>,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -6526,6 +6550,11 @@ impl Deferred {
             readback_backs,
             budget_zeroed,
             indirect_used,
+            mdei_words,
+            mdei_raw_jobs,
+            mdei_src_bufs,
+            mdei_dst_bufs,
+            mdei_batches,
             open_uses,
             at_close,
             #[cfg(feature = "diagnostics")]
@@ -6595,6 +6624,24 @@ impl Deferred {
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
+        mdei_words.reuse();
+        mdei_raw_jobs.reuse();
+        if !mdei_src_bufs.is_empty() {
+            reap.uploads.extend(mdei_src_bufs.drain(..));
+            mdei_src_bufs.reuse();
+        }
+        if !mdei_dst_bufs.is_empty() {
+            reap.uploads.extend(mdei_dst_bufs.drain(..));
+            mdei_dst_bufs.reuse();
+        }
+        if !mdei_batches.is_empty() {
+            for b in mdei_batches.drain(..) {
+                reap.uploads.push(b.src_buf);
+                reap.uploads.push(b.dst_buf);
+                reap.uploads.push(b.upload_buf);
+            }
+            mdei_batches.reuse();
+        }
         open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
@@ -10455,6 +10502,9 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
+                has_prior_gpu_write: std::sync::atomic::AtomicBool::new(false),
+                has_prior_indirect_hazard: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -10607,6 +10657,7 @@ impl Host {
                 PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                 PreludeWork::TitleBarriers(_) => "layer: title's barriers",
                 PreludeWork::Fills(_) => "layer: preludes",
+                PreludeWork::MdeiGather(_) => "layer: mdei gather",
             };
             crate::cardzones::layer(list, false, name);
             match work {
@@ -10615,6 +10666,9 @@ impl Host {
                     for batch in batches {
                         batch.record(list7);
                     }
+                }
+                PreludeWork::MdeiGather(batches) => {
+                    crate::indirect::record_mdei_gather_batches(list, list7, &batches);
                 }
                 PreludeWork::Fills(fills) => {
                     let mut chunks: FastSet<usize> = FastSet::default();
@@ -16690,6 +16744,7 @@ impl Host {
         };
         let passthrough = prelude_passthrough();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        let mut mdei_hoisted_through: usize = 0;
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -16729,6 +16784,36 @@ impl Host {
                     materialize_solo(&mut pending_solo, &mut prelude);
                 }
                 queue_prelude(&mut prelude, repeat_sync, fills);
+                // Phase 18B: hoist MDEI argument gathers for `list` and any contiguous
+                // following read-only lists into ONE coalesced prelude compute pass,
+                // eliminating mid-render-pass Graphics<->Compute switches.
+                if i >= mdei_hoisted_through && list.has_mdei_pre() {
+                    materialize_solo(&mut pending_solo, &mut prelude);
+                    let mut collected = list.mdei_batches();
+                    let mut end_idx = i + 1;
+                    while end_idx < runs.len() {
+                        let prev_l = &runs[end_idx - 1];
+                        let next_l = &runs[end_idx];
+                        if prev_l.has_prior_gpu_write()
+                            || (late && prev_l.ends_at_write())
+                            || next_l.released()
+                            || next_l.repeat().again
+                            || next_l.has_rt_boundary.load(Ordering::Relaxed)
+                            || next_l.has_card_fills.load(Ordering::Relaxed)
+                            || next_l.is_barrier_only()
+                        {
+                            break;
+                        }
+                        if next_l.has_mdei_pre() {
+                            collected.extend(next_l.mdei_batches());
+                        }
+                        end_idx += 1;
+                    }
+                    mdei_hoisted_through = end_idx;
+                    if !collected.is_empty() {
+                        prelude.push(PreludeWork::MdeiGather(collected));
+                    }
+                }
                 let released = list.released();
                 let list_foldable = fold_barriers
                     && !released
@@ -17773,6 +17858,7 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        self.finalize_mdei_uploads();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -17924,6 +18010,9 @@ impl HostList {
         }
         *self.last_global_valid.get_mut() = false;
         *self.indirect_epoch.get_mut() = 0;
+        *self.has_mdei_pre.get_mut() = false;
+        *self.has_prior_gpu_write.get_mut() = false;
+        *self.has_prior_indirect_hazard.get_mut() = false;
         if std::mem::replace(self.has_synced_twin.get_mut(), false) {
             *self.synced_twin.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -18215,6 +18304,9 @@ impl HostList {
         self.has_budget.store(false, Ordering::Relaxed);
         self.has_at_close.store(false, Ordering::Relaxed);
         self.has_gpu_write.store(false, Ordering::Relaxed);
+        self.has_mdei_pre.store(false, Ordering::Relaxed);
+        self.has_prior_gpu_write.store(false, Ordering::Relaxed);
+        self.has_prior_indirect_hazard.store(false, Ordering::Relaxed);
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
@@ -18246,6 +18338,7 @@ impl HostList {
         self.dirty.store(true, Ordering::Relaxed);
         self.note_all_stages();
         self.bump_indirect_epoch();
+        self.note_prior_indirect_hazard();
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -18904,57 +18997,76 @@ impl HostList {
     }
 
     /// At submission: the list that runs just before this one with the
-    /// fills done on the card ([`fill_late`]), if it has any (compute queue path).
+    /// fills done on the card ([`fill_late`]) and/or MDEI gather dispatches,
+    /// if it has any (compute queue path).
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
-        if !self.has_card_fills.swap(false, Ordering::Relaxed) {
+        let has_fills = self.has_card_fills.swap(false, Ordering::Relaxed);
+        let has_mdei = self.has_mdei_pre.load(Ordering::Relaxed);
+        if !has_fills && !has_mdei {
             return None;
         }
         let _zone = larp_tracy::zone!("list prelude");
-        let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
-        noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
-        if fills.is_empty() {
+        let fills = if has_fills {
+            let f = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
+            noted.read.extend(f.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
+            f
+        } else {
+            Vec::new()
+        };
+        let mdei_batches = if has_mdei { self.mdei_batches() } else { Vec::new() };
+        if fills.is_empty() && mdei_batches.is_empty() {
             return None;
         }
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_of(self.alloc_kind))).as_ref()
         else {
             fail(format_args!("no host list for a prelude"));
         };
+        let list7: Option<ID3D12GraphicsCommandList7> = if !mdei_batches.is_empty() {
+            list.cast().ok()
+        } else {
+            None
+        };
         // SAFETY: the prelude's last submission has finished (the list's
         // has: a host list is submitted again only after that); the
         // buffers are live.
         let recorded = unsafe {
             self.open_side(LEASE_PRELUDE, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: preludes");
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
+                if !fills.is_empty() {
+                    crate::cardzones::layer(list, false, "layer: preludes");
+                    FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                    let mut chunks: Vec<&ID3D12Resource> = Vec::new();
+                    for (chunk, at, shadow, from, len) in &fills {
+                        list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                        if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
+                            chunks.push(chunk);
+                        }
                     }
+                    let read_state = if self.alloc_kind == crate::allocators::COMPUTE {
+                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                            | D3D12_RESOURCE_STATE_COPY_SOURCE
+                    } else {
+                        D3D12_RESOURCE_STATE_GENERIC_READ
+                    };
+                    let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                        .iter()
+                        .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
+                        .collect();
+                    list.ResourceBarrier(&read);
+                    crate::cardzones::layer_close(list);
                 }
-                let read_state = if self.alloc_kind == crate::allocators::COMPUTE {
-                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                        | D3D12_RESOURCE_STATE_COPY_SOURCE
-                } else {
-                    D3D12_RESOURCE_STATE_GENERIC_READ
-                };
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
-                    .collect();
-                list.ResourceBarrier(&read);
-                crate::cardzones::layer_close(list);
+                if let Some(l7) = list7.as_ref()
+                    && !mdei_batches.is_empty()
+                {
+                    crate::cardzones::layer(list, false, "layer: mdei gather");
+                    crate::indirect::record_mdei_gather_batches(list, l7, &mdei_batches);
+                    crate::cardzones::layer_close(list);
+                }
                 list.Close()
             })
         };
@@ -18962,7 +19074,6 @@ impl HostList {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
-        // The copies are held by the list's steps until it is reset.
         drop(fills);
         Some(list.clone().into())
     }
@@ -19276,6 +19387,191 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Notes that this recording emitted a GPU buffer/UAV-writing command
+    /// (e.g. an in-pass graphics draw with UAV stores). Conservative barrier
+    /// against cross-list MDEI hoisting; does not mark an intra-list indirect
+    /// hazard until a barrier/sync occurs (`note_barrier_after_write`).
+    #[inline(always)]
+    pub(crate) fn note_prior_gpu_write(&self) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this recording emitted a GPU indirect-argument producer
+    /// (compute dispatch, buffer copy, clamp, RT build, foreign pass) so any
+    /// later `ExecuteIndirect` on THIS list must not hoist ahead of it.
+    #[inline(always)]
+    pub(crate) fn note_prior_indirect_hazard(&self) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+        self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes a title barrier/sync: promotes any prior in-pass GPU UAV write on
+    /// this list into an intra-list indirect-argument hazard.
+    #[inline(always)]
+    pub(crate) fn note_barrier_after_write(&self) {
+        if self.has_prior_gpu_write.load(Ordering::Relaxed) {
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_prior_gpu_write(&self) -> bool {
+        self.has_prior_gpu_write.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_prior_indirect_hazard(&self) -> bool {
+        self.has_prior_indirect_hazard.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_mdei_pre(&self) -> bool {
+        self.has_mdei_pre.load(Ordering::Acquire)
+    }
+
+    /// Appends one batched MDEI run's prefix words and raw gather jobs to this
+    /// list's deferred MDEI table. Called on the single recording thread.
+    pub(crate) fn push_mdei_run(
+        &self,
+        dst_buf: &ID3D12Resource,
+        dst_off_bytes: u64,
+        stride_dw: u32,
+        prefix_dw: u32,
+        args_dw: u32,
+        src_bufs: &[ID3D12Resource],
+        entries: &[(u16, u64)],
+        prefixes: &[u32],
+    ) -> bool {
+        let count = entries.len();
+        if count == 0
+            || !dst_off_bytes.is_multiple_of(4)
+            || dst_off_bytes.saturating_add(u64::from(stride_dw).saturating_mul(4).saturating_mul(count as u64))
+                > u64::from(u32::MAX)
+        {
+            return false;
+        }
+        let mut d = self.deferred();
+        let dst_raw = dst_buf.as_raw();
+        let dst_idx = match d.mdei_dst_bufs.iter().position(|b| b.as_raw() == dst_raw) {
+            Some(i) => i as u16,
+            None => {
+                if d.mdei_dst_bufs.len() >= usize::from(u16::MAX) {
+                    return false;
+                }
+                let i = d.mdei_dst_bufs.len() as u16;
+                d.mdei_dst_bufs.push(dst_buf.clone());
+                i
+            }
+        };
+        let mut src_map = [0u16; 16];
+        let mut src_map_vec: Option<Vec<u16>> = None;
+        for (i, sb) in src_bufs.iter().enumerate() {
+            let sraw = sb.as_raw();
+            let mapped = match d.mdei_src_bufs.iter().position(|b| b.as_raw() == sraw) {
+                Some(idx) => idx as u16,
+                None => {
+                    if d.mdei_src_bufs.len() >= usize::from(u16::MAX) {
+                        return false;
+                    }
+                    let idx = d.mdei_src_bufs.len() as u16;
+                    d.mdei_src_bufs.push(sb.clone());
+                    idx
+                }
+            };
+            if i < src_map.len() {
+                src_map[i] = mapped;
+            } else {
+                let v = src_map_vec.get_or_insert_with(|| src_map.to_vec());
+                v.push(mapped);
+            }
+        }
+        let base_prefix_dw = d.mdei_words.len() as u32;
+        d.mdei_words.extend_from_slice(prefixes);
+        let base_dst_dw = (dst_off_bytes / 4) as u32;
+        d.mdei_raw_jobs.reserve(count);
+        for (idx, &(local_src_idx, src_at)) in entries.iter().enumerate() {
+            let src_idx = if let Some(v) = src_map_vec.as_ref() {
+                v[usize::from(local_src_idx)]
+            } else {
+                src_map[usize::from(local_src_idx)]
+            };
+            d.mdei_raw_jobs.push(crate::indirect::MdeiRawJob {
+                src_buf_idx: src_idx,
+                dst_buf_idx: dst_idx,
+                dst_dw: base_dst_dw + (idx as u32) * stride_dw,
+                src_dw: (src_at / 4) as u32,
+                prefix_dw: base_prefix_dw + (idx as u32) * prefix_dw,
+                prefix_len: prefix_dw,
+                args_len: args_dw,
+            });
+        }
+        true
+    }
+
+    /// Finalizes all accumulated MDEI gather jobs into one lock-free slice of
+    /// the global persistently-mapped MDEI upload ring + compact `mdei_batches`
+    /// list on the parallel worker thread inside `prepare_close()`.
+    pub(crate) fn finalize_mdei_uploads(&self) {
+        let (mut words, ranges) = {
+            let mut d = self.deferred();
+            if d.mdei_raw_jobs.is_empty() {
+                return;
+            }
+            if d.mdei_src_bufs.len() > 1 || d.mdei_dst_bufs.len() > 1 {
+                d.mdei_raw_jobs
+                    .sort_unstable_by_key(|j| (j.src_buf_idx, j.dst_buf_idx));
+            }
+            let jobs = std::mem::take(&mut d.mdei_raw_jobs);
+            d.mdei_words.reserve(jobs.len() * 5);
+            let mut ranges: Vec<(u16, u16, u32, u32)> = Vec::new();
+            let mut i = 0usize;
+            while i < jobs.len() {
+                let key = (jobs[i].src_buf_idx, jobs[i].dst_buf_idx);
+                let group_off_dw = d.mdei_words.len() as u32;
+                let mut n = 0u32;
+                while i < jobs.len() && (jobs[i].src_buf_idx, jobs[i].dst_buf_idx) == key {
+                    let j = jobs[i];
+                    d.mdei_words.extend_from_slice(&[j.dst_dw, j.src_dw, j.prefix_dw, j.prefix_len, j.args_len]);
+                    n += 1;
+                    i += 1;
+                }
+                ranges.push((key.0, key.1, group_off_dw, n));
+            }
+            (std::mem::take(&mut d.mdei_words), ranges)
+        };
+        if let Some((upload_buf, upload_gpu)) = crate::indirect::mdei_alloc_upload(&words) {
+            let mut d = self.deferred();
+            d.mdei_batches.clear();
+            d.mdei_batches.reserve(ranges.len());
+            for (src_idx, dst_idx, off_dw, count) in ranges {
+                let src_buf = d.mdei_src_bufs[usize::from(src_idx)].clone();
+                let dst_buf = d.mdei_dst_bufs[usize::from(dst_idx)].clone();
+                d.mdei_batches.push(crate::indirect::MdeiDispatchBatch {
+                    src_buf,
+                    dst_buf,
+                    upload_buf: upload_buf.clone(),
+                    upload_gpu,
+                    jobs_offset_dw: off_dw,
+                    job_count: count,
+                });
+            }
+            words.clear();
+            d.mdei_words = words;
+            self.has_mdei_pre.store(!d.mdei_batches.is_empty(), Ordering::Release);
+        } else {
+            let mut d = self.deferred();
+            words.clear();
+            d.mdei_words = words;
+        }
+    }
+
+    fn mdei_batches(&self) -> Vec<crate::indirect::MdeiDispatchBatch> {
+        if !self.has_mdei_pre.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.deferred().mdei_batches.clone()
     }
 
     #[inline(always)]
@@ -20114,9 +20410,18 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
-        let buffer = self.indirect_scratch(at.checked_add(size)?)?;
-        self.deferred().indirect_used = at + size;
+        self.indirect_slot_aligned(size, 4)
+    }
+
+    /// As [`HostList::indirect_slot`], aligning the returned byte offset up to
+    /// `align` (power of two, e.g. `8` for MDEI command structs carrying `u64`
+    /// Root SRV virtual addresses).
+    pub(crate) fn indirect_slot_aligned(&self, size: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
+        let mask = align.max(4) - 1;
+        let at = (self.deferred().indirect_used.checked_add(mask)?) & !mask;
+        let end = at.checked_add(size)?;
+        let buffer = self.indirect_scratch(end)?;
+        self.deferred().indirect_used = end;
         Some((buffer, at))
     }
 
@@ -24734,6 +25039,7 @@ enum PreludeWork<T> {
     Sync,
     Fills(Vec<T>),
     TitleBarriers(Vec<crate::barriers::Batch>),
+    MdeiGather(Vec<crate::indirect::MdeiDispatchBatch>),
 }
 
 fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
