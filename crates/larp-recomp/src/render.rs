@@ -644,6 +644,7 @@ pub struct DirectListHooks {
     pub set_gfx_uav: usize,
     pub execute_indirect: usize,
     pub execute_indirect_gfx_va: usize,
+    pub execute_indirect_gfx_buf: usize,
 }
 
 static DIRECT_VT_STD: AtomicUsize = AtomicUsize::new(0);
@@ -659,6 +660,7 @@ static DIRECT_CMP_UAV: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_GFX_UAV: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_VA: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_EXEC_INDIRECT_GFX_BUF: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers `larp-gpu::list` direct entry points (disabled if
 /// `LARP_RECOMP_DIRECT_LIST=0`). Must be called before title threads spawn.
@@ -681,6 +683,7 @@ pub fn set_direct_list_hooks(hooks: DirectListHooks) {
     DIRECT_GFX_UAV.store(hooks.set_gfx_uav, Relaxed);
     DIRECT_EXEC_INDIRECT.store(hooks.execute_indirect, Relaxed);
     DIRECT_EXEC_INDIRECT_GFX_VA.store(hooks.execute_indirect_gfx_va, Relaxed);
+    DIRECT_EXEC_INDIRECT_GFX_BUF.store(hooks.execute_indirect_gfx_buf, Relaxed);
     DIRECT_VT_STD.store(hooks.vtable_std, Release);
     DIRECT_VT_NEWER.store(hooks.vtable_newer, Release);
     tracing::info!("surgical recomp [render]: direct larp-gpu::list bypass active (LARP_RECOMP_DIRECT_LIST)");
@@ -1559,6 +1562,7 @@ type FlushStateFn = unsafe extern "win64" fn(*mut u8, u64);
 type ExecuteIndirectVtableFn =
     unsafe extern "win64" fn(*mut u8, *const u8, u32, usize, u64, usize, u64);
 type ExecuteIndirectGfxVaFn = unsafe extern "win64" fn(*mut u8, *const u8, u32, u64);
+type ExecuteIndirectGfxBufFn = unsafe extern "win64" fn(*mut u8, *const u8, usize, u64);
 
 const DIRTY_MASK_LO: u64 = 0x0000_03ff_fffd_ffff;
 const DIRTY_MASK_HI: u64 = 0x0000_0372_0002_f0ff;
@@ -1647,13 +1651,30 @@ pub extern "win64" fn recomp_indirect_draw_dispatch(ctx: *mut u8, arg_obj: *cons
             };
             let arg_offset = base_off.wrapping_add(extra_off) as u64;
             let cmd_sig = *((base + INDIRECT_CMD_SIG_RVA) as *const *const u8);
-            let exec_ind: ExecuteIndirectVtableFn = if is_direct_larp_list(cmd_list) {
-                std::mem::transmute(DIRECT_EXEC_INDIRECT.load(Relaxed))
+            if is_direct_larp_list(cmd_list) {
+                if arg_buf != 0 && arg_buf == *((base + INDIRECT_ARG_BUF_RVA) as *const usize) {
+                    let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+                    let direct_va = DIRECT_EXEC_INDIRECT_GFX_VA.load(Relaxed);
+                    if heap_base != 0 && direct_va != 0 {
+                        let exec_va: ExecuteIndirectGfxVaFn = std::mem::transmute(direct_va);
+                        exec_va(cmd_list, cmd_sig, 1, heap_base.wrapping_add(arg_offset));
+                        return;
+                    }
+                }
+                let direct_buf = DIRECT_EXEC_INDIRECT_GFX_BUF.load(Relaxed);
+                if direct_buf != 0 {
+                    let exec_buf: ExecuteIndirectGfxBufFn = std::mem::transmute(direct_buf);
+                    exec_buf(cmd_list, cmd_sig, arg_buf, arg_offset);
+                    return;
+                }
+                let exec_ind: ExecuteIndirectVtableFn =
+                    std::mem::transmute(DIRECT_EXEC_INDIRECT.load(Relaxed));
+                exec_ind(cmd_list, cmd_sig, 1, arg_buf, arg_offset, 0, 0);
             } else {
                 let vt = *(cmd_list as *const *const usize);
-                std::mem::transmute(*vt.add(0x1e8 / 8))
-            };
-            exec_ind(cmd_list, cmd_sig, 1, arg_buf, arg_offset, 0, 0);
+                let exec_ind: ExecuteIndirectVtableFn = std::mem::transmute(*vt.add(0x1e8 / 8));
+                exec_ind(cmd_list, cmd_sig, 1, arg_buf, arg_offset, 0, 0);
+            }
         }
     }
 }

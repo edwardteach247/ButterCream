@@ -170,6 +170,7 @@ const BF_SCOPED_INDIRECT_WIDEN: u8 = 1 << 2;
 const BF_SCOPED_TWIN: u8 = 1 << 3;
 const BF_SCOPED_BUFFER: u8 = 1 << 4;
 const BF_SCOPED_MULTI: u8 = 1 << 5;
+const BF_EXACT_BARRIER_SYNC: u8 = 1 << 6;
 const BF_INIT: u8 = 1 << 7;
 
 #[cold]
@@ -196,6 +197,8 @@ fn init_barrier_flags() -> u8 {
         }
         let scoped_multi = env_default_on("LARP_SCOPED_MULTI_BARRIER");
         tracing::info!(on = scoped_multi, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
+        let exact_sync = env_default_on("LARP_EXACT_BARRIER_SYNC");
+        tracing::info!(on = exact_sync, "barriers: per-resource exact SyncBefore narrowing & UAV elision (LARP_EXACT_BARRIER_SYNC)");
         let mut bits = BF_INIT;
         if dedup { bits |= BF_DEDUP_GLOBAL; }
         if narrow { bits |= BF_NARROW; }
@@ -203,6 +206,7 @@ fn init_barrier_flags() -> u8 {
         if scoped_twin { bits |= BF_SCOPED_TWIN; }
         if scoped_buf { bits |= BF_SCOPED_BUFFER; }
         if scoped_multi { bits |= BF_SCOPED_MULTI; }
+        if exact_sync { bits |= BF_EXACT_BARRIER_SYNC; }
         BARRIER_FLAGS.store(bits, std::sync::atomic::Ordering::Release);
         bits
     })
@@ -247,6 +251,14 @@ fn buffer_subsumed_by(b: Buffer, prev: Buffer) -> bool {
 #[inline(always)]
 fn narrow_barriers_enabled() -> bool {
     (barrier_flags() & BF_NARROW) != 0
+}
+
+/// Phase 15B (`LARP_EXACT_BARRIER_SYNC`, default ON; `0`/`off`/`false`/`no` disables):
+/// per-resource list-local exact `SyncBefore` narrowing, same-list redundant `UAV -> UAV`
+/// elision, and intra-call `UAV -> UAV` texture barrier coalescing on `DIRECT` lists.
+#[inline(always)]
+fn exact_barrier_sync_enabled() -> bool {
+    (barrier_flags() & BF_EXACT_BARRIER_SYNC) != 0
 }
 
 /// Default ON (`LARP_SCOPED_INDIRECT_WIDEN=0` disables): skip widening all
@@ -295,25 +307,24 @@ pub(crate) fn stage_state_after_gfx(mut st: u8, writes_uav: bool) -> u8 {
     st
 }
 
-const SHADER_NARROW_MASK: u32 = SYNC_ALL_SHADING
-    | SYNC_NON_PIXEL_SHADING
-    | SYNC_PIXEL_SHADING
-    | SYNC_VERTEX_SHADING
-    | SYNC_COMPUTE_SHADING
-    | SYNC_CLEAR_UAV;
-
 const GFX_ONLY_ACCESS: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_INDEX_BUFFER
     | ACCESS_RENDER_TARGET
     | ACCESS_DEPTH_STENCIL_WRITE
-    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32
+    | 0x100 // STREAM_OUTPUT
+    | 0x1000 // RESOLVE_DEST
+    | 0x2000 // RESOLVE_SOURCE
+    | 0x1_0000; // SHADING_RATE_SOURCE
 
-/// Narrows `sync_before` on shader-only global/buffer barriers when per-list
-/// stage tracking proves no graphics or clear-UAV work is in flight.
+/// Narrows `sync_before` on shader barriers when per-list stage tracking proves
+/// no graphics or clear-UAV work is in flight, preserving non-shader bits such
+/// as `SYNC_COPY` while rejecting `SYNC_ALL`, `SYNC_DRAW`, `GFX_ONLY_ACCESS`,
+/// and `ACCESS_COMMON`.
 fn narrow_sync_before_raw(sync_before: u32, access_before: u32, st: u8) -> (u32, bool) {
     if sync_before == SYNC_NONE
-        || sync_before & SYNC_ALL != 0
-        || sync_before & !SHADER_NARROW_MASK != 0
+        || sync_before & (SYNC_ALL | SYNC_DRAW) != 0
+        || access_before == ACCESS_COMMON
         || access_before & GFX_ONLY_ACCESS != 0
     {
         return (sync_before, false);
@@ -321,6 +332,7 @@ fn narrow_sync_before_raw(sync_before: u32, access_before: u32, st: u8) -> (u32,
     let mut s = sync_before;
     if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 {
         if s & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
+            // Preserve non-shader bits (e.g. `SYNC_COPY` added by `side()` on SRV textures).
             s = (s & !(SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) | SYNC_COMPUTE_SHADING;
         }
         s &= !(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING);
@@ -412,6 +424,487 @@ fn advance_stage_state_on_global(mut st: u8, g: Global) -> u8 {
         }
     }
     st
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrackedEntry {
+    stage_gen: u32,
+    call_seq: u32,
+    sync_before: u32,
+    access_before: u32,
+    sync_after: u32,
+    access_after: u32,
+    cs_epoch: u32,
+    gfx_read_epoch: u32,
+    gfx_uav_epoch: u32,
+    uav_clean: bool,
+    srv_clean: bool,
+    #[allow(dead_code)]
+    entered_uav: bool,
+}
+
+/// Per-list resource barrier tracker (`LARP_EXACT_BARRIER_SYNC=1`, Phase 15B):
+/// tracks title-keyed buffers and host textures across barrier calls within a
+/// single `DIRECT` command list to narrow `SYNC_ALL_SHADING` to the exact
+/// producer stage(s) that ran since the resource's prior barrier and elide
+/// redundant same-list `UAV -> UAV` barriers with zero intervening writers.
+#[derive(Default)]
+pub(crate) struct ListBarrierTracker {
+    buffers: crate::host::FastMap<usize, TrackedEntry>,
+    tex_sub: crate::host::FastMap<(usize, [u32; 6]), TrackedEntry>,
+    tex_whole: crate::host::FastMap<usize, TrackedEntry>,
+    tex_has_sub: crate::host::FastSet<usize>,
+    call_seq: u32,
+    buf_pass: Vec<(usize, u32, bool, bool, bool, bool)>,
+    tex_pass: Vec<(u32, bool, bool, bool, bool)>,
+}
+
+#[inline]
+fn sub_ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    if a == b || a == WHOLE || b == WHOLE {
+        return true;
+    }
+    if a[1] == 0 && b[1] == 0 {
+        return a[0] == b[0];
+    }
+    if a[1] > 0 && b[1] > 0 {
+        let overlap = |s0: u32, c0: u32, s1: u32, c1: u32| {
+            s0 < s1.saturating_add(c1) && s1 < s0.saturating_add(c0)
+        };
+        return overlap(a[0], a[1], b[0], b[1])
+            && overlap(a[2], a[3], b[2], b[3])
+            && overlap(a[4], a[5], b[4], b[5]);
+    }
+    // Single subresource index vs ranged box without texture shape: conservative.
+    true
+}
+
+#[inline]
+fn narrow_exact_sync_before(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    entry: TrackedEntry,
+    cs_epoch: u32,
+    gfx_read_epoch: u32,
+    gfx_uav_epoch: u32,
+) -> Option<u32> {
+    if access_before == ACCESS_COMMON
+        || (access_before & GFX_ONLY_ACCESS) != 0
+        || (sync_before & (SYNC_ALL | SYNC_DRAW)) != 0
+        || (sync_before & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) == 0
+    {
+        return None;
+    }
+    let uav_need = (access_before & ACCESS_UNORDERED_ACCESS) != 0;
+    let srv_need = (access_before & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0;
+    if !(uav_need || srv_need) || (uav_need && !entry.uav_clean) || (srv_need && !entry.srv_clean) {
+        return None;
+    }
+    let cs_ran = cs_epoch > entry.cs_epoch;
+    let gfx_ran = (uav_need && gfx_uav_epoch > entry.gfx_uav_epoch)
+        || (srv_need && gfx_read_epoch > entry.gfx_read_epoch);
+    if cs_ran
+        && !gfx_ran
+        && (sync_covers(entry.sync_after, sync_after)
+            || sync_covers(entry.sync_after, SYNC_COMPUTE_SHADING))
+    {
+        let non_shader = sync_before
+            & !(SYNC_ALL_SHADING
+                | SYNC_NON_PIXEL_SHADING
+                | SYNC_VERTEX_SHADING
+                | SYNC_PIXEL_SHADING);
+        let narrowed = non_shader | SYNC_COMPUTE_SHADING;
+        (narrowed != sync_before).then_some(narrowed)
+    } else if !cs_ran
+        && gfx_ran
+        && (sync_covers(entry.sync_after, sync_after)
+            || sync_covers(entry.sync_after, SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING))
+    {
+        let has_all = (sync_before & SYNC_ALL_SHADING) != 0;
+        let non_shader = sync_before
+            & !(SYNC_ALL_SHADING
+                | SYNC_NON_PIXEL_SHADING
+                | SYNC_COMPUTE_SHADING);
+        let gfx_bits = if has_all {
+            SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING
+        } else {
+            SYNC_VERTEX_SHADING
+        };
+        let narrowed = non_shader | gfx_bits;
+        (narrowed != sync_before).then_some(narrowed)
+    } else {
+        None
+    }
+}
+
+impl ListBarrierTracker {
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+        self.tex_sub.clear();
+        self.tex_whole.clear();
+        self.tex_has_sub.clear();
+        self.call_seq = 0;
+    }
+
+    /// Title-keyed buffer barrier narrowing & same-list `UAV -> UAV` elision
+    /// (MUST run before `coalesce_buffers` so aliased host resources safely
+    /// preserve `ALL_SHADING` when any constituent title buffer was not narrowed).
+    pub(crate) fn process_buffers(
+        &mut self,
+        buffers: &mut Vec<Buffer>,
+        title_keys: &mut Vec<usize>,
+        stage_gen: u32,
+        cs_epoch: u32,
+        gfx_read_epoch: u32,
+        gfx_uav_epoch: u32,
+    ) {
+        debug_assert_eq!(buffers.len(), title_keys.len());
+        if buffers.is_empty() {
+            return;
+        }
+        self.call_seq = self.call_seq.wrapping_add(1);
+        if self.call_seq == 0 {
+            self.call_seq = 1;
+        }
+        let call_seq = self.call_seq;
+        self.buf_pass.clear();
+        self.buf_pass.reserve(buffers.len());
+        // Pass 1: evaluate elision & narrowing against pre-call tracker state.
+        for i in 0..buffers.len() {
+            let title_key = title_keys[i];
+            let b = &mut buffers[i];
+            let orig_sync0 = b.sync[0];
+            let prev = self.buffers.get(&title_key).copied().filter(|e| e.stage_gen == stage_gen);
+            let (prev_uav_clean, prev_srv_clean) = prev.map_or((false, false), |e| (e.uav_clean, e.srv_clean));
+            let mut elided = false;
+            let mut narrowed = false;
+            if let Some(entry) = prev {
+                if b.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                    && b.sync[0] != SYNC_NONE
+                    && b.sync[1] != SYNC_NONE
+                    && sync_covers(entry.sync_before, b.sync[0])
+                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                    && sync_covers(entry.sync_after, b.sync[1])
+                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                    && cs_epoch == entry.cs_epoch
+                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                {
+                    elided = true;
+                } else if let Some(s) = narrow_exact_sync_before(
+                    b.sync[0],
+                    b.sync[1],
+                    b.access[0],
+                    entry,
+                    cs_epoch,
+                    gfx_read_epoch,
+                    gfx_uav_epoch,
+                ) {
+                    b.sync[0] = s;
+                    narrowed = true;
+                }
+            }
+            self.buf_pass
+                .push((title_key, orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean));
+        }
+        // Pass 2: compact non-elided buffers and update tracker entries.
+        let mut out = 0usize;
+        for i in 0..buffers.len() {
+            let (title_key, orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean) = self.buf_pass[i];
+            if elided {
+                continue;
+            }
+            let b = buffers[i];
+            buffers[out] = b;
+            title_keys[out] = title_key;
+            out += 1;
+
+            let effective_sync0 = if narrowed { orig_sync0 } else { b.sync[0] };
+            let entered_uav = (b.access[1] & ACCESS_UNORDERED_ACCESS) != 0
+                && b.access[0] != ACCESS_COMMON
+                && (b.access[0] & ACCESS_UNORDERED_ACCESS) == 0;
+            let uav_clean = entered_uav
+                || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
+                    && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS))
+                || (narrowed && prev_uav_clean && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS));
+            let entered_srv = (b.access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0
+                && b.access[0] != ACCESS_COMMON
+                && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) == 0;
+            let srv_clean = entered_srv
+                || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
+                    && access_covers(b.access[0], ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER))
+                || (narrowed
+                    && prev_srv_clean
+                    && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0);
+            let new_entry = TrackedEntry {
+                stage_gen,
+                call_seq,
+                sync_before: effective_sync0,
+                access_before: b.access[0],
+                sync_after: b.sync[1],
+                access_after: b.access[1],
+                cs_epoch,
+                gfx_read_epoch,
+                gfx_uav_epoch,
+                uav_clean,
+                srv_clean,
+                entered_uav,
+            };
+            if let Some(cur) = self.buffers.get_mut(&title_key)
+                && cur.stage_gen == stage_gen
+                && cur.call_seq == call_seq
+            {
+                // Multi-copy split emits identical `(sync, access)` for the same `title_key`
+                // (idempotent); conflicting records in one call conservatively disable elision.
+                if cur.sync_before != new_entry.sync_before
+                    || cur.access_before != new_entry.access_before
+                    || cur.sync_after != new_entry.sync_after
+                    || cur.access_after != new_entry.access_after
+                {
+                    cur.sync_before = SYNC_NONE;
+                    cur.sync_after = SYNC_NONE;
+                    cur.uav_clean &= new_entry.uav_clean;
+                    cur.srv_clean &= new_entry.srv_clean;
+                    cur.entered_uav &= new_entry.entered_uav;
+                }
+            } else {
+                self.buffers.insert(title_key, new_entry);
+            }
+        }
+        buffers.truncate(out);
+        title_keys.truncate(out);
+    }
+
+    /// Texture barrier narrowing & same-list `UAV -> UAV` elision enforcing the
+    /// `WHOLE` subresource invalidation rule, preserving `SYNC_COPY`, and never
+    /// eliding discarding, depth-twin, or aliased-clear barriers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process_textures(
+        &mut self,
+        textures: &mut Vec<Texture>,
+        no_elide: &[bool],
+        post_clear: &[Texture],
+        stage_gen: u32,
+        cs_epoch: u32,
+        gfx_read_epoch: u32,
+        gfx_uav_epoch: u32,
+    ) {
+        debug_assert!(no_elide.is_empty() || no_elide.len() == textures.len());
+        if textures.is_empty() && post_clear.is_empty() {
+            return;
+        }
+        self.tex_pass.clear();
+        self.tex_pass.reserve(textures.len());
+        // Pass 1: evaluate elision & narrowing against pre-call tracker state.
+        for i in 0..textures.len() {
+            let t = &mut textures[i];
+            let orig_sync0 = t.sync[0];
+            let tex_raw = t.resource as usize;
+            let forbid_elide = no_elide.get(i).copied().unwrap_or(false) || t.discards_contents();
+            let prev = if t.sub == WHOLE {
+                self.tex_whole.get(&tex_raw).copied().filter(|e| e.stage_gen == stage_gen)
+            } else {
+                self.tex_sub
+                    .get(&(tex_raw, t.sub))
+                    .or_else(|| self.tex_whole.get(&tex_raw))
+                    .copied()
+                    .filter(|e| e.stage_gen == stage_gen)
+            };
+            let (prev_uav_clean, prev_srv_clean) = prev.map_or((false, false), |e| (e.uav_clean, e.srv_clean));
+            let mut elided = false;
+            let mut narrowed = false;
+            if let Some(entry) = prev {
+                if !forbid_elide
+                    && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+                    && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                    && t.sync[0] != SYNC_NONE
+                    && t.sync[1] != SYNC_NONE
+                    && sync_covers(entry.sync_before, t.sync[0])
+                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                    && sync_covers(entry.sync_after, t.sync[1])
+                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                    && cs_epoch == entry.cs_epoch
+                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                {
+                    elided = true;
+                } else if matches!(
+                    t.layout[0],
+                    LAYOUT_UNORDERED_ACCESS
+                        | LAYOUT_SHADER_RESOURCE
+                        | LAYOUT_GENERIC_READ
+                        | LAYOUT_DIRECT_GENERIC_READ
+                ) && let Some(s) = narrow_exact_sync_before(
+                    t.sync[0],
+                    t.sync[1],
+                    t.access[0],
+                    entry,
+                    cs_epoch,
+                    gfx_read_epoch,
+                    gfx_uav_epoch,
+                ) {
+                    t.sync[0] = s;
+                    narrowed = true;
+                }
+            }
+            self.tex_pass
+                .push((orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean));
+        }
+        // Pass 2: compact non-elided textures and update tracker.
+        let mut out = 0usize;
+        for i in 0..textures.len() {
+            let (orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean) = self.tex_pass[i];
+            if elided {
+                continue;
+            }
+            let t = textures[i];
+            textures[out] = t;
+            out += 1;
+            self.record_texture(
+                t,
+                orig_sync0,
+                narrowed,
+                prev_uav_clean,
+                prev_srv_clean,
+                stage_gen,
+                cs_epoch,
+                gfx_read_epoch,
+                gfx_uav_epoch,
+            );
+        }
+        textures.truncate(out);
+        for &t in post_clear {
+            self.record_texture(t, t.sync[0], false, false, false, stage_gen, cs_epoch, gfx_read_epoch, gfx_uav_epoch);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_texture(
+        &mut self,
+        t: Texture,
+        orig_sync0: u32,
+        narrowed: bool,
+        prev_uav_clean: bool,
+        prev_srv_clean: bool,
+        stage_gen: u32,
+        cs_epoch: u32,
+        gfx_read_epoch: u32,
+        gfx_uav_epoch: u32,
+    ) {
+        let tex_raw = t.resource as usize;
+        let is_srv_layout = |l: u32| {
+            matches!(l, LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+        };
+        let entered_uav = t.layout[1] == LAYOUT_UNORDERED_ACCESS
+            && t.layout[0] != LAYOUT_UNORDERED_ACCESS
+            && (t.layout[0] != LAYOUT_COMMON
+                || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_UNORDERED_ACCESS) == 0));
+        let uav_clean = entered_uav
+            || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
+                && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS))
+            || (narrowed && prev_uav_clean && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS));
+        let entered_srv = is_srv_layout(t.layout[1])
+            && !is_srv_layout(t.layout[0])
+            && (t.layout[0] != LAYOUT_COMMON
+                || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_SHADER_RESOURCE) == 0));
+        let srv_clean = entered_srv
+            || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
+                && access_covers(t.access[0], ACCESS_SHADER_RESOURCE))
+            || (narrowed && prev_srv_clean && (t.access[0] & ACCESS_SHADER_RESOURCE) != 0);
+        let effective_sync0 = if narrowed { orig_sync0 } else { t.sync[0] };
+        let entry = TrackedEntry {
+            stage_gen,
+            call_seq: 0,
+            sync_before: effective_sync0,
+            access_before: t.access[0],
+            sync_after: t.sync[1],
+            access_after: t.access[1],
+            cs_epoch,
+            gfx_read_epoch,
+            gfx_uav_epoch,
+            uav_clean,
+            srv_clean,
+            entered_uav,
+        };
+        if t.sub == WHOLE {
+            if self.tex_has_sub.remove(&tex_raw) {
+                self.tex_sub.retain(|&(r, _), _| r != tex_raw);
+            }
+            self.tex_whole.insert(tex_raw, entry);
+        } else {
+            self.tex_whole.remove(&tex_raw);
+            if self.tex_has_sub.contains(&tex_raw) {
+                self.tex_sub
+                    .retain(|&(r, s), _| r != tex_raw || s == t.sub || !sub_ranges_overlap(s, t.sub));
+            }
+            self.tex_sub.insert((tex_raw, t.sub), entry);
+            self.tex_has_sub.insert(tex_raw);
+        }
+    }
+}
+
+/// Deduplicates exact/subsumed duplicate same-resource, same-subresource,
+/// same-layout `UAV -> UAV` texture barriers within a single `Barrier` call,
+/// skipping discarding or `no_elide`-flagged entries.
+fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mut Vec<bool>>) {
+    if textures.len() <= 1 {
+        return;
+    }
+    let mut out_len = 0usize;
+    for i in 0..textures.len() {
+        let t = textures[i];
+        let t_forbid = no_elide.as_deref().and_then(|v| v.get(i).copied()).unwrap_or(false);
+        let eligible = !t_forbid
+            && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+            && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+            && t.sync[0] != SYNC_NONE
+            && t.sync[1] != SYNC_NONE
+            && !t.discards_contents();
+        let mut merged = false;
+        if eligible {
+            for j in 0..out_len {
+                let dst_forbid = no_elide.as_deref().and_then(|v| v.get(j).copied()).unwrap_or(false);
+                if dst_forbid {
+                    continue;
+                }
+                let dst = &mut textures[j];
+                if dst.resource == t.resource
+                    && dst.sub == t.sub
+                    && dst.layout == t.layout
+                    && dst.access == t.access
+                    && dst.flags == t.flags
+                    && !dst.discards_contents()
+                {
+                    if sync_covers(dst.sync[0], t.sync[0]) && sync_covers(dst.sync[1], t.sync[1]) {
+                        merged = true;
+                        break;
+                    }
+                    if sync_covers(t.sync[0], dst.sync[0]) && sync_covers(t.sync[1], dst.sync[1]) {
+                        *dst = t;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !merged {
+            textures[out_len] = t;
+            if let Some(flags) = no_elide.as_deref_mut()
+                && out_len < flags.len()
+            {
+                flags[out_len] = t_forbid;
+            }
+            out_len += 1;
+        }
+    }
+    textures.truncate(out_len);
+    if let Some(flags) = no_elide {
+        flags.truncate(out_len);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn coalesce_textures(textures: &mut Vec<Texture>) {
+    coalesce_textures_inner(textures, None);
 }
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
@@ -1083,8 +1576,10 @@ pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
     /// Resolvable buffer entries lowered to resource-scoped `D3D12_BUFFER_BARRIER`s,
-    /// and the host `Shadow`s keeping their `ID3D12Resource`s alive.
+    /// their parallel title buffer resource pointers (for Phase 15B pre-coalesce
+    /// exact tracking), and the host `Shadow`s keeping their `ID3D12Resource`s alive.
     buffers: Vec<Buffer>,
+    buf_title_keys: Vec<usize>,
     buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Reusable scratch buffer for `shadow::existing_copies` (0 allocs per barrier call).
     copy_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -1100,9 +1595,10 @@ pub(crate) struct Read {
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
-    /// title's order ([`Read::texture`]), and the host textures they
-    /// borrow.
+    /// title's order ([`Read::texture`]), parallel `no_elide` flags (depth-twin,
+    /// aliased-clear, or discarding entries), and the host textures they borrow.
     textures: Vec<Texture>,
+    tex_no_elide: Vec<bool>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
@@ -1158,6 +1654,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.buffers.clear();
+    read.buf_title_keys.clear();
     read.buffer_copies.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -1165,6 +1662,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.widened = 0;
     read.any_access = 0;
     read.textures.clear();
+    read.tex_no_elide.clear();
     read.copies.clear();
     read.copy_gen = read.copy_gen.wrapping_add(1);
     if read.copy_gen == 0 {
@@ -1275,6 +1773,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                             offset: 0,
                                             size: u64::MAX,
                                         });
+                                        read.buf_title_keys.push(r.resource);
                                     },
                                 ) {
                                     crate::shadow::ExistingCopies::Scoped(_) => {
@@ -1309,6 +1808,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                     offset: 0,
                                     size: u64::MAX,
                                 });
+                                read.buf_title_keys.push(r.resource);
                                 continue;
                             }
                         }
@@ -1472,6 +1972,7 @@ impl Read {
         }
         if self.has_full {
             self.buffers.clear();
+            self.buf_title_keys.clear();
             self.buffer_copies.clear();
             return;
         }
@@ -1672,10 +2173,10 @@ impl Read {
                 crate::poolheap::shared_depth::note_depth_barrier(2);
             }
         }
-        if self.copies[at].aliased_rt()
+        let is_aliased_clear = self.copies[at].aliased_rt()
             && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
-            && after.0 != LAYOUT_UNDEFINED
-        {
+            && after.0 != LAYOUT_UNDEFINED;
+        if is_aliased_clear {
             self.aliased_clears.push((tex_idx, at, r.sub));
         }
         let tex = Texture {
@@ -1690,6 +2191,8 @@ impl Read {
             self.invalidates_twin = true;
         }
         self.textures.push(tex);
+        self.tex_no_elide
+            .push(twin_opt.is_some() || is_aliased_clear || tex.discards_contents());
         self.says.push((at, written_layout(r.layout[1])));
     }
 
@@ -1945,7 +2448,7 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
     if !scoped_indirect_widen_enabled() {
         return;
     }
-    list.mark_gpu_barrier_work();
+    list.mark_gpu_clamp_work();
     let (sync_before, access_before) = if exact_clamp_sync_enabled() {
         (
             SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV,
@@ -1996,7 +2499,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         recorded(list, stats::SITE_CLAMP_AFTER);
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
-    list.mark_gpu_barrier_work();
+    list.mark_gpu_clamp_work();
     let barrier = Buffer {
         sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -2352,6 +2855,80 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         read.host_access();
         read.coalesce_globals();
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let do_clears = !read.aliased_clears.is_empty() && !is_compute;
+        {
+            let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
+            if read.twins.is_empty() && !do_clears && read.textures.len() == read.copies.len() {
+                list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
+            } else {
+                list.stated_batch(&read.copies, &read.textures, &read.says);
+            }
+        }
+        let invalidates_twin = read.invalidates_twin;
+        if invalidates_twin {
+            list.invalidate_twin_contents();
+        }
+        read.post_clear_barriers.clear();
+        if do_clears {
+            for &(tex_idx, _, _) in &read.aliased_clears {
+                let t = &mut read.textures[tex_idx];
+                if t.layout[1] == LAYOUT_RENDER_TARGET {
+                    if t.sync[1] == SYNC_NONE {
+                        t.sync[1] = SYNC_RENDER_TARGET;
+                        t.access[1] = ACCESS_RENDER_TARGET;
+                    } else if t.access[1] == ACCESS_NO_ACCESS {
+                        t.access[1] = ACCESS_RENDER_TARGET;
+                    }
+                } else {
+                    read.post_clear_barriers.push(Texture {
+                        sync: [SYNC_RENDER_TARGET, t.sync[1]],
+                        access: [ACCESS_RENDER_TARGET, t.access[1]],
+                        layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+                        resource: t.resource,
+                        sub: t.sub,
+                        flags: 0,
+                    });
+                    t.sync[1] = SYNC_RENDER_TARGET;
+                    t.access[1] = ACCESS_RENDER_TARGET;
+                    t.layout[1] = LAYOUT_RENDER_TARGET;
+                }
+            }
+        }
+        if !is_compute
+            && exact_barrier_sync_enabled()
+            && ((!read.buffers.is_empty() && !read.has_full)
+                || !read.textures.is_empty()
+                || !read.post_clear_barriers.is_empty())
+        {
+            if !read.textures.is_empty() {
+                coalesce_textures_inner(&mut read.textures, Some(&mut read.tex_no_elide));
+            }
+            let (stage_gen, cs_ep, gfx_r_ep, gfx_u_ep) = list.barrier_epochs();
+            list.with_barrier_tracker(|tracker| {
+                if !read.buffers.is_empty() && !read.has_full {
+                    tracker.process_buffers(
+                        &mut read.buffers,
+                        &mut read.buf_title_keys,
+                        stage_gen,
+                        cs_ep,
+                        gfx_r_ep,
+                        gfx_u_ep,
+                    );
+                }
+                if !read.textures.is_empty() || !read.post_clear_barriers.is_empty() {
+                    tracker.process_textures(
+                        &mut read.textures,
+                        &read.tex_no_elide,
+                        &read.post_clear_barriers,
+                        stage_gen,
+                        cs_ep,
+                        gfx_r_ep,
+                        gfx_u_ep,
+                    );
+                }
+            });
+        }
         read.coalesce_buffers();
         if narrow_barriers_enabled()
             && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
@@ -2401,46 +2978,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
-        let do_clears = !read.aliased_clears.is_empty() && !is_compute;
-        {
-            let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
-            if read.twins.is_empty() && !do_clears && read.textures.len() == read.copies.len() {
-                list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
-            } else {
-                list.stated_batch(&read.copies, &read.textures, &read.says);
-            }
-        }
-        let invalidates_twin = read.invalidates_twin;
-        if invalidates_twin {
-            list.invalidate_twin_contents();
-        }
-        read.post_clear_barriers.clear();
-        if do_clears {
-            for &(tex_idx, _, _) in &read.aliased_clears {
-                let t = &mut read.textures[tex_idx];
-                if t.layout[1] == LAYOUT_RENDER_TARGET {
-                    if t.sync[1] == SYNC_NONE {
-                        t.sync[1] = SYNC_RENDER_TARGET;
-                        t.access[1] = ACCESS_RENDER_TARGET;
-                    } else if t.access[1] == ACCESS_NO_ACCESS {
-                        t.access[1] = ACCESS_RENDER_TARGET;
-                    }
-                } else {
-                    read.post_clear_barriers.push(Texture {
-                        sync: [SYNC_RENDER_TARGET, t.sync[1]],
-                        access: [ACCESS_RENDER_TARGET, t.access[1]],
-                        layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
-                        resource: t.resource,
-                        sub: t.sub,
-                        flags: 0,
-                    });
-                    t.sync[1] = SYNC_RENDER_TARGET;
-                    t.access[1] = ACCESS_RENDER_TARGET;
-                    t.layout[1] = LAYOUT_RENDER_TARGET;
-                }
-            }
-        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -3465,5 +4002,236 @@ mod scoped_copy_tests {
         assert!(global_subsumed_by(cs_uav, FULL));
         assert!(!global_subsumed_by(all_uav, cs_uav));
         assert!(!global_subsumed_by(cs_srv, cs_uav));
+    }
+
+    #[test]
+    fn narrow_texture_preserves_sync_copy_on_srv_to_uav() {
+        let tex = Texture {
+            sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS],
+            resource: 0x3000usize as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let (nt, changed) = narrow_texture_sync_before(tex, STAGE_COMPUTE);
+        assert!(changed);
+        assert_eq!(nt.sync[0], SYNC_COMPUTE_SHADING | SYNC_COPY);
+
+        // `SYNC_DRAW` and `ACCESS_COMMON` must never narrow.
+        let mut draw_tex = tex;
+        draw_tex.sync[0] = SYNC_DRAW | SYNC_COPY;
+        assert!(!narrow_texture_sync_before(draw_tex, STAGE_COMPUTE).1);
+        let mut common_tex = tex;
+        common_tex.access[0] = ACCESS_COMMON;
+        assert!(!narrow_texture_sync_before(common_tex, STAGE_COMPUTE).1);
+    }
+
+    #[test]
+    fn exact_tracker_narrows_cs_only_and_preserves_sync_copy() {
+        let mut tracker = ListBarrierTracker::default();
+        let res = 0x4000usize as *mut core::ffi::c_void;
+        // B1: UAV -> GENERIC_READ (`entered_srv` => `srv_clean = true`, `sync_after = ALL_SHADING | COPY`).
+        let mut t1 = vec![Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t1, &[false], &[], 1, 0, 0, 0);
+        assert_eq!(t1[0].sync[0], SYNC_ALL_SHADING);
+
+        // Only CS ran (`cs_epoch` 0 -> 1); B2: GENERIC_READ -> UAV narrows `ALL_SHADING | COPY` -> `COMPUTE_SHADING | COPY`.
+        let mut t2 = vec![Texture {
+            sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t2, &[false], &[], 1, 1, 0, 0);
+        assert_eq!(t2[0].sync[0], SYNC_COMPUTE_SHADING | SYNC_COPY);
+
+        // Only CS ran (`cs_epoch` 1 -> 2); B3: UAV -> SRV narrows `ALL_SHADING` -> `COMPUTE_SHADING`.
+        let mut t3 = vec![Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t3, &[false], &[], 1, 2, 0, 0);
+        assert_eq!(t3[0].sync[0], SYNC_COMPUTE_SHADING);
+    }
+
+    #[test]
+    fn exact_tracker_transitivity_guard_prevents_unsafe_narrowing() {
+        let mut tracker = ListBarrierTracker::default();
+        let host = 0x5000usize as *mut core::ffi::c_void;
+        let title_key = 0x9000usize;
+        // B1 drains ALL_SHADING UAV -> PIXEL_SHADING UAV only (does NOT cover COMPUTE_SHADING or COPY).
+        let mut b1 = vec![Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let mut k1 = vec![title_key];
+        tracker.process_buffers(&mut b1, &mut k1, 1, 0, 0, 0);
+
+        // Case A: zero work ran (`cs_epoch == 0`, `gfx_uav_epoch == 0`) and B2 targets COPY (not covered by PIXEL_SHADING).
+        // Must NOT elide and must NOT narrow.
+        let mut b2 = vec![Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let mut k2 = vec![title_key];
+        tracker.process_buffers(&mut b2, &mut k2, 1, 0, 0, 0);
+        assert_eq!(b2.len(), 1);
+        assert_eq!(b2[0].sync[0], SYNC_ALL_SHADING);
+
+        // Case B: reset to B1 (`sync_after = PIXEL_SHADING`), then CS runs (`cs_epoch = 1`) and B2 targets COPY:
+        // `sync_after` covers neither `COPY` nor `COMPUTE_SHADING`, so transitivity guard rejects narrowing!
+        tracker.clear();
+        let mut b1b = vec![Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let mut k1b = vec![title_key];
+        tracker.process_buffers(&mut b1b, &mut k1b, 1, 0, 0, 0);
+        let mut b2b = vec![Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let mut k2b = vec![title_key];
+        tracker.process_buffers(&mut b2b, &mut k2b, 1, 1, 0, 0);
+        assert_eq!(b2b[0].sync[0], SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn exact_tracker_whole_subresource_invalidation() {
+        let mut tracker = ListBarrierTracker::default();
+        let res = 0x6000usize as *mut core::ffi::c_void;
+        let mip0 = [0, 1, 0, 1, 0, 1];
+        // Per-subresource barrier on mip0 enters UAV (`tex_sub` populated, `tex_whole` absent).
+        let mut t1 = vec![Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: mip0,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t1, &[false], &[], 1, 0, 0, 0);
+
+        // CS runs; WHOLE barrier must NOT narrow from mip0-only entry, and MUST clear per-sub entries.
+        let mut t_whole = vec![Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t_whole, &[false], &[], 1, 1, 0, 0);
+        assert_eq!(t_whole[0].sync[0], SYNC_ALL_SHADING);
+        assert!(!tracker.tex_sub.contains_key(&(res as usize, mip0)));
+
+        // CS runs again (`cs_epoch` 1 -> 2); mip0 falls back to fresh WHOLE entry, narrows, and removes `tex_whole`.
+        let mut t_mip0 = vec![Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: mip0,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t_mip0, &[false], &[], 1, 2, 0, 0);
+        assert_eq!(t_mip0[0].sync[0], SYNC_COMPUTE_SHADING);
+        assert!(!tracker.tex_whole.contains_key(&(res as usize)));
+
+        // Subsequent WHOLE barrier must see no `tex_whole` entry and stay `SYNC_ALL_SHADING`.
+        let mut t_whole2 = vec![Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        }];
+        tracker.process_textures(&mut t_whole2, &[false], &[], 1, 3, 0, 0);
+        assert_eq!(t_whole2[0].sync[0], SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn intra_call_coalesce_textures_dedups_uav_and_preserves_discards() {
+        let res = 0x7000usize as *mut core::ffi::c_void;
+        let uav = Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource: res,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let uav_wider = Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            ..uav
+        };
+        let discard_uav = Texture {
+            flags: BARRIER_FLAG_DISCARD,
+            ..uav
+        };
+        let mut list = vec![uav, uav, uav_wider, discard_uav];
+        coalesce_textures(&mut list);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(list[1].flags, BARRIER_FLAG_DISCARD);
+    }
+
+    #[test]
+    fn exact_tracker_elides_same_list_uav_only_and_never_cross_list_first() {
+        let mut tracker = ListBarrierTracker::default();
+        let host = 0x8000usize as *mut core::ffi::c_void;
+        let title_key = 0xa000usize;
+        let uav_buf = Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        };
+        // First barrier on a fresh list is NEVER elided.
+        let mut b1 = vec![uav_buf];
+        let mut k1 = vec![title_key];
+        tracker.process_buffers(&mut b1, &mut k1, 1, 0, 0, 0);
+        assert_eq!(b1.len(), 1);
+
+        // Immediate repeat on the SAME list with zero intervening CS/GFX-UAV work IS elided.
+        let mut b2 = vec![uav_buf];
+        let mut k2 = vec![title_key];
+        tracker.process_buffers(&mut b2, &mut k2, 1, 0, 0, 0);
+        assert!(b2.is_empty());
+
+        // Across list reset (`clear()`), the first barrier on the new list is NEVER elided.
+        tracker.clear();
+        let mut b3 = vec![uav_buf];
+        let mut k3 = vec![title_key];
+        tracker.process_buffers(&mut b3, &mut k3, 1, 0, 0, 0);
+        assert_eq!(b3.len(), 1);
     }
 }

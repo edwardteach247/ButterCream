@@ -244,6 +244,7 @@ pub struct DirectListHooks {
     pub set_gfx_uav: usize,
     pub execute_indirect: usize,
     pub execute_indirect_gfx_va: usize,
+    pub execute_indirect_gfx_buf: usize,
 }
 
 /// Returns the verified vtable pointers and direct `extern "system"` entry
@@ -263,6 +264,7 @@ pub fn direct_list_hooks() -> DirectListHooks {
         set_gfx_uav: state::graphics_uav as *const () as usize,
         execute_indirect: execute_indirect as *const () as usize,
         execute_indirect_gfx_va: execute_indirect_gfx_va as *const () as usize,
+        execute_indirect_gfx_buf: execute_indirect_gfx_buf as *const () as usize,
     }
 }
 
@@ -1912,10 +1914,13 @@ extern "system" fn copy_buffer_region(
     if let Some(list) = ensure_host(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        list.bump_indirect_epoch();
+        if !crate::rt::size_copied(list, to as usize, from as usize, len)
+            && !copy_owned(list, to as u64, from as u64, len)
+        {
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -1964,9 +1969,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
-    {
-        list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
+    ) {
+        list.bump_indirect_epoch();
+        if !copy_owned(list, to as u64, from as u64, a.min(b)) {
+            list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
+        }
     }
 }
 
@@ -2550,17 +2557,19 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = ensure_host(this)
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.bump_indirect_epoch();
+        if !copy_owned(list, dst, src, len) {
+            let len = len as usize;
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
 }
 
@@ -3237,6 +3246,61 @@ extern "system" fn execute_indirect_gfx_va(
             ?args,
             max,
             address = format_args!("{address:#x}"),
+            counted = false,
+            "indirect execution: dropped (said once per signature)"
+        );
+    }
+}
+
+/// Direct `ExecuteIndirect` fast path for `larp-recomp::render::recomp_indirect_draw_dispatch`
+/// (`+0x4e33e10`) when `arguments` is not the shared graphics-heap buffer:
+/// 4 register arguments (`max = 1`, no count buffer), avoiding stack spills.
+extern "system" fn execute_indirect_gfx_buf(
+    this: This,
+    signature: This,
+    arguments: This,
+    offset: u64,
+) {
+    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirectGfxBuf");
+    count_draw();
+    let Some((stride, args)) = crate::signature::layout(signature) else {
+        return;
+    };
+    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let mut outcome = crate::draw::IndirectOutcome::Dropped;
+    if let ([[kind, ..]], Some(address)) = (args, address) {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        with_state(this, |list, s| {
+            outcome = s.execute_indirect(list, (kind, stride, 1), address, None);
+            if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
+                s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
+            }
+        });
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_why(format!(
+            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer true",
+            address.is_some()
+        ));
+    }
+    match outcome {
+        crate::draw::IndirectOutcome::Ran
+        | crate::draw::IndirectOutcome::MaskedOut
+        | crate::draw::IndirectOutcome::PipelinePending => return,
+        crate::draw::IndirectOutcome::Dropped => {}
+    }
+    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&(signature as usize)) {
+        seen.push(signature as usize);
+        tracing::warn!(
+            stride,
+            ?args,
+            max = 1u32,
+            address = ?address.map(|a| format!("{a:#x}")),
             counted = false,
             "indirect execution: dropped (said once per signature)"
         );

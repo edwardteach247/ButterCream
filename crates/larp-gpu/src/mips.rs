@@ -831,11 +831,6 @@ fn open_change(
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
-}
-
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
@@ -859,8 +854,9 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
-    let precomputed_shape = Some(crate::texevents::handle_shape(&record.key, range.first));
+    let shape = crate::texevents::handle_shape(&record.key, range.first);
+    let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
+    let precomputed_shape = Some(shape);
     with_mips(|m| {
         open_change(&mut m.store, &mut m.prewarm_hosted, &mut record, range.first, (range.first, mips.max(range.first)), precomputed_shape);
         insert(m, record)

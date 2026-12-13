@@ -762,11 +762,10 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
             let mut b = 0u8;
             if let Ok(code) = decode(&program.code) {
                 for i in &code {
-                    let name = i.name();
                     match i.encoding {
                         Encoding::Mubuf | Encoding::Mtbuf => {
                             if (b & 1) == 0
-                                && name.is_none_or(|n| {
+                                && i.name().is_none_or(|n| {
                                     (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
                                 })
                             {
@@ -775,7 +774,7 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
                         }
                         Encoding::Smem | Encoding::Flat | Encoding::Global => {
                             if (b & 3) != 3
-                                && name.is_none_or(|n| {
+                                && i.name().is_none_or(|n| {
                                     (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
                                 })
                             {
@@ -784,14 +783,14 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
                         }
                         Encoding::Mimg => {
                             if (b & 4) == 0
-                                && name.is_none_or(|n| n.contains("store") || n.contains("atomic"))
+                                && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
                             {
                                 b |= 4;
                             }
                         }
                         Encoding::Sop1 => {
                             if (b & 3) != 3
-                                && name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                                && i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
                             {
                                 b |= 3;
                             }

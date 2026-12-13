@@ -310,6 +310,35 @@ fn draw_dirty_skip_enabled() -> bool {
     init()
 }
 
+/// Default ON (`LARP_BATCH_RECT_EXPAND=0` disables): on a `RectIndirectCache`
+/// miss for a single GPU-owned `DRAW` rect record (`kind == 0`, `stride == 16`,
+/// `max == 1`, `count.is_none()`), batch-expand up to 128 contiguous records
+/// within the backing shadow in one compute dispatch so subsequent draws hit
+/// `RectIndirectCache` with zero extra dispatches or clamp barriers.
+#[inline(always)]
+fn batch_rect_expand_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_BATCH_RECT_EXPAND").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "draw: batched zero-GS indirect rect expansion (LARP_BATCH_RECT_EXPAND)");
+            on
+        });
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
 const RECT_INDIRECT_CACHE_SLOTS: usize = 16;
 
 /// What a depth view does with its texture ([`depth_state`]): writes it
@@ -949,19 +978,25 @@ struct IndirectBufCache {
     end: u64,
     base: u64,
     buf_raw: usize,
+    gpu_owned: bool,
 }
 
 #[cfg(not(feature = "diagnostics"))]
 impl IndirectBufCache {
     #[inline(always)]
-    fn hit(&self, list_id: u64, seq: u64, opened: u64, addr: u64, len: u64) -> Option<(*mut std::ffi::c_void, u64)> {
+    fn hit(&self, list_id: u64, seq: u64, opened: u64, addr: u64, len: u64) -> Option<(*mut std::ffi::c_void, u64, bool, u64)> {
         if self.list_id == list_id
             && self.seq == seq
             && self.opened == opened
             && addr >= self.start
             && addr.checked_add(len).is_some_and(|e| e <= self.end)
         {
-            Some((self.buf_raw as *mut std::ffi::c_void, self.base + (addr - self.start)))
+            Some((
+                self.buf_raw as *mut std::ffi::c_void,
+                self.base + (addr - self.start),
+                self.gpu_owned,
+                self.end - addr,
+            ))
         } else {
             None
         }
@@ -1003,14 +1038,14 @@ fn draw_epoch_sum(list: &HostList, seq: u64, opened: u64) -> u64 {
         .wrapping_add(crate::frame::current())
 }
 
-/// Cached zero-GS expanded indirect argument record on the current host list.
+/// Cached zero-GS expanded indirect argument batch on the current host list.
 struct RectIndirectCache {
     list_id: u64,
     epoch: u64,
     kind: u32,
     stride: u32,
-    max: u32,
-    arguments: u64,
+    base_arguments: u64,
+    records: u32,
     count: Option<u64>,
     buffer: ID3D12Resource,
     offset: u64,
@@ -6942,6 +6977,8 @@ impl State {
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         list.set_bound_view_heap(0);
         list.note_all_stages();
+        list.bump_indirect_epoch();
+        self.clear_rect_indirect_cache();
         self.set_again(list);
     }
 
@@ -6967,6 +7004,7 @@ impl State {
     /// compute root signature, vertex/index buffers, blend, stencil, depth
     /// bounds, and shading-rate state.
     fn set_again_after_plane_pass(&mut self) {
+        self.clear_rect_indirect_cache();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots[0] = 0;
@@ -6990,6 +7028,7 @@ impl State {
     /// fixed-function states dirty so the next graphics draw flushes them
     /// lazily (zero eager host D3D12 calls if no further graphics draw runs).
     fn set_again(&mut self, _list: &HostList) {
+        self.clear_rect_indirect_cache();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots = [0; 2];
@@ -8182,7 +8221,7 @@ impl State {
             crate::rootsize::used(true, a, 0, len, s.left(a));
             s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
             if writes {
-                s.gpu_writes(list, a, len);
+                s.gpu_writes_held(list, a, len);
             }
         };
         let heap = match self.heaps[0] {
@@ -12095,6 +12134,10 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            if prepared.is_some_and(|p| p.any_stores) {
+                list.bump_indirect_epoch();
+                self.clear_rect_indirect_cache();
+            }
             list.note_draw_work(writes_uav);
             unsafe {
                 list.list
@@ -12389,6 +12432,10 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            if p.any_stores {
+                list.bump_indirect_epoch();
+                self.clear_rect_indirect_cache();
+            }
             list.note_draw_work(writes_uav);
             unsafe {
                 if expand_rects {
@@ -12672,12 +12719,12 @@ impl State {
         // refcount bouncing); `hold_copy` guarantees both host buffers stay alive for
         // the entire command list past `ExecuteIndirect`.
         #[cfg(not(feature = "diagnostics"))]
-        let (list_id, seq, opened, indirect_missed, args_buf_raw, offset, counter_raw) = {
+        let (list_id, seq, opened, indirect_missed, args_buf_raw, offset, args_gpu_owned, args_left_bytes, counter_raw) = {
             let list_id = list.id();
             let seq = crate::descriptor::stage::seq();
             let opened = crate::bufobj::opened();
             let mut indirect_missed = false;
-            let (args_buf_raw, offset) =
+            let (args_buf_raw, offset, args_gpu_owned, args_left_bytes) =
                 if let Some(hit) = self.indirect_args_cache.hit(list_id, seq, opened, arguments, len) {
                     hit
                 } else {
@@ -12686,6 +12733,8 @@ impl State {
                         why("arguments outside title buffers");
                         return IndirectOutcome::Dropped;
                     };
+                    let gpu_owned = args.only_held() && !args.uploaded();
+                    let left_bytes = args.left(arguments);
                     let cacheable = args.only_held() && args.uploaded_object().is_none_or(|o| !o.lock_open());
                     args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
                     let raw = args.buffer.as_raw();
@@ -12703,18 +12752,20 @@ impl State {
                             end: start.saturating_add(span_len),
                             base: args.offset(start),
                             buf_raw: raw as usize,
+                            gpu_owned,
                         };
                     }
-                    (raw, off)
+                    (raw, off, gpu_owned, left_bytes)
                 };
             let counter_raw = match count {
                 Some(at) => {
-                    if let Some(hit) = self.indirect_count_cache.hit(list_id, seq, opened, at, 4) {
-                        Some(hit)
+                    if let Some((raw, off, _, _)) = self.indirect_count_cache.hit(list_id, seq, opened, at, 4) {
+                        Some((raw, off))
                     } else {
                         indirect_missed = true;
                         match self.memo.find_ref(at, 4, Asker::Indirect) {
                             Some(s) => {
+                                let gpu_owned = s.only_held() && !s.uploaded();
                                 let cacheable = s.only_held() && s.uploaded_object().is_none_or(|o| !o.lock_open());
                                 s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
                                 let raw = s.buffer.as_raw();
@@ -12732,6 +12783,7 @@ impl State {
                                         end: start.saturating_add(span_len),
                                         base: s.offset(start),
                                         buf_raw: raw as usize,
+                                        gpu_owned,
                                     };
                                 }
                                 Some((raw, off))
@@ -12745,17 +12797,35 @@ impl State {
                 }
                 None => None,
             };
-            (list_id, seq, opened, indirect_missed, args_buf_raw, offset, counter_raw)
+            (
+                list_id,
+                seq,
+                opened,
+                indirect_missed,
+                args_buf_raw,
+                offset,
+                args_gpu_owned,
+                args_left_bytes,
+                counter_raw,
+            )
         };
         #[cfg(feature = "diagnostics")]
-        let (args_buf_raw, offset, _args_diag, counter_raw) = {
-            let (args_buf_raw, offset, diag) = {
+        let (args_buf_raw, offset, _args_diag, args_gpu_owned, args_left_bytes, counter_raw) = {
+            let (args_buf_raw, offset, diag, args_gpu_owned, args_left_bytes) = {
                 let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
                     why("arguments outside title buffers");
                     return IndirectOutcome::Dropped;
                 };
+                let gpu_owned = args.only_held() && !args.uploaded();
+                let left_bytes = args.left(arguments);
                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-                (args.buffer.as_raw(), args.offset(arguments), (args.id(), args.placement()))
+                (
+                    args.buffer.as_raw(),
+                    args.offset(arguments),
+                    (args.id(), args.placement()),
+                    gpu_owned,
+                    left_bytes,
+                )
             };
             let counter_raw = match count {
                 Some(at) => match self.memo.find_ref(at, 4, Asker::Indirect) {
@@ -12770,7 +12840,7 @@ impl State {
                 },
                 None => None,
             };
-            (args_buf_raw, offset, diag, counter_raw)
+            (args_buf_raw, offset, diag, args_gpu_owned, args_left_bytes, counter_raw)
         };
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -12796,13 +12866,22 @@ impl State {
                 let epoch = list.indirect_epoch();
                 let hit_idx = self.rect_indirect_cache.iter().position(|slot| {
                     slot.as_ref().is_some_and(|c| {
-                        c.list_id == list_id
-                            && c.epoch == epoch
-                            && c.kind == kind
-                            && c.stride == stride
-                            && c.max == max
-                            && c.arguments == arguments
-                            && c.count == count
+                        if c.list_id != list_id || c.epoch != epoch || c.kind != kind || c.stride != stride {
+                            return false;
+                        }
+                        if count.is_none() {
+                            c.count.is_none()
+                                && stride > 0
+                                && arguments >= c.base_arguments
+                                && {
+                                    let delta = arguments - c.base_arguments;
+                                    let s = u64::from(stride);
+                                    delta % s == 0
+                                        && (delta / s).saturating_add(u64::from(max)) <= u64::from(c.records)
+                                }
+                        } else {
+                            arguments == c.base_arguments && max == c.records && count == c.count
+                        }
                     })
                 });
                 if let Some(idx) = hit_idx {
@@ -12812,7 +12891,13 @@ impl State {
                     let c = self.rect_indirect_cache[0].as_ref().unwrap();
                     let buf = c.buffer.clone();
                     let raw = buf.as_raw();
-                    (Some(buf), raw, c.offset, DRAW, c.dst_stride)
+                    let rec_idx = if count.is_none() {
+                        (arguments - c.base_arguments) / u64::from(stride)
+                    } else {
+                        0
+                    };
+                    let hit_off = c.offset + rec_idx * u64::from(c.dst_stride);
+                    (Some(buf), raw, hit_off, DRAW, c.dst_stride)
                 } else {
                     // SAFETY: `args_buf_raw` and `counter_raw` stay alive via `list.hold_copy`.
                     let Some(args_buf) = (unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }) else {
@@ -12821,31 +12906,44 @@ impl State {
                     let count_arg = counter_raw.as_ref().and_then(|(raw, off)| {
                         unsafe { ID3D12Resource::from_raw_borrowed(raw) }.map(|b| (b, *off))
                     });
+                    let expand_records = if batch_rect_expand_enabled()
+                        && kind == DRAW
+                        && stride == 16
+                        && max == 1
+                        && count.is_none()
+                        && args_gpu_owned
+                        && args_left_bytes >= 32
+                    {
+                        (args_left_bytes / 16).min(128) as u32
+                    } else {
+                        max
+                    };
                     let Some((buf, off, dst_stride)) = crate::indirect::expand_rect_draw(
                         list,
                         (args_buf, offset),
                         count_arg,
                         kind,
                         stride,
-                        max,
+                        expand_records,
                     ) else {
                         why("not bounded (no clamp, or arguments not 4-byte aligned)");
                         return IndirectOutcome::Dropped;
                     };
-                    if max > 0 {
+                    if expand_records > 0 {
                         ran_compute = true;
                     }
+                    let post_epoch = list.indirect_epoch();
                     let raw = buf.as_raw();
                     for i in (1..RECT_INDIRECT_CACHE_SLOTS).rev() {
                         self.rect_indirect_cache[i] = self.rect_indirect_cache[i - 1].take();
                     }
                     self.rect_indirect_cache[0] = Some(RectIndirectCache {
                         list_id,
-                        epoch,
+                        epoch: post_epoch,
                         kind,
                         stride,
-                        max,
-                        arguments,
+                        base_arguments: arguments,
+                        records: expand_records,
                         count,
                         buffer: buf.clone(),
                         offset: off,
@@ -13521,7 +13619,7 @@ fn readable_buffer(
     drawstat::add(drawstat::UNORDERED_DECLARED, u64::from(declared));
     if kind == ResourceType::Uav {
         if stores {
-            shadow.gpu_writes(list, address, len);
+            shadow.gpu_writes_held(list, address, len);
         } else {
             #[cfg(feature = "diagnostics")]
             {

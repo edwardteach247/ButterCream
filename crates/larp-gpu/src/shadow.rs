@@ -2892,7 +2892,7 @@ impl Shadow {
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
-    #[cfg(feature = "diagnostics")]
+    #[inline(always)]
     pub(crate) fn fed(&self) -> bool {
         self.fed
     }
@@ -3043,6 +3043,36 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            if self.readback.is_some() {
+                list.note_readback(self, address as usize, len as usize);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::regions::unbacked(address as usize, len as usize);
+            return;
+        }
+        list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Variant of [`Shadow::gpu_writes`] when the caller already held `self` on
+    /// `list` via [`Shadow::owned_use`] or [`Shadow::refresh`], skipping the
+    /// redundant `list.hold_copy(self)` check on owned/fed/uploaded copies.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn gpu_writes_held(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        self.place.wrote();
+        if self.fed {
+            return;
+        }
+        let len = len.min(self.left(address));
+        if let Some(object) = &self.uploaded {
+            object.leave(crate::bufobj::Leave::ShaderWrites);
+            return;
+        }
+        if self.owned {
+            if self.pieces {
+                crate::pieces::gpu_written(address, len);
+            }
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }

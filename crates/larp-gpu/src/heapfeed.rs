@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -352,6 +352,154 @@ static DIRECT_IN_FLIGHT: [PaddedAtomicU32; DIRECT_IN_FLIGHT_STRIPES] =
 #[inline]
 fn any_direct_in_flight() -> bool {
     DIRECT_IN_FLIGHT.iter().any(|c| c.0.load(Ordering::SeqCst) != 0)
+}
+
+/// Fast `AtomicU8`-cached gate for `LARP_HEAPFEED_LOCKLESS` (`0=uninit, 1=off, 2=on`).
+/// Default ON (`0`/`false`/`off`/`no` disables) for A/B bisection.
+static LOCKLESS_DIRECT_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_lockless_direct(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_lockless_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_lockless_direct(std::env::var("LARP_HEAPFEED_LOCKLESS").ok().as_deref());
+        tracing::info!(
+            on,
+            "fed graphics heap: asymmetric Dekker barrier + lockless disjoint direct writes (LARP_HEAPFEED_LOCKLESS)"
+        );
+        on
+    });
+    LOCKLESS_DIRECT_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+fn lockless_direct_enabled() -> bool {
+    match LOCKLESS_DIRECT_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_lockless_direct_enabled(),
+    }
+}
+
+/// Small per-allocation `Event::WriteBack` threshold (`<= 16 KiB` bypasses
+/// `DIRECT_LOCKS`; bulk `gpupool` / whole-frame-heap `WriteBack > 16 KiB`
+/// still serializes via `DIRECT_LOCKS` against `RecordPool` / `Layer`).
+const LOCKLESS_WRITEBACK_MAX: usize = 16_384;
+
+#[inline(always)]
+const fn needs_stripe_lock_with(event: Event, len: usize, lockless: bool) -> bool {
+    if !lockless {
+        return true;
+    }
+    match event {
+        Event::Flip
+        | Event::InstanceLists
+        | Event::TransientRelease
+        | Event::TransientKick
+        | Event::TransientRetired => false,
+        Event::WriteBack => len > LOCKLESS_WRITEBACK_MAX,
+        Event::Material | Event::RecordPool | Event::Layer => true,
+    }
+}
+
+/// Whether a direct `GPU_UPLOAD` write of `len` bytes for `event` requires
+/// per-8-KiB `DIRECT_LOCKS` serialization.
+#[inline(always)]
+fn needs_stripe_lock(event: Event, len: usize) -> bool {
+    needs_stripe_lock_with(event, len, lockless_direct_enabled())
+}
+
+/// Fixed static pool of cacheline-aligned per-thread asymmetric-Dekker slots
+/// (`128 * 64B = 8 KiB` BSS, zero heap allocations, zero leaks on thread exit).
+/// Threads beyond 128 simultaneous active writers fall back seamlessly to
+/// `DIRECT_IN_FLIGHT`.
+const MAX_DIRECT_THREADS: usize = 128;
+
+#[repr(align(64))]
+struct ThreadDirectSlot {
+    depth: AtomicU32,
+    alive: AtomicBool,
+}
+
+static DIRECT_SLOTS: [ThreadDirectSlot; MAX_DIRECT_THREADS] = [const {
+    ThreadDirectSlot {
+        depth: AtomicU32::new(0),
+        alive: AtomicBool::new(false),
+    }
+}; MAX_DIRECT_THREADS];
+
+static DIRECT_SLOT_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+
+struct ThreadDirectGuard {
+    slot: Option<usize>,
+}
+
+impl ThreadDirectGuard {
+    #[cold]
+    #[inline(never)]
+    fn acquire() -> Self {
+        for (idx, slot) in DIRECT_SLOTS.iter().enumerate() {
+            if !slot.alive.load(Ordering::Relaxed)
+                && slot
+                    .alive
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                DIRECT_SLOT_HIGH_WATER.fetch_max(idx + 1, Ordering::Release);
+                return Self { slot: Some(idx) };
+            }
+        }
+        Self { slot: None }
+    }
+}
+
+impl Drop for ThreadDirectGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            DIRECT_SLOTS[idx].depth.store(0, Ordering::Release);
+            DIRECT_SLOTS[idx].alive.store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_DIRECT_SLOT: ThreadDirectGuard = ThreadDirectGuard::acquire();
+}
+
+#[inline(always)]
+fn thread_direct_slot() -> Option<usize> {
+    THREAD_DIRECT_SLOT.try_with(|g| g.slot).ok().flatten()
+}
+
+#[inline]
+fn any_thread_slot_in_flight() -> bool {
+    let high = DIRECT_SLOT_HIGH_WATER.load(Ordering::Acquire).min(MAX_DIRECT_THREADS);
+    DIRECT_SLOTS[..high]
+        .iter()
+        .any(|slot| slot.depth.load(Ordering::Acquire) != 0)
+}
+
+enum DirectFlight {
+    Slot(&'static ThreadDirectSlot, u32),
+    Stripe(usize),
+}
+
+#[inline(always)]
+fn exit_direct_flight(flight: DirectFlight) {
+    match flight {
+        DirectFlight::Slot(slot, prev) => slot.depth.store(prev, Ordering::Release),
+        DirectFlight::Stripe(idx) => {
+            DIRECT_IN_FLIGHT[idx].0.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 #[inline]
@@ -997,14 +1145,28 @@ pub fn written(address: usize, len: usize, event: Event) {
     {
         let from = address.max(start);
         let to = end.min(stop);
-        let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
-        DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
-        let fence_target = LAST_COPY_FENCE.load(Ordering::SeqCst);
+        let lockless = lockless_direct_enabled();
+        let (flight, fence_target) = if lockless
+            && let Some(slot_idx) = thread_direct_slot()
+        {
+            let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
+            let prev = slot.depth.load(Ordering::Relaxed);
+            // Plain MOV into thread-private L1 cacheline; paired with
+            // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
+            slot.depth.store(prev + 1, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            (DirectFlight::Slot(slot, prev), LAST_COPY_FENCE.load(Ordering::Acquire))
+        } else {
+            let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
+            DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
+            (DirectFlight::Stripe(in_flight_idx), LAST_COPY_FENCE.load(Ordering::SeqCst))
+        };
         let can_direct = !crate::queue::ahead::is_outstanding()
             && (fence_target == 0
                 || (fence_target != u64::MAX && crate::host::copy_completed_at_least(fence_target)));
         if can_direct {
             if from < to {
+                let use_locks = needs_stripe_lock(event, to - from);
                 // Copy per 8 KiB stripe boundary so each thread holds at most ONE
                 // stripe lock at a time: eliminates multi-stripe lock convoys on
                 // large WriteBack/TransientRelease flushes AND eliminates `Vec<usize>`.
@@ -1033,17 +1195,43 @@ pub fn written(address: usize, len: usize, event: Event) {
                 };
                 let direct_write = |own: &[(usize, usize)]| {
                     if !own.iter().any(|&(a, b)| a < to && b > from) {
-                        copy_chunked(from, to);
+                        if use_locks {
+                            copy_chunked(from, to);
+                        } else {
+                            let dst = (direct + (from - start)) as *mut u8;
+                            take(from, dst, to - from);
+                            #[cfg(target_arch = "x86_64")]
+                            // SAFETY: core-local WC Line-Fill Buffer drain on this writing
+                            // core before releasing `ThreadDirectSlot::depth` or returning
+                            // (neither plain MOV `depth.store(prev, Release)` nor
+                            // `larp-submit`'s `flush_wc()` drains this core's WC buffers).
+                            unsafe {
+                                std::arch::x86_64::_mm_sfence();
+                            }
+                        }
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (to - from) as u64);
                     } else {
                         let pieces = outside(from, to, own);
                         let mut kept = 0usize;
                         for (a, b) in pieces {
-                            copy_chunked(a, b);
+                            if use_locks {
+                                copy_chunked(a, b);
+                            } else {
+                                let dst = (direct + (a - start)) as *mut u8;
+                                take(a, dst, b - a);
+                            }
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
+                        }
+                        if !use_locks && kept != 0 {
+                            #[cfg(target_arch = "x86_64")]
+                            // SAFETY: core-local WC Line-Fill Buffer drain after lockless
+                            // piecewise WC copies on this writing core.
+                            unsafe {
+                                std::arch::x86_64::_mm_sfence();
+                            }
                         }
                         let passed = to - from;
                         if kept < passed {
@@ -1061,10 +1249,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                     direct_write(&own);
                 }
             }
-            DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_sub(1, Ordering::Release);
+            exit_direct_flight(flight);
             return;
         }
-        DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_sub(1, Ordering::Release);
+        exit_direct_flight(flight);
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -1080,7 +1268,15 @@ pub fn written(address: usize, len: usize, event: Event) {
             // holding `FEED.lock()` (eliminates 6-12 ms `heap_take_ms` convoys!).
             COPY_GEN.fetch_add(1, Ordering::Relaxed);
             LAST_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
-            while any_direct_in_flight() {
+            if lockless_direct_enabled() {
+                #[cfg(windows)]
+                // SAFETY: asymmetric Dekker barrier — forces store buffers on all
+                // active cores of this process to drain before scanning `DIRECT_SLOTS`.
+                unsafe {
+                    windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
+                }
+            }
+            while any_direct_in_flight() || any_thread_slot_in_flight() {
                 std::hint::spin_loop();
             }
         }
@@ -2370,5 +2566,181 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(counter.load(Ordering::Relaxed), 8000);
+    }
+
+    #[test]
+    fn parse_lockless_direct_handles_default_and_falsy_values() {
+        assert!(parse_lockless_direct(None));
+        assert!(parse_lockless_direct(Some("1")));
+        assert!(parse_lockless_direct(Some("true")));
+        assert!(parse_lockless_direct(Some("yes")));
+        assert!(parse_lockless_direct(Some("")));
+        assert!(!parse_lockless_direct(Some("0")));
+        assert!(!parse_lockless_direct(Some("false")));
+        assert!(!parse_lockless_direct(Some("FALSE")));
+        assert!(!parse_lockless_direct(Some(" off ")));
+        assert!(!parse_lockless_direct(Some("No")));
+    }
+
+    #[test]
+    fn needs_stripe_lock_classifies_all_events_and_writeback_threshold() {
+        let disjoint = [
+            Event::Flip,
+            Event::InstanceLists,
+            Event::TransientRelease,
+            Event::TransientKick,
+            Event::TransientRetired,
+        ];
+        for event in disjoint {
+            for len in [0usize, 64, 92, 16_384, 16_385, 65_536] {
+                assert!(!needs_stripe_lock_with(event, len, true), "{event:?} len={len} should be lockless");
+                assert!(needs_stripe_lock_with(event, len, false), "{event:?} len={len} must lock when disabled");
+            }
+        }
+
+        // WriteBack: <= 16 KiB lockless, > 16 KiB locked.
+        for len in [0usize, 1, 92, 4096, 8192, 16_384] {
+            assert!(!needs_stripe_lock_with(Event::WriteBack, len, true), "WriteBack len={len} should be lockless");
+            assert!(needs_stripe_lock_with(Event::WriteBack, len, false), "WriteBack len={len} must lock when disabled");
+        }
+        for len in [16_385usize, 32_768, 65_536, 1 << 20] {
+            assert!(needs_stripe_lock_with(Event::WriteBack, len, true), "WriteBack len={len} must lock");
+            assert!(needs_stripe_lock_with(Event::WriteBack, len, false), "WriteBack len={len} must lock when disabled");
+        }
+
+        // Shared/layered events always serialize via DIRECT_LOCKS.
+        for event in [Event::Material, Event::RecordPool, Event::Layer] {
+            for len in [0usize, 64, 92, 16_384, 16_385, 65_536] {
+                assert!(needs_stripe_lock_with(event, len, true), "{event:?} len={len} must lock");
+                assert!(needs_stripe_lock_with(event, len, false), "{event:?} len={len} must lock");
+            }
+        }
+
+        // Verify `needs_stripe_lock` delegates to `lockless_direct_enabled()`.
+        let all_events = [
+            Event::WriteBack,
+            Event::Flip,
+            Event::TransientRelease,
+            Event::TransientKick,
+            Event::TransientRetired,
+            Event::Material,
+            Event::RecordPool,
+            Event::InstanceLists,
+            Event::Layer,
+        ];
+        let enabled = lockless_direct_enabled();
+        for event in all_events {
+            for len in [0usize, 92, 16_384, 16_385, 65_536] {
+                assert_eq!(
+                    needs_stripe_lock(event, len),
+                    needs_stripe_lock_with(event, len, enabled),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thread_direct_slot_alloc_reentrancy_in_flight_and_tls_drop_reuse() {
+        assert_eq!(std::mem::align_of::<ThreadDirectSlot>(), 64);
+        assert_eq!(std::mem::size_of::<ThreadDirectSlot>(), 64);
+        assert!(!any_thread_slot_in_flight());
+
+        // Thread A: allocate slot, verify stability, nested re-entrancy (`prev + 1` / `prev`),
+        // `any_thread_slot_in_flight()`, and TLS drop cleanup.
+        let idx_a = std::thread::spawn(|| {
+            let idx = thread_direct_slot().expect("first thread should acquire a slot");
+            assert!(idx < MAX_DIRECT_THREADS);
+            assert_eq!(thread_direct_slot(), Some(idx));
+            assert!(DIRECT_SLOTS[idx].alive.load(Ordering::Acquire));
+            assert!(DIRECT_SLOT_HIGH_WATER.load(Ordering::Acquire) > idx);
+            assert!(!any_thread_slot_in_flight());
+
+            let slot = &DIRECT_SLOTS[idx];
+            // Outer direct write entry.
+            let prev0 = slot.depth.load(Ordering::Relaxed);
+            assert_eq!(prev0, 0);
+            slot.depth.store(prev0 + 1, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            assert_eq!(slot.depth.load(Ordering::Acquire), 1);
+            assert!(any_thread_slot_in_flight());
+
+            // Nested re-entrant direct write entry.
+            let prev1 = slot.depth.load(Ordering::Relaxed);
+            assert_eq!(prev1, 1);
+            slot.depth.store(prev1 + 1, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            assert_eq!(slot.depth.load(Ordering::Acquire), 2);
+            assert!(any_thread_slot_in_flight());
+
+            // Inner exit keeps outer in-flight visible.
+            slot.depth.store(prev1, Ordering::Release);
+            assert_eq!(slot.depth.load(Ordering::Acquire), 1);
+            assert!(any_thread_slot_in_flight());
+
+            // Outer exit clears in-flight.
+            slot.depth.store(prev0, Ordering::Release);
+            assert_eq!(slot.depth.load(Ordering::Acquire), 0);
+            assert!(!any_thread_slot_in_flight());
+
+            idx
+        })
+        .join()
+        .unwrap();
+
+        // After Thread A exits, TLS Drop must release its slot and clear depth.
+        assert!(!DIRECT_SLOTS[idx_a].alive.load(Ordering::Acquire));
+        assert_eq!(DIRECT_SLOTS[idx_a].depth.load(Ordering::Acquire), 0);
+        assert!(!any_thread_slot_in_flight());
+
+        // Thread B reuses Thread A's released slot while Thread C acquires a distinct
+        // concurrent slot; verify cross-thread visibility after `FlushProcessWriteBuffers`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle_b = std::thread::spawn(move || {
+            let idx_b = thread_direct_slot().expect("reused slot");
+            let slot = &DIRECT_SLOTS[idx_b];
+            let prev = slot.depth.load(Ordering::Relaxed);
+            slot.depth.store(prev + 1, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            entered_tx.send(idx_b).unwrap();
+            release_rx.recv().unwrap();
+            slot.depth.store(prev, Ordering::Release);
+            idx_b
+        });
+
+        let idx_b = entered_rx.recv().unwrap();
+        assert_eq!(idx_b, idx_a, "exited thread's slot must be reused");
+
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
+        }
+        assert!(any_thread_slot_in_flight());
+
+        // Concurrent Thread C must get a distinct live slot while Thread B is alive.
+        let idx_c = std::thread::spawn(|| {
+            thread_direct_slot().expect("concurrent thread should acquire distinct slot")
+        })
+        .join()
+        .unwrap();
+        assert_ne!(idx_c, idx_b);
+        assert!(!DIRECT_SLOTS[idx_c].alive.load(Ordering::Acquire));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(handle_b.join().unwrap(), idx_b);
+        assert!(!DIRECT_SLOTS[idx_b].alive.load(Ordering::Acquire));
+        assert_eq!(DIRECT_SLOTS[idx_b].depth.load(Ordering::Acquire), 0);
+        assert!(!any_thread_slot_in_flight());
+
+        // Verify zero slot leaks across more sequential thread lifetimes than MAX_DIRECT_THREADS.
+        for _ in 0..(MAX_DIRECT_THREADS + 16) {
+            let idx = std::thread::spawn(|| {
+                thread_direct_slot().expect("slot must recycle without leaking past MAX_DIRECT_THREADS")
+            })
+            .join()
+            .unwrap();
+            assert_eq!(idx, idx_a);
+            assert!(!DIRECT_SLOTS[idx].alive.load(Ordering::Acquire));
+        }
     }
 }
