@@ -43,8 +43,8 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -2058,6 +2058,14 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     crate::cardmem::placeline::mover();
+    if DIR_RETIRED_COUNT.load(Ordering::Acquire) != 0 {
+        let drained = match BUFFERS.try_write() {
+            Ok(mut map) => map.reclaim_dir_retired(true),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().reclaim_dir_retired(true),
+        };
+        reap_dir_retired(drained);
+    }
     const IDLE_FRAMES: u64 = 4;
     const SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
     static SWEEP_START: AtomicU64 = AtomicU64::new(0);
@@ -4386,23 +4394,30 @@ struct Entry<S = Arc<Shadow>> {
 /// and never re-probe `table.map` for wide buffers.
 const WIDE_THRESHOLD: u64 = 32 << 10;
 
-struct WideEntry {
+struct WideEntry<S = Arc<Shadow>> {
     start: u64,
     resource: usize,
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     object: Option<Arc<crate::bufobj::Object>>,
     taken: bool,
     taken_ring: bool,
 }
 
-#[derive(Clone, Copy)]
-enum HoldingEntry<'a> {
-    Map(&'a Entry),
-    Wide(&'a WideEntry),
+enum HoldingEntry<'a, S = Arc<Shadow>> {
+    Map(&'a Entry<S>),
+    Wide(&'a WideEntry<S>),
 }
 
-impl<'a> HoldingEntry<'a> {
+impl<'a, S> Clone for HoldingEntry<'a, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, S> Copy for HoldingEntry<'a, S> {}
+
+impl<'a, S> HoldingEntry<'a, S> {
     #[inline(always)]
     fn end(self) -> u64 {
         match self {
@@ -4412,7 +4427,7 @@ impl<'a> HoldingEntry<'a> {
     }
 
     #[inline(always)]
-    fn shadow(self) -> &'a Option<Arc<Shadow>> {
+    fn shadow(self) -> &'a Option<S> {
         match self {
             Self::Map(e) => &e.shadow,
             Self::Wide(w) => &w.shadow,
@@ -4547,27 +4562,734 @@ fn unaligned_bloom_may_contain(base: u64) -> bool {
     (w2 & (1u64 << (b2 & 63))) != 0
 }
 
-struct BuffersTable {
-    map: Buffers,
+/// Fast `AtomicU8`-cached gate for `LARP_SHADOW_RADIX` (`0=uninit, 1=off, 2=on`).
+/// Default ON (`0`/`false`/`off`/`no` disables and falls back to `BUFFERS.read()`).
+static SHADOW_RADIX_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_shadow_radix(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_shadow_radix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_shadow_radix(std::env::var("LARP_SHADOW_RADIX").ok().as_deref());
+        tracing::info!(
+            on,
+            "shadow: lock-free 48-bit ShadowDir radix page directory + CPU EBR (LARP_SHADOW_RADIX)"
+        );
+        on
+    });
+    SHADOW_RADIX_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+fn shadow_radix_enabled() -> bool {
+    match SHADOW_RADIX_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_shadow_radix_enabled(),
+    }
+}
+
+/// Zero-`LOCK` CPU Epoch-Based Reclamation (`DirEpoch`, asymmetric barriers paired
+/// with `FlushProcessWriteBuffers()` on the rare batch reclamation path).
+/// Always `>= 1` (`0` in a reader slot means unpinned).
+static DIR_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+const MAX_DIR_READERS: usize = 128;
+
+#[repr(align(64))]
+struct DirReaderSlot {
+    epoch: AtomicU64,
+    alive: AtomicBool,
+}
+
+static DIR_READER_SLOTS: [DirReaderSlot; MAX_DIR_READERS] = [const {
+    DirReaderSlot {
+        epoch: AtomicU64::new(0),
+        alive: AtomicBool::new(false),
+    }
+}; MAX_DIR_READERS];
+
+static DIR_SLOT_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+
+struct DirReaderGuard {
+    slot: Option<usize>,
+    depth: std::cell::Cell<u32>,
+}
+
+impl DirReaderGuard {
+    #[cold]
+    #[inline(never)]
+    fn acquire() -> Self {
+        for (idx, slot) in DIR_READER_SLOTS.iter().enumerate() {
+            if !slot.alive.load(Ordering::Relaxed)
+                && slot
+                    .alive
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                DIR_SLOT_HIGH_WATER.fetch_max(idx + 1, Ordering::Release);
+                return Self {
+                    slot: Some(idx),
+                    depth: std::cell::Cell::new(0),
+                };
+            }
+        }
+        Self {
+            slot: None,
+            depth: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Drop for DirReaderGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            DIR_READER_SLOTS[idx].epoch.store(0, Ordering::Release);
+            DIR_READER_SLOTS[idx].alive.store(false, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static DIR_READER: DirReaderGuard = DirReaderGuard::acquire();
+}
+
+/// Stack-bound RAII EBR reader pin (zero `LOCK` instructions on x86-64).
+struct DirPin {
+    slot: &'static DirReaderSlot,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+#[inline(always)]
+fn dir_pin() -> Option<DirPin> {
+    DIR_READER
+        .try_with(|r| {
+            let idx = r.slot?;
+            let slot = &DIR_READER_SLOTS[idx];
+            let d = r.depth.get();
+            if d == 0 {
+                let e = DIR_EPOCH.load(Ordering::Acquire);
+                slot.epoch.store(e, Ordering::Release);
+                std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            }
+            r.depth.set(d + 1);
+            Some(DirPin {
+                slot,
+                _not_send: std::marker::PhantomData,
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+impl Drop for DirPin {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let clear = DIR_READER
+            .try_with(|r| {
+                let d = r.depth.get().saturating_sub(1);
+                r.depth.set(d);
+                d == 0
+            })
+            .unwrap_or(true);
+        if clear {
+            self.slot.epoch.store(0, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn flush_process_write_buffers() {
+    #[cfg(windows)]
+    // SAFETY: asymmetric EBR barrier — drains store buffers on all active cores
+    // of this process before sampling `DIR_READER_SLOTS[..high]`.
+    unsafe {
+        windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
+    }
+    #[cfg(not(windows))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[inline]
+fn min_active_dir_epoch() -> u64 {
+    let high = DIR_SLOT_HIGH_WATER.load(Ordering::Acquire).min(MAX_DIR_READERS);
+    DIR_READER_SLOTS[..high]
+        .iter()
+        .map(|s| s.epoch.load(Ordering::Acquire))
+        .filter(|&e| e != 0)
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
+/// 64 KiB radix page granularity for [`ShadowDir`].
+const DIR_PAGE_SHIFT: u32 = 16;
+const DIR_PAGE_SIZE: u64 = 1u64 << DIR_PAGE_SHIFT;
+const DIR_PAGE_MASK: u64 = !(DIR_PAGE_SIZE - 1);
+/// Maximum title address indexed by the 48-bit hybrid radix directory (`256 TiB`).
+const DIR_MAX_ADDR: u64 = 1u64 << 48;
+/// Entries spanning more than `4 MiB` live in [`WideSnapshot`] instead of page
+/// buckets (bounding per-mutation page bucket updates to `<= 65`).
+const DIR_WIDE_LIMIT: u64 = 4 << 20;
+const DIR_L2_LEN: usize = 4096;
+const DIR_L1_LEN: usize = 4096;
+const DIR_L0_LEN: usize = 256;
+const DIR_RETIRE_BATCH: usize = 64;
+
+/// Lock-free count of objects awaiting EBR reclamation on the global `BUFFERS`
+/// table (checked by [`let_go_idle`] before trying `BUFFERS.try_write()`).
+static DIR_RETIRED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn is_dir_wide(start: u64, end: u64) -> bool {
+    end.saturating_sub(start) > DIR_WIDE_LIMIT || end > DIR_MAX_ADDR || start >= DIR_MAX_ADDR
+}
+
+#[inline(always)]
+fn dir_page_range(start: u64, end: u64) -> (u64, u64) {
+    let first = start >> DIR_PAGE_SHIFT;
+    let last = end.saturating_sub(1).max(start) >> DIR_PAGE_SHIFT;
+    (first, last)
+}
+
+#[derive(Clone)]
+struct DirEntry<S = Arc<Shadow>> {
+    start: u64,
+    resource: usize,
+    end: u64,
+    shadow: Option<S>,
+    object: Option<Arc<crate::bufobj::Object>>,
+    taken: bool,
+    #[allow(dead_code)]
+    taken_ring: bool,
+}
+
+fn dir_entry_from<S: Clone>(key: (u64, usize), entry: &Entry<S>) -> DirEntry<S> {
+    DirEntry {
+        start: key.0,
+        resource: key.1,
+        end: entry.end,
+        shadow: entry.shadow.clone(),
+        object: entry.object.clone(),
+        taken: entry.taken,
+        taken_ring: entry.taken_ring,
+    }
+}
+
+struct DirBucket<S = Arc<Shadow>> {
+    /// Non-wide entries intersecting this 64 KiB page, sorted ascending by `(start, resource)`.
+    entries: Box<[DirEntry<S>]>,
+}
+
+struct WideSnapshot<S = Arc<Shadow>> {
+    /// Entries with `len > DIR_WIDE_LIMIT` (or `>= DIR_MAX_ADDR`), sorted ascending by `(start, resource)`.
+    entries: Box<[DirEntry<S>]>,
+    /// Running prefix maximum of `entries[..=i].end`.
+    max_end: Box<[u64]>,
+}
+
+type DirL2<S = Arc<Shadow>> = [AtomicPtr<DirBucket<S>>; DIR_L2_LEN];
+type DirL1<S = Arc<Shadow>> = [AtomicPtr<DirL2<S>>; DIR_L1_LEN];
+
+fn alloc_dir_l2<S>() -> *mut DirL2<S> {
+    let mut v = Vec::with_capacity(DIR_L2_LEN);
+    v.resize_with(DIR_L2_LEN, || AtomicPtr::new(std::ptr::null_mut()));
+    let boxed: Box<DirL2<S>> = v.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!());
+    Box::into_raw(boxed)
+}
+
+fn alloc_dir_l1<S>() -> *mut DirL1<S> {
+    let mut v = Vec::with_capacity(DIR_L1_LEN);
+    v.resize_with(DIR_L1_LEN, || AtomicPtr::new(std::ptr::null_mut()));
+    let boxed: Box<DirL1<S>> = v.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!());
+    Box::into_raw(boxed)
+}
+
+fn build_wide_snapshot<S>(entries: Vec<DirEntry<S>>) -> *mut WideSnapshot<S> {
+    if entries.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let mut max_end = Vec::with_capacity(entries.len());
+    let mut cur = 0u64;
+    for e in &entries {
+        cur = cur.max(e.end);
+        max_end.push(cur);
+    }
+    Box::into_raw(Box::new(WideSnapshot {
+        entries: entries.into_boxed_slice(),
+        max_end: max_end.into_boxed_slice(),
+    }))
+}
+
+/// Retired `ShadowDir` leaf object held as a raw pointer until EBR guarantees
+/// zero pinned readers remain, avoiding `Box` `noalias` aliasing while readers
+/// still traverse the old allocation.
+enum RetiredDirObj<S = Arc<Shadow>> {
+    Bucket(*mut DirBucket<S>),
+    Wide(*mut WideSnapshot<S>),
+}
+
+// SAFETY: Ownership of the retired allocation transfers uniquely once EBR clears;
+// shared references to `RetiredDirObj` never dereference the raw pointers.
+unsafe impl<S: Send> Send for RetiredDirObj<S> {}
+unsafe impl<S: Send + Sync> Sync for RetiredDirObj<S> {}
+
+impl<S> Drop for RetiredDirObj<S> {
+    fn drop(&mut self) {
+        match *self {
+            Self::Bucket(ptr) => {
+                // SAFETY: EBR (`FlushProcessWriteBuffers` + `retire_epoch < min_active`)
+                // or exclusive test teardown guarantees zero live readers.
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+            Self::Wide(ptr) => {
+                // SAFETY: same as above.
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+        }
+    }
+}
+
+#[inline]
+fn reap_dir_retired(drained: Vec<RetiredDirObj>) {
+    if !drained.is_empty() {
+        crate::host::reap_now(0, drained);
+    }
+}
+
+/// Hybrid 2-level (`< 1 TiB`) + 3-level (`1..256 TiB`, 48-bit) lock-free radix
+/// page directory mirroring [`BUFFERS`]. `L1`/`L2` node arrays are append-only;
+/// leaf [`DirBucket`] and [`WideSnapshot`] objects are copy-on-write and
+/// reclaimed via CPU EBR ([`DIR_EPOCH`]).
+struct ShadowDir<S = Arc<Shadow>> {
+    /// Seqlock counter (even = quiescent, odd = writer mutating `ShadowDir` + `OPENED`).
+    seq: AtomicU64,
+    /// Snapshot of entries with `len > DIR_WIDE_LIMIT` (or `>= DIR_MAX_ADDR`).
+    wide: AtomicPtr<WideSnapshot<S>>,
+    /// Fast 2-level path for `< 1 TiB` (`i0 == 0`): `l1_low[i1]` -> `l2[i2]`.
+    l1_low: [AtomicPtr<DirL2<S>>; DIR_L1_LEN],
+    /// 3-level extension for `1..256 TiB` (`1 <= i0 < 256`): `l0_high[i0]` -> `l1[i1]` -> `l2[i2]`.
+    l0_high: [AtomicPtr<DirL1<S>>; DIR_L0_LEN],
+}
+
+impl ShadowDir<Arc<Shadow>> {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            wide: AtomicPtr::new(std::ptr::null_mut()),
+            l1_low: [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_L1_LEN],
+            l0_high: [const { AtomicPtr::new(std::ptr::null_mut()) }; DIR_L0_LEN],
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S> ShadowDir<S> {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            seq: AtomicU64::new(0),
+            wide: AtomicPtr::new(std::ptr::null_mut()),
+            l1_low: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            l0_high: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
+    }
+}
+
+impl<S> Drop for ShadowDir<S> {
+    fn drop(&mut self) {
+        let wide = *self.wide.get_mut();
+        if !wide.is_null() {
+            // SAFETY: exclusive `&mut self`; `wide` was allocated via `Box::into_raw`.
+            drop(unsafe { Box::from_raw(wide) });
+        }
+        unsafe fn drop_l2<S>(l2_ptr: *mut DirL2<S>) {
+            if l2_ptr.is_null() {
+                return;
+            }
+            // SAFETY: exclusive ownership of `l2_ptr` allocated via `Box::into_raw`.
+            let mut l2 = unsafe { Box::from_raw(l2_ptr) };
+            for slot in l2.iter_mut() {
+                let b = *slot.get_mut();
+                if !b.is_null() {
+                    // SAFETY: `b` was allocated via `Box::into_raw` and is still installed here.
+                    drop(unsafe { Box::from_raw(b) });
+                }
+            }
+        }
+        for l2_slot in self.l1_low.iter_mut() {
+            let l2_ptr = *l2_slot.get_mut();
+            // SAFETY: exclusive `&mut self`.
+            unsafe { drop_l2(l2_ptr) };
+        }
+        for l1_slot in self.l0_high.iter_mut() {
+            let l1_ptr = *l1_slot.get_mut();
+            if !l1_ptr.is_null() {
+                // SAFETY: exclusive `&mut self`; `l1_ptr` was allocated via `Box::into_raw`.
+                let mut l1 = unsafe { Box::from_raw(l1_ptr) };
+                for l2_slot in l1.iter_mut() {
+                    let l2_ptr = *l2_slot.get_mut();
+                    // SAFETY: exclusive ownership of `l1`.
+                    unsafe { drop_l2(l2_ptr) };
+                }
+            }
+        }
+    }
+}
+
+impl<S> ShadowDir<S> {
+    #[inline(always)]
+    fn begin_write(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline(always)]
+    fn end_write(&self) {
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn get_page<'a>(&'a self, _pin: &'a DirPin, page: u64) -> Option<&'a DirBucket<S>> {
+        let i0 = (page >> 24) as usize;
+        let i1 = ((page >> 12) & 0xFFF) as usize;
+        let i2 = (page & 0xFFF) as usize;
+        let l2_ptr = if i0 == 0 {
+            self.l1_low[i1].load(Ordering::Acquire)
+        } else if i0 < DIR_L0_LEN {
+            let l1_ptr = self.l0_high[i0].load(Ordering::Acquire);
+            if l1_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: append-only `DirL1` published with `Release`, never freed while live.
+            unsafe { (*l1_ptr)[i1].load(Ordering::Acquire) }
+        } else {
+            return None;
+        };
+        if l2_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: append-only `DirL2` published with `Release`, never freed while live.
+        let bucket_ptr = unsafe { (*l2_ptr)[i2].load(Ordering::Acquire) };
+        if bucket_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `DirBucket` published with `Release` and EBR-protected by `_pin`.
+            Some(unsafe { &*bucket_ptr })
+        }
+    }
+
+    #[inline(always)]
+    fn get_wide<'a>(&'a self, _pin: &'a DirPin) -> Option<&'a WideSnapshot<S>> {
+        let ptr = self.wide.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `WideSnapshot` published with `Release` and EBR-protected by `_pin`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    fn ensure_l2(&self, page: u64) -> &DirL2<S> {
+        let i0 = (page >> 24) as usize;
+        let i1 = ((page >> 12) & 0xFFF) as usize;
+        debug_assert!(i0 < DIR_L0_LEN);
+        let l1_slot: &AtomicPtr<DirL2<S>> = if i0 == 0 {
+            &self.l1_low[i1]
+        } else {
+            let mut l1_ptr = self.l0_high[i0].load(Ordering::Relaxed);
+            if l1_ptr.is_null() {
+                l1_ptr = alloc_dir_l1();
+                self.l0_high[i0].store(l1_ptr, Ordering::Release);
+            }
+            // SAFETY: writer holds `BUFFERS.write()`; `l1_ptr` is non-null and append-only.
+            unsafe { &(*l1_ptr)[i1] }
+        };
+        let mut l2_ptr = l1_slot.load(Ordering::Relaxed);
+        if l2_ptr.is_null() {
+            l2_ptr = alloc_dir_l2();
+            l1_slot.store(l2_ptr, Ordering::Release);
+        }
+        // SAFETY: writer holds `BUFFERS.write()`; `l2_ptr` is non-null and append-only.
+        unsafe { &*l2_ptr }
+    }
+
+    fn get_l2_existing(&self, page: u64) -> Option<&DirL2<S>> {
+        let i0 = (page >> 24) as usize;
+        let i1 = ((page >> 12) & 0xFFF) as usize;
+        if i0 >= DIR_L0_LEN {
+            return None;
+        }
+        let l2_ptr = if i0 == 0 {
+            self.l1_low[i1].load(Ordering::Relaxed)
+        } else {
+            let l1_ptr = self.l0_high[i0].load(Ordering::Relaxed);
+            if l1_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: writer holds `BUFFERS.write()`.
+            unsafe { (*l1_ptr)[i1].load(Ordering::Relaxed) }
+        };
+        if l2_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: writer holds `BUFFERS.write()`.
+            Some(unsafe { &*l2_ptr })
+        }
+    }
+}
+
+impl<S: Clone> ShadowDir<S> {
+    fn upsert_page_bucket(&self, page: u64, entry: DirEntry<S>, replaced: &mut Vec<RetiredDirObj<S>>) {
+        let l2 = self.ensure_l2(page);
+        let i2 = (page & 0xFFF) as usize;
+        let old_ptr = l2[i2].load(Ordering::Relaxed);
+        let key = (entry.start, entry.resource);
+        let new_entries: Vec<DirEntry<S>> = if old_ptr.is_null() {
+            vec![entry]
+        } else {
+            // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+            let old = unsafe { &*old_ptr };
+            let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+            if pos < old.entries.len() && (old.entries[pos].start, old.entries[pos].resource) == key {
+                let mut v = old.entries.to_vec();
+                v[pos] = entry;
+                v
+            } else {
+                let mut v = Vec::with_capacity(old.entries.len() + 1);
+                v.extend_from_slice(&old.entries[..pos]);
+                v.push(entry);
+                v.extend_from_slice(&old.entries[pos..]);
+                v
+            }
+        };
+        let new_ptr = Box::into_raw(Box::new(DirBucket {
+            entries: new_entries.into_boxed_slice(),
+        }));
+        l2[i2].store(new_ptr, Ordering::Release);
+        if !old_ptr.is_null() {
+            replaced.push(RetiredDirObj::Bucket(old_ptr));
+        }
+    }
+
+    fn remove_page_bucket(&self, page: u64, key: (u64, usize), replaced: &mut Vec<RetiredDirObj<S>>) {
+        let Some(l2) = self.get_l2_existing(page) else {
+            return;
+        };
+        let i2 = (page & 0xFFF) as usize;
+        let old_ptr = l2[i2].load(Ordering::Relaxed);
+        if old_ptr.is_null() {
+            return;
+        }
+        // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+        let old = unsafe { &*old_ptr };
+        let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+        if pos >= old.entries.len() || (old.entries[pos].start, old.entries[pos].resource) != key {
+            return;
+        }
+        let new_ptr = if old.entries.len() == 1 {
+            std::ptr::null_mut()
+        } else {
+            let mut v = Vec::with_capacity(old.entries.len() - 1);
+            v.extend_from_slice(&old.entries[..pos]);
+            v.extend_from_slice(&old.entries[pos + 1..]);
+            Box::into_raw(Box::new(DirBucket {
+                entries: v.into_boxed_slice(),
+            }))
+        };
+        l2[i2].store(new_ptr, Ordering::Release);
+        replaced.push(RetiredDirObj::Bucket(old_ptr));
+    }
+
+    fn set_shadow_page_bucket(
+        &self,
+        page: u64,
+        key: (u64, usize),
+        shadow: Option<S>,
+        replaced: &mut Vec<RetiredDirObj<S>>,
+    ) {
+        let Some(l2) = self.get_l2_existing(page) else {
+            return;
+        };
+        let i2 = (page & 0xFFF) as usize;
+        let old_ptr = l2[i2].load(Ordering::Relaxed);
+        if old_ptr.is_null() {
+            return;
+        }
+        // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+        let old = unsafe { &*old_ptr };
+        let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+        if pos >= old.entries.len() || (old.entries[pos].start, old.entries[pos].resource) != key {
+            return;
+        }
+        let mut v = old.entries.to_vec();
+        v[pos].shadow = shadow;
+        let new_ptr = Box::into_raw(Box::new(DirBucket {
+            entries: v.into_boxed_slice(),
+        }));
+        l2[i2].store(new_ptr, Ordering::Release);
+        replaced.push(RetiredDirObj::Bucket(old_ptr));
+    }
+
+    fn upsert_wide(&self, entry: DirEntry<S>, replaced: &mut Vec<RetiredDirObj<S>>) {
+        let old_ptr = self.wide.load(Ordering::Relaxed);
+        let key = (entry.start, entry.resource);
+        let new_entries: Vec<DirEntry<S>> = if old_ptr.is_null() {
+            vec![entry]
+        } else {
+            // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+            let old = unsafe { &*old_ptr };
+            let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+            if pos < old.entries.len() && (old.entries[pos].start, old.entries[pos].resource) == key {
+                let mut v = old.entries.to_vec();
+                v[pos] = entry;
+                v
+            } else {
+                let mut v = Vec::with_capacity(old.entries.len() + 1);
+                v.extend_from_slice(&old.entries[..pos]);
+                v.push(entry);
+                v.extend_from_slice(&old.entries[pos..]);
+                v
+            }
+        };
+        let new_ptr = build_wide_snapshot(new_entries);
+        self.wide.store(new_ptr, Ordering::Release);
+        if !old_ptr.is_null() {
+            replaced.push(RetiredDirObj::Wide(old_ptr));
+        }
+    }
+
+    fn remove_wide(&self, key: (u64, usize), replaced: &mut Vec<RetiredDirObj<S>>) {
+        let old_ptr = self.wide.load(Ordering::Relaxed);
+        if old_ptr.is_null() {
+            return;
+        }
+        // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+        let old = unsafe { &*old_ptr };
+        let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+        if pos >= old.entries.len() || (old.entries[pos].start, old.entries[pos].resource) != key {
+            return;
+        }
+        let mut v = Vec::with_capacity(old.entries.len() - 1);
+        v.extend_from_slice(&old.entries[..pos]);
+        v.extend_from_slice(&old.entries[pos + 1..]);
+        let new_ptr = build_wide_snapshot(v);
+        self.wide.store(new_ptr, Ordering::Release);
+        replaced.push(RetiredDirObj::Wide(old_ptr));
+    }
+
+    fn set_shadow_wide(
+        &self,
+        key: (u64, usize),
+        shadow: Option<S>,
+        replaced: &mut Vec<RetiredDirObj<S>>,
+    ) {
+        let old_ptr = self.wide.load(Ordering::Relaxed);
+        if old_ptr.is_null() {
+            return;
+        }
+        // SAFETY: writer holds `BUFFERS.write()`; `old_ptr` stays valid until retired.
+        let old = unsafe { &*old_ptr };
+        let pos = old.entries.partition_point(|e| (e.start, e.resource) < key);
+        if pos >= old.entries.len() || (old.entries[pos].start, old.entries[pos].resource) != key {
+            return;
+        }
+        let mut v = old.entries.to_vec();
+        v[pos].shadow = shadow;
+        let new_ptr = Box::into_raw(Box::new(WideSnapshot {
+            entries: v.into_boxed_slice(),
+            max_end: old.max_end.clone(),
+        }));
+        self.wide.store(new_ptr, Ordering::Release);
+        replaced.push(RetiredDirObj::Wide(old_ptr));
+    }
+}
+
+static SHADOW_DIR: ShadowDir = ShadowDir::new();
+
+enum DirOwner<S: 'static = Arc<Shadow>> {
+    Static(&'static ShadowDir<S>),
+    #[cfg(test)]
+    Owned(Box<ShadowDir<S>>),
+}
+
+impl<S: 'static> DirOwner<S> {
+    #[inline(always)]
+    fn as_ref(&self) -> &ShadowDir<S> {
+        match self {
+            Self::Static(d) => d,
+            #[cfg(test)]
+            Self::Owned(d) => d,
+        }
+    }
+}
+
+struct BuffersTable<S: 'static = Arc<Shadow>> {
+    map: Buffers<S>,
     /// All entries with `end - start > WIDE_THRESHOLD`, kept sorted by
     /// `(start, resource)` with inline shadow/object metadata so wide lookups
     /// never re-probe `self.map`.
-    wide: Vec<WideEntry>,
+    wide: Vec<WideEntry<S>>,
     /// Running prefix maximum of `wide[..=i].end` for O(1) early-stop backwards scans.
     wide_max_end: Vec<u64>,
     /// Per-bit refcounts for [`UNALIGNED_BLOOM`] (maintained under `BUFFERS.write()`).
     /// Values reaching `u16::MAX` stay pinned (still zero false negatives).
     unaligned_counts: [u16; UNALIGNED_BLOOM_BITS],
+    /// Synchronized lock-free 48-bit radix page directory.
+    dir: DirOwner<S>,
+    /// Replaced [`DirBucket`] / [`WideSnapshot`] objects waiting for CPU EBR reclamation.
+    dir_retired: VecDeque<(u64, RetiredDirObj<S>)>,
+    /// True for the process-global [`BUFFERS`] table (updates global bloom / `OPENED`).
+    global: bool,
 }
 
-impl BuffersTable {
+impl BuffersTable<Arc<Shadow>> {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
             wide: Vec::new(),
             wide_max_end: Vec::new(),
             unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
+            dir: DirOwner::Static(&SHADOW_DIR),
+            dir_retired: VecDeque::new(),
+            global: true,
         }
+    }
+}
+
+#[cfg(test)]
+impl<S: 'static> BuffersTable<S> {
+    fn new_test() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            wide: Vec::new(),
+            wide_max_end: Vec::new(),
+            unaligned_counts: [0; UNALIGNED_BLOOM_BITS],
+            dir: DirOwner::Owned(ShadowDir::new_boxed()),
+            dir_retired: VecDeque::new(),
+            global: false,
+        }
+    }
+}
+
+impl<S: 'static> BuffersTable<S> {
+    #[inline(always)]
+    fn dir_active(&self) -> bool {
+        match &self.dir {
+            DirOwner::Static(_) => shadow_radix_enabled(),
+            #[cfg(test)]
+            DirOwner::Owned(_) => true,
+        }
+    }
+
+    #[inline(always)]
+    fn dir_ref(&self) -> &ShadowDir<S> {
+        self.dir.as_ref()
     }
 
     fn note_unaligned_add(&mut self, base: u64) {
@@ -4625,16 +5347,6 @@ impl BuffersTable {
         }
     }
 
-    fn wide_set_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<Arc<Shadow>>) {
-        if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
-            return;
-        }
-        let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
-        if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
-            self.wide[pos].shadow = shadow;
-        }
-    }
-
     fn wide_remove(&mut self, key: (u64, usize)) {
         let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
         if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
@@ -4644,9 +5356,166 @@ impl BuffersTable {
         }
     }
 
-    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+    fn finish_dir_retire(&mut self, replaced: Vec<RetiredDirObj<S>>) {
+        if !replaced.is_empty() {
+            let retire_epoch = DIR_EPOCH.fetch_add(1, Ordering::AcqRel);
+            for obj in replaced {
+                self.dir_retired.push_back((retire_epoch, obj));
+            }
+            if self.global {
+                DIR_RETIRED_COUNT.store(self.dir_retired.len(), Ordering::Release);
+            }
+        }
+    }
+
+    /// Reclaims retired `ShadowDir` buckets/snapshots once `len >= DIR_RETIRE_BATCH`
+    /// (or unconditionally when `force` is true). Caller MUST drop the returned
+    /// `Vec` (or hand it to `crate::host::reap_now`) AFTER releasing `BUFFERS.write()`.
+    fn reclaim_dir_retired(&mut self, force: bool) -> Vec<RetiredDirObj<S>> {
+        if self.dir_retired.is_empty() || (!force && self.dir_retired.len() < DIR_RETIRE_BATCH) {
+            return Vec::new();
+        }
+        flush_process_write_buffers();
+        let min_active = min_active_dir_epoch();
+        let mut drained = Vec::new();
+        while let Some(&(retire_epoch, _)) = self.dir_retired.front() {
+            if retire_epoch >= min_active {
+                break;
+            }
+            if let Some((_, obj)) = self.dir_retired.pop_front() {
+                drained.push(obj);
+            }
+        }
+        if self.global {
+            DIR_RETIRED_COUNT.store(self.dir_retired.len(), Ordering::Release);
+        }
+        drained
+    }
+
+    /// Exact check whether any registered buffer overlaps `[start, end)`: stops
+    /// reverse B-tree scan at `WIDE_THRESHOLD` and checks `self.wide` via `wide_max_end`.
+    fn meets_registered_range(&self, start: u64, end: u64) -> bool {
+        let mut stopped_key: Option<(u64, usize)> = None;
+        for (k, e) in self.map.range(..(end, 0)).rev() {
+            if k.0.saturating_add(WIDE_THRESHOLD) <= start {
+                stopped_key = Some(*k);
+                break;
+            }
+            if e.end > start {
+                return true;
+            }
+        }
+        if let Some(stop_k) = stopped_key {
+            let i = self.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
+            if i > 0 && self.wide_max_end[i - 1] > start {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Exact check whether any in-class `bufobj` entry overlaps `[start, end)`.
+    fn overlaps_in_class_bufobj(&self, start: u64, end: u64) -> bool {
+        let mut stopped_key: Option<(u64, usize)> = None;
+        for (k, e) in self.map.range(..(end, 0)).rev() {
+            if k.0.saturating_add(WIDE_THRESHOLD) <= start {
+                stopped_key = Some(*k);
+                break;
+            }
+            if e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()) {
+                return true;
+            }
+        }
+        if let Some(stop_k) = stopped_key {
+            let mut i = self.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
+            while i > 0 && self.wide_max_end[i - 1] > start {
+                i -= 1;
+                let w = &self.wide[i];
+                if w.end > start && w.object.as_ref().is_some_and(|o| o.in_class()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Collects all entry keys overlapping `[start, end)` whose resource differs
+    /// from `resource` (or all overlapping keys when `uploaded` is true).
+    fn collect_over_keys(&self, start: u64, end: u64, resource: usize, uploaded: bool) -> Vec<(u64, usize)> {
+        let mut over = Vec::new();
+        let mut stopped_key: Option<(u64, usize)> = None;
+        for (k, e) in self.map.range(..(end, 0)).rev() {
+            if k.0.saturating_add(WIDE_THRESHOLD) <= start {
+                stopped_key = Some(*k);
+                break;
+            }
+            if e.end > start && (k.1 != resource || uploaded) {
+                over.push(*k);
+            }
+        }
+        if let Some(stop_k) = stopped_key {
+            let mut i = self.wide.partition_point(|w| (w.start, w.resource) <= stop_k);
+            while i > 0 && self.wide_max_end[i - 1] > start {
+                i -= 1;
+                let w = &self.wide[i];
+                if w.end > start && (w.resource != resource || uploaded) {
+                    over.push((w.start, w.resource));
+                }
+            }
+        }
+        over
+    }
+}
+
+impl<S: Clone + 'static> BuffersTable<S> {
+    fn wide_set_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>) {
+        if end.saturating_sub(key.0) <= WIDE_THRESHOLD {
+            return;
+        }
+        let pos = self.wide.partition_point(|w| (w.start, w.resource) < key);
+        if pos < self.wide.len() && (self.wide[pos].start, self.wide[pos].resource) == key {
+            self.wide[pos].shadow = shadow;
+        }
+    }
+
+    fn set_entry_shadow(&mut self, key: (u64, usize), end: u64, shadow: Option<S>, removed: bool) {
+        let dir_active = self.dir_active();
+        if dir_active {
+            self.dir_ref().begin_write();
+        }
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.shadow = shadow.clone();
+        }
+        self.wide_set_shadow(key, end, shadow.clone());
+        if dir_active {
+            let mut replaced = Vec::new();
+            let dir = self.dir_ref();
+            if is_dir_wide(key.0, end) {
+                dir.set_shadow_wide(key, shadow, &mut replaced);
+            } else {
+                let (p0, p1) = dir_page_range(key.0, end);
+                for p in p0..=p1 {
+                    dir.set_shadow_page_bucket(p, key, shadow.clone(), &mut replaced);
+                }
+            }
+            self.finish_dir_retire(replaced);
+        }
+        if self.global {
+            self.mark_opened_range(key.0, end, removed);
+        }
+        if dir_active {
+            self.dir_ref().end_write();
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>> {
+        let dir_active = self.dir_active();
+        if dir_active {
+            self.dir_ref().begin_write();
+        }
         let new_end = entry.end;
         let new_unaligned = new_end.saturating_sub(key.0) & 15 != 0;
+        let dir_entry = if dir_active { Some(dir_entry_from(key, &entry)) } else { None };
         let wide_snapshot = if new_end.saturating_sub(key.0) > WIDE_THRESHOLD {
             Some(WideEntry {
                 start: key.0,
@@ -4666,11 +5535,13 @@ impl BuffersTable {
         {
             obj.invalidate_cached_shadow();
         }
-        let old_unaligned = old.as_ref().is_some_and(|prev| prev.end.saturating_sub(key.0) & 15 != 0);
-        if new_unaligned && !old_unaligned {
-            self.note_unaligned_add(key.0);
-        } else if old_unaligned && !new_unaligned {
-            self.note_unaligned_sub(key.0);
+        if self.global {
+            let old_unaligned = old.as_ref().is_some_and(|prev| prev.end.saturating_sub(key.0) & 15 != 0);
+            if new_unaligned && !old_unaligned {
+                self.note_unaligned_add(key.0);
+            } else if old_unaligned && !new_unaligned {
+                self.note_unaligned_sub(key.0);
+            }
         }
         if let Some(ref prev) = old
             && prev.end.saturating_sub(key.0) > WIDE_THRESHOLD
@@ -4688,33 +5559,497 @@ impl BuffersTable {
             }
             self.recompute_wide_max_from(pos);
         }
-        let span_end = old.as_ref().map_or(new_end, |p| new_end.max(p.end));
-        self.mark_opened_range(key.0, span_end, old.is_some());
+        if let Some(dir_entry) = dir_entry {
+            let mut replaced = Vec::new();
+            let dir = self.dir_ref();
+            let new_wide = is_dir_wide(key.0, new_end);
+            if let Some(ref prev) = old {
+                let prev_end = prev.end;
+                let old_wide = is_dir_wide(key.0, prev_end);
+                match (old_wide, new_wide) {
+                    (true, true) => {
+                        dir.upsert_wide(dir_entry, &mut replaced);
+                    }
+                    (true, false) => {
+                        dir.remove_wide(key, &mut replaced);
+                        let (p0, p1) = dir_page_range(key.0, new_end);
+                        for p in p0..=p1 {
+                            dir.upsert_page_bucket(p, dir_entry.clone(), &mut replaced);
+                        }
+                    }
+                    (false, true) => {
+                        let (op0, op1) = dir_page_range(key.0, prev_end);
+                        for p in op0..=op1 {
+                            dir.remove_page_bucket(p, key, &mut replaced);
+                        }
+                        dir.upsert_wide(dir_entry, &mut replaced);
+                    }
+                    (false, false) => {
+                        let (op0, op1) = dir_page_range(key.0, prev_end);
+                        let (np0, np1) = dir_page_range(key.0, new_end);
+                        debug_assert_eq!(op0, np0);
+                        if op1 > np1 {
+                            for p in (np1 + 1)..=op1 {
+                                dir.remove_page_bucket(p, key, &mut replaced);
+                            }
+                        }
+                        for p in np0..=np1 {
+                            dir.upsert_page_bucket(p, dir_entry.clone(), &mut replaced);
+                        }
+                    }
+                }
+            } else if new_wide {
+                dir.upsert_wide(dir_entry, &mut replaced);
+            } else {
+                let (p0, p1) = dir_page_range(key.0, new_end);
+                for p in p0..=p1 {
+                    dir.upsert_page_bucket(p, dir_entry.clone(), &mut replaced);
+                }
+            }
+            self.finish_dir_retire(replaced);
+        }
+        if self.global {
+            let span_end = old.as_ref().map_or(new_end, |p| new_end.max(p.end));
+            self.mark_opened_range(key.0, span_end, old.is_some());
+        }
+        if dir_active {
+            self.dir_ref().end_write();
+        }
         old
     }
 
-    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry<S>> {
         let old = self.map.remove(key)?;
+        let dir_active = self.dir_active();
+        if dir_active {
+            self.dir_ref().begin_write();
+        }
         if let Some(obj) = &old.object {
             obj.invalidate_cached_shadow();
         }
-        if old.end.saturating_sub(key.0) & 15 != 0 {
+        if self.global && old.end.saturating_sub(key.0) & 15 != 0 {
             self.note_unaligned_sub(key.0);
         }
         if old.end.saturating_sub(key.0) > WIDE_THRESHOLD {
             self.wide_remove(*key);
         }
-        self.mark_opened_range(key.0, old.end, true);
+        if dir_active {
+            let mut replaced = Vec::new();
+            let dir = self.dir_ref();
+            if is_dir_wide(key.0, old.end) {
+                dir.remove_wide(*key, &mut replaced);
+            } else {
+                let (p0, p1) = dir_page_range(key.0, old.end);
+                for p in p0..=p1 {
+                    dir.remove_page_bucket(p, *key, &mut replaced);
+                }
+            }
+            self.finish_dir_retire(replaced);
+        }
+        if self.global {
+            self.mark_opened_range(key.0, old.end, true);
+        }
+        if dir_active {
+            self.dir_ref().end_write();
+        }
         Some(old)
     }
 }
 
-impl std::ops::Deref for BuffersTable {
-    type Target = Buffers;
+impl<S: 'static> std::ops::Deref for BuffersTable<S> {
+    type Target = Buffers<S>;
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.map
     }
+}
+
+/// Pure lock-free equivalent of [`holding_span`] over a pinned [`DirBucket`] and
+/// [`WideSnapshot`], returning the exact highest-key winner holding `[address, end)`
+/// and the exact `[from, until)` validity span clamped inside `address`'s 64 KiB page.
+fn dir_holding_span<'a, S>(
+    bucket: Option<&'a DirBucket<S>>,
+    wide: Option<&'a WideSnapshot<S>>,
+    address: u64,
+    end: u64,
+) -> Option<(&'a DirEntry<S>, u64, u64)> {
+    let page_start = address & DIR_PAGE_MASK;
+    let page_end = page_start + DIR_PAGE_SIZE;
+
+    let b_entries = bucket.map_or(&[][..], |b| &b.entries);
+    let w_entries = wide.map_or(&[][..], |w| &w.entries);
+
+    let b_split = b_entries.partition_point(|e| e.start <= address);
+    let w_split = w_entries.partition_point(|w| w.start <= address);
+
+    let mut b_win: Option<usize> = None;
+    for i in (0..b_split).rev() {
+        if b_entries[i].end >= end {
+            b_win = Some(i);
+            break;
+        }
+    }
+
+    let mut w_win: Option<usize> = None;
+    if let Some(w_snap) = wide {
+        let mut i = w_split;
+        while i > 0 && w_snap.max_end[i - 1] >= end {
+            i -= 1;
+            if w_snap.entries[i].end >= end {
+                w_win = Some(i);
+                break;
+            }
+        }
+    }
+
+    let (winner, b_passed_start, w_passed_start) = match (b_win, w_win) {
+        (None, None) => return None,
+        (Some(bi), None) => {
+            let e = &b_entries[bi];
+            let wk = (e.start, e.resource);
+            let wp = w_entries[..w_split].partition_point(|w| (w.start, w.resource) <= wk);
+            (e, bi + 1, wp)
+        }
+        (None, Some(wi)) => {
+            let w = &w_entries[wi];
+            let wk = (w.start, w.resource);
+            let bp = b_entries[..b_split].partition_point(|e| (e.start, e.resource) <= wk);
+            (w, bp, wi + 1)
+        }
+        (Some(bi), Some(wi)) => {
+            let be = &b_entries[bi];
+            let we = &w_entries[wi];
+            let bk = (be.start, be.resource);
+            let wk = (we.start, we.resource);
+            if bk > wk {
+                let wp = w_entries[..w_split].partition_point(|w| (w.start, w.resource) <= bk);
+                (be, bi + 1, wp)
+            } else {
+                let bp = b_entries[..b_split].partition_point(|e| (e.start, e.resource) <= wk);
+                (we, bp, wi + 1)
+            }
+        }
+    };
+
+    let b_prev_start = if b_split > 0 { b_entries[b_split - 1].start } else { 0 };
+    let w_prev_start = if w_split > 0 { w_entries[w_split - 1].start } else { 0 };
+    let mut from = page_start.max(b_prev_start).max(w_prev_start);
+
+    for e in &b_entries[b_passed_start..b_split] {
+        from = from.max(e.end);
+    }
+    for w in &w_entries[w_passed_start..w_split] {
+        from = from.max(w.end);
+    }
+
+    let b_next = b_entries.get(b_split).map_or(u64::MAX, |e| e.start);
+    let w_next = w_entries.get(w_split).map_or(u64::MAX, |w| w.start);
+    let until = b_next.min(w_next).min(page_end);
+
+    Some((winner, from, until))
+}
+
+/// Lock-free fast lookup over [`ShadowDir`] on a `KEPT_ANSWERS` miss.
+/// Returns `None` on unindexed addresses (`> 256 TiB`), missing shadow, stale
+/// out-of-class uploaded shadow, >128 concurrent reader threads, or concurrent
+/// writer race (caller falls through to [`lookup_impl`]).
+#[inline]
+fn lookup_fast<const NEED_BOUNDED: bool>(dir: &ShadowDir, address: u64, end: u64) -> Option<Bounded> {
+    if end > DIR_MAX_ADDR {
+        return None;
+    }
+    let seq = dir.seq.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        return None;
+    }
+    let o = OPENED.load(Ordering::Acquire);
+    let rem = OPENED_REMOVED.load(Ordering::Acquire);
+    let fo = FED_OPENED.load(Ordering::Acquire);
+    let pin = dir_pin()?;
+    let bucket = dir.get_page(&pin, address >> DIR_PAGE_SHIFT);
+    let wide = dir.get_wide(&pin);
+    let (winner, from, until) = dir_holding_span(bucket, wide, address, end)?;
+    let shadow_ref = winner.shadow.as_ref()?;
+    let entry_end = winner.end;
+    let obj_opt = match &winner.object {
+        Some(object) if object.in_class() => Some(Arc::clone(object)),
+        Some(_) if shadow_ref.uploaded.is_some() => return None,
+        _ => None,
+    };
+    let is_fed = winner.object.is_none() && shadow_ref.fed;
+    let shadow = Arc::clone(shadow_ref);
+    std::sync::atomic::fence(Ordering::Acquire);
+    let raced = dir.seq.load(Ordering::Relaxed) != seq;
+    drop(pin);
+    if raced {
+        return None;
+    }
+    if shadow.has_direct() && !shadow.direct_ready.load(Ordering::Acquire) {
+        shadow.wait_direct_ready();
+        return Some(Bounded {
+            from: address,
+            until: address.saturating_add(1),
+            end,
+            opened: OPENED.load(Ordering::Acquire),
+            object: None,
+            copy: shadow,
+        });
+    }
+    let valid_span = OPENED.load(Ordering::Acquire) == o && OPENED_REMOVED.load(Ordering::Acquire) == rem;
+    if let Some(object) = obj_opt {
+        if valid_span {
+            let bounded_obj = if NEED_BOUNDED { Some(Arc::clone(&object)) } else { None };
+            keep(
+                o,
+                rem,
+                fo,
+                false,
+                Kept {
+                    from,
+                    until,
+                    end: entry_end,
+                    object: Some(object),
+                    copy: std::rc::Rc::new(Arc::clone(&shadow)),
+                },
+            );
+            return Some(Bounded {
+                from,
+                until,
+                end: entry_end,
+                opened: o,
+                object: bounded_obj,
+                copy: shadow,
+            });
+        }
+        return Some(Bounded {
+            from: address,
+            until: address.saturating_add(1),
+            end,
+            opened: OPENED.load(Ordering::Acquire),
+            object: None,
+            copy: shadow,
+        });
+    }
+    #[cfg(feature = "diagnostics")]
+    if is_fed {
+        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if valid_span {
+        keep(
+            o,
+            rem,
+            fo,
+            is_fed,
+            Kept {
+                from,
+                until,
+                end: entry_end,
+                object: None,
+                copy: std::rc::Rc::new(Arc::clone(&shadow)),
+            },
+        );
+    }
+    note_small(&shadow);
+    if valid_span {
+        Some(Bounded {
+            from,
+            until: if is_fed { until.min(entry_end) } else { until },
+            end: entry_end,
+            opened: o,
+            object: None,
+            copy: shadow,
+        })
+    } else {
+        Some(Bounded {
+            from: address,
+            until: address.saturating_add(1),
+            end,
+            opened: OPENED.load(Ordering::Acquire),
+            object: None,
+            copy: shadow,
+        })
+    }
+}
+
+enum DirOverlap {
+    Done(Option<bool>),
+    Retry,
+}
+
+/// Pure lock-free overlap scan over a pinned [`ShadowDir`], matching
+/// [`collect_overlapping_table`]'s exact dedup, out-of-class, cap, and `enclosed` semantics.
+fn collect_overlapping_dir_pinned<S: Clone>(
+    dir: &ShadowDir<S>,
+    pin: &DirPin,
+    address: u64,
+    end: u64,
+    max: usize,
+    same_res: impl Fn(&S, &S) -> bool,
+    out: &mut Vec<S>,
+) -> Option<bool> {
+    let first_page = address >> DIR_PAGE_SHIFT;
+    let last_page = (end - 1) >> DIR_PAGE_SHIFT;
+    let mut enclosed = false;
+    let mut push = |s: &S| -> bool {
+        if out.iter().any(|existing| same_res(existing, s)) {
+            return true;
+        }
+        if out.len() >= max {
+            return false;
+        }
+        out.push(s.clone());
+        true
+    };
+    if let Some(wide) = dir.get_wide(pin) {
+        let mut i = wide.entries.partition_point(|w| w.start < end);
+        while i > 0 && wide.max_end[i - 1] > address {
+            i -= 1;
+            let w = &wide.entries[i];
+            if w.end <= address {
+                continue;
+            }
+            if w.object.as_ref().is_some_and(|o| !o.in_class()) {
+                out.clear();
+                return None;
+            }
+            if let Some(s) = &w.shadow
+                && !push(s)
+            {
+                out.clear();
+                return None;
+            }
+            if w.start <= address && w.end >= end {
+                enclosed = true;
+            }
+        }
+    }
+    for page in first_page..=last_page {
+        let Some(bucket) = dir.get_page(pin, page) else {
+            continue;
+        };
+        let page_start = page << DIR_PAGE_SHIFT;
+        for e in bucket.entries.iter() {
+            if e.start >= end {
+                break;
+            }
+            if e.end <= address {
+                continue;
+            }
+            if page > first_page && e.start < page_start {
+                continue;
+            }
+            if e.object.as_ref().is_some_and(|o| !o.in_class()) {
+                out.clear();
+                return None;
+            }
+            if let Some(s) = &e.shadow
+                && !push(s)
+            {
+                out.clear();
+                return None;
+            }
+            if e.start <= address && e.end >= end {
+                enclosed = true;
+            }
+        }
+    }
+    Some(enclosed)
+}
+
+fn collect_overlapping_fast(
+    dir: &ShadowDir,
+    address: u64,
+    end: u64,
+    max: usize,
+    same_res: impl Fn(&Arc<Shadow>, &Arc<Shadow>) -> bool,
+    out: &mut Vec<Arc<Shadow>>,
+) -> DirOverlap {
+    if end > DIR_MAX_ADDR {
+        return DirOverlap::Retry;
+    }
+    let first_page = address >> DIR_PAGE_SHIFT;
+    let last_page = (end - 1) >> DIR_PAGE_SHIFT;
+    if last_page - first_page > 64 {
+        return DirOverlap::Retry;
+    }
+    let seq = dir.seq.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        return DirOverlap::Retry;
+    }
+    let o_before = OPENED.load(Ordering::Acquire);
+    let Some(pin) = dir_pin() else {
+        return DirOverlap::Retry;
+    };
+    let res = collect_overlapping_dir_pinned(dir, &pin, address, end, max, same_res, out);
+    std::sync::atomic::fence(Ordering::Acquire);
+    let raced = dir.seq.load(Ordering::Relaxed) != seq
+        || (first_page < last_page && OPENED.load(Ordering::Acquire) != o_before);
+    drop(pin);
+    if raced {
+        out.clear();
+        return DirOverlap::Retry;
+    }
+    DirOverlap::Done(res)
+}
+
+enum DirTakenProbe {
+    Shadow(Arc<Shadow>),
+    NoShadow,
+    Absent,
+    Retry,
+}
+
+fn dir_probe_taken_at(dir: &ShadowDir, start: u64, want: impl Fn(&Shadow) -> bool) -> DirTakenProbe {
+    if start >= DIR_MAX_ADDR {
+        return DirTakenProbe::Retry;
+    }
+    let seq = dir.seq.load(Ordering::Acquire);
+    if seq & 1 != 0 {
+        return DirTakenProbe::Retry;
+    }
+    let Some(pin) = dir_pin() else {
+        return DirTakenProbe::Retry;
+    };
+    let b_hit = dir.get_page(&pin, start >> DIR_PAGE_SHIFT).and_then(|bucket| {
+        let pos = bucket.entries.partition_point(|e| e.start < start);
+        bucket.entries[pos..]
+            .iter()
+            .take_while(|e| e.start == start)
+            .find(|e| e.taken)
+    });
+    let w_hit = dir.get_wide(&pin).and_then(|wide| {
+        let pos = wide.entries.partition_point(|w| w.start < start);
+        wide.entries[pos..]
+            .iter()
+            .take_while(|w| w.start == start)
+            .find(|w| w.taken)
+    });
+    let hit = match (b_hit, w_hit) {
+        (Some(b), Some(w)) => {
+            if b.resource <= w.resource {
+                Some(b)
+            } else {
+                Some(w)
+            }
+        }
+        (Some(b), None) => Some(b),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    };
+    let probe = match hit {
+        None => DirTakenProbe::Absent,
+        Some(e) => match &e.shadow {
+            Some(s) if want(s) => DirTakenProbe::Shadow(Arc::clone(s)),
+            _ => DirTakenProbe::NoShadow,
+        },
+    };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let raced = dir.seq.load(Ordering::Relaxed) != seq;
+    drop(pin);
+    if raced {
+        return DirTakenProbe::Retry;
+    }
+    probe
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -4723,7 +6058,7 @@ impl std::ops::Deref for BuffersTable {
 /// go.
 static BUFFERS: RwLock<BuffersTable> = RwLock::new(BuffersTable::new());
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+type Buffers<S = Arc<Shadow>> = BTreeMap<(u64, usize), Entry<S>>;
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, BuffersTable> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
@@ -5225,7 +6560,7 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+    buffers().meets_registered_range(start, end)
 }
 
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
@@ -5239,34 +6574,24 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     // The end of an entry this one replaces under the same key, if longer:
     // its range is told changed too.
     let mut told = end;
-    {
+    let drained = {
         let mut map = buffers_write();
         // Another buffer registered over a buffer object in its class: its
         // entry is not the object's (counted, must be 0).
-        if !uploaded
-            && crate::bufobj::any()
-            && map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
-        {
+        if !uploaded && crate::bufobj::any() && map.overlaps_in_class_bufobj(start, end) {
             crate::bufobj::registered_over(start as usize, len as usize);
         }
         if take.is_some() || uploaded {
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
-                .map(|(k, _)| *k)
-                .collect();
+            let over = map.collect_over_keys(start, end, resource, uploaded);
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
+                if let Some(rb) = gone.as_ref().and_then(|s| s.readback()) {
+                    rb.invalidate_copy();
+                }
                 if take.is_some() {
                     crate::wcheap::stale_entry(gone.is_some());
                 }
@@ -5283,13 +6608,18 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Entry { end, shadow: None, taken, taken_ring, upload, object },
         ) {
             told = told.max(old.end);
+            if let Some(rb) = old.shadow.as_ref().and_then(|s| s.readback()) {
+                rb.invalidate_copy();
+            }
             stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
-    }
+        map.reclaim_dir_retired(false)
+    };
+    reap_dir_retired(drained);
     for shadow in stale {
         crate::host::retire_release(0, shadow);
     }
@@ -5311,21 +6641,25 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
 pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     object.invalidate_cached_shadow();
     let start = object.start as u64;
-    let gone: Vec<Arc<Shadow>> = {
+    let (gone, drained): (Vec<Arc<Shadow>>, Vec<RetiredDirObj>) = {
         let mut map = buffers_write();
         let keys: Vec<(u64, usize)> = map
             .range((start, 0)..=(start, usize::MAX))
             .filter(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .map(|(k, _)| *k)
             .collect();
-        keys.into_iter()
+        let gone = keys
+            .into_iter()
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
-            .collect()
+            .collect();
+        let drained = map.reclaim_dir_retired(false);
+        (gone, drained)
     };
+    reap_dir_retired(drained);
     for shadow in gone {
         crate::host::retire_release(0, shadow);
     }
@@ -5406,15 +6740,37 @@ pub(crate) fn object_written_at_submit(
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
 /// None if no taken buffer is registered there.
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
-    // Its copy made, as at most closes: found with the table left as it is.
-    let made = buffers()
-        .range((start, 0)..=(start, usize::MAX))
-        .map(|(_, e)| e)
-        .find(|e| e.taken)
-        .and_then(|e| e.shadow.clone().filter(|s| s.taken));
-    if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
-        return Some(true);
+    if shadow_radix_enabled() {
+        match dir_probe_taken_at(&SHADOW_DIR, start, |s| s.taken) {
+            DirTakenProbe::Shadow(shadow) => {
+                owned_upload(&shadow, Upload::Written);
+                return Some(true);
+            }
+            DirTakenProbe::Absent => return None,
+            DirTakenProbe::NoShadow => {}
+            DirTakenProbe::Retry => {
+                let made = buffers()
+                    .range((start, 0)..=(start, usize::MAX))
+                    .map(|(_, e)| e)
+                    .find(|e| e.taken)
+                    .and_then(|e| e.shadow.clone().filter(|s| s.taken));
+                if let Some(shadow) = made {
+                    owned_upload(&shadow, Upload::Written);
+                    return Some(true);
+                }
+            }
+        }
+    } else {
+        // Its copy made, as at most closes: found with the table left as it is.
+        let made = buffers()
+            .range((start, 0)..=(start, usize::MAX))
+            .map(|(_, e)| e)
+            .find(|e| e.taken)
+            .and_then(|e| e.shadow.clone().filter(|s| s.taken));
+        if let Some(shadow) = made {
+            owned_upload(&shadow, Upload::Written);
+            return Some(true);
+        }
     }
     let shadow = {
         let mut map = buffers_write();
@@ -5436,16 +6792,38 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// its copy ahead of the next submission, or when the copy is made if it is
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
-    // Fast read-lock path matching `taken_written`: avoid write lock & `OPENED` invalidation
-    // when the readback's shadow already exists.
-    let made = buffers()
-        .range((start, 0)..=(start, usize::MAX))
-        .map(|(_, e)| e)
-        .find(|e| e.taken)
-        .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
-    if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Readback);
-        return true;
+    if shadow_radix_enabled() {
+        match dir_probe_taken_at(&SHADOW_DIR, start, |s| s.readback.is_some()) {
+            DirTakenProbe::Shadow(shadow) => {
+                owned_upload(&shadow, Upload::Readback);
+                return true;
+            }
+            DirTakenProbe::Absent => return false,
+            DirTakenProbe::NoShadow => {}
+            DirTakenProbe::Retry => {
+                let made = buffers()
+                    .range((start, 0)..=(start, usize::MAX))
+                    .map(|(_, e)| e)
+                    .find(|e| e.taken)
+                    .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
+                if let Some(shadow) = made {
+                    owned_upload(&shadow, Upload::Readback);
+                    return true;
+                }
+            }
+        }
+    } else {
+        // Fast read-lock path matching `taken_written`: avoid write lock & `OPENED` invalidation
+        // when the readback's shadow already exists.
+        let made = buffers()
+            .range((start, 0)..=(start, usize::MAX))
+            .map(|(_, e)| e)
+            .find(|e| e.taken)
+            .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
+        if let Some(shadow) = made {
+            owned_upload(&shadow, Upload::Readback);
+            return true;
+        }
     }
     let shadow = {
         let mut map = buffers_write();
@@ -5464,22 +6842,35 @@ pub(crate) fn readback_written(start: u64) -> bool {
     true
 }
 
+/// Uploads a readback object's title memory directly to its cached `Shadow`
+/// without probing `BUFFERS` or `ShadowDir` (`crate::copyback::readbacks::closing`).
+pub(crate) fn readback_written_shadow(shadow: &Arc<Shadow>) {
+    owned_upload(shadow, Upload::Readback);
+}
+
 /// The taken buffer at `start` is released (`crate::wcheap`): out of the
 /// table with its copy, which the lists that hold it keep alive. Returns
 /// whether one was there.
 pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+    let (gone, drained): (Vec<Option<Arc<Shadow>>>, Vec<RetiredDirObj>) = {
         let mut map = buffers_write();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter()
+        let gone = keys
+            .into_iter()
             .filter_map(|k| map.remove(&k))
             .map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
+                if let Some(rb) = e.shadow.as_ref().and_then(|s| s.readback()) {
+                    rb.invalidate_copy();
+                }
                 e.shadow
             })
-            .collect()
+            .collect();
+        let drained = map.reclaim_dir_retired(false);
+        (gone, drained)
     };
+    reap_dir_retired(drained);
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
         crate::host::retire_release(0, shadow);
@@ -6044,13 +7435,19 @@ fn unregister_from<'a, S: 'a>(
 /// The title released it; lists that still hold its copy keep it alive, and
 /// any copy still stored in the table is retired outside `BUFFERS.write()`.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let gone = {
+    let (gone, drained) = {
         let mut map = buffers_write();
-        map.remove(&(start, resource)).and_then(|entry| {
+        let gone = map.remove(&(start, resource)).and_then(|entry| {
             crate::descriptor::stage::changed(start, entry.end);
+            if let Some(rb) = entry.shadow.as_ref().and_then(|s| s.readback()) {
+                rb.invalidate_copy();
+            }
             entry.shadow
-        })
+        });
+        let drained = map.reclaim_dir_retired(false);
+        (gone, drained)
     };
+    reap_dir_retired(drained);
     if let Some(shadow) = gone {
         crate::host::retire_release(0, shadow);
     }
@@ -6364,16 +7761,16 @@ fn collect_overlapping_entries<S: Clone>(
 /// Fast overlap scan over [`BuffersTable`]: stops the reverse B-tree walk once
 /// `key.0 + WIDE_THRESHOLD <= address` (1–3 steps) and checks any wide entries
 /// below that cutoff via `table.wide` + `wide_max_end`.
-fn collect_overlapping_table(
-    table: &BuffersTable,
+fn collect_overlapping_table<S: Clone + 'static>(
+    table: &BuffersTable<S>,
     address: u64,
     end: u64,
     max: usize,
-    same_res: impl Fn(&Arc<Shadow>, &Arc<Shadow>) -> bool,
-    out: &mut Vec<Arc<Shadow>>,
+    same_res: impl Fn(&S, &S) -> bool,
+    out: &mut Vec<S>,
 ) -> Option<bool> {
     let mut enclosed = false;
-    let mut push = |s: &Arc<Shadow>| -> bool {
+    let mut push = |s: &S| -> bool {
         if out.iter().any(|existing| same_res(existing, s)) {
             return true;
         }
@@ -6507,10 +7904,26 @@ pub(crate) fn existing_copies_with(
         use windows::core::Interface;
         a.buffer.as_raw() == b.buffer.as_raw()
     };
-    let Some(found_enclosing) = ({
+    let overlap_result = if shadow_radix_enabled() {
+        match collect_overlapping_fast(
+            &SHADOW_DIR,
+            address,
+            end,
+            MAX_SCOPED_BARRIER_COPIES,
+            same_raw,
+            scratch,
+        ) {
+            DirOverlap::Done(res) => res,
+            DirOverlap::Retry => {
+                let map = buffers();
+                collect_overlapping_table(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
+            }
+        }
+    } else {
         let map = buffers();
         collect_overlapping_table(&map, address, end, MAX_SCOPED_BARRIER_COPIES, same_raw, scratch)
-    }) else {
+    };
+    let Some(found_enclosing) = overlap_result else {
         if let Some((o, rem, lg)) = cache_key
             && OPENED.load(Ordering::Acquire) == o
             && OPENED_REMOVED.load(Ordering::Acquire) == rem
@@ -6653,6 +8066,22 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
             copy,
         });
     }
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        let (from, fed_end) = crate::heapfeed::range().unwrap_or_else(|| {
+            let (s, l) = fed.span();
+            (s, s.saturating_add(l))
+        });
+        return Some(Bounded {
+            from,
+            until: fed_end,
+            end: fed_end,
+            opened: OPENED.load(Ordering::Acquire),
+            object: None,
+            copy: Arc::clone(fed),
+        });
+    }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
@@ -6660,6 +8089,11 @@ pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
     if let Some(b) = kept_bounded(address, end) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(b);
+    }
+    if shadow_radix_enabled()
+        && let Some(b) = lookup_fast::<true>(&SHADOW_DIR, address, end)
+    {
         return Some(b);
     }
     lookup_bounded(address, len, end)
@@ -6685,6 +8119,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         }
         return crate::pieces::answer(address).map(Found::Shared);
     }
+    // Fed graphics heap: zero TLS, zero lock, zero Arc refcount churn.
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(Found::Static(fed));
+    }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
     #[cfg(feature = "diagnostics")]
@@ -6697,6 +8137,11 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
+    }
+    if shadow_radix_enabled()
+        && let Some(b) = lookup_fast::<false>(&SHADOW_DIR, address, end)
+    {
+        return Some(Found::Shared(b.copy));
     }
     lookup(address, len, end).map(Found::Shared)
 }
@@ -6785,7 +8230,7 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 /// The innermost title buffer holding `[address, end)`: stops the reverse B-tree
 /// walk once `key.0 + WIDE_THRESHOLD <= address` and checks wider buffers via
 /// `table.wide` + `wide_max_end`.
-fn holding(table: &BuffersTable, address: u64, end: u64) -> Option<(u64, usize)> {
+fn holding<S: 'static>(table: &BuffersTable<S>, address: u64, end: u64) -> Option<(u64, usize)> {
     let mut stopped_key: Option<(u64, usize)> = None;
     for (k, e) in table.map.range(..=(address, usize::MAX)).rev() {
         if k.0.saturating_add(WIDE_THRESHOLD) <= address {
@@ -6830,11 +8275,11 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// ([`Kept`]): from the start of the first buffer at or below `address`, or
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
-fn holding_span<'a>(
-    table: &'a BuffersTable,
+fn holding_span<'a, S: 'static>(
+    table: &'a BuffersTable<S>,
     address: u64,
     end: u64,
-) -> Option<((u64, usize), HoldingEntry<'a>, u64, u64)> {
+) -> Option<((u64, usize), HoldingEntry<'a, S>, u64, u64)> {
     let mut from_opt = None;
     let mut passed = 0u64;
     let mut stopped_key: Option<(u64, usize)> = None;
@@ -7531,7 +8976,7 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
             } else {
                 None
             };
-            let old = {
+            let (old, drained) = {
                 let direct_first_guard = if direct_init {
                     Some(copy.direct_lock.lock().unwrap_or_else(|e| e.into_inner()))
                 } else {
@@ -7566,12 +9011,14 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                 if old.is_some() {
                     crate::descriptor::stage::changed(key.0, entry_end);
                 }
-                entry.shadow = Some(copy.clone());
+                if let Some(rb) = old.as_ref().and_then(|s| s.readback()) {
+                    rb.invalidate_copy();
+                }
                 if let Some(object) = &copy.uploaded {
                     object.set_cached_shadow(Arc::downgrade(&copy));
                 }
-                map.wide_set_shadow(key, entry_end, Some(copy.clone()));
-                map.mark_opened_range(key.0, entry_end, old.is_some());
+                map.set_entry_shadow(key, entry_end, Some(copy.clone()), old.is_some());
+                let drained = map.reclaim_dir_retired(false);
                 drop(map);
                 if let Some(guard) = direct_first_guard {
                     if direct_first {
@@ -7588,8 +9035,9 @@ fn lookup_impl<const NEED_BOUNDED: bool>(address: u64, len: u64, end: u64) -> Op
                         None => {}
                     }
                 }
-                old
+                (old, drained)
             };
+            reap_dir_retired(drained);
             if let Some(old) = old {
                 crate::host::retire_release(0, old);
             }
@@ -7960,25 +9408,29 @@ pub(crate) fn place_move(copy: &Arc<Shadow>) -> bool {
         drop(old);
         return true;
     }
-    let old = {
+    let (old, drained) = {
         let mut map = buffers_write();
-        let Some((&key, entry)) = map
+        let found = map
             .map
-            .range_mut((start, 0)..=(start, usize::MAX))
+            .range((start, 0)..=(start, usize::MAX))
             .find(|(_, e)| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, copy)))
-        else {
+            .map(|(&key, entry)| (key, entry.end, entry.object.clone()));
+        let Some((key, end, object)) = found else {
             return false;
         };
-        let end = entry.end;
-        if let Some(object) = &entry.object {
+        if let Some(object) = object {
             object.invalidate_cached_shadow();
         }
-        let old = entry.shadow.take();
-        map.wide_set_shadow(key, end, None);
-        map.mark_opened_range(start, end, true);
+        if let Some(rb) = copy.readback() {
+            rb.invalidate_copy();
+        }
+        let old = map.map.get_mut(&key).and_then(|e| e.shadow.take());
+        map.set_entry_shadow(key, end, None, true);
         crate::descriptor::stage::changed(start, end);
-        old
+        let drained = map.reclaim_dir_retired(false);
+        (old, drained)
     };
+    reap_dir_retired(drained);
     drop(old);
     true
 }
@@ -8919,5 +10371,388 @@ mod retire_and_carded_tests {
         });
         assert_eq!(failed, None);
         assert_eq!(*events.borrow(), ["let_go"]);
+    }
+}
+
+#[cfg(test)]
+mod shadow_dir_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        BuffersTable, DIR_PAGE_MASK, DIR_PAGE_SHIFT, DIR_PAGE_SIZE, DIR_WIDE_LIMIT, Entry,
+        MAX_SCOPED_BARRIER_COPIES, collect_overlapping_dir_pinned, collect_overlapping_table,
+        dir_holding_span, dir_pin, holding_span, parse_shadow_radix,
+    };
+
+    static EBR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn mk_entry<S>(end: u64, shadow: Option<S>) -> Entry<S> {
+        Entry {
+            end,
+            shadow,
+            taken: false,
+            taken_ring: false,
+            upload: false,
+            object: None,
+        }
+    }
+
+    fn assert_dir_table_parity(table: &BuffersTable<u32>, queries: &[(u64, u64)]) {
+        let pin = dir_pin().expect("test thread must acquire EBR reader pin");
+        let dir = table.dir_ref();
+        for &(address, len) in queries {
+            let end = address + len.max(1);
+            let page_start = address & DIR_PAGE_MASK;
+            let page_end = page_start + DIR_PAGE_SIZE;
+
+            let t_res = holding_span(table, address, end);
+            let d_res = dir_holding_span(
+                dir.get_page(&pin, address >> DIR_PAGE_SHIFT),
+                dir.get_wide(&pin),
+                address,
+                end,
+            );
+
+            match (t_res, d_res) {
+                (None, None) => {}
+                (Some((t_key, t_entry, t_from, t_until)), Some((d_entry, d_from, d_until))) => {
+                    assert_eq!(
+                        (d_entry.start, d_entry.resource),
+                        t_key,
+                        "winner key mismatch at {address:#x}+{len:#x}"
+                    );
+                    assert_eq!(
+                        d_entry.end,
+                        t_entry.end(),
+                        "winner end mismatch at {address:#x}+{len:#x}"
+                    );
+                    assert_eq!(
+                        d_entry.shadow,
+                        *t_entry.shadow(),
+                        "winner shadow mismatch at {address:#x}+{len:#x}"
+                    );
+                    assert_eq!(
+                        d_from,
+                        t_from.max(page_start),
+                        "from mismatch at {address:#x}+{len:#x}"
+                    );
+                    assert_eq!(
+                        d_until,
+                        t_until.min(page_end),
+                        "until mismatch at {address:#x}+{len:#x}"
+                    );
+                    let valid_end = d_until.min(t_entry.end());
+                    if d_from < valid_end {
+                        let (lo_key, _, _, _) =
+                            holding_span(table, d_from, d_from + 1).expect("d_from must hold");
+                        assert_eq!(lo_key, t_key, "span start soundness failed at {address:#x}+{len:#x}");
+                        let hi = valid_end - 1;
+                        let (hi_key, _, _, _) =
+                            holding_span(table, hi, hi + 1).expect("valid_end-1 must hold");
+                        assert_eq!(hi_key, t_key, "span end soundness failed at {address:#x}+{len:#x}");
+                    }
+                }
+                (t, d) => panic!(
+                    "holding_span parity mismatch at {address:#x}+{len:#x}: table={}, dir={}",
+                    t.is_some(),
+                    d.is_some()
+                ),
+            }
+
+            if len > 0 {
+                let mut out_t = Vec::new();
+                let mut out_d = Vec::new();
+                let ov_t = collect_overlapping_table(
+                    table,
+                    address,
+                    end,
+                    MAX_SCOPED_BARRIER_COPIES,
+                    |a, b| a == b,
+                    &mut out_t,
+                );
+                let ov_d = collect_overlapping_dir_pinned(
+                    dir,
+                    &pin,
+                    address,
+                    end,
+                    MAX_SCOPED_BARRIER_COPIES,
+                    |a, b| a == b,
+                    &mut out_d,
+                );
+                assert_eq!(ov_d, ov_t, "overlap enclosed mismatch at {address:#x}+{len:#x}");
+                out_t.sort_unstable();
+                out_d.sort_unstable();
+                assert_eq!(out_d, out_t, "overlap shadows mismatch at {address:#x}+{len:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_shadow_radix_handles_default_and_falsy_values() {
+        assert!(parse_shadow_radix(None));
+        assert!(parse_shadow_radix(Some("1")));
+        assert!(parse_shadow_radix(Some("true")));
+        assert!(parse_shadow_radix(Some("yes")));
+        assert!(parse_shadow_radix(Some("")));
+        assert!(!parse_shadow_radix(Some("0")));
+        assert!(!parse_shadow_radix(Some("false")));
+        assert!(!parse_shadow_radix(Some("FALSE")));
+        assert!(!parse_shadow_radix(Some(" off ")));
+        assert!(!parse_shadow_radix(Some("No")));
+    }
+
+    #[test]
+    fn shadow_dir_parity_2level_3level_wide_nested_and_duplicate_keys() {
+        let _lock = EBR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table: BuffersTable<u32> = BuffersTable::new_test();
+
+        // 2-level (< 1 TiB): sub-page, page-straddling, duplicate starts (short + wide),
+        // exact 4 MiB boundary, 0-length entry, and unbacked registered buffer.
+        table.insert((0x1000_0000, 1), mk_entry(0x1000_4000, Some(10)));
+        table.insert((0x1000_F000, 2), mk_entry(0x1002_2000, Some(20)));
+        table.insert((0x1000_F000, 3), mk_entry(0x1001_0800, Some(21)));
+        table.insert((0x1000_F000, 4), mk_entry(0x1080_F000, Some(22))); // 8 MiB wide
+        table.insert((0x1000_F000, 5), mk_entry(0x1000_F400, Some(23))); // 1 KiB short
+        table.insert((0x1003_0000, 6), mk_entry(0x1003_0000 + DIR_WIDE_LIMIT, Some(30)));
+        table.insert((0x1050_0000, 7), mk_entry(0x1050_0000, Some(31))); // 0-length
+        table.insert((0x1060_0000, 8), mk_entry(0x1062_0000, None));
+
+        // 3-level (1..256 TiB, 41..48-bit VAs): host VirtualAlloc & 47/48-bit ranges.
+        table.insert((0x1e9_1000_0000, 10), mk_entry(0x1e9_1002_0000, Some(100)));
+        table.insert((0x26d_0ea8_0000, 11), mk_entry(0x26d_1988_0000, Some(200))); // 174 MiB wide
+        table.insert((0x26d_0ea9_0000, 12), mk_entry(0x26d_0eaa_0000, Some(201)));
+        table.insert((0x26d_0ea9_4000, 13), mk_entry(0x26d_0ea9_8000, Some(201))); // dedup shadow id
+        table.insert((0x26d_0eab_0000, 14), mk_entry(0x26d_0eac_0000, None));
+        table.insert((0x7fff_ffe0_0000, 15), mk_entry(0x7fff_ffe3_0000, Some(300))); // 47-bit
+        table.insert((0x7fff_ffe1_0000, 16), mk_entry(0x7fff_ffe1_8000, Some(301)));
+        table.insert((0x7fff_fd00_0000, 17), mk_entry(0x7fff_fd80_0000, Some(302))); // 47-bit wide
+        table.insert((0xffff_fff0_0000, 18), mk_entry(0xffff_fff2_0000, Some(400))); // 48-bit top
+
+        let queries = [
+            // 2-level hits, duplicate starts, passed-over inner entries, and misses.
+            (0x0fff_0000, 0x100),
+            (0x1000_0000, 0),
+            (0x1000_0000, 0x4000),
+            (0x1000_3fff, 1),
+            (0x1000_4000, 0x100),
+            (0x1000_F000, 0x200),  // hits res 5
+            (0x1000_F000, 0x600),  // passes res 5 -> hits res 4 (wide)
+            (0x1000_F100, 0x1000), // passes res 5 -> hits res 4 (wide)
+            (0x1001_0000, 0x400),  // inside res 4 & res 3 & res 2
+            (0x1001_0400, 0x1000), // passes res 5 & res 3? res 4 > res 3
+            (0x1002_0000, 0x1000), // straddled page 2
+            (0x1002_1000, 0x2000), // passes res 2 -> hits res 4
+            (0x1003_0000, 0x1000), // hits exact 4 MiB boundary
+            (0x1042_ffff, 1),      // last byte of exact 4 MiB entry
+            (0x1043_0000, 0x1000), // right after 4 MiB entry -> falls back to wide res 4
+            (0x1050_0000, 0x100),  // 0-length entry passed over -> falls back to wide res 4
+            (0x1060_0000, 0x10000),
+            (0x1060_0000, 0x20000),
+            (0x1080_F000, 0x100), // outside all
+            // 3-level hits, nested overlaps, dedup, unbacked, and 47/48-bit VAs.
+            (0x1e9_1000_0000, 0x1000),
+            (0x1e9_1001_8000, 0x8000),
+            (0x1e9_1002_0000, 0x100),
+            (0x26d_0ea8_0000, 0x100),
+            (0x26d_0ea8_f000, 0x4000),  // crosses from wide into inner res 12
+            (0x26d_0ea9_0000, 0x1000),  // inner res 12
+            (0x26d_0ea9_4000, 0x2000),  // inner res 13 (dedup shadow 201)
+            (0x26d_0ea9_5000, 0x5000),  // passes res 13 -> hits res 12
+            (0x26d_0ea9_8000, 0x8000),  // after res 13 inside res 12
+            (0x26d_0eab_0000, 0x10000), // unbacked inner res 14
+            (0x26d_0eab_8000, 0x10000), // crosses out of res 14 into wide res 11
+            (0x26d_0ea8_0000, 0x5_0000), // multi-page overlap spanning wide + inner 12/13/14
+            (0x7fff_ffe0_0000, 0x1000),
+            (0x7fff_ffe1_0000, 0x4000),
+            (0x7fff_ffe1_4000, 0x8000), // passes res 16 -> hits res 15
+            (0x7fff_ffe2_f000, 0x1000),
+            (0x7fff_fd00_0000, 0x4000),
+            (0x7fff_fd7f_f000, 0x1000),
+            (0xffff_fff0_0000, 0x1000),
+            (0xffff_fff1_f000, 0x1000),
+            (0xffff_fff2_0000, 0x1000),
+        ];
+        assert_dir_table_parity(&table, &queries);
+
+        // Mutate: short->wide promotion, wide->short demotion, multi-page shrink,
+        // shadow update, shadow clear, and removal; verify parity after every step.
+        table.insert((0x1000_0000, 1), mk_entry(0x1060_0000, Some(11))); // short -> wide
+        table.insert((0x1000_F000, 4), mk_entry(0x1002_0000, Some(24))); // wide -> short
+        table.insert((0x7fff_ffe0_0000, 15), mk_entry(0x7fff_ffe1_0000, Some(305))); // shrink 3->1 page
+        table.set_entry_shadow((0x26d_0ea8_0000, 11), 0x26d_1988_0000, Some(250), false);
+        table.set_entry_shadow((0x1000_F000, 2), 0x1002_2000, None, true);
+        table.remove(&(0x1000_F000, 5));
+        table.remove(&(0x26d_0ea9_4000, 13));
+        assert_dir_table_parity(&table, &queries);
+
+        // Verify cap overflow returns None and clears `out`.
+        let pin = dir_pin().expect("reader pin");
+        let mut out = Vec::new();
+        assert_eq!(
+            collect_overlapping_dir_pinned(
+                table.dir_ref(),
+                &pin,
+                0x1000_F000,
+                0x1004_0000,
+                1,
+                |a, b| a == b,
+                &mut out,
+            ),
+            None
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn meets_registered_and_over_keys_find_wide_buffers_past_256_entries() {
+        let mut table: BuffersTable<u32> = BuffersTable::new_test();
+        // Wide 32 MiB buffer followed by 400 small buffers (> 256 entries behind!).
+        table.insert((0x4000_0000, 1), mk_entry(0x4200_0000, Some(1)));
+        for i in 0..400u64 {
+            let start = 0x4001_0000 + i * 0x1000;
+            table.insert((start, 100 + i as usize), mk_entry(start + 0x800, Some(100 + i as u32)));
+        }
+
+        // Address far past the 400 small buffers still overlaps the wide buffer.
+        assert!(table.meets_registered_range(0x4100_0000, 0x4100_1000));
+        assert_eq!(
+            table.collect_over_keys(0x4100_0000, 0x4100_1000, 999, false),
+            vec![(0x4000_0000, 1)]
+        );
+        // Same-resource key excluded when `uploaded == false`, included when `uploaded == true`.
+        assert!(table.collect_over_keys(0x4100_0000, 0x4100_1000, 1, false).is_empty());
+        assert_eq!(
+            table.collect_over_keys(0x4100_0000, 0x4100_1000, 1, true),
+            vec![(0x4000_0000, 1)]
+        );
+        // Unregistered range reports false / empty.
+        assert!(!table.meets_registered_range(0x5000_0000, 0x5000_1000));
+        assert!(table.collect_over_keys(0x5000_0000, 0x5000_1000, 999, false).is_empty());
+    }
+
+    #[test]
+    fn shadow_dir_lifecycle_and_ebr_blocks_reclamation_until_unpinned() {
+        struct TrackDrop(Arc<AtomicBool>);
+        impl Drop for TrackDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let _lock = EBR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table: BuffersTable<Arc<TrackDrop>> = BuffersTable::new_test();
+
+        let short_key = (0x26d_0001_0000u64, 7usize);
+        let short_end = 0x26d_0003_0000u64; // 2 pages in 3-level high space
+        let wide_key = (0x1000_0000u64, 8usize);
+        let wide_end = 0x1100_0000u64; // 16 MiB wide
+
+        let drop_short = Arc::new(AtomicBool::new(false));
+        let drop_wide = Arc::new(AtomicBool::new(false));
+
+        table.insert(short_key, mk_entry(short_end, None));
+        table.insert(wide_key, mk_entry(wide_end, None));
+        table.set_entry_shadow(short_key, short_end, Some(Arc::new(TrackDrop(Arc::clone(&drop_short)))), false);
+        table.set_entry_shadow(wide_key, wide_end, Some(Arc::new(TrackDrop(Arc::clone(&drop_wide)))), false);
+
+        // Drain initial `shadow: None` buckets retired before the reader pins.
+        let _ = table.reclaim_dir_retired(true);
+
+        // Verify both shadows are visible via `ShadowDir`.
+        {
+            let pin = dir_pin().expect("main pin");
+            let s_hit = dir_holding_span(
+                table.dir_ref().get_page(&pin, short_key.0 >> DIR_PAGE_SHIFT),
+                table.dir_ref().get_wide(&pin),
+                short_key.0,
+                short_key.0 + 16,
+            );
+            assert!(s_hit.is_some_and(|(e, _, _)| e.shadow.is_some()));
+            let w_hit = dir_holding_span(
+                table.dir_ref().get_page(&pin, wide_key.0 >> DIR_PAGE_SHIFT),
+                table.dir_ref().get_wide(&pin),
+                wide_key.0 + 0x40_0000,
+                wide_key.0 + 0x40_0010,
+            );
+            assert!(w_hit.is_some_and(|(e, _, _)| e.shadow.is_some()));
+        }
+
+        // Spawn a reader thread that holds an active EBR pin (testing nested re-entrancy too).
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let pin = dir_pin().expect("reader outer pin");
+            let nested = dir_pin().expect("reader nested pin");
+            drop(nested); // Outer pin MUST remain active!
+            pinned_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(pin);
+        });
+        pinned_rx.recv().unwrap();
+
+        // Clear shadows (`place_move` path) and remove both buffers while reader is pinned.
+        table.set_entry_shadow(short_key, short_end, None, true);
+        table.set_entry_shadow(wide_key, wide_end, None, true);
+        {
+            let pin = dir_pin().expect("verify cleared");
+            let s_hit = dir_holding_span(
+                table.dir_ref().get_page(&pin, short_key.0 >> DIR_PAGE_SHIFT),
+                table.dir_ref().get_wide(&pin),
+                short_key.0,
+                short_key.0 + 16,
+            );
+            assert!(s_hit.is_some_and(|(e, _, _)| e.shadow.is_none()));
+        }
+        table.remove(&short_key);
+        table.remove(&wide_key);
+        {
+            let pin = dir_pin().expect("verify removed");
+            assert!(dir_holding_span(
+                table.dir_ref().get_page(&pin, short_key.0 >> DIR_PAGE_SHIFT),
+                table.dir_ref().get_wide(&pin),
+                short_key.0,
+                short_key.0 + 16,
+            )
+            .is_none());
+            assert!(dir_holding_span(
+                table.dir_ref().get_page(&pin, wide_key.0 >> DIR_PAGE_SHIFT),
+                table.dir_ref().get_wide(&pin),
+                wide_key.0,
+                wide_key.0 + 16,
+            )
+            .is_none());
+        }
+
+        // While the reader thread holds its pin, EBR MUST NOT reclaim any retired objects!
+        assert!(!table.dir_retired.is_empty());
+        let drained_pinned = table.reclaim_dir_retired(true);
+        assert!(
+            drained_pinned.is_empty(),
+            "pinned reader must block EBR reclamation of buckets/snapshots retired at >= pin epoch"
+        );
+        assert!(!drop_short.load(Ordering::Acquire));
+        assert!(!drop_wide.load(Ordering::Acquire));
+
+        // Unpin reader thread and join; EBR must now reclaim all retired objects cleanly.
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+
+        let mut reclaimed = Vec::new();
+        for _ in 0..1000 {
+            reclaimed.extend(table.reclaim_dir_retired(true));
+            if table.dir_retired.is_empty() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(table.dir_retired.is_empty(), "all retired objects must drain after unpin");
+        assert!(!reclaimed.is_empty());
+        // Nothing drops inside `reclaim_dir_retired` (caller drops outside `BUFFERS.write()`).
+        assert!(!drop_short.load(Ordering::Acquire));
+        assert!(!drop_wide.load(Ordering::Acquire));
+        drop(reclaimed);
+        assert!(drop_short.load(Ordering::Acquire), "short bucket shadow must drop after EBR reclaim");
+        assert!(drop_wide.load(Ordering::Acquire), "wide snapshot shadow must drop after EBR reclaim");
     }
 }

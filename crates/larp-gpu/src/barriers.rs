@@ -426,6 +426,17 @@ fn advance_stage_state_on_global(mut st: u8, g: Global) -> u8 {
     st
 }
 
+const FLAG_UAV_CLEAN: u8 = 1 << 0;
+const FLAG_SRV_CLEAN: u8 = 1 << 1;
+
+const FLAT_INIT_CAP: usize = 64;
+const FLAT_MAX_KEEP_CAP: usize = 512;
+
+#[inline(always)]
+fn flat_hash(key: usize, shift: u32, mask: usize) -> usize {
+    ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - shift)) as usize & mask
+}
+
 #[derive(Clone, Copy, Default)]
 struct TrackedEntry {
     stage_gen: u32,
@@ -437,26 +448,91 @@ struct TrackedEntry {
     cs_epoch: u32,
     gfx_read_epoch: u32,
     gfx_uav_epoch: u32,
-    uav_clean: bool,
-    srv_clean: bool,
-    #[allow(dead_code)]
-    entered_uav: bool,
+    flags: u8,
 }
 
-/// Per-list resource barrier tracker (`LARP_EXACT_BARRIER_SYNC=1`, Phase 15B):
-/// tracks title-keyed buffers and host textures across barrier calls within a
-/// single `DIRECT` command list to narrow `SYNC_ALL_SHADING` to the exact
-/// producer stage(s) that ran since the resource's prior barrier and elide
-/// redundant same-list `UAV -> UAV` barriers with zero intervening writers.
+impl TrackedEntry {
+    #[inline(always)]
+    fn uav_clean(self) -> bool {
+        (self.flags & FLAG_UAV_CLEAN) != 0
+    }
+
+    #[inline(always)]
+    fn srv_clean(self) -> bool {
+        (self.flags & FLAG_SRV_CLEAN) != 0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BufSlot {
+    stamp: u32,
+    key: usize,
+    entry: TrackedEntry,
+}
+
 #[derive(Default)]
+struct TexSlot {
+    stamp: u32,
+    tex_raw: usize,
+    whole_valid: bool,
+    whole: TrackedEntry,
+    subs: Vec<([u32; 6], TrackedEntry)>,
+}
+
+#[derive(Clone, Copy)]
+struct BufPass {
+    title_key: usize,
+    slot_idx: u32,
+    orig_sync0: u32,
+    prev_flags: u8,
+    elided: bool,
+    narrowed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TexPass {
+    slot_idx: u32,
+    orig_sync0: u32,
+    prev_flags: u8,
+    elided: bool,
+    narrowed: bool,
+}
+
+/// Per-list resource barrier tracker (`LARP_EXACT_BARRIER_SYNC=1`, Phase 15B/16-IV):
+/// tracks title-keyed buffers and host textures across barrier calls within a
+/// single `DIRECT` command list using generation-stamped flat open-addressed
+/// tables (O(1) `clear()`, zero per-call re-hashing on hits) to narrow
+/// `SYNC_ALL_SHADING` to the exact producer stage(s) that ran since the
+/// resource's prior barrier and elide redundant same-list `UAV -> UAV` barriers
+/// with zero intervening writers.
 pub(crate) struct ListBarrierTracker {
-    buffers: crate::host::FastMap<usize, TrackedEntry>,
-    tex_sub: crate::host::FastMap<(usize, [u32; 6]), TrackedEntry>,
-    tex_whole: crate::host::FastMap<usize, TrackedEntry>,
-    tex_has_sub: crate::host::FastSet<usize>,
+    buf_slots: Option<Box<[BufSlot]>>,
+    buf_stamp: u32,
+    buf_len: usize,
+    tex_slots: Option<Box<[TexSlot]>>,
+    tex_stamp: u32,
+    tex_len: usize,
+    sub_dirty_slots: Vec<u16>,
     call_seq: u32,
-    buf_pass: Vec<(usize, u32, bool, bool, bool, bool)>,
-    tex_pass: Vec<(u32, bool, bool, bool, bool)>,
+    buf_pass: Vec<BufPass>,
+    tex_pass: Vec<TexPass>,
+}
+
+impl Default for ListBarrierTracker {
+    fn default() -> Self {
+        Self {
+            buf_slots: None,
+            buf_stamp: 1,
+            buf_len: 0,
+            tex_slots: None,
+            tex_stamp: 1,
+            tex_len: 0,
+            sub_dirty_slots: Vec::new(),
+            call_seq: 0,
+            buf_pass: Vec::new(),
+            tex_pass: Vec::new(),
+        }
+    }
 }
 
 #[inline]
@@ -498,7 +574,7 @@ fn narrow_exact_sync_before(
     }
     let uav_need = (access_before & ACCESS_UNORDERED_ACCESS) != 0;
     let srv_need = (access_before & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0;
-    if !(uav_need || srv_need) || (uav_need && !entry.uav_clean) || (srv_need && !entry.srv_clean) {
+    if !(uav_need || srv_need) || (uav_need && !entry.uav_clean()) || (srv_need && !entry.srv_clean()) {
         return None;
     }
     let cs_ran = cs_epoch > entry.cs_epoch;
@@ -538,13 +614,397 @@ fn narrow_exact_sync_before(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn make_buf_entry(
+    b: Buffer,
+    orig_sync0: u32,
+    narrowed: bool,
+    prev_flags: u8,
+    stage_gen: u32,
+    call_seq: u32,
+    cs_epoch: u32,
+    gfx_read_epoch: u32,
+    gfx_uav_epoch: u32,
+) -> TrackedEntry {
+    let effective_sync0 = if narrowed { orig_sync0 } else { b.sync[0] };
+    let prev_uav_clean = (prev_flags & FLAG_UAV_CLEAN) != 0;
+    let prev_srv_clean = (prev_flags & FLAG_SRV_CLEAN) != 0;
+    let entered_uav = (b.access[1] & ACCESS_UNORDERED_ACCESS) != 0
+        && b.access[0] != ACCESS_COMMON
+        && (b.access[0] & ACCESS_UNORDERED_ACCESS) == 0;
+    let uav_clean = entered_uav
+        || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
+            && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS))
+        || (narrowed && prev_uav_clean && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS));
+    let entered_srv = (b.access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0
+        && b.access[0] != ACCESS_COMMON
+        && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) == 0;
+    let srv_clean = entered_srv
+        || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
+            && access_covers(b.access[0], ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER))
+        || (narrowed
+            && prev_srv_clean
+            && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0);
+    let mut flags = 0u8;
+    if uav_clean {
+        flags |= FLAG_UAV_CLEAN;
+    }
+    if srv_clean {
+        flags |= FLAG_SRV_CLEAN;
+    }
+    TrackedEntry {
+        stage_gen,
+        call_seq,
+        sync_before: effective_sync0,
+        access_before: b.access[0],
+        sync_after: b.sync[1],
+        access_after: b.access[1],
+        cs_epoch,
+        gfx_read_epoch,
+        gfx_uav_epoch,
+        flags,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn make_tex_entry(
+    t: Texture,
+    orig_sync0: u32,
+    narrowed: bool,
+    prev_flags: u8,
+    stage_gen: u32,
+    cs_epoch: u32,
+    gfx_read_epoch: u32,
+    gfx_uav_epoch: u32,
+) -> TrackedEntry {
+    let is_srv_layout = |l: u32| {
+        matches!(l, LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+    };
+    let prev_uav_clean = (prev_flags & FLAG_UAV_CLEAN) != 0;
+    let prev_srv_clean = (prev_flags & FLAG_SRV_CLEAN) != 0;
+    let entered_uav = t.layout[1] == LAYOUT_UNORDERED_ACCESS
+        && t.layout[0] != LAYOUT_UNORDERED_ACCESS
+        && (t.layout[0] != LAYOUT_COMMON
+            || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_UNORDERED_ACCESS) == 0));
+    let uav_clean = entered_uav
+        || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
+            && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS))
+        || (narrowed && prev_uav_clean && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS));
+    let entered_srv = is_srv_layout(t.layout[1])
+        && !is_srv_layout(t.layout[0])
+        && (t.layout[0] != LAYOUT_COMMON
+            || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_SHADER_RESOURCE) == 0));
+    let srv_clean = entered_srv
+        || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
+            && access_covers(t.access[0], ACCESS_SHADER_RESOURCE))
+        || (narrowed && prev_srv_clean && (t.access[0] & ACCESS_SHADER_RESOURCE) != 0);
+    let effective_sync0 = if narrowed { orig_sync0 } else { t.sync[0] };
+    let mut flags = 0u8;
+    if uav_clean {
+        flags |= FLAG_UAV_CLEAN;
+    }
+    if srv_clean {
+        flags |= FLAG_SRV_CLEAN;
+    }
+    TrackedEntry {
+        stage_gen,
+        call_seq: 0,
+        sync_before: effective_sync0,
+        access_before: t.access[0],
+        sync_after: t.sync[1],
+        access_after: t.access[1],
+        cs_epoch,
+        gfx_read_epoch,
+        gfx_uav_epoch,
+        flags,
+    }
+}
+
+#[inline]
+fn lookup_tex_prev(slot: &TexSlot, sub: [u32; 6], stage_gen: u32) -> Option<TrackedEntry> {
+    let entry = if sub == WHOLE {
+        slot.whole_valid.then_some(slot.whole)
+    } else {
+        slot.subs
+            .iter()
+            .find(|&&(s, _)| s == sub)
+            .map(|&(_, e)| e)
+            .or_else(|| slot.whole_valid.then_some(slot.whole))
+    };
+    entry.filter(|e| e.stage_gen == stage_gen)
+}
+
+#[inline]
+fn write_tex_slot(
+    slot: &mut TexSlot,
+    slot_idx: usize,
+    sub: [u32; 6],
+    entry: TrackedEntry,
+    sub_dirty_slots: &mut Vec<u16>,
+) {
+    if sub == WHOLE {
+        if !slot.subs.is_empty() {
+            slot.subs.clear();
+        }
+        slot.whole = entry;
+        slot.whole_valid = true;
+    } else {
+        slot.whole_valid = false;
+        let was_empty = slot.subs.is_empty();
+        if !was_empty {
+            slot.subs.retain(|&(s, _)| s == sub || !sub_ranges_overlap(s, sub));
+        }
+        if let Some((_, existing)) = slot.subs.iter_mut().find(|(s, _)| *s == sub) {
+            *existing = entry;
+        } else {
+            slot.subs.push((sub, entry));
+        }
+        if was_empty && slot_idx <= u16::MAX as usize {
+            sub_dirty_slots.push(slot_idx as u16);
+        }
+    }
+}
+
 impl ListBarrierTracker {
     pub(crate) fn clear(&mut self) {
-        self.buffers.clear();
-        self.tex_sub.clear();
-        self.tex_whole.clear();
-        self.tex_has_sub.clear();
+        if self.buf_slots.as_ref().is_some_and(|s| s.len() > FLAT_MAX_KEEP_CAP) {
+            self.buf_slots = None;
+            self.buf_stamp = 1;
+        } else if let Some(slots) = self.buf_slots.as_mut() {
+            self.buf_stamp = self.buf_stamp.wrapping_add(1);
+            if self.buf_stamp == 0 {
+                for s in slots.iter_mut() {
+                    s.stamp = 0;
+                }
+                self.buf_stamp = 1;
+            }
+        }
+        self.buf_len = 0;
+        if self.tex_slots.as_ref().is_some_and(|s| s.len() > FLAT_MAX_KEEP_CAP) {
+            self.tex_slots = None;
+            self.tex_stamp = 1;
+            self.sub_dirty_slots.clear();
+        } else if let Some(slots) = self.tex_slots.as_mut() {
+            for idx in self.sub_dirty_slots.drain(..) {
+                slots[idx as usize].subs.clear();
+            }
+            self.tex_stamp = self.tex_stamp.wrapping_add(1);
+            if self.tex_stamp == 0 {
+                for s in slots.iter_mut() {
+                    s.stamp = 0;
+                }
+                self.tex_stamp = 1;
+            }
+        } else {
+            self.sub_dirty_slots.clear();
+        }
+        self.tex_len = 0;
         self.call_seq = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_buf_table(&mut self) {
+        let new_cap = self
+            .buf_slots
+            .as_ref()
+            .map_or(FLAT_INIT_CAP, |s| s.len().saturating_mul(2));
+        let mut new_slots = vec![BufSlot::default(); new_cap].into_boxed_slice();
+        let mask = new_cap - 1;
+        let shift = new_cap.trailing_zeros();
+        let mut live = 0usize;
+        if let Some(old_slots) = self.buf_slots.take() {
+            let old_stamp = self.buf_stamp;
+            for s in old_slots.iter() {
+                if s.stamp != old_stamp {
+                    continue;
+                }
+                let mut idx = flat_hash(s.key, shift, mask);
+                while new_slots[idx].stamp == 1 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = BufSlot {
+                    stamp: 1,
+                    key: s.key,
+                    entry: s.entry,
+                };
+                live += 1;
+            }
+        }
+        self.buf_slots = Some(new_slots);
+        self.buf_stamp = 1;
+        self.buf_len = live;
+    }
+
+    #[inline]
+    fn find_buf(&self, key: usize) -> Option<u32> {
+        let slots = self.buf_slots.as_deref()?;
+        let cap = slots.len();
+        let mask = cap - 1;
+        let shift = cap.trailing_zeros();
+        let cur_stamp = self.buf_stamp;
+        let mut idx = flat_hash(key, shift, mask);
+        loop {
+            let s = &slots[idx];
+            if s.stamp != cur_stamp {
+                return None;
+            }
+            if s.key == key {
+                return Some(idx as u32);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_or_insert_buf(&mut self, key: usize) -> (usize, bool, bool) {
+        let mut grew = false;
+        if self
+            .buf_slots
+            .as_deref()
+            .is_none_or(|slots| (self.buf_len + 1) * 10 > slots.len() * 7)
+        {
+            self.grow_buf_table();
+            grew = true;
+        }
+        let slots = self.buf_slots.as_deref_mut().unwrap();
+        let cap = slots.len();
+        let mask = cap - 1;
+        let shift = cap.trailing_zeros();
+        let cur_stamp = self.buf_stamp;
+        let mut idx = flat_hash(key, shift, mask);
+        loop {
+            let s = &mut slots[idx];
+            if s.stamp != cur_stamp {
+                s.stamp = cur_stamp;
+                s.key = key;
+                self.buf_len += 1;
+                return (idx, false, grew);
+            }
+            if s.key == key {
+                return (idx, true, grew);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_tex_table(&mut self) {
+        let new_cap = self
+            .tex_slots
+            .as_ref()
+            .map_or(FLAT_INIT_CAP, |s| s.len().saturating_mul(2));
+        let mut new_slots: Box<[TexSlot]> = (0..new_cap)
+            .map(|_| TexSlot::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let mask = new_cap - 1;
+        let shift = new_cap.trailing_zeros();
+        let mut live = 0usize;
+        self.sub_dirty_slots.clear();
+        if let Some(mut old_slots) = self.tex_slots.take() {
+            let old_stamp = self.tex_stamp;
+            for s in old_slots.iter_mut() {
+                if s.stamp != old_stamp {
+                    continue;
+                }
+                let mut idx = flat_hash(s.tex_raw, shift, mask);
+                while new_slots[idx].stamp == 1 {
+                    idx = (idx + 1) & mask;
+                }
+                let subs = std::mem::take(&mut s.subs);
+                if !subs.is_empty() && idx <= u16::MAX as usize {
+                    self.sub_dirty_slots.push(idx as u16);
+                }
+                new_slots[idx] = TexSlot {
+                    stamp: 1,
+                    tex_raw: s.tex_raw,
+                    whole_valid: s.whole_valid,
+                    whole: s.whole,
+                    subs,
+                };
+                live += 1;
+            }
+        }
+        self.tex_slots = Some(new_slots);
+        self.tex_stamp = 1;
+        self.tex_len = live;
+    }
+
+    #[inline]
+    fn find_tex(&self, tex_raw: usize) -> Option<u32> {
+        let slots = self.tex_slots.as_deref()?;
+        let cap = slots.len();
+        let mask = cap - 1;
+        let shift = cap.trailing_zeros();
+        let cur_stamp = self.tex_stamp;
+        let mut idx = flat_hash(tex_raw, shift, mask);
+        loop {
+            let s = &slots[idx];
+            if s.stamp != cur_stamp {
+                return None;
+            }
+            if s.tex_raw == tex_raw {
+                return Some(idx as u32);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_or_insert_tex(&mut self, tex_raw: usize) -> (usize, bool, bool) {
+        let mut grew = false;
+        if self
+            .tex_slots
+            .as_deref()
+            .is_none_or(|slots| (self.tex_len + 1) * 10 > slots.len() * 7)
+        {
+            self.grow_tex_table();
+            grew = true;
+        }
+        let slots = self.tex_slots.as_deref_mut().unwrap();
+        let cap = slots.len();
+        let mask = cap - 1;
+        let shift = cap.trailing_zeros();
+        let cur_stamp = self.tex_stamp;
+        let mut idx = flat_hash(tex_raw, shift, mask);
+        loop {
+            let s = &mut slots[idx];
+            if s.stamp != cur_stamp {
+                s.stamp = cur_stamp;
+                s.tex_raw = tex_raw;
+                s.whole_valid = false;
+                debug_assert!(s.subs.is_empty());
+                self.tex_len += 1;
+                return (idx, false, grew);
+            }
+            if s.tex_raw == tex_raw {
+                return (idx, true, grew);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cfg(test)]
+    fn has_tex_whole(&self, tex_raw: usize) -> bool {
+        let Some(idx) = self.find_tex(tex_raw) else {
+            return false;
+        };
+        self.tex_slots.as_deref().unwrap()[idx as usize].whole_valid
+    }
+
+    #[cfg(test)]
+    fn has_tex_sub(&self, tex_raw: usize, sub: [u32; 6]) -> bool {
+        let Some(idx) = self.find_tex(tex_raw) else {
+            return false;
+        };
+        self.tex_slots.as_deref().unwrap()[idx as usize]
+            .subs
+            .iter()
+            .any(|&(s, _)| s == sub)
     }
 
     /// Title-keyed buffer barrier narrowing & same-list `UAV -> UAV` elision
@@ -568,6 +1028,59 @@ impl ListBarrierTracker {
             self.call_seq = 1;
         }
         let call_seq = self.call_seq;
+        // Single-buffer fast path: 1 flat probe, zero `buf_pass` writes,
+        // zero 2nd probe, zero 40B self-copy.
+        if buffers.len() == 1 {
+            let title_key = title_keys[0];
+            let mut b = buffers[0];
+            let orig_sync0 = b.sync[0];
+            let (slot_idx, existed, _) = self.find_or_insert_buf(title_key);
+            let slot = &mut self.buf_slots.as_deref_mut().unwrap()[slot_idx];
+            let prev = (existed && slot.entry.stage_gen == stage_gen).then_some(slot.entry);
+            let prev_flags = prev.map_or(0, |e| e.flags);
+            let mut narrowed = false;
+            if let Some(entry) = prev {
+                if b.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                    && b.sync[0] != SYNC_NONE
+                    && b.sync[1] != SYNC_NONE
+                    && sync_covers(entry.sync_before, b.sync[0])
+                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                    && sync_covers(entry.sync_after, b.sync[1])
+                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                    && cs_epoch == entry.cs_epoch
+                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                {
+                    buffers.clear();
+                    title_keys.clear();
+                    return;
+                }
+                if let Some(s) = narrow_exact_sync_before(
+                    b.sync[0],
+                    b.sync[1],
+                    b.access[0],
+                    entry,
+                    cs_epoch,
+                    gfx_read_epoch,
+                    gfx_uav_epoch,
+                ) {
+                    b.sync[0] = s;
+                    buffers[0].sync[0] = s;
+                    narrowed = true;
+                }
+            }
+            slot.entry = make_buf_entry(
+                b,
+                orig_sync0,
+                narrowed,
+                prev_flags,
+                stage_gen,
+                call_seq,
+                cs_epoch,
+                gfx_read_epoch,
+                gfx_uav_epoch,
+            );
+            return;
+        }
         self.buf_pass.clear();
         self.buf_pass.reserve(buffers.len());
         // Pass 1: evaluate elision & narrowing against pre-call tracker state.
@@ -575,8 +1088,12 @@ impl ListBarrierTracker {
             let title_key = title_keys[i];
             let b = &mut buffers[i];
             let orig_sync0 = b.sync[0];
-            let prev = self.buffers.get(&title_key).copied().filter(|e| e.stage_gen == stage_gen);
-            let (prev_uav_clean, prev_srv_clean) = prev.map_or((false, false), |e| (e.uav_clean, e.srv_clean));
+            let slot_idx = self.find_buf(title_key);
+            let prev = slot_idx.and_then(|idx| {
+                let e = self.buf_slots.as_deref().unwrap()[idx as usize].entry;
+                (e.stage_gen == stage_gen).then_some(e)
+            });
+            let prev_flags = prev.map_or(0, |e| e.flags);
             let mut elided = false;
             let mut narrowed = false;
             if let Some(entry) = prev {
@@ -604,56 +1121,52 @@ impl ListBarrierTracker {
                     narrowed = true;
                 }
             }
-            self.buf_pass
-                .push((title_key, orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean));
+            self.buf_pass.push(BufPass {
+                title_key,
+                slot_idx: slot_idx.unwrap_or(u32::MAX),
+                orig_sync0,
+                prev_flags,
+                elided,
+                narrowed,
+            });
         }
         // Pass 2: compact non-elided buffers and update tracker entries.
         let mut out = 0usize;
+        let mut rehashed = false;
         for i in 0..buffers.len() {
-            let (title_key, orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean) = self.buf_pass[i];
-            if elided {
+            let p = self.buf_pass[i];
+            if p.elided {
                 continue;
             }
             let b = buffers[i];
-            buffers[out] = b;
-            title_keys[out] = title_key;
+            if out != i {
+                buffers[out] = b;
+                title_keys[out] = p.title_key;
+            }
             out += 1;
 
-            let effective_sync0 = if narrowed { orig_sync0 } else { b.sync[0] };
-            let entered_uav = (b.access[1] & ACCESS_UNORDERED_ACCESS) != 0
-                && b.access[0] != ACCESS_COMMON
-                && (b.access[0] & ACCESS_UNORDERED_ACCESS) == 0;
-            let uav_clean = entered_uav
-                || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
-                    && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS))
-                || (narrowed && prev_uav_clean && access_covers(b.access[0], ACCESS_UNORDERED_ACCESS));
-            let entered_srv = (b.access[1] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0
-                && b.access[0] != ACCESS_COMMON
-                && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) == 0;
-            let srv_clean = entered_srv
-                || (sync_covers(b.sync[0], SYNC_ALL_SHADING)
-                    && access_covers(b.access[0], ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER))
-                || (narrowed
-                    && prev_srv_clean
-                    && (b.access[0] & (ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER)) != 0);
-            let new_entry = TrackedEntry {
+            let new_entry = make_buf_entry(
+                b,
+                p.orig_sync0,
+                p.narrowed,
+                p.prev_flags,
                 stage_gen,
                 call_seq,
-                sync_before: effective_sync0,
-                access_before: b.access[0],
-                sync_after: b.sync[1],
-                access_after: b.access[1],
                 cs_epoch,
                 gfx_read_epoch,
                 gfx_uav_epoch,
-                uav_clean,
-                srv_clean,
-                entered_uav,
+            );
+            let (slot_idx, existed) = if !rehashed && p.slot_idx != u32::MAX {
+                (p.slot_idx as usize, true)
+            } else {
+                let (idx, existed, grew) = self.find_or_insert_buf(p.title_key);
+                if grew {
+                    rehashed = true;
+                }
+                (idx, existed)
             };
-            if let Some(cur) = self.buffers.get_mut(&title_key)
-                && cur.stage_gen == stage_gen
-                && cur.call_seq == call_seq
-            {
+            let cur = &mut self.buf_slots.as_deref_mut().unwrap()[slot_idx].entry;
+            if existed && cur.stage_gen == stage_gen && cur.call_seq == call_seq {
                 // Multi-copy split emits identical `(sync, access)` for the same `title_key`
                 // (idempotent); conflicting records in one call conservatively disable elision.
                 if cur.sync_before != new_entry.sync_before
@@ -663,12 +1176,10 @@ impl ListBarrierTracker {
                 {
                     cur.sync_before = SYNC_NONE;
                     cur.sync_after = SYNC_NONE;
-                    cur.uav_clean &= new_entry.uav_clean;
-                    cur.srv_clean &= new_entry.srv_clean;
-                    cur.entered_uav &= new_entry.entered_uav;
+                    cur.flags &= new_entry.flags;
                 }
             } else {
-                self.buffers.insert(title_key, new_entry);
+                *cur = new_entry;
             }
         }
         buffers.truncate(out);
@@ -693,6 +1204,70 @@ impl ListBarrierTracker {
         if textures.is_empty() && post_clear.is_empty() {
             return;
         }
+        // Single-texture fast path: 1 flat probe, zero `tex_pass`, zero 64B self-copy.
+        if textures.len() == 1 && post_clear.is_empty() {
+            let mut t = textures[0];
+            let orig_sync0 = t.sync[0];
+            let tex_raw = t.resource as usize;
+            let forbid_elide = no_elide.first().copied().unwrap_or(false) || t.discards_contents();
+            let (slot_idx, existed, _) = self.find_or_insert_tex(tex_raw);
+            let slot = &mut self.tex_slots.as_deref_mut().unwrap()[slot_idx];
+            let prev = if existed {
+                lookup_tex_prev(slot, t.sub, stage_gen)
+            } else {
+                None
+            };
+            let prev_flags = prev.map_or(0, |e| e.flags);
+            let mut narrowed = false;
+            if let Some(entry) = prev {
+                if !forbid_elide
+                    && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+                    && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                    && t.sync[0] != SYNC_NONE
+                    && t.sync[1] != SYNC_NONE
+                    && sync_covers(entry.sync_before, t.sync[0])
+                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                    && sync_covers(entry.sync_after, t.sync[1])
+                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                    && cs_epoch == entry.cs_epoch
+                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                {
+                    textures.clear();
+                    return;
+                }
+                if matches!(
+                    t.layout[0],
+                    LAYOUT_UNORDERED_ACCESS
+                        | LAYOUT_SHADER_RESOURCE
+                        | LAYOUT_GENERIC_READ
+                        | LAYOUT_DIRECT_GENERIC_READ
+                ) && let Some(s) = narrow_exact_sync_before(
+                    t.sync[0],
+                    t.sync[1],
+                    t.access[0],
+                    entry,
+                    cs_epoch,
+                    gfx_read_epoch,
+                    gfx_uav_epoch,
+                ) {
+                    t.sync[0] = s;
+                    textures[0].sync[0] = s;
+                    narrowed = true;
+                }
+            }
+            let entry = make_tex_entry(
+                t,
+                orig_sync0,
+                narrowed,
+                prev_flags,
+                stage_gen,
+                cs_epoch,
+                gfx_read_epoch,
+                gfx_uav_epoch,
+            );
+            write_tex_slot(slot, slot_idx, t.sub, entry, &mut self.sub_dirty_slots);
+            return;
+        }
         self.tex_pass.clear();
         self.tex_pass.reserve(textures.len());
         // Pass 1: evaluate elision & narrowing against pre-call tracker state.
@@ -701,16 +1276,12 @@ impl ListBarrierTracker {
             let orig_sync0 = t.sync[0];
             let tex_raw = t.resource as usize;
             let forbid_elide = no_elide.get(i).copied().unwrap_or(false) || t.discards_contents();
-            let prev = if t.sub == WHOLE {
-                self.tex_whole.get(&tex_raw).copied().filter(|e| e.stage_gen == stage_gen)
-            } else {
-                self.tex_sub
-                    .get(&(tex_raw, t.sub))
-                    .or_else(|| self.tex_whole.get(&tex_raw))
-                    .copied()
-                    .filter(|e| e.stage_gen == stage_gen)
-            };
-            let (prev_uav_clean, prev_srv_clean) = prev.map_or((false, false), |e| (e.uav_clean, e.srv_clean));
+            let slot_idx = self.find_tex(tex_raw);
+            let prev = slot_idx.and_then(|idx| {
+                let slot = &self.tex_slots.as_deref().unwrap()[idx as usize];
+                lookup_tex_prev(slot, t.sub, stage_gen)
+            });
+            let prev_flags = prev.map_or(0, |e| e.flags);
             let mut elided = false;
             let mut narrowed = false;
             if let Some(entry) = prev {
@@ -746,98 +1317,65 @@ impl ListBarrierTracker {
                     narrowed = true;
                 }
             }
-            self.tex_pass
-                .push((orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean));
+            self.tex_pass.push(TexPass {
+                slot_idx: slot_idx.unwrap_or(u32::MAX),
+                orig_sync0,
+                prev_flags,
+                elided,
+                narrowed,
+            });
         }
         // Pass 2: compact non-elided textures and update tracker.
         let mut out = 0usize;
+        let mut rehashed = false;
         for i in 0..textures.len() {
-            let (orig_sync0, elided, narrowed, prev_uav_clean, prev_srv_clean) = self.tex_pass[i];
-            if elided {
+            let p = self.tex_pass[i];
+            if p.elided {
                 continue;
             }
             let t = textures[i];
-            textures[out] = t;
+            if out != i {
+                textures[out] = t;
+            }
             out += 1;
-            self.record_texture(
+            let entry = make_tex_entry(
                 t,
-                orig_sync0,
-                narrowed,
-                prev_uav_clean,
-                prev_srv_clean,
+                p.orig_sync0,
+                p.narrowed,
+                p.prev_flags,
                 stage_gen,
                 cs_epoch,
                 gfx_read_epoch,
                 gfx_uav_epoch,
             );
+            if !rehashed && p.slot_idx != u32::MAX {
+                let slot_idx = p.slot_idx as usize;
+                let slot = &mut self.tex_slots.as_deref_mut().unwrap()[slot_idx];
+                write_tex_slot(slot, slot_idx, t.sub, entry, &mut self.sub_dirty_slots);
+            } else {
+                let (slot_idx, _, grew) = self.find_or_insert_tex(t.resource as usize);
+                if grew {
+                    rehashed = true;
+                }
+                let slot = &mut self.tex_slots.as_deref_mut().unwrap()[slot_idx];
+                write_tex_slot(slot, slot_idx, t.sub, entry, &mut self.sub_dirty_slots);
+            }
         }
         textures.truncate(out);
         for &t in post_clear {
-            self.record_texture(t, t.sync[0], false, false, false, stage_gen, cs_epoch, gfx_read_epoch, gfx_uav_epoch);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_texture(
-        &mut self,
-        t: Texture,
-        orig_sync0: u32,
-        narrowed: bool,
-        prev_uav_clean: bool,
-        prev_srv_clean: bool,
-        stage_gen: u32,
-        cs_epoch: u32,
-        gfx_read_epoch: u32,
-        gfx_uav_epoch: u32,
-    ) {
-        let tex_raw = t.resource as usize;
-        let is_srv_layout = |l: u32| {
-            matches!(l, LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
-        };
-        let entered_uav = t.layout[1] == LAYOUT_UNORDERED_ACCESS
-            && t.layout[0] != LAYOUT_UNORDERED_ACCESS
-            && (t.layout[0] != LAYOUT_COMMON
-                || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_UNORDERED_ACCESS) == 0));
-        let uav_clean = entered_uav
-            || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
-                && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS))
-            || (narrowed && prev_uav_clean && access_covers(t.access[0], ACCESS_UNORDERED_ACCESS));
-        let entered_srv = is_srv_layout(t.layout[1])
-            && !is_srv_layout(t.layout[0])
-            && (t.layout[0] != LAYOUT_COMMON
-                || (t.access[0] != ACCESS_COMMON && (t.access[0] & ACCESS_SHADER_RESOURCE) == 0));
-        let srv_clean = entered_srv
-            || (sync_covers(t.sync[0], SYNC_ALL_SHADING)
-                && access_covers(t.access[0], ACCESS_SHADER_RESOURCE))
-            || (narrowed && prev_srv_clean && (t.access[0] & ACCESS_SHADER_RESOURCE) != 0);
-        let effective_sync0 = if narrowed { orig_sync0 } else { t.sync[0] };
-        let entry = TrackedEntry {
-            stage_gen,
-            call_seq: 0,
-            sync_before: effective_sync0,
-            access_before: t.access[0],
-            sync_after: t.sync[1],
-            access_after: t.access[1],
-            cs_epoch,
-            gfx_read_epoch,
-            gfx_uav_epoch,
-            uav_clean,
-            srv_clean,
-            entered_uav,
-        };
-        if t.sub == WHOLE {
-            if self.tex_has_sub.remove(&tex_raw) {
-                self.tex_sub.retain(|&(r, _), _| r != tex_raw);
-            }
-            self.tex_whole.insert(tex_raw, entry);
-        } else {
-            self.tex_whole.remove(&tex_raw);
-            if self.tex_has_sub.contains(&tex_raw) {
-                self.tex_sub
-                    .retain(|&(r, s), _| r != tex_raw || s == t.sub || !sub_ranges_overlap(s, t.sub));
-            }
-            self.tex_sub.insert((tex_raw, t.sub), entry);
-            self.tex_has_sub.insert(tex_raw);
+            let entry = make_tex_entry(
+                t,
+                t.sync[0],
+                false,
+                0,
+                stage_gen,
+                cs_epoch,
+                gfx_read_epoch,
+                gfx_uav_epoch,
+            );
+            let (slot_idx, _, _) = self.find_or_insert_tex(t.resource as usize);
+            let slot = &mut self.tex_slots.as_deref_mut().unwrap()[slot_idx];
+            write_tex_slot(slot, slot_idx, t.sub, entry, &mut self.sub_dirty_slots);
         }
     }
 }
@@ -850,6 +1388,7 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
         return;
     }
     let mut out_len = 0usize;
+    let mut eligible_seen = false;
     for i in 0..textures.len() {
         let t = textures[i];
         let t_forbid = no_elide.as_deref().and_then(|v| v.get(i).copied()).unwrap_or(false);
@@ -860,7 +1399,7 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
             && t.sync[1] != SYNC_NONE
             && !t.discards_contents();
         let mut merged = false;
-        if eligible {
+        if eligible && eligible_seen {
             for j in 0..out_len {
                 let dst_forbid = no_elide.as_deref().and_then(|v| v.get(j).copied()).unwrap_or(false);
                 if dst_forbid {
@@ -887,11 +1426,16 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
             }
         }
         if !merged {
-            textures[out_len] = t;
-            if let Some(flags) = no_elide.as_deref_mut()
-                && out_len < flags.len()
-            {
-                flags[out_len] = t_forbid;
+            if out_len != i {
+                textures[out_len] = t;
+                if let Some(flags) = no_elide.as_deref_mut()
+                    && out_len < flags.len()
+                {
+                    flags[out_len] = t_forbid;
+                }
+            }
+            if eligible {
+                eligible_seen = true;
             }
             out_len += 1;
         }
@@ -4149,7 +4693,8 @@ mod scoped_copy_tests {
         }];
         tracker.process_textures(&mut t_whole, &[false], &[], 1, 1, 0, 0);
         assert_eq!(t_whole[0].sync[0], SYNC_ALL_SHADING);
-        assert!(!tracker.tex_sub.contains_key(&(res as usize, mip0)));
+        assert!(!tracker.has_tex_sub(res as usize, mip0));
+        assert!(tracker.has_tex_whole(res as usize));
 
         // CS runs again (`cs_epoch` 1 -> 2); mip0 falls back to fresh WHOLE entry, narrows, and removes `tex_whole`.
         let mut t_mip0 = vec![Texture {
@@ -4162,7 +4707,8 @@ mod scoped_copy_tests {
         }];
         tracker.process_textures(&mut t_mip0, &[false], &[], 1, 2, 0, 0);
         assert_eq!(t_mip0[0].sync[0], SYNC_COMPUTE_SHADING);
-        assert!(!tracker.tex_whole.contains_key(&(res as usize)));
+        assert!(!tracker.has_tex_whole(res as usize));
+        assert!(tracker.has_tex_sub(res as usize, mip0));
 
         // Subsequent WHOLE barrier must see no `tex_whole` entry and stay `SYNC_ALL_SHADING`.
         let mut t_whole2 = vec![Texture {
@@ -4233,5 +4779,196 @@ mod scoped_copy_tests {
         let mut k3 = vec![title_key];
         tracker.process_buffers(&mut b3, &mut k3, 1, 0, 0, 0);
         assert_eq!(b3.len(), 1);
+    }
+
+    #[test]
+    fn flat_tracker_clear_single_fast_path_and_growth() {
+        let mut tracker = ListBarrierTracker::default();
+        let host = 0x1_0000usize as *mut core::ffi::c_void;
+        let uav_buf = Buffer {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource: host,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let make_tex = |raw: usize, sub: [u32; 6]| Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            resource: raw as *mut core::ffi::c_void,
+            sub,
+            flags: 0,
+        };
+        let mip0 = [0, 1, 0, 1, 0, 1];
+        let mip1 = [1, 1, 0, 1, 0, 1];
+
+        // 1. Single-buffer & single-texture fast paths: miss -> elide -> narrow.
+        let mut b = vec![uav_buf];
+        let mut k = vec![0x2000usize];
+        tracker.process_buffers(&mut b, &mut k, 1, 0, 0, 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(tracker.buf_slots.as_deref().unwrap().len(), FLAT_INIT_CAP);
+
+        let mut b_elide = vec![uav_buf];
+        let mut k_elide = vec![0x2000usize];
+        tracker.process_buffers(&mut b_elide, &mut k_elide, 1, 0, 0, 0);
+        assert!(b_elide.is_empty());
+        assert!(k_elide.is_empty());
+
+        let mut b_narrow = vec![uav_buf];
+        let mut k_narrow = vec![0x2000usize];
+        tracker.process_buffers(&mut b_narrow, &mut k_narrow, 1, 1, 0, 0);
+        assert_eq!(b_narrow.len(), 1);
+        assert_eq!(b_narrow[0].sync[0], SYNC_COMPUTE_SHADING);
+
+        let tex0_raw = 0x3_0000usize;
+        let mut t = vec![make_tex(tex0_raw, mip0)];
+        tracker.process_textures(&mut t, &[false], &[], 1, 0, 0, 0);
+        assert_eq!(t.len(), 1);
+        assert!(tracker.has_tex_sub(tex0_raw, mip0));
+        assert!(!tracker.has_tex_whole(tex0_raw));
+        assert_eq!(tracker.tex_slots.as_deref().unwrap().len(), FLAT_INIT_CAP);
+
+        let mut t_elide = vec![make_tex(tex0_raw, mip0)];
+        tracker.process_textures(&mut t_elide, &[false], &[], 1, 0, 0, 0);
+        assert!(t_elide.is_empty());
+
+        let mut t_narrow = vec![make_tex(tex0_raw, mip0)];
+        tracker.process_textures(&mut t_narrow, &[false], &[], 1, 1, 0, 0);
+        assert_eq!(t_narrow.len(), 1);
+        assert_eq!(t_narrow[0].sync[0], SYNC_COMPUTE_SHADING);
+
+        // 2. O(1) generation-stamp `clear()` keeps <=512 tables, clears dirty subs, bumps stamps.
+        let prev_buf_stamp = tracker.buf_stamp;
+        let prev_tex_stamp = tracker.tex_stamp;
+        tracker.clear();
+        assert_eq!(tracker.buf_stamp, prev_buf_stamp + 1);
+        assert_eq!(tracker.tex_stamp, prev_tex_stamp + 1);
+        assert_eq!(tracker.buf_len, 0);
+        assert_eq!(tracker.tex_len, 0);
+        assert!(tracker.sub_dirty_slots.is_empty());
+        assert!(tracker.buf_slots.is_some());
+        assert!(tracker.tex_slots.is_some());
+        assert!(!tracker.has_tex_sub(tex0_raw, mip0));
+        assert!(tracker.tex_slots.as_deref().unwrap().iter().all(|s| s.subs.is_empty()));
+
+        // Re-inserting after `clear()` must NOT elide.
+        let mut b_fresh = vec![uav_buf];
+        let mut k_fresh = vec![0x2000usize];
+        tracker.process_buffers(&mut b_fresh, &mut k_fresh, 1, 0, 0, 0);
+        assert_eq!(b_fresh.len(), 1);
+
+        // 3. Table growth beyond 64 entries, including mid-Pass-2 rehash with trailing Pass-1 hits.
+        tracker.clear();
+        let prefill = 42usize;
+        let mut pre_bufs = vec![uav_buf; prefill];
+        let mut pre_keys: Vec<usize> = (0..prefill).map(|i| 0x10_0000 + i * 0x100).collect();
+        tracker.process_buffers(&mut pre_bufs, &mut pre_keys, 1, 0, 0, 0);
+        assert_eq!(tracker.buf_slots.as_deref().unwrap().len(), FLAT_INIT_CAP);
+
+        // Mix an existing hit (idx 0), 5 new misses forcing 64 -> 128 rehash mid-Pass-2, and a trailing hit (idx 1).
+        let mut mixed_bufs = vec![uav_buf; 7];
+        let mut mixed_keys = vec![
+            0x10_0000,
+            0x11_0000,
+            0x11_0100,
+            0x11_0200,
+            0x11_0300,
+            0x11_0400,
+            0x10_0100,
+        ];
+        tracker.process_buffers(&mut mixed_bufs, &mut mixed_keys, 1, 1, 0, 0);
+        assert_eq!(mixed_bufs.len(), 7);
+        assert_eq!(mixed_bufs[0].sync[0], SYNC_COMPUTE_SHADING);
+        assert_eq!(mixed_bufs[6].sync[0], SYNC_COMPUTE_SHADING);
+        assert_eq!(tracker.buf_slots.as_deref().unwrap().len(), 128);
+        // Repeating both hits at cs_epoch=1 must elide both, proving trailing hit updated its rehashed slot.
+        let mut verify_hits = vec![uav_buf; 2];
+        let mut verify_keys = vec![0x10_0000, 0x10_0100];
+        tracker.process_buffers(&mut verify_hits, &mut verify_keys, 1, 1, 0, 0);
+        assert!(verify_hits.is_empty());
+
+        tracker.clear();
+        let count = 100usize;
+        let mut bufs = vec![uav_buf; count];
+        let mut keys: Vec<usize> = (0..count).map(|i| 0x10_0000 + i * 0x100).collect();
+        tracker.process_buffers(&mut bufs, &mut keys, 1, 0, 0, 0);
+        assert_eq!(bufs.len(), count);
+        assert_eq!(tracker.buf_len, count);
+        assert!(tracker.buf_slots.as_deref().unwrap().len() >= 128);
+
+        // Immediate repeat elides every single entry across the grown table.
+        let mut bufs2 = vec![uav_buf; count];
+        let mut keys2: Vec<usize> = (0..count).map(|i| 0x10_0000 + i * 0x100).collect();
+        tracker.process_buffers(&mut bufs2, &mut keys2, 1, 0, 0, 0);
+        assert!(bufs2.is_empty());
+
+        // Textures: 100 distinct textures mixing WHOLE and subresource entries.
+        let mut texs: Vec<Texture> = (0..count)
+            .map(|i| make_tex(0x20_0000 + i * 0x100, if (i & 1) == 0 { WHOLE } else { mip0 }))
+            .collect();
+        let no_elide = vec![false; count];
+        tracker.process_textures(&mut texs, &no_elide, &[], 1, 0, 0, 0);
+        assert_eq!(texs.len(), count);
+        assert_eq!(tracker.tex_len, count);
+        assert!(tracker.tex_slots.as_deref().unwrap().len() >= 128);
+        for i in 0..count {
+            let raw = 0x20_0000 + i * 0x100;
+            if (i & 1) == 0 {
+                assert!(tracker.has_tex_whole(raw));
+            } else {
+                assert!(tracker.has_tex_sub(raw, mip0));
+            }
+        }
+        // After CS runs, all 100 textures narrow (and odd ones can also track mip1 alongside mip0).
+        let mut texs_cs: Vec<Texture> = (0..count)
+            .map(|i| make_tex(0x20_0000 + i * 0x100, if (i & 1) == 0 { WHOLE } else { mip0 }))
+            .collect();
+        tracker.process_textures(&mut texs_cs, &no_elide, &[], 1, 1, 0, 0);
+        assert!(texs_cs.iter().all(|t| t.sync[0] == SYNC_COMPUTE_SHADING));
+        let mut t_mip1 = vec![make_tex(0x20_0100, mip1)];
+        tracker.process_textures(&mut t_mip1, &[false], &[], 1, 1, 0, 0);
+        assert!(tracker.has_tex_sub(0x20_0100, mip0));
+        assert!(tracker.has_tex_sub(0x20_0100, mip1));
+
+        // 4. Growth past 512 slots drops back to `None` on `clear()`.
+        tracker.clear();
+        let big = 400usize;
+        let mut big_bufs = vec![uav_buf; big];
+        let mut big_keys: Vec<usize> = (0..big).map(|i| 0x40_0000 + i * 0x40).collect();
+        tracker.process_buffers(&mut big_bufs, &mut big_keys, 1, 0, 0, 0);
+        assert!(tracker.buf_slots.as_deref().unwrap().len() > FLAT_MAX_KEEP_CAP);
+
+        let mut big_texs: Vec<Texture> = (0..big)
+            .map(|i| make_tex(0x50_0000 + i * 0x40, if (i & 3) == 0 { mip0 } else { WHOLE }))
+            .collect();
+        let big_no_elide = vec![false; big];
+        tracker.process_textures(&mut big_texs, &big_no_elide, &[], 1, 0, 0, 0);
+        assert!(tracker.tex_slots.as_deref().unwrap().len() > FLAT_MAX_KEEP_CAP);
+
+        tracker.clear();
+        assert!(tracker.buf_slots.is_none());
+        assert!(tracker.tex_slots.is_none());
+        assert_eq!(tracker.buf_len, 0);
+        assert_eq!(tracker.tex_len, 0);
+        assert!(tracker.sub_dirty_slots.is_empty());
+
+        // 5. `u32::MAX` stamp wrap zeros slot stamps and resets stamp to 1.
+        let mut b_wrap = vec![uav_buf];
+        let mut k_wrap = vec![0x7770usize];
+        tracker.process_buffers(&mut b_wrap, &mut k_wrap, 1, 0, 0, 0);
+        let mut t_wrap = vec![make_tex(0x8880, WHOLE)];
+        tracker.process_textures(&mut t_wrap, &[false], &[], 1, 0, 0, 0);
+        tracker.buf_stamp = u32::MAX;
+        tracker.tex_stamp = u32::MAX;
+        tracker.clear();
+        assert_eq!(tracker.buf_stamp, 1);
+        assert_eq!(tracker.tex_stamp, 1);
+        assert!(!tracker.has_tex_whole(0x8880));
+        let mut b_after_wrap = vec![uav_buf];
+        let mut k_after_wrap = vec![0x7770usize];
+        tracker.process_buffers(&mut b_after_wrap, &mut k_after_wrap, 1, 0, 0, 0);
+        assert_eq!(b_after_wrap.len(), 1);
     }
 }

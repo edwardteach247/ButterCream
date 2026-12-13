@@ -178,34 +178,73 @@ static OWNED_POOL_SPANS: [(AtomicUsize, AtomicUsize); OWNED_POOL_INLINE] =
 static OWNED_TAKEN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OWNED_TAKEN_MAX: AtomicUsize = AtomicUsize::new(0);
 
-/// Lock-free 8 KiB occupancy bitmap over a 4 GiB window at 64 KiB page
-/// granularity covering taken WC-heap buffers (`Owner::Taken`). A zero bit
-/// guarantees no taken buffer overlaps that 64 KiB page, eliminating `OWNED`
-/// `RwLock` + `BTreeMap` lookups for non-taken WC-heap gaps.
+/// Lock-free 32 KiB occupancy bitmaps over up to [`TAKEN_CHUNKS`] disjoint
+/// 4 GiB-aligned chunks (`addr >> 32`) at 64 KiB page granularity covering taken
+/// buffers (`Owner::Taken`, e.g. WC-heap buffers and coherent readback objects in
+/// separate 4 GiB virtual address regions). A zero bit guarantees no taken buffer
+/// overlaps that 64 KiB page, eliminating `OWNED` `RwLock` + `BTreeMap` lookups
+/// for non-taken gaps.
 const TAKEN_PAGE_SHIFT: usize = 16; // 64 KiB pages
 const TAKEN_PAGE_SIZE: usize = 1 << TAKEN_PAGE_SHIFT;
 const TAKEN_PAGE_WORDS: usize = 1024; // 65,536 pages = 4 GiB
-const TAKEN_PAGE_SPAN: usize = TAKEN_PAGE_WORDS * 64 * TAKEN_PAGE_SIZE;
-static TAKEN_PAGE_BASE: AtomicUsize = AtomicUsize::new(0);
-static TAKEN_PAGES: [AtomicU64; TAKEN_PAGE_WORDS] = [const { AtomicU64::new(0) }; TAKEN_PAGE_WORDS];
+const TAKEN_PAGE_PAGES: usize = TAKEN_PAGE_WORDS * 64;
+const TAKEN_CHUNK_SHIFT: usize = 32;
+const TAKEN_CHUNK_SIZE: usize = 1usize << TAKEN_CHUNK_SHIFT;
+const TAKEN_CHUNK_MASK: usize = TAKEN_CHUNK_SIZE - 1;
+const TAKEN_CHUNKS: usize = 4;
 
-/// Inline seqlock-guarded list of `Owner::Taken` spans lying outside the 4 GiB
-/// `TAKEN_PAGES` WC-heap window (e.g., coherent-heap readback buffers). Prevents
-/// a single coherent readback from poisoning the 64 KiB bitmap for the whole run.
-const TAKEN_OVERFLOW_INLINE: usize = 32;
+const fn zero_chunk_bits() -> [AtomicU64; TAKEN_PAGE_WORDS] {
+    [const { AtomicU64::new(0) }; TAKEN_PAGE_WORDS]
+}
+
+static TAKEN_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_CHUNK_IDS: [AtomicUsize; TAKEN_CHUNKS] = [const { AtomicUsize::new(0) }; TAKEN_CHUNKS];
+static TAKEN_CHUNK_BITS: [[AtomicU64; TAKEN_PAGE_WORDS]; TAKEN_CHUNKS] = [const { zero_chunk_bits() }; TAKEN_CHUNKS];
+
+/// Inline seqlock-guarded fallback list of `Owner::Taken` spans lying outside the
+/// [`TAKEN_CHUNKS`] tracked 4 GiB chunks. Empty (`TAKEN_OVERFLOW_COUNT == 0`) in
+/// normal operation when taken buffers live in at most 4 distinct 4 GiB regions.
+const TAKEN_OVERFLOW_INLINE: usize = 128;
 static TAKEN_OVERFLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TAKEN_OVERFLOW_SPANS: [(AtomicUsize, AtomicUsize); TAKEN_OVERFLOW_INLINE] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; TAKEN_OVERFLOW_INLINE];
 
+#[inline]
+fn find_taken_chunk(n: usize, cid: usize) -> Option<usize> {
+    for i in 0..n {
+        if TAKEN_CHUNK_IDS[i].load(Relaxed) == cid {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn span_covered_by_chunks(n: usize, start: usize, end: usize) -> bool {
+    if start >= end {
+        return true;
+    }
+    let c0 = start >> TAKEN_CHUNK_SHIFT;
+    let c1 = (end - 1) >> TAKEN_CHUNK_SHIFT;
+    if c1 - c0 >= n {
+        return false;
+    }
+    for c in c0..=c1 {
+        if find_taken_chunk(n, c).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Rebuilds [`TAKEN_OVERFLOW_SPANS`] from `owned` for all `Owner::Taken` entries
-/// outside `[base, base + TAKEN_PAGE_SPAN)`. Must hold `OWNED.write()`.
-fn owned_publish_taken_overflow(owned: &BTreeMap<usize, (usize, Owner)>, base: usize) {
-    let base_end = if base == 0 { 0 } else { base.saturating_add(TAKEN_PAGE_SPAN) };
+/// not fully covered by [`TAKEN_CHUNK_IDS`]. Must hold `OWNED.write()`.
+fn owned_publish_taken_overflow(owned: &BTreeMap<usize, (usize, Owner)>) {
+    let n = TAKEN_CHUNK_COUNT.load(Relaxed);
     let mut spans = [(0usize, 0usize); TAKEN_OVERFLOW_INLINE];
     let mut count = 0usize;
     let mut overflow = false;
     for (&s, &(e, o)) in owned {
-        if o == Owner::Taken && (base == 0 || s < base || e > base_end) {
+        if o == Owner::Taken && !span_covered_by_chunks(n, s, e) {
             if count < TAKEN_OVERFLOW_INLINE {
                 spans[count] = (s, e);
                 count += 1;
@@ -219,77 +258,128 @@ fn owned_publish_taken_overflow(owned: &BTreeMap<usize, (usize, Owner)>, base: u
     OWNED_SEQ.store(seq.wrapping_add(1), Release);
     std::sync::atomic::fence(Release);
     if overflow {
-        TAKEN_OVERFLOW_COUNT.store(usize::MAX, Relaxed);
+        TAKEN_OVERFLOW_COUNT.store(usize::MAX, Release);
     } else {
         for (i, &(s, e)) in spans.iter().enumerate().take(count) {
             TAKEN_OVERFLOW_SPANS[i].0.store(s, Relaxed);
             TAKEN_OVERFLOW_SPANS[i].1.store(e, Relaxed);
         }
-        TAKEN_OVERFLOW_COUNT.store(count, Relaxed);
+        TAKEN_OVERFLOW_COUNT.store(count, Release);
     }
     OWNED_SEQ.store(seq.wrapping_add(2), Release);
 }
 
-/// Marks pages covered by `[start, end)` in [`TAKEN_PAGES`], or records the span
-/// in [`TAKEN_OVERFLOW_SPANS`] if outside the 4 GiB WC bitmap window. Must hold `OWNED.write()`.
-fn taken_pages_add(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
-    let mut base = TAKEN_PAGE_BASE.load(Relaxed);
-    if base == 0 {
-        let wc_base = if WC_HEAPS.count.load(Acquire) > 0 {
-            WC_HEAPS.slots[0].0.load(Relaxed) & !(TAKEN_PAGE_SIZE - 1)
-        } else {
-            0
-        };
-        base = if wc_base != 0 { wc_base } else { start & !(TAKEN_PAGE_SIZE - 1) };
-        TAKEN_PAGE_BASE.store(base, Release);
-    }
-    if start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
-        owned_publish_taken_overflow(owned, base);
-        return;
-    }
-    let first = (start - base) >> TAKEN_PAGE_SHIFT;
-    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
+fn set_chunk_bits(bits: &[AtomicU64; TAKEN_PAGE_WORDS], first: usize, last: usize) {
     let w0 = first >> 6;
     let w1 = last >> 6;
     if w0 == w1 {
-        let bits = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
-        TAKEN_PAGES[w0].fetch_or(bits, Release);
+        let mask = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
+        bits[w0].fetch_or(mask, Release);
     } else {
-        TAKEN_PAGES[w0].fetch_or(u64::MAX << (first & 63), Release);
+        bits[w0].fetch_or(u64::MAX << (first & 63), Release);
         for w in (w0 + 1)..w1 {
-            TAKEN_PAGES[w].store(u64::MAX, Release);
+            bits[w].store(u64::MAX, Release);
         }
-        TAKEN_PAGES[w1].fetch_or(u64::MAX >> (63 - (last & 63)), Release);
+        bits[w1].fetch_or(u64::MAX >> (63 - (last & 63)), Release);
     }
 }
 
-/// Clears any page bit in `[start, end)` that no remaining `Owner::Taken` entry
-/// in `owned` overlaps. Must hold `OWNED.write()` after removing `start`.
-fn taken_pages_remove(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
-    let base = TAKEN_PAGE_BASE.load(Relaxed);
-    if base == 0 || start < base || end > base.saturating_add(TAKEN_PAGE_SPAN) {
-        owned_publish_taken_overflow(owned, base);
-        return;
-    }
-    let first = (start - base) >> TAKEN_PAGE_SHIFT;
-    let last = (end - 1 - base) >> TAKEN_PAGE_SHIFT;
-    for page in first..=last {
-        let p_start = base + (page << TAKEN_PAGE_SHIFT);
-        let p_end = p_start + TAKEN_PAGE_SIZE;
-        if !meeting(owned, p_start, p_end).any(|r| r.2 == Owner::Taken) {
-            TAKEN_PAGES[page >> 6].fetch_and(!(1u64 << (page & 63)), Release);
-        }
-    }
-}
-
-/// Returns `true` if `[at, end)` is guaranteed to overlap NO out-of-window
-/// `Owner::Taken` buffer in [`TAKEN_OVERFLOW_SPANS`].
 #[inline]
-fn taken_overflow_empty(at: usize, end: usize) -> bool {
-    // Fast lock-free check: 0 overflow spans needs no seqlock read.
-    if TAKEN_OVERFLOW_COUNT.load(Acquire) == 0 {
-        return true;
+fn chunk_bits_empty(bits: &[AtomicU64; TAKEN_PAGE_WORDS], first: usize, last: usize) -> bool {
+    if last - first > 256 {
+        return false;
     }
+    let w0 = first >> 6;
+    let w1 = last >> 6;
+    if w0 == w1 {
+        let mask = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
+        return bits[w0].load(Acquire) & mask == 0;
+    }
+    if bits[w0].load(Acquire) & (u64::MAX << (first & 63)) != 0 {
+        return false;
+    }
+    for w in (w0 + 1)..w1 {
+        if bits[w].load(Acquire) != 0 {
+            return false;
+        }
+    }
+    bits[w1].load(Acquire) & (u64::MAX >> (63 - (last & 63))) == 0
+}
+
+/// Marks 64 KiB pages covered by `[start, end)` across 4 GiB-aligned chunks in
+/// [`TAKEN_CHUNK_BITS`], allocating new chunk slots before publishing
+/// `TAKEN_CHUNK_COUNT` (`Release`), or falling back to [`TAKEN_OVERFLOW_SPANS`]
+/// if more than [`TAKEN_CHUNKS`] distinct 4 GiB chunks hold taken buffers.
+/// Must hold `OWNED.write()` and run BEFORE updating `OWNED_TAKEN_MIN`/`MAX`.
+fn taken_pages_add(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
+    let mut n = TAKEN_CHUNK_COUNT.load(Relaxed);
+    let mut overflow = false;
+    let mut cur = start;
+    while cur < end {
+        let cid = cur >> TAKEN_CHUNK_SHIFT;
+        let chunk_base = cid << TAKEN_CHUNK_SHIFT;
+        let seg_end = match chunk_base.checked_add(TAKEN_CHUNK_SIZE) {
+            Some(next) => end.min(next),
+            None => end,
+        };
+        let first = (cur & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+        let last = ((seg_end - 1) & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+        if let Some(idx) = find_taken_chunk(n, cid) {
+            set_chunk_bits(&TAKEN_CHUNK_BITS[idx], first, last);
+        } else if n < TAKEN_CHUNKS {
+            let idx = n;
+            TAKEN_CHUNK_IDS[idx].store(cid, Relaxed);
+            set_chunk_bits(&TAKEN_CHUNK_BITS[idx], first, last);
+            n = idx + 1;
+            TAKEN_CHUNK_COUNT.store(n, Release);
+        } else {
+            overflow = true;
+        }
+        cur = seg_end;
+    }
+    if overflow {
+        owned_publish_taken_overflow(owned);
+    }
+}
+
+/// Clears any 64 KiB page bit in `[start, end)` that no remaining `Owner::Taken`
+/// entry in `owned` overlaps. Must hold `OWNED.write()` after removing `start`.
+fn taken_pages_remove(owned: &BTreeMap<usize, (usize, Owner)>, start: usize, end: usize) {
+    let n = TAKEN_CHUNK_COUNT.load(Relaxed);
+    let mut overflow = false;
+    let mut cur = start;
+    while cur < end {
+        let cid = cur >> TAKEN_CHUNK_SHIFT;
+        let chunk_base = cid << TAKEN_CHUNK_SHIFT;
+        let seg_end = match chunk_base.checked_add(TAKEN_CHUNK_SIZE) {
+            Some(next) => end.min(next),
+            None => end,
+        };
+        if let Some(idx) = find_taken_chunk(n, cid) {
+            let first = (cur & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+            let last = ((seg_end - 1) & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+            for page in first..=last {
+                let p_start = chunk_base + (page << TAKEN_PAGE_SHIFT);
+                let p_end = p_start.saturating_add(TAKEN_PAGE_SIZE);
+                if !meeting(owned, p_start, p_end).any(|r| r.2 == Owner::Taken) {
+                    TAKEN_CHUNK_BITS[idx][page >> 6].fetch_and(!(1u64 << (page & 63)), Release);
+                }
+            }
+        } else {
+            overflow = true;
+        }
+        cur = seg_end;
+    }
+    if overflow {
+        owned_publish_taken_overflow(owned);
+    }
+}
+
+/// Returns `true` if `[at, end)` is guaranteed to overlap NO out-of-chunk
+/// `Owner::Taken` buffer in [`TAKEN_OVERFLOW_SPANS`].
+#[cold]
+#[inline(never)]
+fn taken_overflow_empty(at: usize, end: usize) -> bool {
     loop {
         let s1 = OWNED_SEQ.load(Acquire);
         if s1 & 1 != 0 {
@@ -317,48 +407,48 @@ fn taken_overflow_empty(at: usize, end: usize) -> bool {
 }
 
 /// Returns `true` if `[at, end)` is guaranteed to overlap NO `Owner::Taken`
-/// buffer according to [`TAKEN_OVERFLOW_SPANS`] + the lock-free 64 KiB page bitmap.
+/// buffer according to [`TAKEN_OVERFLOW_SPANS`] + the lock-free 4-chunk 64 KiB
+/// page bitmaps ([`TAKEN_CHUNK_BITS`]).
 #[inline]
 fn taken_pages_empty(at: usize, end: usize) -> bool {
-    if !taken_overflow_empty(at, end) {
-        return false;
-    }
-    let base = TAKEN_PAGE_BASE.load(Acquire);
-    if base == 0 {
-        return false;
-    }
-    let base_end = base.saturating_add(TAKEN_PAGE_SPAN);
-    // Completely outside the 4 GiB bitmap window, and all out-of-window taken
-    // spans were checked above: guaranteed empty.
-    if end <= base || at >= base_end {
+    if at >= end {
         return true;
     }
-    let clipped_at = at.max(base);
-    let clipped_end = end.min(base_end);
-    let first = (clipped_at - base) >> TAKEN_PAGE_SHIFT;
-    let last = (clipped_end - 1 - base) >> TAKEN_PAGE_SHIFT;
-    if last - first > 256 {
+    if TAKEN_OVERFLOW_COUNT.load(Acquire) != 0 && !taken_overflow_empty(at, end) {
         return false;
     }
-    let w0 = first >> 6;
-    let w1 = last >> 6;
-    if w0 == w1 {
-        let mask = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
-        return TAKEN_PAGES[w0].load(Acquire) & mask == 0;
+    let n = TAKEN_CHUNK_COUNT.load(Acquire);
+    if n == 0 {
+        return true;
     }
-    if TAKEN_PAGES[w0].load(Acquire) & (u64::MAX << (first & 63)) != 0 {
+    let c0 = at >> TAKEN_CHUNK_SHIFT;
+    let c1 = (end - 1) >> TAKEN_CHUNK_SHIFT;
+    if c0 == c1 {
+        let Some(idx) = find_taken_chunk(n, c0) else {
+            return true;
+        };
+        let first = (at & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+        let last = ((end - 1) & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT;
+        return chunk_bits_empty(&TAKEN_CHUNK_BITS[idx], first, last);
+    }
+    if c1 - c0 >= TAKEN_CHUNKS {
         return false;
     }
-    for w in (w0 + 1)..w1 {
-        if TAKEN_PAGES[w].load(Acquire) != 0 {
+    for c in c0..=c1 {
+        let Some(idx) = find_taken_chunk(n, c) else {
+            continue;
+        };
+        let first = if c == c0 { (at & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT } else { 0 };
+        let last = if c == c1 { ((end - 1) & TAKEN_CHUNK_MASK) >> TAKEN_PAGE_SHIFT } else { TAKEN_PAGE_PAGES - 1 };
+        if !chunk_bits_empty(&TAKEN_CHUNK_BITS[idx], first, last) {
             return false;
         }
     }
-    TAKEN_PAGES[w1].load(Acquire) & (u64::MAX >> (63 - (last & 63))) == 0
+    true
 }
 
 /// Lightweight seqlock read of `(OWNED_TAKEN_MIN, OWNED_TAKEN_MAX)` only,
-/// skipping the 8-slot `pools` array initialization and loads for taken-only queries.
+/// skipping pool span loads for taken-only queries.
 #[inline]
 fn taken_bounds_snapshot() -> (usize, usize) {
     loop {
@@ -377,16 +467,17 @@ fn taken_bounds_snapshot() -> (usize, usize) {
 }
 
 #[derive(Clone, Copy)]
-struct OwnedSnapshot {
-    pool_count: usize,
-    pool_overflow: bool,
-    pools: [(usize, usize); OWNED_POOL_INLINE],
-    taken_min: usize,
-    taken_max: usize,
+enum PoolCheck {
+    /// `[at, end)` overlaps an inline alias-pool span (`all_inside` => wholly contained).
+    Hit { all_inside: bool },
+    /// No inline alias-pool span overlaps `[at, end)`.
+    Miss { pool_overflow: bool, taken_min: usize, taken_max: usize },
 }
 
+/// Seqlock check of `OWNED_POOL_SPANS[..count]` + `(OWNED_TAKEN_MIN, OWNED_TAKEN_MAX)`
+/// scanned directly inside the retry loop with zero stack array initialization.
 #[inline]
-fn owned_snapshot() -> OwnedSnapshot {
+fn pool_check_and_taken_bounds(at: usize, end: usize) -> PoolCheck {
     loop {
         let s1 = OWNED_SEQ.load(Acquire);
         if s1 & 1 != 0 {
@@ -396,15 +487,29 @@ fn owned_snapshot() -> OwnedSnapshot {
         let raw_count = OWNED_POOL_COUNT.load(Relaxed);
         let pool_overflow = raw_count > OWNED_POOL_INLINE;
         let pool_count = if pool_overflow { 0 } else { raw_count };
-        let mut pools = [(0usize, 0usize); OWNED_POOL_INLINE];
-        for (i, slot) in pools.iter_mut().enumerate().take(pool_count) {
-            *slot = (OWNED_POOL_SPANS[i].0.load(Relaxed), OWNED_POOL_SPANS[i].1.load(Relaxed));
+        let mut hit = false;
+        let mut all_inside = false;
+        for i in 0..pool_count {
+            let s = OWNED_POOL_SPANS[i].0.load(Relaxed);
+            let e = OWNED_POOL_SPANS[i].1.load(Relaxed);
+            if s < end && at < e {
+                hit = true;
+                all_inside = s <= at && end <= e;
+                break;
+            }
         }
-        let taken_min = OWNED_TAKEN_MIN.load(Relaxed);
-        let taken_max = OWNED_TAKEN_MAX.load(Relaxed);
+        let (taken_min, taken_max) = if hit {
+            (0, 0)
+        } else {
+            (OWNED_TAKEN_MIN.load(Relaxed), OWNED_TAKEN_MAX.load(Relaxed))
+        };
         std::sync::atomic::fence(Acquire);
         if OWNED_SEQ.load(Relaxed) == s1 {
-            return OwnedSnapshot { pool_count, pool_overflow, pools, taken_min, taken_max };
+            return if hit {
+                PoolCheck::Hit { all_inside }
+            } else {
+                PoolCheck::Miss { pool_overflow, taken_min, taken_max }
+            };
         }
     }
 }
@@ -762,16 +867,15 @@ pub(crate) fn ownership(at: usize, len: usize) -> (bool, bool) {
         return (false, false);
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    for &(s, e) in &snap.pools[..snap.pool_count] {
-        if s < end && at < e {
-            return (s <= at && end <= e, true);
+    match pool_check_and_taken_bounds(at, end) {
+        PoolCheck::Hit { all_inside } => (all_inside, true),
+        PoolCheck::Miss { pool_overflow, taken_min, taken_max } => {
+            if !pool_overflow && (end <= taken_min || at >= taken_max || taken_pages_empty(at, end)) {
+                return (false, false);
+            }
+            ownership_slow(at, end)
         }
     }
-    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
-        return (false, false);
-    }
-    ownership_slow(at, end)
 }
 
 /// Whether all of `[at, at + len)` is memory the GPU owns;
@@ -782,78 +886,104 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    for &(s, e) in &snap.pools[..snap.pool_count] {
-        if s <= at && end <= e {
-            return true;
+    match pool_check_and_taken_bounds(at, end) {
+        PoolCheck::Hit { all_inside } => all_inside,
+        PoolCheck::Miss { pool_overflow, taken_min, taken_max } => {
+            if !pool_overflow && (end <= taken_min || at >= taken_max || taken_pages_empty(at, end)) {
+                return false;
+            }
+            owned_slow(at, end)
         }
     }
-    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
-        return false;
-    }
-    owned_slow(at, end)
 }
 
-const OWNED_TLS_SLOTS: usize = 16;
+const OWNED_TLS_SETS: usize = 64;
+const OWNED_TLS_MASK: usize = OWNED_TLS_SETS - 1;
 const OWNED_ENTRY_EMPTY: u8 = 0;
 /// Unowned gap `[start, end)` containing no `OWNED` entry at all.
 const OWNED_ENTRY_GAP: u8 = 1;
 /// Contiguous `OWNED` entry `[start, end)` (`owner == 0` Pool, `1` Taken).
 const OWNED_ENTRY_SPAN: u8 = 2;
 
-struct OwnedTlsCache {
+#[derive(Clone, Copy)]
+struct OwnedTlsWay {
     epoch: u64,
-    len: u8,
-    slots: [(u8, u8, usize, usize); OWNED_TLS_SLOTS],
+    kind: u8,
+    owner: u8,
+    start: usize,
+    end: usize,
+}
+
+impl OwnedTlsWay {
+    const EMPTY: Self = Self {
+        epoch: u64::MAX,
+        kind: OWNED_ENTRY_EMPTY,
+        owner: 0,
+        start: 0,
+        end: 0,
+    };
+}
+
+struct OwnedTlsCache {
+    /// 64 sets x 2 ways (64 bytes per set = 1 cache line), indexed by `(at >> 12) & 63`.
+    sets: [[OwnedTlsWay; 2]; OWNED_TLS_SETS],
+    /// 1-bit LRU victim way (`0` or `1`) per set.
+    lru: u64,
 }
 
 impl OwnedTlsCache {
     const fn new() -> Self {
         Self {
-            epoch: u64::MAX,
-            len: 0,
-            slots: [(OWNED_ENTRY_EMPTY, 0, 0, 0); OWNED_TLS_SLOTS],
+            sets: [[OwnedTlsWay::EMPTY; 2]; OWNED_TLS_SETS],
+            lru: 0,
         }
     }
 }
 
 thread_local! {
-    /// Per-thread 16-entry MRU interval cache for `OWNED` slow-path queries (caching
-    /// both whole owned spans and maximal unowned gaps), invalidated lock-free
-    /// by `OWNED_GEN`.
+    /// Per-thread O(1) 64-set x 2-way (128-entry) 4 KiB-page-indexed interval cache
+    /// for `OWNED` slow-path queries (caching both whole owned spans and maximal
+    /// unowned gaps), invalidated lock-free in O(1) via per-way `epoch != OWNED_GEN`.
     static OWNED_TLS: std::cell::UnsafeCell<OwnedTlsCache> = const {
         std::cell::UnsafeCell::new(OwnedTlsCache::new())
     };
 }
 
 #[inline]
-fn owned_tls_store(g: u64, kind: u8, owner: u8, start: usize, end: usize) {
+fn owned_tls_store(at: usize, way: OwnedTlsWay) {
+    let set = (at >> 12) & OWNED_TLS_MASK;
+    let bit = 1u64 << set;
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
         let c = unsafe { &mut *cell.get() };
-        if c.epoch != g {
-            c.epoch = g;
-            c.len = 0;
-        }
-        let n = c.len as usize;
-        for i in 0..n {
-            let (k, _, s, e) = c.slots[i];
-            if k == kind && s == start && e == end {
-                if i > 0 {
-                    c.slots.swap(0, i);
+        let ways = &mut c.sets[set];
+        for (i, w) in ways.iter().enumerate() {
+            if w.epoch == way.epoch
+                && w.kind == way.kind
+                && w.owner == way.owner
+                && w.start == way.start
+                && w.end == way.end
+            {
+                if i == 0 {
+                    c.lru |= bit;
+                } else {
+                    c.lru &= !bit;
                 }
                 return;
             }
         }
-        if n < OWNED_TLS_SLOTS {
-            c.slots[n] = (kind, owner, start, end);
-            c.len = (n + 1) as u8;
-            if n > 0 {
-                c.slots.swap(0, n);
-            }
+        let victim = if ways[0].epoch != way.epoch {
+            0
+        } else if ways[1].epoch != way.epoch {
+            1
         } else {
-            c.slots.copy_within(0..OWNED_TLS_SLOTS - 1, 1);
-            c.slots[0] = (kind, owner, start, end);
+            usize::from((c.lru & bit) != 0)
+        };
+        ways[victim] = way;
+        if victim == 0 {
+            c.lru |= bit;
+        } else {
+            c.lru &= !bit;
         }
     });
 }
@@ -861,27 +991,32 @@ fn owned_tls_store(g: u64, kind: u8, owner: u8, start: usize, end: usize) {
 #[inline]
 fn owned_tls_ownership(at: usize, end: usize) -> Option<(bool, bool)> {
     let g = OWNED_GEN.load(Acquire);
+    let set = (at >> 12) & OWNED_TLS_MASK;
+    let bit = 1u64 << set;
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
         let c = unsafe { &mut *cell.get() };
-        if c.epoch != g {
-            return None;
-        }
-        let n = c.len as usize;
-        for i in 0..n {
-            let (k, _, s, e) = c.slots[i];
-            match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+        for i in 0..2 {
+            let w = c.sets[set][i];
+            if w.epoch != g {
+                continue;
+            }
+            match w.kind {
+                OWNED_ENTRY_GAP if w.start <= at && end <= w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
                     return Some((false, false));
                 }
-                OWNED_ENTRY_SPAN if s < end && at < e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+                OWNED_ENTRY_SPAN if w.start < end && at < w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
-                    return Some((s <= at && end <= e, true));
+                    return Some((w.start <= at && end <= w.end, true));
                 }
                 _ => {}
             }
@@ -893,31 +1028,38 @@ fn owned_tls_ownership(at: usize, end: usize) -> Option<(bool, bool)> {
 #[inline]
 fn owned_tls_touches_taken(at: usize, end: usize) -> Option<bool> {
     let g = OWNED_GEN.load(Acquire);
+    let set = (at >> 12) & OWNED_TLS_MASK;
+    let bit = 1u64 << set;
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
         let c = unsafe { &mut *cell.get() };
-        if c.epoch != g {
-            return None;
-        }
-        let n = c.len as usize;
-        for i in 0..n {
-            let (k, owner, s, e) = c.slots[i];
-            match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+        for i in 0..2 {
+            let w = c.sets[set][i];
+            if w.epoch != g {
+                continue;
+            }
+            match w.kind {
+                OWNED_ENTRY_GAP if w.start <= at && end <= w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
                     return Some(false);
                 }
-                OWNED_ENTRY_SPAN if owner == 1 && s < end && at < e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+                OWNED_ENTRY_SPAN if w.owner == 1 && w.start < end && at < w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
                     return Some(true);
                 }
-                OWNED_ENTRY_SPAN if owner == 0 && s <= at && end <= e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+                OWNED_ENTRY_SPAN if w.owner == 0 && w.start <= at && end <= w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
                     return Some(false);
                 }
@@ -931,27 +1073,32 @@ fn owned_tls_touches_taken(at: usize, end: usize) -> Option<bool> {
 #[inline]
 fn owned_tls_in_taken(at: usize, end: usize) -> Option<bool> {
     let g = OWNED_GEN.load(Acquire);
+    let set = (at >> 12) & OWNED_TLS_MASK;
+    let bit = 1u64 << set;
     OWNED_TLS.with(|cell| {
         // SAFETY: thread-local cell accessed only inside non-reentrant leaf helpers.
         let c = unsafe { &mut *cell.get() };
-        if c.epoch != g {
-            return None;
-        }
-        let n = c.len as usize;
-        for i in 0..n {
-            let (k, owner, s, e) = c.slots[i];
-            match k {
-                OWNED_ENTRY_GAP if s <= at && end <= e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+        for i in 0..2 {
+            let w = c.sets[set][i];
+            if w.epoch != g {
+                continue;
+            }
+            match w.kind {
+                OWNED_ENTRY_GAP if w.start <= at && end <= w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
                     return Some(false);
                 }
-                OWNED_ENTRY_SPAN if s < end && at < e => {
-                    if i > 0 {
-                        c.slots.swap(0, i);
+                OWNED_ENTRY_SPAN if w.start < end && at < w.end => {
+                    if i == 0 {
+                        c.lru |= bit;
+                    } else {
+                        c.lru &= !bit;
                     }
-                    return Some(owner == 1 && s <= at && end <= e);
+                    return Some(w.owner == 1 && w.start <= at && end <= w.end);
                 }
                 _ => {}
             }
@@ -979,18 +1126,30 @@ fn ownership_slow(at: usize, end: usize) -> (bool, bool) {
     {
         let res = (end <= e, true);
         drop(map);
-        owned_tls_store(g, OWNED_ENTRY_SPAN, owner_tag(o), s, e);
+        owned_tls_store(
+            at,
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: owner_tag(o), start: s, end: e },
+        );
         return res;
     }
     let gap_lo = prev.map_or(0, |(_, &(e, _))| e);
     let next = map.range(at..).next();
     let (res, entry) = match next {
-        Some((&ns, &(ne, no))) if ns < end => ((false, true), (OWNED_ENTRY_SPAN, owner_tag(no), ns, ne)),
-        Some((&ns, _)) => ((false, false), (OWNED_ENTRY_GAP, 0, gap_lo, ns)),
-        None => ((false, false), (OWNED_ENTRY_GAP, 0, gap_lo, usize::MAX)),
+        Some((&ns, &(ne, no))) if ns < end => (
+            (false, true),
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: owner_tag(no), start: ns, end: ne },
+        ),
+        Some((&ns, _)) => (
+            (false, false),
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_GAP, owner: 0, start: gap_lo, end: ns },
+        ),
+        None => (
+            (false, false),
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_GAP, owner: 0, start: gap_lo, end: usize::MAX },
+        ),
     };
     drop(map);
-    owned_tls_store(g, entry.0, entry.1, entry.2, entry.3);
+    owned_tls_store(at, entry);
     res
 }
 
@@ -1007,16 +1166,15 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let snap = owned_snapshot();
-    for &(s, e) in &snap.pools[..snap.pool_count] {
-        if s < end && at < e {
-            return true;
+    match pool_check_and_taken_bounds(at, end) {
+        PoolCheck::Hit { .. } => true,
+        PoolCheck::Miss { pool_overflow, taken_min, taken_max } => {
+            if !pool_overflow && (end <= taken_min || at >= taken_max || taken_pages_empty(at, end)) {
+                return false;
+            }
+            touches_owned_slow(at, end)
         }
     }
-    if !snap.pool_overflow && (end <= snap.taken_min || at >= snap.taken_max || taken_pages_empty(at, end)) {
-        return false;
-    }
-    touches_owned_slow(at, end)
 }
 
 #[cold]
@@ -1063,19 +1221,19 @@ fn touches_taken_slow(at: usize, end: usize) -> bool {
         }
     }
     let cache_entry = if let Some((s, e)) = found_taken {
-        Some((OWNED_ENTRY_SPAN, 1u8, s, e))
+        Some(OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: 1, start: s, end: e })
     } else if let Some((s, e)) = covering_pool {
-        Some((OWNED_ENTRY_SPAN, 0u8, s, e))
+        Some(OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: 0, start: s, end: e })
     } else if !any_owned {
         let gap_lo = map.range(..=at).next_back().map_or(0, |(_, &(e, _))| e);
         let gap_hi = map.range(at..).next().map_or(usize::MAX, |(&s, _)| s);
-        Some((OWNED_ENTRY_GAP, 0u8, gap_lo, gap_hi))
+        Some(OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_GAP, owner: 0, start: gap_lo, end: gap_hi })
     } else {
         None
     };
     drop(map);
-    if let Some((k, o, s, e)) = cache_entry {
-        owned_tls_store(g, k, o, s, e);
+    if let Some(entry) = cache_entry {
+        owned_tls_store(at, entry);
     }
     found_taken.is_some()
 }
@@ -1108,24 +1266,29 @@ fn in_taken_slow(at: usize, end: usize) -> bool {
     {
         let res = end <= e && o == Owner::Taken;
         drop(map);
-        owned_tls_store(g, OWNED_ENTRY_SPAN, owner_tag(o), s, e);
+        owned_tls_store(
+            at,
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: owner_tag(o), start: s, end: e },
+        );
         return res;
     }
     let gap_lo = prev.map_or(0, |(_, &(e, _))| e);
     let next = map.range(at..).next();
     let entry = match next {
-        Some((&ns, &(ne, no))) if ns < end => (OWNED_ENTRY_SPAN, owner_tag(no), ns, ne),
-        Some((&ns, _)) => (OWNED_ENTRY_GAP, 0, gap_lo, ns),
-        None => (OWNED_ENTRY_GAP, 0, gap_lo, usize::MAX),
+        Some((&ns, &(ne, no))) if ns < end => {
+            OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_SPAN, owner: owner_tag(no), start: ns, end: ne }
+        }
+        Some((&ns, _)) => OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_GAP, owner: 0, start: gap_lo, end: ns },
+        None => OwnedTlsWay { epoch: g, kind: OWNED_ENTRY_GAP, owner: 0, start: gap_lo, end: usize::MAX },
     };
     drop(map);
-    owned_tls_store(g, entry.0, entry.1, entry.2, entry.3);
+    owned_tls_store(at, entry);
     false
 }
 
 /// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`,
 /// highest first. Lock-free and without allocating when no taken buffer meets
-/// `[from, to)` (gated by `ANY_TAKEN` and the 64 KiB `TAKEN_PAGES` bitmap).
+/// `[from, to)` (gated by `ANY_TAKEN` and the 64 KiB `TAKEN_CHUNK_BITS` bitmaps).
 pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     if from >= to || !ANY_TAKEN.load(Acquire) {
         return Vec::new();
@@ -1310,14 +1473,31 @@ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
     if !ANY_OWNED.load(Acquire) {
         return None;
     }
-    let snap = owned_snapshot();
-    for &(s, e) in &snap.pools[..snap.pool_count] {
-        if s <= address && address < e {
-            return Some((s, e));
+    loop {
+        let s1 = OWNED_SEQ.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
         }
-    }
-    if !snap.pool_overflow {
-        return None;
+        let raw_count = OWNED_POOL_COUNT.load(Relaxed);
+        let pool_overflow = raw_count > OWNED_POOL_INLINE;
+        let pool_count = if pool_overflow { 0 } else { raw_count };
+        let mut found = None;
+        for i in 0..pool_count {
+            let s = OWNED_POOL_SPANS[i].0.load(Relaxed);
+            let e = OWNED_POOL_SPANS[i].1.load(Relaxed);
+            if s <= address && address < e {
+                found = Some((s, e));
+                break;
+            }
+        }
+        std::sync::atomic::fence(Acquire);
+        if OWNED_SEQ.load(Relaxed) == s1 {
+            if found.is_some() || !pool_overflow {
+                return found;
+            }
+            break;
+        }
     }
     owned_map().range(..=address).next_back().filter(|(_, v)| v.1 == Owner::Pool && address < v.0).map(|(&s, v)| (s, v.0))
 }
@@ -2608,5 +2788,171 @@ mod tests {
         own(pool_base, pool_len, 0, 0, 0, false);
         assert_eq!(pool_range_of(pool_base + 0x400), None);
         assert!(!owned(pool_base + 0x100, 0x200));
+    }
+
+    #[test]
+    fn taken_four_chunk_bitmap_and_tls_match_btree() {
+        // Reuse chunk 0x7100 (disjoint offset above 0x7100_8000_0000) plus chunk
+        // 0x7101 so parallel tests across this module stay within TAKEN_CHUNKS (4).
+        let wc_base = 0x7100_8000_0000usize;
+        let coh_base = 0x7101_1863_0000usize;
+        let coloc_wc_a = 0x7100_9000_1000usize;
+        let coloc_wc_b = 0x7100_9000_8000usize;
+        let coloc_coh_a = 0x7101_4000_0800usize;
+        let coloc_coh_b = 0x7101_4000_9000usize;
+        let cross_start = 0x7100_FFFF_0000usize;
+        let cross_len = 0x0003_0000usize; // [0x7100_FFFF_0000, 0x7101_0002_0000)
+
+        let mut taken_starts = Vec::new();
+
+        // WC-heap taken objects (stride 0x4_0000 maps all of them into the same
+        // 64-set x 2-way TLS set to exercise 2-way hits + LRU replacement).
+        for i in 0..8usize {
+            let s = wc_base + i * 0x4_0000;
+            assert!(take(s, 0x1_0000));
+            taken_starts.push(s);
+        }
+        // Co-located WC objects sharing a single 64 KiB page.
+        assert!(take(coloc_wc_a, 0x2000));
+        assert!(take(coloc_wc_b, 0x3000));
+
+        // > 80 taken objects in a disjoint 4 GiB chunk (reproduces the 75+ coherent
+        // readback objects that previously overflowed TAKEN_OVERFLOW_INLINE = 32).
+        const COH_COUNT: usize = 96;
+        for i in 0..COH_COUNT {
+            let s = coh_base + i * 0x2_0000;
+            assert!(take(s, 0x4000));
+            taken_starts.push(s);
+        }
+        // Co-located coherent objects sharing a single 64 KiB page.
+        assert!(take(coloc_coh_a, 0x1800));
+        assert!(take(coloc_coh_b, 0x2000));
+
+        // Cross-4 GiB-boundary taken span covering tail of 0x7100 and head of 0x7101.
+        assert!(take(cross_start, cross_len));
+
+        assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
+        assert!(TAKEN_CHUNK_COUNT.load(Acquire) <= TAKEN_CHUNKS);
+
+        let assert_parity = |at: usize, len: usize| {
+            let end = at.saturating_add(len.max(1));
+            let (exp_all, exp_any, exp_touches_taken, exp_in_taken, exp_taken_in, exp_taken_meeting) = {
+                let map = owned_map();
+                let prev = map.range(..=at).next_back();
+                let (all, any) = if let Some((_, &(e, _))) = prev
+                    && e > at
+                {
+                    (end <= e, true)
+                } else if let Some((&ns, _)) = map.range(at..).next()
+                    && ns < end
+                {
+                    (false, true)
+                } else {
+                    (false, false)
+                };
+                let in_t = prev.is_some_and(|(_, &(e, o))| e >= end && o == Owner::Taken);
+                let mut t_in = Vec::new();
+                let mut t_meet = Vec::new();
+                for (s, e, o) in meeting(&map, at, end) {
+                    if o == Owner::Taken {
+                        t_in.push((s.max(at), e.min(end)));
+                        t_meet.push(s);
+                    }
+                }
+                let touches_t = !t_meet.is_empty();
+                (all, any, touches_t, in_t, t_in, t_meet)
+            };
+            // Probe twice so the second pass verifies O(1) 64x2-way TLS hits.
+            for pass in 0..2 {
+                assert_eq!(ownership(at, len), (exp_all, exp_any), "ownership pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(owned(at, len), exp_all, "owned pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(touches_owned(at, len), exp_any, "touches_owned pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(touches_taken(at, len), exp_touches_taken, "touches_taken pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(in_taken(at, len), exp_in_taken, "in_taken pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(taken_in(at, end), exp_taken_in, "taken_in pass={pass} at={at:#x} len={len:#x}");
+                assert_eq!(taken_meeting(at, len), exp_taken_meeting, "taken_meeting pass={pass} at={at:#x} len={len:#x}");
+            }
+        };
+
+        // Empty 64 KiB gaps inside both chunks and untracked chunks must be fast-empty.
+        assert!(taken_pages_empty(wc_base + 0x2_0000, wc_base + 0x3_0000));
+        assert!(taken_pages_empty(coh_base + 0x1_0000, coh_base + 0x2_0000));
+        assert!(taken_pages_empty(0x7200_0000_0000, 0x7200_0004_0000));
+        assert!(taken_pages_empty(0x7101_FFFF_0000, 0x7102_0001_0000));
+        assert!(!taken_pages_empty(cross_start, cross_start + 0x1000));
+        assert!(!taken_pages_empty(0x7101_0001_0000, 0x7101_0002_0000));
+
+        // Parity across WC objects (also hammers same-set 2-way TLS eviction).
+        for i in 0..8usize {
+            let s = wc_base + i * 0x4_0000;
+            assert_parity(s, 0x1_0000);
+            assert_parity(s + 0x400, 0x800);
+            assert_parity(s - 0x400, 0x800);
+            assert_parity(s + 0x1_0000, 0x1_0000);
+            assert_parity(s + 0x2_0000, 0x1_0000);
+        }
+        // Parity across all 96 coherent objects and their interleaved empty pages.
+        for i in 0..COH_COUNT {
+            let s = coh_base + i * 0x2_0000;
+            assert_parity(s, 0x4000);
+            assert_parity(s + 0x4000, 0x1000);
+            assert_parity(s + 0x1_0000, 0x4000);
+        }
+        // Parity across co-located same-64 KiB-page pairs.
+        for &(a, a_len, b, b_len) in &[
+            (coloc_wc_a, 0x2000, coloc_wc_b, 0x3000),
+            (coloc_coh_a, 0x1800, coloc_coh_b, 0x2000),
+        ] {
+            assert_parity(a, a_len);
+            assert_parity(a + a_len, b - (a + a_len));
+            assert_parity(b, b_len);
+            assert_parity(a, (b + b_len) - a);
+        }
+        // Parity across cross-4 GiB span and boundary queries.
+        assert_parity(cross_start - 0x1_0000, 0x1_0000);
+        assert_parity(cross_start - 0x1000, 0x2000);
+        assert_parity(cross_start, 0x1_0000);
+        assert_parity(0x7100_FFFF_F000, 0x2000);
+        assert_parity(0x7101_0000_0000, 0x2_0000);
+        assert_parity(cross_start, cross_len);
+        assert_parity(cross_start + cross_len - 0x1000, 0x2000);
+        assert_parity(cross_start + cross_len, 0x1_0000);
+        assert_parity(0x7101_FFFF_0000, 0x2_0000);
+        assert_parity(0x7200_0000_0000, 0x4000);
+
+        // Removing one co-located object must NOT clear the shared 64 KiB page bit.
+        assert!(untake(coloc_wc_a));
+        assert!(untake(coloc_coh_a));
+        assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
+        assert!(!taken_pages_empty(coloc_wc_b, coloc_wc_b + 0x3000));
+        assert!(!taken_pages_empty(coloc_coh_b, coloc_coh_b + 0x2000));
+        assert_parity(coloc_wc_a, 0x2000);
+        assert_parity(coloc_wc_b, 0x3000);
+        assert_parity(coloc_coh_a, 0x1800);
+        assert_parity(coloc_coh_b, 0x2000);
+
+        // Removing the second co-located object must clear the shared 64 KiB page bit.
+        assert!(untake(coloc_wc_b));
+        assert!(untake(coloc_coh_b));
+        assert!(taken_pages_empty(0x7100_9000_0000, 0x7100_9001_0000));
+        assert!(taken_pages_empty(0x7101_4000_0000, 0x7101_4001_0000));
+        assert_parity(coloc_wc_b, 0x3000);
+        assert_parity(coloc_coh_b, 0x2000);
+
+        // Removing the cross-4 GiB span clears both chunks' boundary pages.
+        assert!(untake(cross_start));
+        assert!(taken_pages_empty(cross_start, cross_start + cross_len));
+        assert_parity(cross_start, cross_len);
+        assert_parity(0x7100_FFFF_F000, 0x2000);
+
+        // Clean up all remaining test objects and verify zero overflow.
+        for s in taken_starts {
+            assert!(untake(s));
+        }
+        assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
+        assert!(taken_pages_empty(wc_base, wc_base + 8 * 0x4_0000));
+        assert!(taken_pages_empty(coh_base, coh_base + COH_COUNT * 0x2_0000));
+        assert_parity(wc_base, 0x1_0000);
+        assert_parity(coh_base, 0x4000);
     }
 }

@@ -2519,7 +2519,10 @@ impl HostHeap {
                 DEVICE_WRITES[1].fetch_add(1, Relaxed);
             }
         }
-        if self.sampler || index >= self.count {
+        if !self.sampler && index >= self.count {
+            return;
+        }
+        if self.sampler {
             let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false, None);
             return;
         }

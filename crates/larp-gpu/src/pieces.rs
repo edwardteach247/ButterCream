@@ -259,9 +259,25 @@ struct Piece {
     bound: bool,
 }
 
-impl Piece {
-    fn meets(&self, a: usize, b: usize) -> bool {
-        self.system < b && a < self.system + self.used.max(1)
+/// Immutable system-range summary stored inline in `State::by_system` buckets
+/// so [`State::meeting`] and [`State::has_meeting`] never traverse the `pieces`
+/// `BTreeMap`.
+#[derive(Clone, Copy)]
+struct SystemEntry {
+    address: u64,
+    system: usize,
+    end: usize,
+}
+
+impl SystemEntry {
+    #[inline]
+    fn new(address: u64, system: usize, used: usize) -> Self {
+        Self { address, system, end: system.saturating_add(used.max(1)) }
+    }
+
+    #[inline]
+    fn meets(self, a: usize, b: usize) -> bool {
+        self.system < b && a < self.end
     }
 }
 
@@ -377,8 +393,9 @@ struct State {
     /// By address.
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
-    /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// system ranges may meet each other's), with immutable `(address, system, end)`
+    /// stored inline so range scans never touch `pieces`.
+    by_system: crate::host::FastMap<usize, Vec<SystemEntry>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
@@ -413,6 +430,125 @@ static HAS_FILLED_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+
+/// Lock-free 64 KiB-page occupancy bitmap over the streaming arena
+/// (`crate::pager::arena_range()`). Bit `part - base / REACH` is `1` iff
+/// `State::by_system` currently holds a non-empty bucket for `part`.
+/// Both set and clear execute under `STATE.write()` (zero lost-update race);
+/// lock-free queries (`released`, `filled`) test bits with `Acquire` loads
+/// before taking any `STATE` lock.
+static SYSTEM_PAGES: OnceLock<(usize, usize, Box<[AtomicU64]>)> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn system_pages_init() -> Option<&'static (usize, usize, Box<[AtomicU64]>)> {
+    let (base, len) = crate::pager::arena_range();
+    if len == 0 {
+        return None;
+    }
+    Some(SYSTEM_PAGES.get_or_init(|| {
+        let base_part = base / REACH;
+        let last_part = (base.saturating_add(len) - 1) / REACH;
+        let pages = last_part - base_part + 1;
+        let words = pages.div_ceil(64);
+        let bits: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        (base, len, bits)
+    }))
+}
+
+#[inline]
+fn bitmap_set(base: usize, len: usize, bits: &[AtomicU64], part: usize) {
+    if len == 0 {
+        return;
+    }
+    let base_part = base / REACH;
+    let last_part = (base.saturating_add(len) - 1) / REACH;
+    if !(base_part..=last_part).contains(&part) {
+        return;
+    }
+    let idx = part - base_part;
+    let word = idx >> 6;
+    if word < bits.len() {
+        bits[word].fetch_or(1u64 << (idx & 63), Ordering::Release);
+    }
+}
+
+#[inline]
+fn bitmap_clear(base: usize, len: usize, bits: &[AtomicU64], part: usize) {
+    if len == 0 {
+        return;
+    }
+    let base_part = base / REACH;
+    let last_part = (base.saturating_add(len) - 1) / REACH;
+    if !(base_part..=last_part).contains(&part) {
+        return;
+    }
+    let idx = part - base_part;
+    let word = idx >> 6;
+    if word < bits.len() {
+        bits[word].fetch_and(!(1u64 << (idx & 63)), Ordering::Release);
+    }
+}
+
+#[inline]
+fn bitmap_empty(base: usize, len: usize, bits: &[AtomicU64], a: usize, b: usize) -> bool {
+    if a >= b {
+        return true;
+    }
+    let Some(arena_end) = base.checked_add(len) else {
+        return false;
+    };
+    if a < base || b > arena_end {
+        return false;
+    }
+    let base_part = base / REACH;
+    let first = (a / REACH) - base_part;
+    let last = ((b - 1) / REACH) - base_part;
+    let w0 = first >> 6;
+    let w1 = last >> 6;
+    if w1 >= bits.len() {
+        return false;
+    }
+    if w0 == w1 {
+        let mask = (u64::MAX << (first & 63)) & (u64::MAX >> (63 - (last & 63)));
+        return bits[w0].load(Ordering::Acquire) & mask == 0;
+    }
+    if bits[w0].load(Ordering::Acquire) & (u64::MAX << (first & 63)) != 0 {
+        return false;
+    }
+    for w in (w0 + 1)..w1 {
+        if bits[w].load(Ordering::Acquire) != 0 {
+            return false;
+        }
+    }
+    bits[w1].load(Ordering::Acquire) & (u64::MAX >> (63 - (last & 63))) == 0
+}
+
+#[inline]
+fn system_pages_set(part: usize) {
+    let Some((base, len, bits)) = SYSTEM_PAGES.get().or_else(system_pages_init) else {
+        return;
+    };
+    bitmap_set(*base, *len, bits, part);
+}
+
+#[inline]
+fn system_pages_clear(part: usize) {
+    let Some((base, len, bits)) = SYSTEM_PAGES.get() else {
+        return;
+    };
+    bitmap_clear(*base, *len, bits, part);
+}
+
+/// Returns `true` if `[a, b)` falls strictly within the initialized streaming
+/// arena and every overlapping 64 KiB page bit in [`SYSTEM_PAGES`] is 0.
+#[inline]
+fn system_pages_empty(a: usize, b: usize) -> bool {
+    let Some((base, len, bits)) = SYSTEM_PAGES.get() else {
+        return false;
+    };
+    bitmap_empty(*base, *len, bits, a, b)
+}
 
 fn state_read() -> std::sync::RwLockReadGuard<'static, Option<State>> {
     STATE.read().unwrap_or_else(|e| e.into_inner())
@@ -542,15 +678,80 @@ impl State {
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
+    /// Scans inline [`SystemEntry`] ranges directly with zero `pieces` `BTreeMap`
+    /// lookups and skips `sort_unstable`/`dedup` for single-page queries.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
-        let mut found = Vec::new();
-        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
-            let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+        if a >= b {
+            return Vec::new();
         }
-        found.sort_unstable();
-        found.dedup();
+        let first = a / REACH;
+        let last = (b - 1) / REACH;
+        let mut found = Vec::new();
+        for part in first..=last {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            for &entry in there {
+                if entry.meets(a, b) {
+                    found.push(entry.address);
+                }
+            }
+        }
+        if first != last && found.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
         found
+    }
+
+    /// Whether any live piece's system range meets `[a, b)` (zero `Vec` allocation
+    /// and zero `pieces` `BTreeMap` lookups).
+    fn has_meeting(&self, a: usize, b: usize) -> bool {
+        if a >= b {
+            return false;
+        }
+        let first = a / REACH;
+        let last = (b - 1) / REACH;
+        for part in first..=last {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            if there.iter().any(|&entry| entry.meets(a, b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Indexes a live piece's immutable system range into `by_system` and sets
+    /// any newly occupied 64 KiB page bits in [`SYSTEM_PAGES`]. Must hold `STATE.write()`.
+    fn index_system(&mut self, address: u64, system: usize, used: usize) {
+        let entry = SystemEntry::new(address, system, used);
+        let first = system / REACH;
+        let last = (entry.end - 1) / REACH;
+        for part in first..=last {
+            let bucket = self.by_system.entry(part).or_default();
+            let was_empty = bucket.is_empty();
+            bucket.push(entry);
+            if was_empty {
+                system_pages_set(part);
+            }
+        }
+    }
+
+    /// Removes a released piece's system range from `by_system` and clears a page's
+    /// bit in [`SYSTEM_PAGES`] only when its bucket becomes empty. Must hold `STATE.write()`.
+    fn unindex_system(&mut self, address: u64, system: usize, used: usize) {
+        let end = system.saturating_add(used.max(1));
+        let first = system / REACH;
+        let last = (end - 1) / REACH;
+        for part in first..=last {
+            if let Some(there) = self.by_system.get_mut(&part) {
+                if let Some(pos) = there.iter().position(|e| e.address == address) {
+                    there.swap_remove(pos);
+                }
+                if there.is_empty() {
+                    self.by_system.remove(&part);
+                    system_pages_clear(part);
+                }
+            }
+        }
     }
 
     /// What waited for submissions that have now finished is free again.
@@ -664,16 +865,7 @@ impl State {
     fn release(&mut self, address: u64) -> Option<(u64, u64, u64)> {
         let p = self.pieces.remove(&address)?;
         PIECES_GEN.fetch_add(1, Ordering::Release);
-        for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
-            if let Some(there) = self.by_system.get_mut(&part) {
-                if let Some(pos) = there.iter().position(|&a| a == address) {
-                    there.swap_remove(pos);
-                }
-                if there.is_empty() {
-                    self.by_system.remove(&part);
-                }
-            }
-        }
+        self.unindex_system(address, p.system, p.used);
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
@@ -932,9 +1124,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         bound: false,
                     },
                 );
-                for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-                    s.by_system.entry(part).or_default().push(address);
-                }
+                s.index_system(address, system, len);
                 s.by_object.insert(object, address);
                 PIECES_GEN.fetch_add(1, Ordering::Release);
                 Ok((address, id))
@@ -1082,9 +1272,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bound: false,
                 },
             );
-            for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-                s.by_system.entry(part).or_default().push(address);
-            }
+            s.index_system(address, system, len);
             s.by_object.insert(object, address);
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
@@ -1153,9 +1341,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bound: false,
                 },
             );
-            for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-                s.by_system.entry(part).or_default().push(address);
-            }
+            s.index_system(address, system, len);
             s.by_object.insert(object, address);
             PIECES_GEN.fetch_add(1, Ordering::Release);
             (address, id)
@@ -1367,6 +1553,11 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
+    let (a, b) = (system, system.saturating_add(len));
+    if system_pages_empty(a, b) {
+        add(FILLS_NO_PIECE, 1);
+        return;
+    }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
         #[cfg(feature = "diagnostics")]
         let mut g = state_write();
@@ -1376,7 +1567,6 @@ pub(crate) fn filled(system: usize, len: usize) {
         let Some(s) = g.as_mut() else { return };
         #[cfg(not(feature = "diagnostics"))]
         let Some(s) = g.as_ref() else { return };
-        let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
         meeting
             .into_iter()
@@ -1412,10 +1602,24 @@ pub(crate) fn released(system: usize, len: usize) -> bool {
     if RANGE[1].load(Relaxed) == 0 {
         return false;
     }
+    let (a, b) = (system, system.saturating_add(len.max(1)));
+    if system_pages_empty(a, b) {
+        return false;
+    }
+    {
+        let g = state_read();
+        let Some(s) = g.as_ref() else { return false };
+        if !s.has_meeting(a, b) {
+            return false;
+        }
+    }
     let detached: Vec<(u64, u64, u64)> = {
         let mut g = state_write();
         let Some(s) = g.as_mut() else { return false };
-        let meeting = s.meeting(system, system + len.max(1));
+        let meeting = s.meeting(a, b);
+        if meeting.is_empty() {
+            return false;
+        }
         let mut out = Vec::with_capacity(meeting.len());
         for address in meeting {
             if let Some(r) = s.release(address) {
@@ -1708,7 +1912,11 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state_read().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let end = at.saturating_add(len.max(1));
+    if system_pages_empty(at, end) {
+        return;
+    }
+    let meets = state_read().as_ref().is_some_and(|s| s.has_meeting(at, end));
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -2171,5 +2379,143 @@ mod tests {
         assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30), 4 << 20);
         assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30), 8 << 20);
         assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30), 1 << 20);
+    }
+
+    #[test]
+    fn system_entry_meeting_and_has_meeting_across_single_multi_and_overlapping_pages() {
+        let mut st = State::default();
+        // Page 0x10: two disjoint pieces (A, B) plus piece C overlapping A.
+        let p10 = 0x10 * REACH;
+        let a_sys = p10 + 0x1000;
+        let a_used = 0x2000;
+        let b_sys = p10 + 0x8000;
+        let b_used = 0x1000;
+        let c_sys = p10 + 0x2000;
+        let c_used = 0x3000;
+        // Multi-page piece D spanning pages 0x11, 0x12, 0x13.
+        let p11 = 0x11 * REACH;
+        let d_sys = p11 + 0x8000;
+        let d_used = 2 * REACH; // [0x11_8000, 0x13_8000)
+        // Zero-length piece E on page 0x15 (clamped to used.max(1) == 1 byte).
+        let p15 = 0x15 * REACH;
+        let e_sys = p15 + 0x0400;
+
+        st.index_system(0x1000, a_sys, a_used);
+        st.index_system(0x2000, b_sys, b_used);
+        st.index_system(0x3000, c_sys, c_used);
+        st.index_system(0x4000, d_sys, d_used);
+        st.index_system(0x5000, e_sys, 0);
+
+        assert_eq!(st.by_system.get(&0x10).map(Vec::len), Some(3));
+        assert_eq!(st.by_system.get(&0x11).map(Vec::len), Some(1));
+        assert_eq!(st.by_system.get(&0x12).map(Vec::len), Some(1));
+        assert_eq!(st.by_system.get(&0x13).map(Vec::len), Some(1));
+        assert_eq!(st.by_system.get(&0x15).map(Vec::len), Some(1));
+
+        // Single-page queries (first == last): no sort/dedup needed, exact inline matches.
+        assert!(st.has_meeting(a_sys, a_sys + 0x1000));
+        assert_eq!(st.meeting(a_sys, a_sys + 0x1000), vec![0x1000]);
+
+        let mut ac = st.meeting(p10 + 0x2000, p10 + 0x3000);
+        ac.sort_unstable();
+        assert_eq!(ac, vec![0x1000, 0x3000]);
+        assert!(st.has_meeting(p10 + 0x2000, p10 + 0x3000));
+
+        assert_eq!(st.meeting(b_sys, b_sys + b_used), vec![0x2000]);
+        assert!(st.has_meeting(b_sys, b_sys + b_used));
+
+        // Non-overlapping gap inside occupied page 0x10.
+        assert!(!st.has_meeting(p10 + 0x5000, p10 + 0x8000));
+        assert!(st.meeting(p10 + 0x5000, p10 + 0x8000).is_empty());
+        assert!(!st.has_meeting(p10, a_sys));
+        assert!(!st.has_meeting(b_sys + b_used, p10 + REACH));
+
+        // Multi-page queries: deduplicated across buckets.
+        assert!(st.has_meeting(p11, p11 + 3 * REACH));
+        assert_eq!(st.meeting(p11, p11 + 3 * REACH), vec![0x4000]);
+        assert_eq!(st.meeting(0x12 * REACH, 0x12 * REACH + 0x1000), vec![0x4000]);
+        assert!(!st.has_meeting(p11, d_sys));
+        assert!(!st.has_meeting(d_sys + d_used, 0x14 * REACH));
+
+        // Cross-page query spanning page 0x10 (B) and page 0x11 (D).
+        assert!(st.has_meeting(b_sys, p11 + REACH));
+        assert_eq!(st.meeting(b_sys, p11 + REACH), vec![0x2000, 0x4000]);
+
+        // Zero-length piece E meets [e_sys, e_sys + 1) only.
+        assert!(st.has_meeting(e_sys, e_sys + 1));
+        assert_eq!(st.meeting(e_sys, e_sys + 1), vec![0x5000]);
+        assert!(!st.has_meeting(e_sys + 1, e_sys + 0x100));
+
+        // Empty/inverted range and unoccupied page.
+        assert!(!st.has_meeting(a_sys, a_sys));
+        assert!(st.meeting(a_sys, a_sys).is_empty());
+        assert!(!st.has_meeting(0x20 * REACH, 0x21 * REACH));
+        assert!(st.meeting(0x20 * REACH, 0x21 * REACH).is_empty());
+
+        // Partial removal on page 0x10 keeps bucket alive for remaining pieces.
+        st.unindex_system(0x1000, a_sys, a_used);
+        assert_eq!(st.by_system.get(&0x10).map(Vec::len), Some(2));
+        assert!(!st.has_meeting(a_sys, a_sys + 0x1000));
+        assert_eq!(st.meeting(p10 + 0x2000, p10 + 0x3000), vec![0x3000]);
+
+        // Removing remaining pieces on page 0x10 removes the bucket completely.
+        st.unindex_system(0x2000, b_sys, b_used);
+        st.unindex_system(0x3000, c_sys, c_used);
+        assert!(!st.by_system.contains_key(&0x10));
+        assert!(!st.has_meeting(p10, p10 + REACH));
+
+        // Removing multi-page piece D clears all three page buckets.
+        st.unindex_system(0x4000, d_sys, d_used);
+        assert!(!st.by_system.contains_key(&0x11));
+        assert!(!st.by_system.contains_key(&0x12));
+        assert!(!st.by_system.contains_key(&0x13));
+        assert!(!st.has_meeting(p11, p11 + 3 * REACH));
+
+        // Removing E leaves `by_system` completely empty.
+        st.unindex_system(0x5000, e_sys, 0);
+        assert!(st.by_system.is_empty());
+    }
+
+    #[test]
+    fn system_pages_bitmap_tracks_occupancy_across_word_boundaries() {
+        let base = 0x2_0000_0000usize;
+        let pages = 200usize;
+        let len = pages * REACH;
+        let words = pages.div_ceil(64);
+        let bits: Box<[AtomicU64]> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        let base_part = base / REACH;
+        let page_addr = |p: usize| base + p * REACH;
+
+        // Initially empty across the entire arena, conservative `false` outside bounds.
+        assert!(bitmap_empty(base, len, &bits, base, base + len));
+        assert!(!bitmap_empty(base, len, &bits, base - REACH, base + REACH));
+        assert!(!bitmap_empty(base, len, &bits, base, base + len + REACH));
+        assert!(bitmap_empty(base, len, &bits, base, base));
+
+        // Set bits across multiple u64 word boundaries (0, 63, 64, 127, 199).
+        for p in [0usize, 63, 64, 127, 199] {
+            bitmap_set(base, len, &bits, base_part + p);
+        }
+        assert!(!bitmap_empty(base, len, &bits, page_addr(0), page_addr(1)));
+        assert!(bitmap_empty(base, len, &bits, page_addr(1), page_addr(63)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(63), page_addr(64)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(64), page_addr(65)));
+        assert!(bitmap_empty(base, len, &bits, page_addr(65), page_addr(127)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(10), page_addr(120)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(127), page_addr(128)));
+        assert!(bitmap_empty(base, len, &bits, page_addr(128), page_addr(199)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(199), page_addr(200)));
+
+        // Clearing bits 63 and 64 makes [1..127) empty across the word 0/1 boundary.
+        bitmap_clear(base, len, &bits, base_part + 63);
+        bitmap_clear(base, len, &bits, base_part + 64);
+        assert!(bitmap_empty(base, len, &bits, page_addr(1), page_addr(127)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(0), page_addr(127)));
+        assert!(!bitmap_empty(base, len, &bits, page_addr(1), page_addr(128)));
+
+        for p in [0usize, 127, 199] {
+            bitmap_clear(base, len, &bits, base_part + p);
+        }
+        assert!(bitmap_empty(base, len, &bits, base, base + len));
     }
 }

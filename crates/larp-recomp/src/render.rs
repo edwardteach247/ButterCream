@@ -625,6 +625,16 @@ pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
 // 3. `vic_BindGraphicsDescriptorTables` (`+0x248c2a0`) &
 //    `vic_BindComputeDescriptorTables` (`+0x248c6b0`).
 
+/// One descriptor-table bind entry matching `larp_gpu::list::DirectTableEntry`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DirectTableEntry {
+    slot: u32,
+    _pad: u32,
+    handle: u64,
+    layout: u64,
+}
+
 /// Direct `larp-gpu::list` function pointers registered at startup to bypass
 /// the always-false inline ring check (`put == 0`) and COM vtable double
 /// dereferences on hot render-thread calls (`LARP_RECOMP_DIRECT_LIST=0` disables).
@@ -636,6 +646,10 @@ pub struct DirectListHooks {
     pub set_pipeline: usize,
     pub set_cmp_table: usize,
     pub set_gfx_table: usize,
+    pub set_cmp_tables_batch: usize,
+    pub set_gfx_tables_batch: usize,
+    pub orig_gfx_fill: usize,
+    pub orig_cmp_fill: usize,
     pub set_cmp_constants: usize,
     pub set_gfx_constants: usize,
     pub set_cmp_srv: usize,
@@ -652,6 +666,10 @@ static DIRECT_VT_NEWER: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_SET_PSO: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_CMP_TABLE: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_GFX_TABLE: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_CMP_TABLES_BATCH: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_GFX_TABLES_BATCH: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GFX_FILL: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CMP_FILL: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_CMP_CONSTS: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_GFX_CONSTS: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_CMP_SRV: AtomicUsize = AtomicUsize::new(0);
@@ -663,7 +681,8 @@ static DIRECT_EXEC_INDIRECT_GFX_VA: AtomicUsize = AtomicUsize::new(0);
 static DIRECT_EXEC_INDIRECT_GFX_BUF: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers `larp-gpu::list` direct entry points (disabled if
-/// `LARP_RECOMP_DIRECT_LIST=0`). Must be called before title threads spawn.
+/// `LARP_RECOMP_DIRECT_LIST=0`; direct tablefill bridge disabled if
+/// `LARP_DIRECT_TABLE_BRIDGE=0`). Must be called before title threads spawn.
 pub fn set_direct_list_hooks(hooks: DirectListHooks) {
     let off = std::env::var("LARP_RECOMP_DIRECT_LIST").is_ok_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
@@ -672,9 +691,24 @@ pub fn set_direct_list_hooks(hooks: DirectListHooks) {
         tracing::info!("surgical recomp [render]: direct list bypass disabled (LARP_RECOMP_DIRECT_LIST=0)");
         return;
     }
+    let bridge_off = std::env::var("LARP_DIRECT_TABLE_BRIDGE").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
     DIRECT_SET_PSO.store(hooks.set_pipeline, Relaxed);
     DIRECT_CMP_TABLE.store(hooks.set_cmp_table, Relaxed);
     DIRECT_GFX_TABLE.store(hooks.set_gfx_table, Relaxed);
+    if bridge_off {
+        DIRECT_CMP_TABLES_BATCH.store(0, Relaxed);
+        DIRECT_GFX_TABLES_BATCH.store(0, Relaxed);
+        ORIG_GFX_FILL.store(0, Relaxed);
+        ORIG_CMP_FILL.store(0, Relaxed);
+        tracing::info!("surgical recomp [render]: direct tablefill bridge disabled (LARP_DIRECT_TABLE_BRIDGE=0)");
+    } else {
+        DIRECT_CMP_TABLES_BATCH.store(hooks.set_cmp_tables_batch, Relaxed);
+        DIRECT_GFX_TABLES_BATCH.store(hooks.set_gfx_tables_batch, Relaxed);
+        ORIG_GFX_FILL.store(hooks.orig_gfx_fill, Relaxed);
+        ORIG_CMP_FILL.store(hooks.orig_cmp_fill, Relaxed);
+    }
     DIRECT_CMP_CONSTS.store(hooks.set_cmp_constants, Relaxed);
     DIRECT_GFX_CONSTS.store(hooks.set_gfx_constants, Relaxed);
     DIRECT_CMP_SRV.store(hooks.set_cmp_srv, Relaxed);
@@ -686,7 +720,10 @@ pub fn set_direct_list_hooks(hooks: DirectListHooks) {
     DIRECT_EXEC_INDIRECT_GFX_BUF.store(hooks.execute_indirect_gfx_buf, Relaxed);
     DIRECT_VT_STD.store(hooks.vtable_std, Release);
     DIRECT_VT_NEWER.store(hooks.vtable_newer, Release);
-    tracing::info!("surgical recomp [render]: direct larp-gpu::list bypass active (LARP_RECOMP_DIRECT_LIST)");
+    tracing::info!(
+        direct_table_bridge = !bridge_off && hooks.orig_gfx_fill != 0 && hooks.set_gfx_tables_batch != 0,
+        "surgical recomp [render]: direct larp-gpu::list bypass active (LARP_RECOMP_DIRECT_LIST)"
+    );
 }
 
 #[inline(always)]
@@ -703,6 +740,7 @@ type VoidCtxFn = unsafe extern "win64" fn(*mut u8);
 type SetPsoVtableFn = unsafe extern "win64" fn(*mut u8, *const u8);
 type SetRootSigVtableFn = unsafe extern "win64" fn(*mut u8, *const u8);
 type SetRootTableVtableFn = unsafe extern "win64" fn(*mut u8, u32, u64);
+type SetRootTablesBatchFn = unsafe extern "C" fn(*mut u8, *const DirectTableEntry, usize);
 type SetRootViewVtableFn = unsafe extern "win64" fn(*mut u8, u32, u64);
 type SetRootConstsVtableFn = unsafe extern "win64" fn(*mut u8, u32, u32, *const u32, u32);
 type RingAllocSlowFn = unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8;
@@ -852,49 +890,116 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
         let pre_bind: VoidCtxFn = std::mem::transmute(base + pre_bind_rva);
         pre_bind(ring_ctx);
 
-        // 4. Bind up to 4 root descriptor tables (collapsed 7-hop ring bump alloc
-        //    + calling ButterCreme's hooked `+0x4d9efd0`/`+0x4eec8e0` table filler so
-        //    `tablefill::filled` always runs).
+        // 4. Bind up to 4 root descriptor tables.
+        //    Direct tablefill bridge (Phase 16C): invoke the pre-detour table filler
+        //    directly (bypassing `tablefill::NOTE` TLS) and flush all updated tables
+        //    into `larp-gpu` in one batched call.
         let skip_tables = !IS_COMPUTE && *(pipe.add(0x108) as *const i32) == -1;
         if !skip_tables {
             let stride = *((base + DESC_STRIDE_RVA) as *const u32);
             let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
             let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
+            let orig_fill = if IS_COMPUTE {
+                ORIG_CMP_FILL.load(Relaxed)
+            } else {
+                ORIG_GFX_FILL.load(Relaxed)
+            };
+            let batch_fn = DIRECT_CMP_TABLES_BATCH.load(Relaxed);
+            let use_bridge =
+                is_direct_larp_list(cmd_list) && batch_fn != 0 && orig_fill != 0 && gpu_offset == 0;
 
-            for i in 0..4usize {
-                let root_idx = *pipe.add(0x108 + i);
-                if root_idx == 0xff {
-                    continue;
+            if use_bridge {
+                let fill: FillTableFn = std::mem::transmute(orig_fill);
+                let mut batch = [DirectTableEntry::default(); 4];
+                let mut batch_len = 0usize;
+
+                for i in 0..4usize {
+                    let root_idx = *pipe.add(0x108 + i);
+                    if root_idx == 0xff {
+                        continue;
+                    }
+                    let dirty = *(ctx.add(dirty_mask_off) as *const u64);
+                    let layout = *(pipe.add(0xe8 + i * 8) as *const *const u8);
+                    let persistent = *(ctx.add(persistent_gpu_off + i * 8) as *const u64);
+
+                    let table_dirty = ((dirty >> i) & 0x1011) != 0;
+                    let cached = *(ctx.add(cached_gpu_off + i * 8) as *const u64);
+
+                    if table_dirty || cached == 0 {
+                        let (gpu_handle, layout_raw) = if persistent != 0 {
+                            (persistent, 0u64)
+                        } else {
+                            let count = *(layout.add(8) as *const u16) as u32;
+                            let bytes = count.wrapping_mul(stride);
+                            // Collapsed 7-hop thunk chain -> direct inline bump alloc!
+                            let mut cpu_ptr =
+                                super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                            if cpu_ptr.is_null() {
+                                let slow: RingAllocSlowFn = std::mem::transmute(base + alloc_slow_rva);
+                                cpu_ptr = slow(ring_ctx, bytes, stride);
+                            }
+                            fill(ring_ctx, layout, cpu_ptr);
+                            (cpu_ptr as u64, layout as u64)
+                        };
+                        (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
+                        let ridx = *pipe.add(0x108 + i) as u32;
+                        batch[batch_len] = DirectTableEntry {
+                            slot: ridx,
+                            _pad: 0,
+                            handle: gpu_handle,
+                            layout: layout_raw,
+                        };
+                        batch_len += 1;
+                    } else if (dirty & (1u64 << 17)) != 0 {
+                        batch[batch_len] = DirectTableEntry {
+                            slot: root_idx as u32,
+                            _pad: 0,
+                            handle: cached,
+                            layout: 0,
+                        };
+                        batch_len += 1;
+                    }
                 }
-                let dirty = *(ctx.add(dirty_mask_off) as *const u64);
-                let layout = *(pipe.add(0xe8 + i * 8) as *const *const u8);
-                let persistent = *(ctx.add(persistent_gpu_off + i * 8) as *const u64);
+                if batch_len != 0 {
+                    let f: SetRootTablesBatchFn = std::mem::transmute(batch_fn);
+                    f(cmd_list, batch.as_ptr(), batch_len);
+                }
+            } else {
+                for i in 0..4usize {
+                    let root_idx = *pipe.add(0x108 + i);
+                    if root_idx == 0xff {
+                        continue;
+                    }
+                    let dirty = *(ctx.add(dirty_mask_off) as *const u64);
+                    let layout = *(pipe.add(0xe8 + i * 8) as *const *const u8);
+                    let persistent = *(ctx.add(persistent_gpu_off + i * 8) as *const u64);
 
-                let table_dirty = ((dirty >> i) & 0x1011) != 0;
-                let cached = *(ctx.add(cached_gpu_off + i * 8) as *const u64);
+                    let table_dirty = ((dirty >> i) & 0x1011) != 0;
+                    let cached = *(ctx.add(cached_gpu_off + i * 8) as *const u64);
 
-                if table_dirty || cached == 0 {
-                    let gpu_handle = if persistent != 0 {
-                        persistent
-                    } else {
-                        let count = *(layout.add(8) as *const u16) as u32;
-                        let bytes = count.wrapping_mul(stride);
-                        // Collapsed 7-hop thunk chain -> direct inline bump alloc!
-                        let mut cpu_ptr =
-                            super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
-                        if cpu_ptr.is_null() {
-                            let slow: RingAllocSlowFn = std::mem::transmute(base + alloc_slow_rva);
-                            cpu_ptr = slow(ring_ctx, bytes, stride);
-                        }
-                        let fill: FillTableFn = std::mem::transmute(base + fill_fallback_rva);
-                        fill(ring_ctx, layout, cpu_ptr);
-                        (cpu_ptr as u64).wrapping_add(gpu_offset)
-                    };
-                    (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
-                    let ridx = *pipe.add(0x108 + i) as u32;
-                    emit_root_table(cmd_list, ridx, gpu_handle);
-                } else if (dirty & (1u64 << 17)) != 0 {
-                    emit_root_table(cmd_list, root_idx as u32, cached);
+                    if table_dirty || cached == 0 {
+                        let gpu_handle = if persistent != 0 {
+                            persistent
+                        } else {
+                            let count = *(layout.add(8) as *const u16) as u32;
+                            let bytes = count.wrapping_mul(stride);
+                            // Collapsed 7-hop thunk chain -> direct inline bump alloc!
+                            let mut cpu_ptr =
+                                super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                            if cpu_ptr.is_null() {
+                                let slow: RingAllocSlowFn = std::mem::transmute(base + alloc_slow_rva);
+                                cpu_ptr = slow(ring_ctx, bytes, stride);
+                            }
+                            let fill: FillTableFn = std::mem::transmute(base + fill_fallback_rva);
+                            fill(ring_ctx, layout, cpu_ptr);
+                            (cpu_ptr as u64).wrapping_add(gpu_offset)
+                        };
+                        (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
+                        let ridx = *pipe.add(0x108 + i) as u32;
+                        emit_root_table(cmd_list, ridx, gpu_handle);
+                    } else if (dirty & (1u64 << 17)) != 0 {
+                        emit_root_table(cmd_list, root_idx as u32, cached);
+                    }
                 }
             }
         }
@@ -1112,56 +1217,120 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
 
         // Hoist `is_direct_larp_list` and hot direct fn pointers once per call.
         let direct = is_direct_larp_list(cmd_list);
-        let direct_table_addr = DIRECT_GFX_TABLE.load(Relaxed);
 
-        // 1. Bind up to 4 graphics root descriptor tables (through ButterCreme's hooked `+0x4d9efd0`).
+        // 1. Bind up to 4 graphics root descriptor tables.
+        //    Direct tablefill bridge (Phase 16C): call pre-detour `+0x4d9efd0`
+        //    directly (bypassing `tablefill::NOTE` TLS) and flush all updated
+        //    tables into `larp-gpu` in one batched call.
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
         let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
-        let fill: FillTableFn = std::mem::transmute(base + GFX_TABLE_FILL_RVA);
+        let orig_fill = ORIG_GFX_FILL.load(Relaxed);
+        let batch_fn = DIRECT_GFX_TABLES_BATCH.load(Relaxed);
+        let use_bridge = direct && batch_fn != 0 && orig_fill != 0 && gpu_offset == 0;
         let force_rebind = (dirty & (1u64 << 16)) != 0;
 
-        for i in 0..4usize {
-            let root_idx = *pipe.add(0x50 + i);
-            if root_idx == 0xff {
-                continue;
-            }
-            let table_dirty = ((dirty >> i) & 0x1011) != 0;
-            let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+        if use_bridge {
+            let fill: FillTableFn = std::mem::transmute(orig_fill);
+            let mut batch = [DirectTableEntry::default(); 4];
+            let mut batch_len = 0usize;
 
-            if table_dirty || cached == 0 {
-                // Defer `persistent` & `layout` loads to dirty/uncached tables only.
-                let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
-                let gpu_handle = if persistent != 0 {
-                    persistent
-                } else {
-                    let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
-                    let count = *(layout.add(8) as *const u16) as u32;
-                    if count == 0 {
-                        continue;
-                    }
-                    let bytes = count.wrapping_mul(stride);
-                    let mut cpu_ptr =
-                        super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
-                    if cpu_ptr.is_null() {
-                        cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
-                    }
-                    fill(ring_ctx, layout, cpu_ptr);
-                    (cpu_ptr as u64).wrapping_add(gpu_offset)
-                };
-                (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
-                if direct {
-                    let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
-                    f(cmd_list, root_idx as u32, gpu_handle);
-                } else {
-                    emit_gfx_root_table_legacy(cmd_list, root_idx as u32, gpu_handle);
+            for i in 0..4usize {
+                let root_idx = *pipe.add(0x50 + i);
+                if root_idx == 0xff {
+                    continue;
                 }
-            } else if force_rebind {
-                if direct {
-                    let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
-                    f(cmd_list, root_idx as u32, cached);
-                } else {
-                    emit_gfx_root_table_legacy(cmd_list, root_idx as u32, cached);
+                let table_dirty = ((dirty >> i) & 0x1011) != 0;
+                let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+
+                if table_dirty || cached == 0 {
+                    // Defer `persistent` & `layout` loads to dirty/uncached tables only.
+                    let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
+                    let (gpu_handle, layout_raw) = if persistent != 0 {
+                        (persistent, 0u64)
+                    } else {
+                        let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
+                        let count = *(layout.add(8) as *const u16) as u32;
+                        if count == 0 {
+                            continue;
+                        }
+                        let bytes = count.wrapping_mul(stride);
+                        let mut cpu_ptr =
+                            super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                        if cpu_ptr.is_null() {
+                            cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
+                        }
+                        fill(ring_ctx, layout, cpu_ptr);
+                        (cpu_ptr as u64, layout as u64)
+                    };
+                    (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
+                    batch[batch_len] = DirectTableEntry {
+                        slot: root_idx as u32,
+                        _pad: 0,
+                        handle: gpu_handle,
+                        layout: layout_raw,
+                    };
+                    batch_len += 1;
+                } else if force_rebind {
+                    batch[batch_len] = DirectTableEntry {
+                        slot: root_idx as u32,
+                        _pad: 0,
+                        handle: cached,
+                        layout: 0,
+                    };
+                    batch_len += 1;
+                }
+            }
+            if batch_len != 0 {
+                let f: SetRootTablesBatchFn = std::mem::transmute(batch_fn);
+                f(cmd_list, batch.as_ptr(), batch_len);
+            }
+        } else {
+            let direct_table_addr = DIRECT_GFX_TABLE.load(Relaxed);
+            let fill: FillTableFn = std::mem::transmute(base + GFX_TABLE_FILL_RVA);
+
+            for i in 0..4usize {
+                let root_idx = *pipe.add(0x50 + i);
+                if root_idx == 0xff {
+                    continue;
+                }
+                let table_dirty = ((dirty >> i) & 0x1011) != 0;
+                let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+
+                if table_dirty || cached == 0 {
+                    // Defer `persistent` & `layout` loads to dirty/uncached tables only.
+                    let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
+                    let gpu_handle = if persistent != 0 {
+                        persistent
+                    } else {
+                        let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
+                        let count = *(layout.add(8) as *const u16) as u32;
+                        if count == 0 {
+                            continue;
+                        }
+                        let bytes = count.wrapping_mul(stride);
+                        let mut cpu_ptr =
+                            super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                        if cpu_ptr.is_null() {
+                            cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
+                        }
+                        fill(ring_ctx, layout, cpu_ptr);
+                        (cpu_ptr as u64).wrapping_add(gpu_offset)
+                    };
+                    (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
+                    if direct {
+                        let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
+                        f(cmd_list, root_idx as u32, gpu_handle);
+                    } else {
+                        emit_gfx_root_table_legacy(cmd_list, root_idx as u32, gpu_handle);
+                    }
+                } else if force_rebind {
+                    if direct {
+                        let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
+                        f(cmd_list, root_idx as u32, cached);
+                    } else {
+                        emit_gfx_root_table_legacy(cmd_list, root_idx as u32, cached);
+                    }
                 }
             }
         }

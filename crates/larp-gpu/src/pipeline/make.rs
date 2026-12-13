@@ -1005,6 +1005,22 @@ fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
 pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
+
+/// Non-blocking peek for `pipeline::bind_and_peek`: returns `Some` only if
+/// already asked (so first-draw bookkeeping in `ready_slow` still runs) and
+/// already made, refreshing `last_used` for memory-pressure tracking.
+#[inline]
+pub(crate) fn peek_for_bind(p: &Pending) -> Option<&HostPipeline> {
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        return None;
+    }
+    let made = p.made.get()?.as_ref()?;
+    let frame = crate::frame::current();
+    if p.last_used.load(Ordering::Relaxed) != frame {
+        p.last_used.store(frame, Ordering::Relaxed);
+    }
+    Some(made)
+}
 #[inline]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) != u64::MAX
@@ -1879,6 +1895,7 @@ fn take_back_for_pressure(p: &Pending, frame: u64, cutoff: u64) -> bool {
             p.pressed.store(false, Ordering::Release);
             return false;
         }
+        super::bump_invalidation_epoch();
         p.queue_state.store(NOT_QUEUED, Ordering::Release);
         p.warmed.store(true, Ordering::Relaxed);
         taken
@@ -2051,13 +2068,16 @@ pub(crate) fn trim_unused() {
         released.extend(unused.into_iter().filter_map(|key| shared.remove(&key)));
     }
     if !released.is_empty() {
+        super::bump_invalidation_epoch();
         for p in &released {
             if matches!(p.made.get(), Some(Some(_))) {
                 let kept = if p.computes() { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
                 kept.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        tracing::debug!(pipelines = released.len(), "memory trim: cache-only pipelines released");
+        let count = released.len();
+        crate::host::retire(released);
+        tracing::debug!(pipelines = count, "memory trim: cache-only pipelines released");
     }
 }
 

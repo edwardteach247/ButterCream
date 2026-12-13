@@ -6367,9 +6367,22 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what,
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
-    Write(usize, crate::queue::Written, usize, u64),
+    /// Field 3 is read by the `#[cfg(test)]` `rebuild_pending_writes` oracle.
+    Write(usize, crate::queue::Written, usize, #[allow(dead_code)] u64),
     /// A fence (its address) signalled behind the flights before it.
     Signal(usize, u64),
+}
+
+type PendingWrite = (Option<(usize, u64, u64)>, usize, crate::queue::Written, usize);
+
+enum PendingSlot {
+    One(PendingWrite),
+    Many(std::collections::VecDeque<PendingWrite>),
+}
+
+#[inline(always)]
+fn is_single_qword_write(at: usize, n: usize) -> bool {
+    n > 0 && n <= 8 && (at & !7) == ((at + n - 1) & !7)
 }
 
 struct Line {
@@ -6397,10 +6410,13 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// Indexed mirror of `Late::Write` items in `line` keyed by 8-byte aligned
     /// qword (`at & !7`) for O(1) lookup inside `late_met` (eliminates scanning
-    /// ~85 unrelated in-flight writes per poll under `LINE.lock()`). Any write
-    /// spanning > 8 bytes or crossing an 8-byte boundary goes in `wide_pending_writes`.
-    pending_by_addr: Option<FastMap<usize, Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>>>,
-    wide_pending_writes: Vec<(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)>,
+    /// ~85 unrelated in-flight writes per poll under `LINE.lock()`). Uses inline-1
+    /// [`PendingSlot::One`] on the common single-write path (0 heap allocations)
+    /// and overflows to `VecDeque` for O(1) FIFO pops on same-qword collisions.
+    /// Any write spanning > 8 bytes or crossing an 8-byte boundary goes in
+    /// `wide_pending_writes`.
+    pending_by_addr: Option<FastMap<usize, PendingSlot>>,
+    wide_pending_writes: std::collections::VecDeque<PendingWrite>,
     pending_write_count: usize,
 }
 
@@ -6414,17 +6430,131 @@ impl Line {
         n: usize,
     ) {
         self.pending_write_count += 1;
-        if n > 0 && n <= 8 && (at & !7) == ((at + n - 1) & !7) {
-            self.pending_by_addr
-                .get_or_insert_with(FastMap::default)
-                .entry(at & !7)
-                .or_default()
-                .push((by, at, what, n));
+        let w = (by, at, what, n);
+        if is_single_qword_write(at, n) {
+            let map = self.pending_by_addr.get_or_insert_with(FastMap::default);
+            match map.entry(at & !7) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(PendingSlot::One(w));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let slot = o.get_mut();
+                    match slot {
+                        PendingSlot::One(first) => {
+                            let first = *first;
+                            *slot = PendingSlot::Many(std::collections::VecDeque::from([first, w]));
+                        }
+                        PendingSlot::Many(dq) => dq.push_back(w),
+                    }
+                }
+            }
         } else {
-            self.wide_pending_writes.push((by, at, what, n));
+            self.wide_pending_writes.push_back(w);
         }
     }
 
+    #[inline]
+    fn pop_pending_write(&mut self, at: usize, n: usize) {
+        debug_assert!(self.pending_write_count > 0);
+        self.pending_write_count = self.pending_write_count.saturating_sub(1);
+        if is_single_qword_write(at, n) {
+            let popped = self
+                .pending_by_addr
+                .as_mut()
+                .and_then(|map| match map.entry(at & !7) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let (w, remove) = match o.get_mut() {
+                            PendingSlot::One(w) => (Some(*w), true),
+                            PendingSlot::Many(dq) => {
+                                let w = dq.pop_front();
+                                (w, dq.is_empty())
+                            }
+                        };
+                        if remove {
+                            o.remove();
+                        }
+                        w
+                    }
+                    std::collections::hash_map::Entry::Vacant(_) => None,
+                });
+            debug_assert_eq!(popped.map(|w| (w.1, w.3)), Some((at, n)));
+        } else {
+            let popped = self.wide_pending_writes.pop_front();
+            debug_assert_eq!(popped.map(|w| (w.1, w.3)), Some((at, n)));
+        }
+    }
+
+    #[inline]
+    fn find_pending_write_match(
+        &self,
+        address: usize,
+        bytes: usize,
+        holds_for: impl Fn(u64) -> bool,
+        unsure: &mut bool,
+    ) -> Option<Option<(usize, u64, u64)>> {
+        let end = address + bytes;
+        let mut check_entries = |entries: &[PendingWrite]| -> Option<Option<(usize, u64, u64)>> {
+            for &(by, at, what, n) in entries {
+                if at >= end || address >= at + n {
+                    continue;
+                }
+                match what {
+                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                        if holds_for(v) {
+                            return Some(by);
+                        }
+                    }
+                    _ => *unsure = true,
+                }
+            }
+            None
+        };
+        if let Some(map) = &self.pending_by_addr {
+            let first_q = address & !7;
+            let last_q = end.saturating_sub(1) & !7;
+            let mut q = first_q;
+            loop {
+                if let Some(slot) = map.get(&q) {
+                    match slot {
+                        PendingSlot::One(w) => {
+                            if let Some(by) = check_entries(std::slice::from_ref(w)) {
+                                return Some(by);
+                            }
+                        }
+                        PendingSlot::Many(dq) => {
+                            let (a, b) = dq.as_slices();
+                            if let Some(by) = check_entries(a) {
+                                return Some(by);
+                            }
+                            if !b.is_empty()
+                                && let Some(by) = check_entries(b)
+                            {
+                                return Some(by);
+                            }
+                        }
+                    }
+                }
+                if q >= last_q {
+                    break;
+                }
+                q += 8;
+            }
+        }
+        if !self.wide_pending_writes.is_empty() {
+            let (a, b) = self.wide_pending_writes.as_slices();
+            if let Some(by) = check_entries(a) {
+                return Some(by);
+            }
+            if !b.is_empty()
+                && let Some(by) = check_entries(b)
+            {
+                return Some(by);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
     fn rebuild_pending_writes(&mut self) {
         if let Some(map) = self.pending_by_addr.as_mut() {
             map.clear();
@@ -6474,7 +6604,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     pending_by_addr: None,
-    wide_pending_writes: Vec::new(),
+    wide_pending_writes: std::collections::VecDeque::new(),
     pending_write_count: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
@@ -7657,50 +7787,16 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                 _ => unsure = true,
             }
         }
-        if line.pending_write_count != 0 {
-            let mut check_entries = |entries: &[(Option<(usize, u64, u64)>, usize, crate::queue::Written, usize)]| -> Option<[u64; 2]> {
-                for &(by, at, what, n) in entries {
-                    if at >= end || address >= at + n {
-                        continue;
-                    }
-                    match what {
-                        crate::queue::Written::Value(v) if at == address && n >= bytes => {
-                            if wait.holds_for(v) {
-                                LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                                let mut after = [0; 2];
-                                if let Some((queue, fence, mark)) = by {
-                                    after[queue] = if mark == 0 { fence } else { mark.min(fence) };
-                                    crate::queues::met_at(mark != 0 && mark < fence);
-                                }
-                                return Some(after);
-                            }
-                        }
-                        _ => unsure = true,
-                    }
-                }
-                None
-            };
-            if let Some(map) = &line.pending_by_addr {
-                let first_q = address & !7;
-                let last_q = end.saturating_sub(1) & !7;
-                let mut q = first_q;
-                loop {
-                    if let Some(entries) = map.get(&q)
-                        && let Some(after) = check_entries(entries)
-                    {
-                        return Some(after);
-                    }
-                    if q >= last_q {
-                        break;
-                    }
-                    q += 8;
-                }
+        if line.pending_write_count != 0
+            && let Some(by) = line.find_pending_write_match(address, bytes, |v| wait.holds_for(v), &mut unsure)
+        {
+            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+            let mut after = [0; 2];
+            if let Some((queue, fence, mark)) = by {
+                after[queue] = if mark == 0 { fence } else { mark.min(fence) };
+                crate::queues::met_at(mark != 0 && mark < fence);
             }
-            if !line.wide_pending_writes.is_empty()
-                && let Some(after) = check_entries(&line.wide_pending_writes)
-            {
-                return Some(after);
-            }
+            return Some(after);
         }
         if !unsure {
             return None;
@@ -8028,11 +8124,13 @@ fn relay_worker() {
                     });
                 }
                 line.in_hand.clear();
-                line.in_hand.extend(items.iter().filter_map(|l| match l {
-                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                    _ => None,
-                }));
-                line.rebuild_pending_writes();
+                for item in &items {
+                    if let Late::Write(at, what, bytes, _) = item {
+                        let (at, what, bytes) = (*at, *what, *bytes);
+                        line.in_hand.push((at, what, bytes));
+                        line.pop_pending_write(at, bytes);
+                    }
+                }
                 line.sync_late_met_active();
                 break Ok(items);
             }
@@ -22051,5 +22149,220 @@ mod blackwell_and_waterfall_tests {
         assert_eq!(landable(&line, [2, 1]), 2);
         assert_eq!(landable(&line, [1, 2]), 4);
         assert_eq!(landable(&line, [2, 2]), 5);
+    }
+}
+
+#[cfg(test)]
+mod pending_write_tests {
+    use super::*;
+
+    fn empty_line() -> Line {
+        Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            pending_by_addr: None,
+            wide_pending_writes: std::collections::VecDeque::new(),
+            pending_write_count: 0,
+        }
+    }
+
+    fn dummy_flight(number: u64, queue: usize, fence: u64) -> Flight {
+        Flight {
+            number,
+            queue,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            closed: Vec::new(),
+            backs: Vec::new(),
+            touch: None,
+            layers: Vec::new(),
+            sent_at: crate::cardzones::Sending::default(),
+            effects: false,
+        }
+    }
+
+    fn assert_matches_oracle(fifo: &Line, queries: &[(usize, usize, u64)]) {
+        let mut oracle = empty_line();
+        for item in &fifo.line {
+            match item {
+                Late::Run(f) => oracle.line.push(Late::Run(dummy_flight(f.number, f.queue, f.fence))),
+                Late::Write(at, what, n, mark) => oracle.line.push(Late::Write(*at, *what, *n, *mark)),
+                Late::Signal(fence, val) => oracle.line.push(Late::Signal(*fence, *val)),
+            }
+        }
+        oracle.rebuild_pending_writes();
+        assert_eq!(fifo.pending_write_count, oracle.pending_write_count);
+        assert_eq!(fifo.wide_pending_writes.len(), oracle.wide_pending_writes.len());
+        let fifo_keys = fifo.pending_by_addr.as_ref().map_or(0, |m| m.len());
+        let oracle_keys = oracle.pending_by_addr.as_ref().map_or(0, |m| m.len());
+        assert_eq!(fifo_keys, oracle_keys);
+        for &(addr, bytes, target) in queries {
+            let mut unsure_fifo = false;
+            let mut unsure_oracle = false;
+            let res_fifo = fifo.find_pending_write_match(addr, bytes, |v| v >= target, &mut unsure_fifo);
+            let res_oracle = oracle.find_pending_write_match(addr, bytes, |v| v >= target, &mut unsure_oracle);
+            assert_eq!(res_fifo, res_oracle, "mismatch at ({addr:#x}, {bytes}, target={target})");
+            assert_eq!(unsure_fifo, unsure_oracle, "unsure mismatch at ({addr:#x}, {bytes}, target={target})");
+        }
+    }
+
+    #[test]
+    fn fifo_pending_writes_match_rebuild_oracle_and_late_met() {
+        use crate::queue::Written;
+
+        let mut line = empty_line();
+        let queries = [
+            (0x1000, 8, 10),
+            (0x1000, 4, 20),
+            (0x1004, 4, 30),
+            (0x1004, 4, 40),
+            (0x2000, 8, 50),
+            (0x2000, 8, 100),
+            (0x3004, 8, 60), // cross-qword wide write
+            (0x4000, 8, 70), // >8B wide write
+            (0x6000, 8, 7),  // single-write One -> empty
+            (0x5000, 8, 1),  // untouched address
+        ];
+
+        let push_flight =
+            |line: &mut Line, num: u64, q: usize, fence: u64, writes: &[(usize, Written, usize, u64)]| {
+                line.line.push(Late::Run(dummy_flight(num, q, fence)));
+                for &(at, what, bytes, mark) in writes {
+                    line.line.push(Late::Write(at, what, bytes, mark));
+                    line.push_pending_write(Some((q, fence, mark)), at, what, bytes);
+                }
+            };
+        let drain_prefix = |line: &mut Line, n: usize| {
+            let items: Vec<Late> = line.line.drain(..n).collect();
+            for item in &items {
+                if let Late::Write(at, _, bytes, _) = item {
+                    line.pop_pending_write(*at, *bytes);
+                }
+            }
+        };
+
+        // Flight 1: single-qword writes (`One`), first colliding dword on 0x1000, and cross-qword wide write.
+        push_flight(
+            &mut line,
+            1,
+            0,
+            10,
+            &[
+                (0x6000, Written::Value(7), 8, 7),
+                (0x2000, Written::Value(50), 8, 9),
+                (0x1000, Written::Value(10), 4, 8),
+                (0x3004, Written::Value(60), 8, 10),
+            ],
+        );
+        assert!(matches!(
+            line.pending_by_addr.as_ref().unwrap().get(&0x6000),
+            Some(PendingSlot::One(_))
+        ));
+        assert!(matches!(
+            line.pending_by_addr.as_ref().unwrap().get(&0x2000),
+            Some(PendingSlot::One(_))
+        ));
+        assert!(matches!(
+            line.pending_by_addr.as_ref().unwrap().get(&0x1000),
+            Some(PendingSlot::One(_))
+        ));
+        assert_eq!(line.wide_pending_writes.len(), 1);
+        assert_matches_oracle(&line, &queries);
+
+        // Flight 2: collides on qword 0x1000 (`One -> Many`) + >8B wide write.
+        push_flight(
+            &mut line,
+            2,
+            1,
+            20,
+            &[
+                (0x1004, Written::Value(30), 4, 15),
+                (0x1000, Written::Value(25), 4, 16),
+                (0x4000, Written::Value(70), 16, 18),
+            ],
+        );
+        assert!(matches!(
+            line.pending_by_addr.as_ref().unwrap().get(&0x1000),
+            Some(PendingSlot::Many(dq)) if dq.len() == 3
+        ));
+        assert_eq!(line.wide_pending_writes.len(), 2);
+        assert_matches_oracle(&line, &queries);
+
+        // Flight 3: another collision on 0x1004 + GpuTimestamp on 0x2000 (`One -> Many`).
+        push_flight(
+            &mut line,
+            3,
+            0,
+            30,
+            &[
+                (0x1004, Written::Value(40), 4, 25),
+                (0x2000, Written::GpuTimestamp, 8, 28),
+            ],
+        );
+        assert_eq!(line.pending_write_count, 9);
+        assert_matches_oracle(&line, &queries);
+
+        // Direct `late_met`-equivalent matching checks on colliding, wide, and unsure writes.
+        let mut unsure = false;
+        assert_eq!(
+            line.find_pending_write_match(0x1000, 4, |v| v >= 20, &mut unsure),
+            Some(Some((1, 20, 16)))
+        );
+        assert_eq!(
+            line.find_pending_write_match(0x3004, 8, |v| v >= 60, &mut unsure),
+            Some(Some((0, 10, 10)))
+        );
+        assert_eq!(
+            line.find_pending_write_match(0x4000, 8, |v| v >= 70, &mut unsure),
+            Some(Some((1, 20, 18)))
+        );
+        let mut unsure_ts = false;
+        assert_eq!(
+            line.find_pending_write_match(0x2000, 8, |v| v >= 100, &mut unsure_ts),
+            None
+        );
+        assert!(unsure_ts);
+
+        // Drain Flight 1 (1 Run + 4 Writes = 5 items): 0x6000 pops `One -> empty`, 0x1000 pops front of `Many`,
+        // 0x2000 pops front of `Many` leaving 1 item, 0x3004 pops front of `wide_pending_writes`.
+        drain_prefix(&mut line, 5);
+        assert_eq!(line.pending_write_count, 5);
+        assert!(line.pending_by_addr.as_ref().unwrap().get(&0x6000).is_none());
+        assert_eq!(line.wide_pending_writes.len(), 1);
+        assert_matches_oracle(&line, &queries);
+
+        // Drain Flight 2 (1 Run + 3 Writes = 4 items).
+        drain_prefix(&mut line, 4);
+        assert_eq!(line.pending_write_count, 2);
+        assert!(line.wide_pending_writes.is_empty());
+        assert_matches_oracle(&line, &queries);
+
+        // Drain Flight 3 (1 Run + 2 Writes = 3 items) -> completely empty, zero leaked entries.
+        drain_prefix(&mut line, 3);
+        assert!(line.line.is_empty());
+        assert_eq!(line.pending_write_count, 0);
+        assert!(line.wide_pending_writes.is_empty());
+        assert!(line.pending_by_addr.as_ref().is_none_or(|m| m.is_empty()));
+        assert_matches_oracle(&line, &queries);
+
+        // Re-inserting after empty returns to zero-alloc `PendingSlot::One`.
+        push_flight(&mut line, 4, 0, 40, &[(0x1000, Written::Value(99), 8, 39)]);
+        assert!(matches!(
+            line.pending_by_addr.as_ref().unwrap().get(&0x1000),
+            Some(PendingSlot::One(_))
+        ));
+        assert_matches_oracle(&line, &queries);
+        drain_prefix(&mut line, 2);
+        assert_eq!(line.pending_write_count, 0);
+        assert!(line.pending_by_addr.as_ref().is_none_or(|m| m.is_empty()));
     }
 }

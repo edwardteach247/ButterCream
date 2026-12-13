@@ -342,12 +342,17 @@ pub fn run(
         // already patches CBV alignment at the 6 callers.
         unsafe {
             let dl = larp_hle::direct_list_hooks();
+            let orig_fills = crate::hooks::orig_table_fills();
             larp_recomp::render::set_direct_list_hooks(larp_recomp::render::DirectListHooks {
                 vtable_std: dl.vtable_std,
                 vtable_newer: dl.vtable_newer,
                 set_pipeline: dl.set_pipeline,
                 set_cmp_table: dl.set_cmp_table,
                 set_gfx_table: dl.set_gfx_table,
+                set_cmp_tables_batch: dl.set_cmp_tables_batch,
+                set_gfx_tables_batch: dl.set_gfx_tables_batch,
+                orig_gfx_fill: orig_fills[0],
+                orig_cmp_fill: orig_fills[1],
                 set_cmp_constants: dl.set_cmp_constants,
                 set_gfx_constants: dl.set_gfx_constants,
                 set_cmp_srv: dl.set_cmp_srv,
