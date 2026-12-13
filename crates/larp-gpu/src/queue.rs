@@ -138,12 +138,81 @@ fn waiting_has_fence(addr: usize) -> bool {
     WAITING_FENCES.contains(addr)
 }
 
+/// Count of live `Held::Value` entries across all waiting queues. Lets
+/// `submit_worker` skip acquiring `VALUE_WAKE` when `WAITING` only holds fence
+/// waits (`Held::Wait`) with zero active value waits.
+static ACTIVE_VALUE_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+struct ValueWaitGuard;
+
+impl ValueWaitGuard {
+    #[inline]
+    fn register() -> Self {
+        ACTIVE_VALUE_WAITS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ValueWaitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_VALUE_WAITS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Lock-free check whether any waiting queue currently holds a `Held::Value`.
+#[inline]
+fn has_value_waiters() -> bool {
+    ACTIVE_VALUE_WAITS.load(Ordering::Acquire) != 0
+}
+
+/// Fixed-capacity lock-free ring of memory addresses previously satisfied by
+/// GPU writes (`crate::host::late_met`). Lets [`watch_values`] keep GPU-written
+/// waits at the short 25 us spin budget while giving CPU-written gates the
+/// extended `LARP_VALUE_WATCH_CPU_SPIN_US` spin budget to eliminate Windows
+/// timer-tick overshoot.
+struct KnownGpuWaitAddrs<const N: usize> {
+    cursor: AtomicUsize,
+    count: AtomicUsize,
+    slots: [AtomicUsize; N],
+}
+
+impl<const N: usize> KnownGpuWaitAddrs<N> {
+    const fn new() -> Self {
+        Self {
+            cursor: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            slots: [const { AtomicUsize::new(0) }; N],
+        }
+    }
+
+    #[inline]
+    fn contains(&self, addr: usize) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let n = self.count.load(Ordering::Acquire).min(N);
+        self.slots[..n].iter().any(|s| s.load(Ordering::Acquire) == addr)
+    }
+
+    fn record(&self, addr: usize) {
+        if addr == 0 || N == 0 || self.contains(addr) {
+            return;
+        }
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % N;
+        self.slots[idx].store(addr, Ordering::Release);
+        self.count.fetch_max(idx + 1, Ordering::AcqRel);
+    }
+}
+
+static KNOWN_GPU_WAIT_ADDRS: KnownGpuWaitAddrs<64> = KnownGpuWaitAddrs::new();
+
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
     Wait(crate::fence::FenceRef, u64, #[allow(dead_code)] WaitingFenceGuard),
     /// A list of the next submission waits for a memory value.
-    Value(crate::list::ValueWait),
+    Value(crate::list::ValueWait, #[allow(dead_code)] ValueWaitGuard),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in; and per
     /// host queue (`crate::queues`) the fence value from which the card has
@@ -546,8 +615,15 @@ fn submit_worker(lane: &'static SubmitLane) {
                     SUBMIT_LANE_INFLIGHT.fetch_sub(total_runs + deferred_count, Ordering::Release);
                     lane.drained.notify_all();
                 }
+                // Deadlock-freedom: `submit_worker` MUST NOT call `release_held`
+                // directly because `release_held` -> `late_met` -> `settle_now` ->
+                // `drain_submit_lane` (or `release_held_at_present` holding
+                // `RELEASING` across `drain_submit_lane`) would AB-BA deadlock.
+                // Skip `VALUE_WAKE` lock when `WAITING` only holds fence waits.
                 if WAITING_NONEMPTY.load(Ordering::Acquire) {
-                    notify_value_wake();
+                    if has_value_waiters() {
+                        notify_value_wake();
+                    }
                     crate::host::poke_late_helper();
                 }
             }
@@ -567,7 +643,9 @@ fn submit_worker(lane: &'static SubmitLane) {
                     lane.drained.notify_all();
                 }
                 if WAITING_NONEMPTY.load(Ordering::Acquire) {
-                    notify_value_wake();
+                    if has_value_waiters() {
+                        notify_value_wake();
+                    }
                     crate::host::poke_late_helper();
                 }
             }
@@ -721,49 +799,147 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// the gate's wait. With the store after the last look, no frame followed
 /// (five runs, the first frame of the world at a cap of
 /// 60).
-/// How long [`watch_values`] briefly spin-yields once when a queue first enters
-/// a memory-value wait (or right after a wait is satisfied) before sleeping on
-/// [`VALUE_WAKE`]. Capped at 25 us with exponential backoff so CPU-written gates
-/// wake immediately without sustained CPU burn on multi-ms GPU-written waits.
-const VALUE_WATCH_SPIN: std::time::Duration = std::time::Duration::from_micros(25);
+/// Short spin-yield budget for GPU-written waits (1-5 ms away on the card) so
+/// [`watch_values`] never burns CPU cores waiting on the GPU.
+const VALUE_WATCH_GPU_SPIN_US: u64 = 25;
+/// Default extended spin-yield budget (`LARP_VALUE_WATCH_CPU_SPIN_US`) for
+/// CPU-written gate words so they wake in ~1-20 us instead of overshooting
+/// 0.5-1.0 ms on Windows' condvar timer tick.
+const VALUE_WATCH_CPU_SPIN_DEFAULT_US: u64 = 200;
+const VALUE_WATCH_CPU_SPIN_MAX_US: u64 = 1000;
+
+/// Parses `LARP_VALUE_WATCH_CPU_SPIN_US` (default `200` us, clamped `0..=1000`;
+/// `=0` reverts CPU gates to the existing 25 us spin).
+fn parse_value_watch_cpu_spin_us(raw: Option<&str>) -> u64 {
+    match raw.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(us) => us.min(VALUE_WATCH_CPU_SPIN_MAX_US),
+        None => VALUE_WATCH_CPU_SPIN_DEFAULT_US,
+    }
+}
+
+fn value_watch_cpu_spin_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        let raw = std::env::var("LARP_VALUE_WATCH_CPU_SPIN_US").ok();
+        let us = parse_value_watch_cpu_spin_us(raw.as_deref());
+        tracing::info!(
+            cpu_spin_us = us,
+            gpu_spin_us = VALUE_WATCH_GPU_SPIN_US,
+            "queues: adaptive value-wait spin configured (LARP_VALUE_WATCH_CPU_SPIN_US)"
+        );
+        us
+    })
+}
+
+/// Selects the spin-yield budget in microseconds for a front `Held::Value`:
+/// GPU-written waits always stay at [`VALUE_WATCH_GPU_SPIN_US`] (25 us);
+/// CPU-written gates use `cpu_spin_us` when `> VALUE_WATCH_GPU_SPIN_US`
+/// (`=0` reverts to 25 us).
+#[inline]
+fn select_value_watch_spin_us(is_cpu_gate: bool, cpu_spin_us: u64) -> u64 {
+    if is_cpu_gate && cpu_spin_us > VALUE_WATCH_GPU_SPIN_US {
+        cpu_spin_us
+    } else {
+        VALUE_WATCH_GPU_SPIN_US
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ValueWaitPoll {
+    met: bool,
+    is_cpu_gate: bool,
+    front_addr: usize,
+}
+
+#[inline]
+fn is_cpu_gate_wait(addr: usize, bytes: usize) -> bool {
+    if addr == 0 || submit_lane_busy() || KNOWN_GPU_WAIT_ADDRS.contains(addr) {
+        return false;
+    }
+    !crate::host::flights_write(addr, addr.saturating_add(bytes))
+}
+
+fn poll_value_waits() -> ValueWaitPoll {
+    let mut out = ValueWaitPoll::default();
+    let Ok(waiting) = WAITING.try_lock() else {
+        return out;
+    };
+    for &q in waiting.iter() {
+        // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+        let held = unsafe { &(*(q as *const Queue)).held };
+        let Ok(held) = held.try_lock() else {
+            continue;
+        };
+        if let Some(Held::Value(wait, _)) = held.front() {
+            if wait.met() {
+                out.met = true;
+                return out;
+            }
+            let (addr, bytes) = wait.place();
+            if out.front_addr == 0 {
+                out.front_addr = addr;
+            }
+            if is_cpu_gate_wait(addr, bytes) {
+                out.is_cpu_gate = true;
+                out.front_addr = addr;
+            }
+        }
+    }
+    out
+}
 
 fn check_value_waits_met() -> bool {
     WAITING.try_lock().is_ok_and(|waiting| {
         waiting.iter().any(|&q| {
             // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
-            held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+            held.try_lock()
+                .is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait, _)) if wait.met()))
         })
     })
 }
 
 fn watch_values() {
     crate::host::frame_thread();
-    let mut spun = false;
+    let cpu_spin_us = value_watch_cpu_spin_us();
+    let mut spun_us = 0u64;
+    let mut last_addr = 0usize;
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
-                spun = false;
+                spun_us = 0;
+                last_addr = 0;
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        let mut met = check_value_waits_met();
-        if !met && !spun {
-            spun = true;
-            let deadline = std::time::Instant::now() + VALUE_WATCH_SPIN;
-            let mut spins = 16u32;
-            while WAITING_NONEMPTY.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                for _ in 0..spins {
-                    std::hint::spin_loop();
+        let poll = poll_value_waits();
+        let mut met = poll.met;
+        if !met {
+            if poll.front_addr != 0 && poll.front_addr != last_addr {
+                last_addr = poll.front_addr;
+                spun_us = 0;
+            }
+            let budget_us = select_value_watch_spin_us(poll.is_cpu_gate, cpu_spin_us);
+            let rem_us = budget_us.saturating_sub(spun_us);
+            if rem_us > 0 && WAITING_NONEMPTY.load(Ordering::Acquire) {
+                let started = std::time::Instant::now();
+                let deadline = started + std::time::Duration::from_micros(rem_us);
+                let mut spins = 16u32;
+                while WAITING_NONEMPTY.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    for _ in 0..spins {
+                        std::hint::spin_loop();
+                    }
+                    spins = (spins << 1).min(128);
+                    // SAFETY: Win32 yield to ready threads without sleeping on the OS timer tick.
+                    unsafe { windows_sys::Win32::System::Threading::SwitchToThread() };
+                    if check_value_waits_met() {
+                        met = true;
+                        break;
+                    }
                 }
-                spins = (spins << 1).min(128);
-                std::thread::yield_now();
-                if check_value_waits_met() {
-                    met = true;
-                    break;
-                }
+                spun_us = spun_us.saturating_add(started.elapsed().as_micros().max(1) as u64);
             }
         }
         if !met {
@@ -780,7 +956,8 @@ fn watch_values() {
             }
         }
         if met {
-            spun = false;
+            spun_us = 0;
+            last_addr = 0;
             notify_value_wake();
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
@@ -921,7 +1098,7 @@ fn submit_cut(this: This, lists: &[This]) {
         {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
-                held.extend(waits.into_iter().map(Held::Value));
+                held.extend(waits.into_iter().map(|w| Held::Value(w, ValueWaitGuard::register())));
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
@@ -973,7 +1150,7 @@ fn drain_held(all: bool) {
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) => match value_met(wait) {
+                    Some(Held::Value(wait, _)) => match value_met(wait) {
                         None if !all => {
                             at_value = true;
                             break;
@@ -984,7 +1161,7 @@ fn drain_held(all: bool) {
                 };
                 match held.pop_front().unwrap() {
                     Held::Wait(..) => {}
-                    Held::Value(wait) => {
+                    Held::Value(wait, _guard) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
@@ -1150,12 +1327,15 @@ fn present_wait_grace() -> std::time::Duration {
 }
 
 fn has_held_value_waits() -> bool {
+    if !has_value_waiters() {
+        return false;
+    }
     let queues = lock(&WAITING).clone();
     for q in queues {
         // SAFETY: queue entries stay live while present in `WAITING` (removed under lock).
         let held = unsafe { &(*(q as *const Queue)).held };
         if let Ok(h) = held.try_lock()
-            && matches!(h.front(), Some(Held::Value(_)))
+            && matches!(h.front(), Some(Held::Value(..)))
         {
             return true;
         }
@@ -1198,7 +1378,9 @@ fn release_held_at_present(late: bool) {
                         break;
                     }
                     let g = lock(&VALUE_WAKE.0);
-                    let _ = VALUE_WAKE.1.wait_timeout(g, rem);
+                    if has_value_waiters() {
+                        let _ = VALUE_WAKE.1.wait_timeout(g, rem);
+                    }
                 }
                 {
                     let _guard = releasing(Releaser::Present);
@@ -1252,7 +1434,7 @@ pub(crate) fn held_report() -> Vec<String> {
             Some(Held::Wait(fence, value, _)) => {
                 format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
             }
-            Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
+            Some(Held::Value(wait, _)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
@@ -1271,7 +1453,7 @@ pub(crate) fn held_report() -> Vec<String> {
             "queue {q:#x} kind {} stands at {stands}; behind it {} fence waits, {} value waits, {} submissions, {} signals {signals:?}",
             queue.kind,
             count(|h| matches!(h, Held::Wait(..))),
-            count(|h| matches!(h, Held::Value(_))),
+            count(|h| matches!(h, Held::Value(..))),
             count(|h| matches!(h, Held::Run(..))),
             count(|h| matches!(h, Held::Signal(..))),
         ));
@@ -1289,7 +1471,16 @@ fn value_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     if wait.met() {
         return Some([0; 2]);
     }
-    if crate::host::late() { crate::host::late_met(wait) } else { None }
+    if crate::host::late() {
+        let met = crate::host::late_met(wait);
+        if met.is_some() {
+            let (addr, _) = wait.place();
+            KNOWN_GPU_WAIT_ADDRS.record(addr);
+        }
+        met
+    } else {
+        None
+    }
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -2486,5 +2677,71 @@ mod coalesce_tests {
         table.unregister(s2, a2);
         assert!(!table.contains(0x1111));
         assert_eq!(table.count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn value_watch_cpu_spin_env_parsing_and_clamping() {
+        assert_eq!(parse_value_watch_cpu_spin_us(None), VALUE_WATCH_CPU_SPIN_DEFAULT_US);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("")), VALUE_WATCH_CPU_SPIN_DEFAULT_US);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("not-a-number")), VALUE_WATCH_CPU_SPIN_DEFAULT_US);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("-5")), VALUE_WATCH_CPU_SPIN_DEFAULT_US);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("0")), 0);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some(" 150 ")), 150);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("1000")), 1000);
+        assert_eq!(parse_value_watch_cpu_spin_us(Some("5000")), VALUE_WATCH_CPU_SPIN_MAX_US);
+    }
+
+    #[test]
+    fn adaptive_spin_budget_protects_gpu_waits_and_extends_cpu_gates() {
+        // GPU-written waits stay capped at 25 us regardless of CPU spin setting.
+        assert_eq!(select_value_watch_spin_us(false, 0), VALUE_WATCH_GPU_SPIN_US);
+        assert_eq!(select_value_watch_spin_us(false, 200), VALUE_WATCH_GPU_SPIN_US);
+        assert_eq!(select_value_watch_spin_us(false, 1000), VALUE_WATCH_GPU_SPIN_US);
+
+        // CPU-written gates revert to 25 us at =0, otherwise extend up to cpu_spin_us.
+        assert_eq!(select_value_watch_spin_us(true, 0), VALUE_WATCH_GPU_SPIN_US);
+        assert_eq!(select_value_watch_spin_us(true, 10), VALUE_WATCH_GPU_SPIN_US);
+        assert_eq!(select_value_watch_spin_us(true, 25), VALUE_WATCH_GPU_SPIN_US);
+        assert_eq!(select_value_watch_spin_us(true, 200), 200);
+        assert_eq!(select_value_watch_spin_us(true, 1000), 1000);
+    }
+
+    #[test]
+    fn known_gpu_wait_addrs_deduplicates_and_wraps() {
+        let ring: KnownGpuWaitAddrs<2> = KnownGpuWaitAddrs::new();
+        assert!(!ring.contains(0));
+        ring.record(0);
+        assert!(!ring.contains(0));
+
+        ring.record(0x1000);
+        ring.record(0x1000); // duplicate does not consume second slot
+        assert!(ring.contains(0x1000));
+        assert!(!ring.contains(0x2000));
+
+        ring.record(0x2000);
+        assert!(ring.contains(0x1000));
+        assert!(ring.contains(0x2000));
+
+        // Third unique address evicts the oldest slot cleanly.
+        ring.record(0x3000);
+        assert!(!ring.contains(0x1000));
+        assert!(ring.contains(0x2000));
+        assert!(ring.contains(0x3000));
+    }
+
+    #[test]
+    fn value_wait_guard_tracks_active_waiters() {
+        let base = ACTIVE_VALUE_WAITS.load(Ordering::Acquire);
+        {
+            let _g1 = ValueWaitGuard::register();
+            assert!(has_value_waiters());
+            assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base + 1);
+            {
+                let _g2 = ValueWaitGuard::register();
+                assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base + 2);
+            }
+            assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base + 1);
+        }
+        assert_eq!(ACTIVE_VALUE_WAITS.load(Ordering::Acquire), base);
     }
 }

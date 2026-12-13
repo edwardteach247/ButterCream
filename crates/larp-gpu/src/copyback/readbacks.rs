@@ -28,8 +28,8 @@
 //! ahead of the next submission ([`closing`]).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -44,6 +44,45 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// Fast `AtomicU8`-cached gate for `LARP_AHEAD_UNBLOCK_READBACKS`
+/// (`0=uninit, 1=off, 2=on`; default ON, `0`/`false`/`off`/`no` disables).
+/// When enabled (`17E-2`), `host::flight_effects()` excludes host-only
+/// `texture_backs` and on-demand-settled `readback_backs`, while [`locked`]
+/// waits on `crate::host::wait_for_readback_landed(sub)` whenever a read lock
+/// observes an in-flight copy in `rb.in_air`.
+static AHEAD_UNBLOCK_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn parse_ahead_unblock(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_ahead_unblock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_ahead_unblock(std::env::var("LARP_AHEAD_UNBLOCK_READBACKS").ok().as_deref());
+        tracing::info!(
+            on,
+            "frame ahead: on-demand readback settle (LARP_AHEAD_UNBLOCK_READBACKS)"
+        );
+        on
+    });
+    AHEAD_UNBLOCK_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+#[inline(always)]
+pub(crate) fn ahead_unblock_enabled() -> bool {
+    match AHEAD_UNBLOCK_CACHE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_ahead_unblock_enabled(),
+    }
 }
 
 /// A readback object.
@@ -61,7 +100,7 @@ pub(crate) struct Readback {
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
-    /// The frames the copies in the air were sent in, oldest first.
+    /// The submission numbers of the copies currently in the air, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
@@ -414,6 +453,8 @@ pub(super) struct Copy {
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
+    /// Submission number that recorded this copy (`17E-2` on-demand settle).
+    number: u64,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
@@ -477,6 +518,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             shadow,
             buffer,
             ranges: joined(ranges),
+            number,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });
@@ -496,7 +538,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], number, verify: Some(v) });
         }
     }
     out
@@ -544,7 +586,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(c.number);
         }
         backs.push(Back { copy: c, frame });
     }
@@ -725,6 +767,18 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     })
 }
 
+/// Pops the oldest in-flight submission entry from `Readback::in_air` on drop
+/// (after `write_mapped`, `finish_land`, `landed_sent`, and dropping `alive`),
+/// ensuring [`locked`] never sees an empty `in_air` while a landing write to
+/// title RAM is still in progress.
+struct PopInAir<'a>(&'a Mutex<VecDeque<u64>>);
+
+impl Drop for PopInAir<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    }
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -738,7 +792,10 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        // Declared BEFORE `alive` so `alive` drops first and `_pop` then pops
+        // `in_air` only after title RAM (`write_mapped`), `finish_land`, and
+        // `landed_sent` are completely published (or on early `continue`).
+        let _pop = PopInAir(&rb.in_air);
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -783,7 +840,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         rb.finish_land(landed_hash.or_else(|| title_hash(rb)));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
+        rb.landed_sent.store(back.frame + 1, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
@@ -800,8 +857,11 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 // ----- The title's locks -----
 
 /// `tex_lock` returned true on the readback object `rb`; `read`: mode 1
-/// (`gbuf_readback_try_lock` sets it). A read finds title memory as it is,
-/// the newest copy landed, and is counted by what that is; nothing waits.
+/// (`gbuf_readback_try_lock` sets it). When `LARP_AHEAD_UNBLOCK_READBACKS=1`
+/// and `LARP_FRAME_AHEAD` is enabled (`17E-2`), any copy still in `rb.in_air`
+/// is settled on demand via `host::wait_for_readback_landed` so title memory
+/// is guaranteed fresh even when frame-ahead released early past readback
+/// flights; otherwise nothing waits and the read finds the newest copy landed.
 pub(crate) fn locked(rb: &Readback, read: bool) {
     if !read {
         add(WRITE_LOCKS, 1);
@@ -815,8 +875,14 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         });
         return;
     }
+    if ahead_unblock_enabled() && crate::queue::ahead::on() {
+        let wait_sub = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).back().copied();
+        if let Some(sub) = wait_sub {
+            crate::host::wait_for_readback_landed(sub);
+        }
+    }
     let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
-    let landed = rb.landed_sent.load(Relaxed);
+    let landed = rb.landed_sent.load(Ordering::Acquire);
     let frame = crate::frame::current();
     let found = match (landed, in_air) {
         (0, None) => {
@@ -1108,7 +1174,9 @@ pub(super) fn report(frames: f64) {
 
 #[cfg(test)]
 mod fast_hash_tests {
-    use super::fast_hash256;
+    use super::{PopInAir, fast_hash256, parse_ahead_unblock};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     #[test]
     fn fast_hash256_detects_single_bit_flips_and_lengths() {
@@ -1122,5 +1190,36 @@ mod fast_hash_tests {
         assert_ne!(fast_hash256(&a), fast_hash256(&b));
         a.push(0);
         assert_ne!(fast_hash256(&a), fast_hash256(&a[..131]));
+    }
+
+    #[test]
+    fn parse_ahead_unblock_handles_default_and_falsy_values() {
+        assert!(parse_ahead_unblock(None));
+        assert!(parse_ahead_unblock(Some("1")));
+        assert!(parse_ahead_unblock(Some("true")));
+        assert!(parse_ahead_unblock(Some("yes")));
+        assert!(parse_ahead_unblock(Some("")));
+        assert!(!parse_ahead_unblock(Some("0")));
+        assert!(!parse_ahead_unblock(Some("false")));
+        assert!(!parse_ahead_unblock(Some("FALSE")));
+        assert!(!parse_ahead_unblock(Some(" off ")));
+        assert!(!parse_ahead_unblock(Some("No")));
+    }
+
+    #[test]
+    fn pop_in_air_keeps_submission_visible_until_scope_exit() {
+        let queue = Mutex::new(VecDeque::from([101u64, 205u64]));
+        {
+            let _guard = PopInAir(&queue);
+            // Submission 101 stays visible while landing writes run, and back() sees newest 205.
+            assert_eq!(queue.lock().unwrap().front().copied(), Some(101));
+            assert_eq!(queue.lock().unwrap().back().copied(), Some(205));
+        }
+        assert_eq!(queue.lock().unwrap().front().copied(), Some(205));
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        {
+            let _guard = PopInAir(&queue);
+        }
+        assert!(queue.lock().unwrap().is_empty());
     }
 }

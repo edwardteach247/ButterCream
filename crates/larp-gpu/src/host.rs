@@ -133,6 +133,33 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Dedicated fence for RT sparse new `UpdateTileMappings` routed onto `copy_queue`
+    /// (`LARP_RT_TILES_COPY_QUEUE=1`, default ON), waited on only by RT submissions and `rt::buildq`.
+    rt_tiles_fence: ID3D12Fence,
+    rt_tiles_queued: std::sync::atomic::AtomicU64,
+    rt_tiles_submitted: std::sync::atomic::AtomicU64,
+    rt_tiles_waited: [std::sync::atomic::AtomicU64; 2],
+    rt_unmap_tiles_waited: std::sync::atomic::AtomicU64,
+    /// Per host queue (`GRAPHICS`, `COMPUTE`), highest fence value `copy_queue` has
+    /// waited on before executing `CopyJob::RtTiles` (`UpdateTileMappings` on RT sparse
+    /// buffers, `Extra-5A-15` `id=1047`).
+    rt_tiles_host_waited: [std::sync::atomic::AtomicU64; 2],
+    /// Highest `rt::buildq` fence value `copy_queue` has waited on before executing
+    /// `CopyJob::RtTiles`.
+    rt_tiles_buildq_waited: std::sync::atomic::AtomicU64,
+    /// Set when `tiles_send` executes RT `UpdateTileMappings` (unmaps or legacy maps) on
+    /// `GRAPHICS`, so `sends_signal` advances `last_rt_touch_fence[GRAPHICS]` too.
+    rt_graphics_tiles_made: std::sync::atomic::AtomicBool,
+    /// Dedicated async-upload `DIRECT` queue (`LARP_ASYNC_UPLOAD_QUEUE=1`, default ON;
+    /// reuses `presentq::own_queue` when already active) decoupling first-fill texture
+    /// uploads (`texture_drain`, pure first-fill `mips_send`) from `GRAPHICS` `sends_at`.
+    upload_queue: OnceLock<Option<ID3D12CommandQueue>>,
+    upload_fence: ID3D12Fence,
+    upload_sent: std::sync::atomic::AtomicU64,
+    upload_waited: [std::sync::atomic::AtomicU64; 2],
+    /// Per host queue (`GRAPHICS`, `COMPUTE`), highest fence value of a submission that
+    /// touched ray tracing (`rt_read || rt_write || has_rt_boundary`), passed to `rt::buildq::boundary`.
+    last_rt_touch_fence: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -465,6 +492,57 @@ fn cardbefore_prepend_on() -> bool {
     })
 }
 
+/// `LARP_FINE_TOUCH_FENCES` (default ON; `=0` reverts to flight-coarse `flight.fence`):
+/// uses per-group fence watermarks inside `Touch::meet_above` so cross-queue waits
+/// target only the latest conflicting group mark rather than escalating to `flight.fence`.
+#[inline]
+fn fine_touch_fences_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_FINE_TOUCH_FENCES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("queues: LARP_FINE_TOUCH_FENCES=0 (flight-coarse Touch::meet fences)");
+        }
+        on
+    })
+}
+
+/// `LARP_RT_TILES_COPY_QUEUE` (default ON; `=0` reverts to `tiles_send(false)` on `GRAPHICS`):
+/// routes new RT `UpdateTileMappings` (`Class::Positions` / `Class::Structures`) onto `copy_queue`
+/// via `larp-copy-submit` with a dedicated `rt_tiles_fence` waited on only by RT work.
+#[inline]
+pub(crate) fn rt_tiles_copy_queue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_TILES_COPY_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("sparse: LARP_RT_TILES_COPY_QUEUE=0 (RT new tile mappings on GRAPHICS)");
+        }
+        on
+    })
+}
+
+/// `LARP_ASYNC_UPLOAD_QUEUE` (default ON; `=0` keeps first-fill uploads in `pre_lists` on `GRAPHICS`):
+/// routes first-fill `texture_drain` and pure first-fill `mips_send` uploads onto a dedicated
+/// `DIRECT` upload queue (`upload_queue` / `upload_fence`), decoupling `COMPUTE` from `GRAPHICS` `sends_at`.
+#[inline]
+fn async_upload_queue_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_ASYNC_UPLOAD_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("upload queue: LARP_ASYNC_UPLOAD_QUEUE=0 (first-fill uploads stay on GRAPHICS)");
+        }
+        on
+    })
+}
+
 /// `LARP_LAND_WORKERS` (default `(logical / 4).clamp(2, 4)`, `=1` single-threaded):
 /// worker count for parallel `larp-land-0..N` detached-list recycling.
 fn land_workers() -> usize {
@@ -539,6 +617,13 @@ enum CopyJob {
         wait_tiles_fence: u64,
         signal_stream_val: u64,
     },
+    RtTiles {
+        ops: Vec<crate::sparse::Op>,
+        wait_buildq: Option<(&'static ID3D12Fence, u64)>,
+        wait_tiles_fence: u64,
+        wait_host_rt: [u64; 2],
+        signal_val: u64,
+    },
 }
 
 // SAFETY: D3D12 resources, heaps, `OwnedSend`, `heapfeed::Queued`, `CopyUp`,
@@ -563,6 +648,10 @@ static STREAM_COPY_RETIREMENTS: Mutex<std::collections::VecDeque<CopyRetire>> =
     Mutex::new(std::collections::VecDeque::new());
 static STREAM_COPY_RETIREMENTS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static RT_TILES_RETIREMENTS: Mutex<std::collections::VecDeque<CopyRetire>> =
+    Mutex::new(std::collections::VecDeque::new());
+static RT_TILES_RETIREMENTS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 static COPY_JOBS: Mutex<std::collections::VecDeque<CopyJob>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -572,11 +661,12 @@ static COPY_SUBMITTED_CV: std::sync::Condvar = std::sync::Condvar::new();
 static COPY_WAITER_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Reaps completed async copy-queue leases & upload payloads gated strictly on
-/// `copy_fence` and `stream_copy_fence`.
+/// `copy_fence`, `stream_copy_fence`, and `rt_tiles_fence`.
 fn reap_completed_copy_retirements() {
     let check_copy = COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
     let check_stream = STREAM_COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
-    if !check_copy && !check_stream {
+    let check_rt_tiles = RT_TILES_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
+    if !check_copy && !check_stream && !check_rt_tiles {
         return;
     }
     let Some(host) = host() else {
@@ -610,6 +700,19 @@ fn reap_completed_copy_retirements() {
             }
         }
         STREAM_COPY_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
+    }
+    if check_rt_tiles {
+        // SAFETY: plain fence query on live RT tiles fence.
+        let done = unsafe { host.rt_tiles_fence.GetCompletedValue() };
+        let mut q = RT_TILES_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|e| e.fence_val <= done) {
+            if let Some(e) = q.pop_front() {
+                leases.extend(e.leases);
+                total_bytes = total_bytes.saturating_add(e.bytes);
+                payloads.push(e.payload);
+            }
+        }
+        RT_TILES_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
     }
     if !leases.is_empty() {
         crate::allocators::drop_leases_batch(leases);
@@ -947,10 +1050,8 @@ fn copy_submit_worker() {
             } => {
                 if wait_tiles_fence > host.stream_tiles_waited.load(Ordering::Relaxed) {
                     host.stream_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
-                    // SAFETY: plain query + Wait on our tiles_fence signalled on GRAPHICS.
-                    if unsafe { host.tiles_fence.GetCompletedValue() } < wait_tiles_fence
-                        && let Err(e) = unsafe { host.stream_copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) }
-                    {
+                    // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind unmaps.
+                    if let Err(e) = unsafe { host.stream_copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
                     }
                 }
@@ -972,6 +1073,58 @@ fn copy_submit_worker() {
                         payload: Box::new(ops),
                     });
                     STREAM_COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
+                }
+            }
+            CopyJob::RtTiles {
+                mut ops,
+                wait_buildq,
+                wait_tiles_fence,
+                wait_host_rt,
+                signal_val,
+            } => {
+                if wait_tiles_fence > host.rt_unmap_tiles_waited.load(Ordering::Relaxed) {
+                    host.rt_unmap_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
+                    // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind RT unmaps.
+                    if let Err(e) = unsafe { host.copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
+                        fail(format_args!("the copy queue could not wait for RT tile unmaps ({e})"));
+                    }
+                }
+                for q in 0..2 {
+                    let target = wait_host_rt[q];
+                    if target > host.rt_tiles_host_waited[q].load(Ordering::Relaxed) {
+                        host.rt_tiles_host_waited[q].store(target, Ordering::Relaxed);
+                        // SAFETY: explicit Wait on our host fence signalled behind in-flight RT writes (`id=1047`).
+                        if let Err(e) = unsafe { host.copy_queue.Wait(&host.fences[q], target) } {
+                            fail(format_args!("the copy queue could not wait for host RT writes ({e})"));
+                        }
+                    }
+                }
+                if let Some((bf, bv)) = wait_buildq
+                    && bv > host.rt_tiles_buildq_waited.load(Ordering::Relaxed)
+                {
+                    host.rt_tiles_buildq_waited.store(bv, Ordering::Relaxed);
+                    // SAFETY: explicit Wait on live rt::buildq fence at an already-signalled value (`id=1047`).
+                    if let Err(e) = unsafe { host.copy_queue.Wait(bf, bv) } {
+                        fail(format_args!("the copy queue could not wait for RT build queue ({e})"));
+                    }
+                }
+                crate::sparse::update_ops(&host.copy_queue, &mut ops);
+                // SAFETY: our copy queue and dedicated RT tiles fence.
+                if let Err(e) = unsafe { host.copy_queue.Signal(&host.rt_tiles_fence, signal_val) } {
+                    fail(format_args!("the RT tiles fence could not be signalled on the copy queue ({e})"));
+                }
+                COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+                host.rt_tiles_submitted.store(signal_val, Ordering::SeqCst);
+                notify_copy_submitted();
+                {
+                    let mut retire = RT_TILES_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                    retire.push_back(CopyRetire {
+                        fence_val: signal_val,
+                        leases: Vec::new(),
+                        bytes: 0,
+                        payload: Box::new(ops),
+                    });
+                    RT_TILES_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
                 }
             }
             CopyJob::Batch {
@@ -1014,17 +1167,20 @@ fn copy_submit_worker() {
                     }
                 }
                 let wait_tiles_copy = || {
-                    if !use_stream && wait_tiles_fence > host.tiles_waited.load(Ordering::Relaxed) {
-                        host.tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
-                        // SAFETY: plain query + Wait on our tiles_fence signalled on GRAPHICS.
-                        if unsafe { host.tiles_fence.GetCompletedValue() } < wait_tiles_fence {
-                            if let Err(e) = unsafe { host.copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
-                                fail(format_args!(
-                                    "the copy queue could not be told to wait for the tile mappings ({e})"
-                                ));
-                            }
-                            crate::pieces::copies_waited();
+                    let waited = if use_stream {
+                        &host.stream_tiles_waited
+                    } else {
+                        &host.tiles_waited
+                    };
+                    if wait_tiles_fence > waited.load(Ordering::Relaxed) {
+                        waited.store(wait_tiles_fence, Ordering::Relaxed);
+                        // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS.
+                        if let Err(e) = unsafe { target_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
+                            fail(format_args!(
+                                "the copy queue could not be told to wait for the tile mappings ({e})"
+                            ));
                         }
+                        crate::pieces::copies_waited();
                     }
                 };
                 let zeros = up.iter().any(|s| s.tail > 0).then(|| host.zeros()).flatten();
@@ -1096,7 +1252,7 @@ fn copy_submit_worker() {
                     }
                     exec_refs(target_queue, &piece_refs, ready_slot, &mut closed_pool, &mut job_leases);
                 } else {
-                    if !use_stream && wait_tiles_fence > 0 {
+                    if wait_tiles_fence > 0 {
                         wait_tiles_copy();
                     }
                     let mut refs: Vec<CopyRef<'_>> = Vec::with_capacity(
@@ -1212,6 +1368,7 @@ fn copy_submit_worker() {
         }
         if COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
             || STREAM_COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
+            || RT_TILES_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
         {
             reap_completed_copy_retirements();
         }
@@ -3596,7 +3753,13 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let stream_copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        name(&queue, || "host graphics queue (direct)".into());
+        name(&compute, || "host compute queue".into());
+        name(&copy_queue, || "host copy queue".into());
+        name(&stream_copy_queue, || "host stream copy queue".into());
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let rt_tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let upload_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -3648,6 +3811,19 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            rt_tiles_fence,
+            rt_tiles_queued: std::sync::atomic::AtomicU64::new(0),
+            rt_tiles_submitted: std::sync::atomic::AtomicU64::new(0),
+            rt_tiles_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            rt_unmap_tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            rt_tiles_host_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            rt_tiles_buildq_waited: std::sync::atomic::AtomicU64::new(0),
+            rt_graphics_tiles_made: std::sync::atomic::AtomicBool::new(false),
+            upload_queue: OnceLock::new(),
+            upload_fence,
+            upload_sent: std::sync::atomic::AtomicU64::new(0),
+            upload_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            last_rt_touch_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
             rtv_size,
             messages,
@@ -4362,7 +4538,9 @@ pub(crate) struct HostList {
     has_card_fills: std::sync::atomic::AtomicBool,
     has_open_uses: std::sync::atomic::AtomicBool,
     has_writes: std::sync::atomic::AtomicBool,
-    has_backs: std::sync::atomic::AtomicBool,
+    pub(crate) has_raw_backs: std::sync::atomic::AtomicBool,
+    pub(crate) has_readback_objs: std::sync::atomic::AtomicBool,
+    pub(crate) has_texture_backs: std::sync::atomic::AtomicBool,
     /// Atomic mirrors of `leases[LEASE_LIST].is_some()` and `Deferred` fast-path flags
     /// so `Host::submit`, `prepare_close`, `declared_writes`, and `stage_memory_directories`
     /// skip locking `leases` and `deferred` on empty/unflagged lists.
@@ -4503,6 +4681,7 @@ struct PreBatch<'a> {
     open: Option<Small>,
     held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     lists: Vec<Option<ID3D12CommandList>>,
+    needs_sends_at: bool,
 }
 
 impl<'a> PreBatch<'a> {
@@ -4513,10 +4692,11 @@ impl<'a> PreBatch<'a> {
             open: None,
             held: Vec::new(),
             lists: Vec::new(),
+            needs_sends_at: false,
         }
     }
 
-    fn list(&mut self) -> &ID3D12GraphicsCommandList {
+    fn open_list(&mut self) -> &ID3D12GraphicsCommandList {
         if self.open.is_none() {
             let Some(small) = self.host.small_list() else {
                 fail(format_args!("no host list for the pre-submission upload batch"));
@@ -4525,6 +4705,15 @@ impl<'a> PreBatch<'a> {
             self.open = Some(small);
         }
         &self.open.as_ref().unwrap().1.list
+    }
+
+    fn list(&mut self) -> &ID3D12GraphicsCommandList {
+        self.needs_sends_at = true;
+        self.open_list()
+    }
+
+    fn list_without_sends_at(&mut self) -> &ID3D12GraphicsCommandList {
+        self.open_list()
     }
 
     fn hold_shadows(&mut self, shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -4545,14 +4734,15 @@ impl<'a> PreBatch<'a> {
     }
 
     fn push_closed(&mut self, small: Small) {
+        self.needs_sends_at = true;
         self.flush_open();
         self.lists.push(Some(small.1.list.clone().into()));
         keep_small(self.number, small, Vec::new());
     }
 
-    fn finish(mut self) -> Vec<Option<ID3D12CommandList>> {
+    fn finish(mut self) -> (Vec<Option<ID3D12CommandList>>, bool) {
         self.flush_open();
-        self.lists
+        (self.lists, self.needs_sends_at)
     }
 }
 
@@ -6943,6 +7133,10 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// Per-group fence marks signalled during `send_groups`/`send_groups_rt`,
+    /// and the group index of each run in `order` (for lazy `FlightTouch::Later`).
+    marks: Vec<u64>,
+    groups_of: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -6995,6 +7189,11 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// Per-group fence marks signalled during `send_groups`/`send_groups_rt`,
+    /// and the group index of each list in `order` so `FlightTouch::Later`
+    /// resolves the exact same per-group watermarks as eager `FlightTouch::Ready`.
+    marks: Vec<u64>,
+    groups_of: Vec<usize>,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -7015,45 +7214,57 @@ impl Flight {
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_make(|noted, from| {
             let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
-            Touch::of(&runs, self.card.as_ref(), noted, from)
+            let mut t = Touch::of(&runs, &self.groups_of, self.card.as_ref(), noted, from);
+            t.resolve_marks(&self.marks, self.fence);
+            t
         }))
     }
 }
 
 /// `LARP_FRAME_AHEAD`: whether landing the submission writes back into title memory
-/// (declared shader writes, card compare, card-copy closed ranges, or read-backs).
+/// (declared shader writes, card compare, card-copy closed ranges, or raw read-backs;
+/// `has_texture_backs` never writes title RAM, and `has_readback_objs` is excluded when
+/// `copyback::readbacks::ahead_unblock_enabled()` provides on-demand lock settling).
 fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize]) -> bool {
     if !crate::queue::ahead::on() {
         return false;
     }
+    let unblock_readbacks = crate::copyback::readbacks::ahead_unblock_enabled();
     sent.card.is_some()
         || !sent.back.is_empty()
         || !sent.closed.is_empty()
         || !sent.backs.is_empty()
-        || order.iter().any(|&i| lists[i].host().has_backs.load(Ordering::Relaxed))
+        || order.iter().any(|&i| {
+            let h = lists[i].host();
+            h.has_raw_backs.load(Ordering::Relaxed)
+                || (!unblock_readbacks && h.has_readback_objs.load(Ordering::Relaxed))
+        })
 }
 
 /// What a submission's own work beside the title's commands did, for the
 /// order between the host queues: the title textures its copies of
 /// textures read back (`crate::copyback::behind`) took to a copy layout
-/// and back (by host copy), and the host copies its fills on the card
-/// read.
+/// and back (by host copy), non-bindless `object_send` writes prepended
+/// in `pre_lists`, and the host copies its fills on the card read.
 #[derive(Default)]
 struct PreludeNotes {
     moves: Vec<usize>,
     read: Vec<usize>,
+    object_writes: Vec<usize>,
 }
 
-/// A texture as a submission uses it ([`Touch`]).
-#[derive(Clone, Copy)]
+/// A texture as a submission uses it ([`Touch`]), carrying per-group indices
+/// (`group + 1`, `0` = none, `u64::MAX` = flight end) before [`Touch::resolve_marks`]
+/// and resolved queue fence watermarks (`0` = none) after [`Touch::resolve_marks`].
+#[derive(Clone, Copy, Default)]
 struct TexUse {
-    /// A list writes it ([`Named`]'s); else the lists only read it or
-    /// state its layout.
-    write: bool,
-    /// The layer takes it to a copy layout and back behind the lists, for
-    /// the copy of a texture read back (`crate::copyback::behind`): the
-    /// one layout change that is not the title's.
-    bracket: bool,
+    /// Highest group/fence watermark where a list writes it (or `object_send` uploads it).
+    write: u64,
+    /// Highest group/fence watermark where a list reads it or states its layout.
+    read: u64,
+    /// Fence watermark where the layer brackets it to a copy layout and back
+    /// (`crate::copyback::behind`: always runs at end of flight).
+    bracket: u64,
 }
 
 /// Pre-partitioned snapshot of picked heap buffer views from
@@ -7093,26 +7304,29 @@ pub(crate) struct HeapPassSpans {
 #[derive(Default)]
 struct Touch {
     textures: FastMap<usize, TexUse>,
-    /// By host copy (its pointer): title address ranges, sorted and joined.
-    reads: FastMap<usize, Vec<(usize, usize)>>,
-    writes: FastMap<usize, Vec<(usize, usize)>>,
+    /// By host copy (its pointer): `(from, to, watermark)` title address ranges
+    /// coalesced per group and sorted by `(from, to)`.
+    reads: FastMap<usize, Vec<(usize, usize, u64)>>,
+    writes: FastMap<usize, Vec<(usize, usize, u64)>>,
     /// What the layer's copies on the card read ([`HostList::card_constants`],
-    /// the card copies of [`refresh_late`]).
-    steps: FastMap<usize, Vec<(usize, usize)>>,
+    /// the card copies of [`refresh_late`]), with per-group watermarks.
+    steps: FastMap<usize, Vec<(usize, usize, u64)>>,
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
     /// Shared `HeapPassSpans` snapshots holding precomputed `only_held_ptrs`
     /// in O(1) without cloning/hashing ~5,900 keys per frame in `Touch::of`.
     held_spans: Vec<std::sync::Arc<HeapPassSpans>>,
-    /// The host copies the compare in the card's memory reads.
+    /// The host copies the compare in the card's memory reads (resolved to `end_fence`).
     card: FastSet<usize>,
-    /// The host copies the fills of [`fill_late`] read in the preludes.
+    /// The host copies the fills of [`fill_late`] read in the preludes (resolved to `end_fence`).
     fills: FastSet<usize>,
-    /// Whether any list in this submission read or wrote host ray-tracing
-    /// acceleration structures / positions pools.
-    rt_read: bool,
-    rt_write: bool,
+    /// Highest group/fence watermark for ray-tracing traversal reads / structure writes
+    /// (`0` = none).
+    rt_read: u64,
+    rt_write: u64,
+    /// The flight's final fence value once [`Touch::resolve_marks`] has run (`0` before resolve).
+    end_fence: u64,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -7120,24 +7334,104 @@ struct Touch {
     from: u64,
 }
 
+#[inline]
+fn resolve_watermark(slot: &mut u64, marks: &[u64], fence: u64) {
+    let raw = *slot;
+    if raw == 0 {
+        return;
+    }
+    *slot = if raw == u64::MAX {
+        fence
+    } else {
+        marks.get((raw - 1) as usize).copied().unwrap_or(fence)
+    };
+}
+
+/// Coalesces overlapping/adjacent intervals that share the same group watermark,
+/// then sorts by `(from, to)` for early-exit range intersection.
+fn coalesce_grouped_ranges(ranges: &mut Vec<(usize, usize, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(from, to, g)| (g, from, to));
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to, g) = ranges[i];
+        if from >= to {
+            continue;
+        }
+        if out > 0 && ranges[out - 1].2 == g && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to, g);
+            out += 1;
+        }
+    }
+    ranges.truncate(out);
+    ranges.sort_unstable_by_key(|&(from, to, _)| (from, to));
+}
+
+/// Returns the maximum watermark in `b_ranges` (sorted by `from`) among all
+/// intervals overlapping any interval in `a_ranges` (`0` if disjoint).
+fn ranges_meet_max_b(a_ranges: &[(usize, usize, u64)], b_ranges: &[(usize, usize, u64)]) -> u64 {
+    let mut best = 0u64;
+    for &(af, at, _) in a_ranges {
+        if af >= at {
+            continue;
+        }
+        for &(bf, bt, bm) in b_ranges {
+            if bf >= at {
+                break;
+            }
+            if bf < bt && bt > af && bm > best {
+                best = bm;
+            }
+        }
+    }
+    best
+}
+
 impl Touch {
-    /// Of the lists `runs` of a submission, with its compare `card` and
-    /// what its own work did, `noted`; `from`, its host queue's fence value
-    /// signalled last before its lists.
-    fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+    /// Of the lists `runs` of a submission (with each list's final group index
+    /// in `groups_of`), its compare `card` and what its own work did, `noted`;
+    /// `from`, its host queue's fence value signalled last before its lists.
+    fn of(
+        runs: &[&HostList],
+        groups_of: &[usize],
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        from: u64,
+    ) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
-        let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
-            to.entry(shadow).or_default().push((from, end));
+        let add = |to: &mut FastMap<usize, Vec<(usize, usize, u64)>>,
+                   shadow: usize,
+                   from: usize,
+                   end: usize,
+                   group_slot: u64| {
+            to.entry(shadow).or_default().push((from, end, group_slot));
         };
-        for list in runs {
-            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
-            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
+        for (i, list) in runs.iter().enumerate() {
+            let g = groups_of
+                .get(i)
+                .copied()
+                .map_or(u64::MAX, |idx| (idx as u64).saturating_add(1));
+            if list.rt_read.load(Ordering::Relaxed) {
+                t.rt_read = t.rt_read.max(g);
+            }
+            if list.rt_write.load(Ordering::Relaxed) {
+                t.rt_write = t.rt_write.max(g);
+            }
             if list.has_named.load(Ordering::Relaxed) {
                 let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
                 t.textures.reserve(named.len());
                 for (&key, n) in named.iter() {
-                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                    let entry = t.textures.entry(key).or_default();
+                    if n.write {
+                        entry.write = entry.write.max(g);
+                    } else {
+                        entry.read = entry.read.max(g);
+                    }
                 }
             }
             let fed_ptr = list.fed_held_ptr.load(Ordering::Relaxed);
@@ -7152,10 +7446,10 @@ impl Touch {
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len, g)
                         }
                         Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g)
                         }
                         _ => {}
                     }
@@ -7174,35 +7468,207 @@ impl Touch {
             }
             if list.has_card_declared.load(Ordering::Relaxed) {
                 for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g);
                 }
             }
             if list.has_card_closed.load(Ordering::Relaxed) {
                 for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len, g);
                 }
             }
             if list.has_card_reads.load(Ordering::Relaxed) {
                 for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.steps, shadow, from, end);
+                    add(&mut t.steps, shadow, from, end, g);
                 }
             }
         }
-        // The layer's own: a texture taken to a copy layout and back.
+        // Non-bindless `object_send` uploads prepended into `pre_lists` (group 0).
+        for &key in &noted.object_writes {
+            let entry = t.textures.entry(key).or_default();
+            entry.write = entry.write.max(1);
+        }
+        // The layer's own: a texture taken to a copy layout and back (`copyback::behind`, end of flight).
         for &key in &noted.moves {
-            t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).bracket = true;
+            t.textures.entry(key).or_default().bracket = u64::MAX;
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            if ranges.len() > 1 {
-                *ranges = crate::shadow::joined(std::mem::take(ranges));
-            }
+            coalesce_grouped_ranges(ranges);
         }
         t
+    }
+
+    /// Resolves every stored per-group index (`group + 1`, `u64::MAX` = flight end)
+    /// into its exact queue fence value from `marks` / `fence` (`0` = no access).
+    fn resolve_marks(&mut self, marks: &[u64], fence: u64) {
+        self.end_fence = fence;
+        for u in self.textures.values_mut() {
+            resolve_watermark(&mut u.write, marks, fence);
+            resolve_watermark(&mut u.read, marks, fence);
+            resolve_watermark(&mut u.bracket, marks, fence);
+        }
+        for ranges in self
+            .reads
+            .values_mut()
+            .chain(self.writes.values_mut())
+            .chain(self.steps.values_mut())
+        {
+            for r in ranges.iter_mut() {
+                resolve_watermark(&mut r.2, marks, fence);
+            }
+        }
+        resolve_watermark(&mut self.rt_read, marks, fence);
+        resolve_watermark(&mut self.rt_write, marks, fence);
+    }
+
+    /// Returns the highest fence watermark in `other` strictly above `floor`
+    /// that conflicts with `self`, or `None` if every conflict is already
+    /// ordered at or below `floor`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn meet_above(&self, other: &Touch, floor: u64) -> Option<u64> {
+        self.meet_above_detail(other, floor).0
+    }
+
+    /// Per-group watermark conflict check against resolved flight `other` above `floor`,
+    /// returning `(max_conflicting_fence_above_floor, Shared)`.
+    fn meet_above_detail(&self, other: &Touch, floor: u64) -> (Option<u64>, Shared) {
+        let mut s = Shared::default();
+        let mut need = 0u64;
+        let other_end = if other.end_fence != 0 { other.end_fence } else { u64::MAX };
+        let mut raise = |m: u64| {
+            if m > floor && m > need {
+                need = m;
+            }
+        };
+
+        for (k, u) in &self.textures {
+            let Some(v) = other.textures.get(k) else { continue };
+            if u.write != 0 {
+                let m = v.write.max(v.read).max(v.bracket);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    s.textures = true;
+                }
+            } else if u.bracket != 0 {
+                let m = v.write.max(v.read).max(v.bracket);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    if v.write > floor {
+                        s.textures = true;
+                    }
+                }
+            } else {
+                let m = v.write.max(v.bracket);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    if v.write > floor {
+                        s.textures = true;
+                    }
+                }
+            }
+        }
+
+        // Buffer range, step, card, and fill conflicts: `self` writes vs `other`.
+        for (k, a_w) in &self.writes {
+            if let Some(b_r) = other.reads.get(k) {
+                let m = ranges_meet_max_b(a_w, b_r);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    s.ranges = true;
+                }
+            }
+            if let Some(b_w) = other.writes.get(k) {
+                let m = ranges_meet_max_b(a_w, b_w);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    s.ranges = true;
+                }
+            }
+            if let Some(b_s) = other.steps.get(k) {
+                let m = ranges_meet_max_b(a_w, b_s);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                }
+            }
+            if (other.card.contains(k) || other.fills.contains(k)) && other_end > floor {
+                raise(other_end);
+                s.order = true;
+            }
+        }
+
+        // Buffer range, step, card, and fill conflicts: `other` writes vs `self`.
+        for (k, b_w) in &other.writes {
+            if let Some(a_r) = self.reads.get(k) {
+                let m = ranges_meet_max_b(a_r, b_w);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                    s.ranges = true;
+                }
+            }
+            if let Some(a_s) = self.steps.get(k) {
+                let m = ranges_meet_max_b(a_s, b_w);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                }
+            }
+            if self.card.contains(k) || self.fills.contains(k) {
+                let m = b_w.iter().map(|&(_, _, bm)| bm).max().unwrap_or(0);
+                if m > floor {
+                    raise(m);
+                    s.order = true;
+                }
+            }
+        }
+
+        if (self.fills.iter().any(|k| other.card.contains(k))
+            || other.fills.iter().any(|k| self.card.contains(k)))
+            && other_end > floor
+        {
+            raise(other_end);
+            s.order = true;
+        }
+
+        // Two compares in card memory always order globally so `inflight_tickets_landed`
+        // sees tickets in strict line order.
+        if !self.card.is_empty() && !other.card.is_empty() && other_end > floor {
+            raise(other_end);
+            s.order = true;
+        }
+
+        // Order cross-queue ray-tracing structure/positions writes against any RT
+        // read or write on the other queue (non-RT compute still overlaps freely).
+        if self.rt_write != 0 {
+            let m = other.rt_read.max(other.rt_write);
+            if m > floor {
+                raise(m);
+                s.order = true;
+            }
+        }
+        if self.rt_read != 0 && other.rt_write > floor {
+            raise(other.rt_write);
+            s.order = true;
+        }
+
+        s.held = self
+            .held_spans
+            .iter()
+            .any(|sa| other.held_spans.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb)))
+            || self.iter_held().any(|k| other.names(k))
+            || other.iter_held().any(|k| self.names(k));
+
+        ((need > 0).then_some(need), s)
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -7241,70 +7707,10 @@ struct Shared {
     held: bool,
 }
 
-/// Whether submission `a` must go behind flight `b` of the other host
-/// queue, by what both touch as the layer tracks it (the rule is the same
-/// either way round):
-/// - a texture both name, one of the two writing it, or taking it to a
-///   copy layout and back for a copy back (a layout change of the layer's
-///   own on one queue may not meet a use on the other). A layout change a
-///   barrier of the title's states is no reason: it stands on the host
-///   where it stands on the console, and the title orders it against its
-///   other queue's uses by its fences as it does there;
-/// - a range of a host copy one writes and the other reads or writes;
-/// - a host copy one writes that the other's layer copies on the card,
-///   compare in the card's memory or fills on the card read;
-/// - a fill of one over a copy the other's compare reads;
-/// - two compares in the card's memory, whatever copies they read: the
-///   fetch behind a compare takes its tickets on the card in the order the
-///   lists run, and the landings count on that being the line's order
-///   ([`inflight_tickets_landed`]).
-///
-/// Copies of memory the GPU owns and buffer objects both name are not a
-/// reason: in a list the layer neither copies into them nor moves them
-/// (its sends to them go ahead of a submission's lists, ordered by
-/// [`Host::graphics_send`] and the compute queue's wait for the sends), so
-/// what both do there is the title's commands, ordered by its fences as on
-/// the console. They are counted.
+/// Flight-coarse conflict check between submission `a` and flight `b` (used when
+/// `LARP_FINE_TOUCH_FENCES=0` and in unit tests).
 fn meet(a: &Touch, b: &Touch) -> Shared {
-    let mut s = Shared::default();
-    for (k, u) in &a.textures {
-        let Some(v) = b.textures.get(k) else { continue };
-        if u.write || v.write {
-            s.order = true;
-            s.textures = true;
-        } else if u.bracket || v.bracket {
-            s.order = true;
-        }
-    }
-    for (x, y) in [(a, b), (b, a)] {
-        for (k, w) in &x.writes {
-            if y.reads.get(k).is_some_and(|r| ranges_meet(r, w)) || y.writes.get(k).is_some_and(|r| ranges_meet(r, w)) {
-                s.order = true;
-                s.ranges = true;
-            }
-            if y.steps.get(k).is_some_and(|r| ranges_meet(r, w)) || y.card.contains(k) || y.fills.contains(k) {
-                s.order = true;
-            }
-        }
-        if x.fills.iter().any(|k| y.card.contains(k)) {
-            s.order = true;
-        }
-    }
-    if !a.card.is_empty() && !b.card.is_empty() {
-        s.order = true;
-    }
-    // Order cross-queue ray-tracing structure/positions writes against any RT
-    // read or write on the other queue (non-RT compute still overlaps freely).
-    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
-        s.order = true;
-    }
-    s.held = a
-        .held_spans
-        .iter()
-        .any(|sa| b.held_spans.iter().any(|sb| std::sync::Arc::ptr_eq(sa, sb)))
-        || a.iter_held().any(|k| b.names(k))
-        || b.iter_held().any(|k| a.names(k));
-    s
+    a.meet_above_detail(b, 0).1
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -7319,7 +7725,10 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
 /// texture is behind every flight before it on its queue, and [`meet`]
 /// puts the submission behind it.
 fn untold(t: &Touch, newest: &Touch) -> u32 {
-    t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
+    t.textures
+        .iter()
+        .filter(|(k, u)| u.bracket != 0 && u.write == 0 && !newest.textures.contains_key(*k))
+        .count() as u32
 }
 
 /// The other way round from [`untold`]: the textures flight `f` of the
@@ -7339,18 +7748,19 @@ fn untold(t: &Touch, newest: &Touch) -> u32 {
 /// whatever the title's waits. A texture `t` names is [`meet`]'s.
 fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
     let into = floor > f.from;
-    f.textures.iter().filter(|(k, u)| u.bracket && (into || !u.write) && !t.textures.contains_key(*k)).count() as u32
+    f.textures
+        .iter()
+        .filter(|(k, u)| u.bracket != 0 && (into || u.write == 0) && !t.textures.contains_key(*k))
+        .count() as u32
 }
 
 /// [`Host::graphics_lists`] and [`Host::compute_lists`]: submission `t` to
 /// host queue `queue` against `flights` of the other queue, those above
 /// the title's order (oldest first; `waited`: the other queue's fence value
 /// `queue` was told to wait for so far; `floor`: the one the title's waits
-/// put `t` behind, [`Host::title_ordered`]). The newest flight it shares
-/// something with ([`meet`]; 0: none), and where [`untold`] found textures
-/// the newest flight does not name or [`bracketed`] textures of a flight
-/// `queue` is not behind yet, the newest such flight with what each found.
-/// The pairs the title's waits leave unordered are counted.
+/// put `t` behind, [`Host::title_ordered`]). With `LARP_FINE_TOUCH_FENCES=1`,
+/// returns the highest conflicting per-group fence watermark strictly above
+/// `floor` instead of escalating to `flight.fence`.
 fn across(
     queue: usize,
     t: &Touch,
@@ -7358,20 +7768,31 @@ fn across(
     waited: u64,
     floor: u64,
 ) -> (u64, Option<(u64, [u32; 2])>) {
+    let fine = fine_touch_fences_enabled();
     let mut shared = 0;
     let mut pairs = [0u64; 3];
     let (mut latest, mut found) = (0, [0u32; 2]);
     for &(fence, other) in flights {
         let Some(other) = other else {
-            shared = fence;
+            shared = shared.max(fence);
             continue;
         };
-        let s = meet(t, other);
-        if s.order {
-            shared = fence;
-        }
-        for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
-            *n += u64::from(on);
+        if fine {
+            let (mark, s) = t.meet_above_detail(other, floor);
+            if let Some(m) = mark {
+                shared = shared.max(m.min(fence));
+            }
+            for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
+                *n += u64::from(on);
+            }
+        } else {
+            let s = meet(t, other);
+            if s.order {
+                shared = shared.max(fence);
+            }
+            for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
+                *n += u64::from(on);
+            }
         }
         if fence > waited {
             let n = bracketed(t, other, floor);
@@ -7392,12 +7813,6 @@ fn across(
         }
     }
     (shared, (latest > 0).then_some((latest, found)))
-}
-
-/// Whether `ranges` (sorted and joined, of one host copy) meet any of
-/// `other`'s.
-fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -8895,6 +9310,22 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Ensures submission `sub` (which recorded a readback object copy) has landed
+/// on `larp-relay` (`FINISHED >= sub`) before the title reads its locked memory
+/// (`17E-2` on-demand safety fence for `copyback::readbacks::locked`).
+pub(crate) fn wait_for_readback_landed(sub: u64) {
+    if sub == 0 || FINISHED.load(Ordering::Acquire) >= sub {
+        return;
+    }
+    if sub > STARTED.load(Ordering::Acquire) {
+        crate::queue::drain_submit_lane();
+    }
+    if FINISHED.load(Ordering::Acquire) >= sub || !late() {
+        return;
+    }
+    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= sub);
+}
+
 /// Since the last frame-rate line, with [`late`]: the most host lists
 /// waiting in [`Line::landed`] at once, and the longest time in
 /// microseconds from a flight's landing to the reset of its lists.
@@ -8996,7 +9427,7 @@ pub(crate) fn batch_has_gpu_to_cpu_effects(lists: &[crate::list::Detached]) -> b
     lists.iter().any(|d| {
         let h = d.host();
         h.has_gpu_write.load(Ordering::Relaxed)
-            || h.has_backs.load(Ordering::Relaxed)
+            || h.has_any_backs()
             || h.has_card_declared.load(Ordering::Relaxed)
             || h.has_card_closed.load(Ordering::Relaxed)
     })
@@ -9649,7 +10080,7 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
-    if !list.has_backs.load(Ordering::Relaxed) {
+    if !list.has_any_backs() {
         return;
     }
     let (texture_backs, readback_backs, backs) = {
@@ -9984,7 +10415,9 @@ impl Host {
                 has_card_fills: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 has_writes: std::sync::atomic::AtomicBool::new(false),
-                has_backs: std::sync::atomic::AtomicBool::new(false),
+                has_raw_backs: std::sync::atomic::AtomicBool::new(false),
+                has_readback_objs: std::sync::atomic::AtomicBool::new(false),
+                has_texture_backs: std::sync::atomic::AtomicBool::new(false),
                 list_open: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 ends_at_write: std::sync::atomic::AtomicBool::new(false),
                 has_budget: std::sync::atomic::AtomicBool::new(false),
@@ -10294,10 +10727,15 @@ impl Host {
                         if !pieces_overwrite.is_empty() {
                             crate::pieces::sent(&pieces_overwrite);
                         }
+                        let wait_tiles_fence = if !pieces_overwrite.is_empty() {
+                            self.tiles_sent.load(Ordering::Acquire)
+                        } else {
+                            0
+                        };
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: false,
                             signal_val: copy_fence_val,
-                            wait_tiles_fence: 0,
+                            wait_tiles_fence,
                             ahead_waits,
                             reader_waits: [0; 2],
                             up,
@@ -10314,12 +10752,13 @@ impl Host {
                         let ts0 = hitch.then(std::time::Instant::now);
                         crate::sparse::send(self);
                         let ts1 = hitch.then(std::time::Instant::now);
+                        let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                         let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         crate::pieces::sent(&pieces_fresh);
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: true,
                             signal_val: stream_val,
-                            wait_tiles_fence: 0,
+                            wait_tiles_fence,
                             ahead_waits: [0; 2],
                             reader_waits: [0; 2],
                             up: Vec::new(),
@@ -10753,13 +11192,14 @@ impl Host {
                     if !pieces.is_empty() {
                         crate::sparse::send(self);
                         let t_c = hitch_on.then(std::time::Instant::now);
+                        let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                         let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
                         let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         crate::pieces::sent(&pieces);
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: true,
                             signal_val: stream_val,
-                            wait_tiles_fence: 0,
+                            wait_tiles_fence,
                             ahead_waits,
                             reader_waits: [0; 2],
                             up: Vec::new(),
@@ -11389,9 +11829,10 @@ impl Host {
         }
     }
 
-    fn wait_copy_submitted(&self, copy_target: u64, stream_target: u64) {
+    fn wait_copy_submitted(&self, copy_target: u64, stream_target: u64, rt_tiles_target: u64) {
         if self.copy_submitted.load(Ordering::Acquire) >= copy_target
             && self.stream_copy_submitted.load(Ordering::Acquire) >= stream_target
+            && self.rt_tiles_submitted.load(Ordering::Acquire) >= rt_tiles_target
         {
             return;
         }
@@ -11407,6 +11848,7 @@ impl Host {
         let mut g = COPY_SUBMITTED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         while self.copy_submitted.load(Ordering::SeqCst) < copy_target
             || self.stream_copy_submitted.load(Ordering::SeqCst) < stream_target
+            || self.rt_tiles_submitted.load(Ordering::SeqCst) < rt_tiles_target
         {
             let (next_g, timeout) = COPY_SUBMITTED_CV
                 .wait_timeout(g, std::time::Duration::from_secs(5))
@@ -11416,11 +11858,13 @@ impl Host {
                 // SAFETY: plain device status query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     fail(format_args!(
-                        "host GPU device removed while waiting on larp-copy-submit (copy {}/{}, stream {}/{})",
+                        "host GPU device removed while waiting on larp-copy-submit (copy {}/{}, stream {}/{}, rt_tiles {}/{})",
                         self.copy_submitted.load(Ordering::Acquire),
                         copy_target,
                         self.stream_copy_submitted.load(Ordering::Acquire),
                         stream_target,
+                        self.rt_tiles_submitted.load(Ordering::Acquire),
+                        rt_tiles_target,
                     ));
                 }
                 tracing::warn!(
@@ -11428,6 +11872,8 @@ impl Host {
                     copy_target,
                     stream_submitted = self.stream_copy_submitted.load(Ordering::Acquire),
                     stream_target,
+                    rt_tiles_submitted = self.rt_tiles_submitted.load(Ordering::Acquire),
+                    rt_tiles_target,
                     "larp-copy-submit: waited >5s for copy queue signal"
                 );
             }
@@ -11444,13 +11890,14 @@ impl Host {
         } else {
             0
         };
-        if copy_target > 0 || stream_target > 0 {
-            self.wait_copy_submitted(copy_target, stream_target);
+        let rt_tiles_target = self.rt_tiles_queued.load(Ordering::Acquire);
+        if copy_target > 0 || stream_target > 0 || rt_tiles_target > 0 {
+            self.wait_copy_submitted(copy_target, stream_target, rt_tiles_target);
         }
     }
 
     /// Synchronously drains all queued copy-queue work (`copy_submitted >= copy_queued`)
-    /// and waits for `copy_fence` + `stream_copy_fence` to complete on the GPU.
+    /// and waits for `copy_fence`, `stream_copy_fence`, and `rt_tiles_fence` to complete on the GPU.
     #[allow(dead_code)]
     pub(crate) fn wait_copy_idle(&self) {
         self.drain_copy_submitted();
@@ -11468,6 +11915,7 @@ impl Host {
         } else {
             0
         };
+        let rt_tiles_target = self.rt_tiles_queued.load(Ordering::Acquire);
         let wait_fence = |fence: &ID3D12Fence, target: u64, what: &'static str| {
             if target == 0 {
                 return;
@@ -11488,6 +11936,7 @@ impl Host {
         };
         wait_fence(&self.copy_fence, copy_target, "copy queue idle drain");
         wait_fence(&self.stream_copy_fence, stream_target, "stream copy queue idle drain");
+        wait_fence(&self.rt_tiles_fence, rt_tiles_target, "RT tiles copy queue idle drain");
         reap_completed_copy_retirements();
     }
 
@@ -11853,6 +12302,7 @@ impl Host {
                     self.wait_copy_submitted(
                         if need_copy { value } else { 0 },
                         if need_stream { s_val } else { 0 },
+                        0,
                     );
                 }
                 if need_copy {
@@ -11921,6 +12371,108 @@ impl Host {
         }
     }
 
+    /// Dedicated async-upload `DIRECT` queue (`LARP_ASYNC_UPLOAD_QUEUE=1`): reuses
+    /// `presentq::own_queue` if already active, else lazily creates a dedicated
+    /// `D3D12_COMMAND_LIST_TYPE_DIRECT` queue.
+    fn upload_queue(&self) -> Option<&ID3D12CommandQueue> {
+        if !async_upload_queue_on() {
+            return None;
+        }
+        self.upload_queue
+            .get_or_init(|| {
+                if let Some(q) = presentq::own_queue(self) {
+                    tracing::info!(
+                        "upload queue: reusing presentq own_queue (DIRECT) for LARP_ASYNC_UPLOAD_QUEUE=1"
+                    );
+                    return Some(q);
+                }
+                // SAFETY: plain D3D12 direct command queue creation.
+                match unsafe {
+                    self.device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                } {
+                    Ok(q) => {
+                        name(&q, || "host async texture uploads (direct)".into());
+                        tracing::info!(
+                            "upload queue: created dedicated DIRECT upload queue (LARP_ASYNC_UPLOAD_QUEUE=1)"
+                        );
+                        Some(q)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "upload queue: creation failed; falling back to GRAPHICS pre_lists"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Executes a closed `DIRECT` first-fill texture upload list on `upload_queue`
+    /// and signals `upload_fence`, decoupling `COMPUTE` from `GRAPHICS` `sends_at`.
+    fn submit_upload_list(&self, number: u64, cmd: Small) {
+        let Some(uq) = self.upload_queue() else {
+            fail(format_args!("async upload queue missing in submit_upload_list"));
+        };
+        let next_val = self.upload_sent.load(Ordering::Relaxed) + 1;
+        let list: ID3D12CommandList = cmd.1.list.clone().into();
+        // SAFETY: closed DIRECT command list; `upload_queue` and `upload_fence` are owned by
+        // `Host` and serialized under the submission lock.
+        let ran = crate::submitzones::host(|| unsafe {
+            uq.ExecuteCommandLists(&[Some(list)]);
+            uq.Signal(&self.upload_fence, next_val)
+        });
+        if let Err(e) = ran {
+            fail(format_args!("async upload queue submit failed ({e})"));
+        }
+        self.upload_sent.store(next_val, Ordering::Release);
+        keep_small(number, cmd, Vec::new());
+    }
+
+    /// Orders host queue `queue` (`GRAPHICS` or `COMPUTE`) behind all async-upload
+    /// work signalled on `upload_fence` so far (no-op if already waited or completed).
+    fn behind_upload(&self, queue: usize) {
+        let target = self.upload_sent.load(Ordering::Acquire);
+        if target <= self.upload_waited[queue].load(Ordering::Relaxed) {
+            return;
+        }
+        self.upload_waited[queue].store(target, Ordering::Relaxed);
+        // SAFETY: plain fence query on our upload fence.
+        if unsafe { self.upload_fence.GetCompletedValue() } >= target {
+            return;
+        }
+        // SAFETY: our queue and upload fence at an already-signalled value.
+        if let Err(e) = unsafe { self.queues[queue].Wait(&self.upload_fence, target) } {
+            fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
+        }
+    }
+
+    /// Synchronously drains `upload_fence` if any async upload work is still in flight
+    /// (called from `Host::settle`).
+    fn wait_upload_idle(&self) {
+        let target = self.upload_sent.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        // SAFETY: plain fence query on our upload fence.
+        if unsafe { self.upload_fence.GetCompletedValue() } >= target {
+            return;
+        }
+        // SAFETY: temporary Win32 event waited synchronously for this drain.
+        unsafe {
+            if let Ok(ev) = CreateEventW(None, false, false, None) {
+                if self.upload_fence.SetEventOnCompletion(target, ev).is_ok() {
+                    wait_card(ev, "async upload queue idle drain");
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            }
+        }
+    }
+
     /// Ahead of submission `number`'s lists and of everything else of it:
     /// the pieces' bytes waiting to go up (`crate::pieces`), on the copy
     /// queue, as the title's pager puts its page mappings on a copy queue of
@@ -11943,12 +12495,13 @@ impl Host {
         if async_copy_submit_on() {
             crate::pieces::sent(&copies);
             if stream_copy_queue_on() {
+                let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                 let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
                 let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                 enqueue_copy_job(CopyJob::Batch {
                     use_stream: true,
                     signal_val: stream_val,
-                    wait_tiles_fence: 0,
+                    wait_tiles_fence,
                     ahead_waits,
                     reader_waits: [0; 2],
                     up: Vec::new(),
@@ -12125,9 +12678,10 @@ impl Host {
             // in-flight compute list, so only existing textures need to wait
             // behind in-flight compute work.
             let any_ready = drained.uploads.iter().any(|u| u.hosted.ready());
+            let use_upload_q = !any_ready && self.upload_queue().is_some();
             if any_ready {
                 self.graphics_send_mode(crate::queues::SEND_EVENT_TEXTURES, pre.is_some(), |_| false);
-            } else if pre.is_none() {
+            } else if !use_upload_q && pre.is_none() {
                 self.sends_made.store(true, Ordering::Relaxed);
             }
             let read = crate::texevents::shader_read();
@@ -12161,10 +12715,10 @@ impl Host {
                         .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
                 })
                 .collect();
-            // `LARP_PRESENT_QUEUE=1` (part `own`): first-fill texture event uploads go to
-            // the dedicated `own` direct queue, handing textures back in COMMON state.
+            // `LARP_PRESENT_QUEUE=1` (part `own`) when `LARP_ASYNC_UPLOAD_QUEUE=0`:
+            // first-fill texture event uploads go to `presentq::own_send` in COMMON state.
             let first_fill = to_copy.is_empty();
-            let moved = first_fill && !textures.is_empty() && presentq::own_moves(self);
+            let moved = !use_upload_q && first_fill && !textures.is_empty() && presentq::own_moves(self);
             let rest = if moved { D3D12_RESOURCE_STATE_COMMON } else { read };
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, rest)).collect();
@@ -12193,7 +12747,19 @@ impl Host {
                     list.ResourceBarrier(&to_read);
                 }
             };
-            if !moved
+            if use_upload_q {
+                if !textures.is_empty() {
+                    let Some((lease, cmd)) = self.small_list() else {
+                        fail(format_args!("no host list for the async texture events' uploads"));
+                    };
+                    record_tex(&cmd.list);
+                    // SAFETY: open DIRECT upload list owned exclusively by this submission.
+                    if let Err(e) = unsafe { cmd.list.Close() } {
+                        fail(format_args!("the async texture events' upload list did not close ({e})"));
+                    }
+                    self.submit_upload_list(number, (lease, cmd));
+                }
+            } else if !moved
                 && let Some(batch) = pre
             {
                 record_tex(batch.list());
@@ -12217,6 +12783,7 @@ impl Host {
                             crate::submitzones::host(|| presentq::own_send(self, &cmd.list, &moving, read, refilled));
                             return Ok(true);
                         }
+                        self.behind_upload(crate::queues::GRAPHICS);
                         crate::submitzones::host(|| -> windows::core::Result<()> {
                             cmd.list.Close()?;
                             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
@@ -12603,21 +13170,27 @@ impl Host {
         let hitch_on = crate::hitch::enabled();
         let t0 = hitch_on.then(std::time::Instant::now);
         let _zone = larp_tracy::zone!("mips: splice pre-recorded copies");
-        if batch.needs_compute_wait {
-            self.graphics_send_mode(crate::queues::SEND_MIP_HANDLES, pre.is_some(), |_| false);
-        } else if pre.is_none() {
-            self.sends_made.store(true, Ordering::Relaxed);
-        }
-        if let Some(pre_batch) = pre {
-            pre_batch.push_closed(batch.cmd);
+        let use_upload_q = !batch.needs_compute_wait && self.upload_queue().is_some();
+        if use_upload_q {
+            self.submit_upload_list(number, batch.cmd);
         } else {
-            let cmd_list: ID3D12CommandList = batch.cmd.1.list.clone().into();
-            // SAFETY: pre-recorded closed command list; buffers/textures retained below.
-            crate::submitzones::host(|| unsafe {
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd_list)]);
-            });
-            keep_small(number, batch.cmd, Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if batch.needs_compute_wait {
+                self.graphics_send_mode(crate::queues::SEND_MIP_HANDLES, pre.is_some(), |_| false);
+            } else if pre.is_none() {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
+            if let Some(pre_batch) = pre {
+                pre_batch.push_closed(batch.cmd);
+            } else {
+                self.behind_upload(crate::queues::GRAPHICS);
+                let cmd_list: ID3D12CommandList = batch.cmd.1.list.clone().into();
+                // SAFETY: pre-recorded closed command list; buffers/textures retained below.
+                crate::submitzones::host(|| unsafe {
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd_list)]);
+                });
+                keep_small(number, batch.cmd, Vec::new());
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         let t_exec = hitch_on.then(std::time::Instant::now);
         for h in &batch.seen_hosted {
@@ -12829,24 +13402,28 @@ impl Host {
             Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
+        let use_upload_q = !needs_compute_wait && self.upload_queue().is_some();
         if needs_compute_wait {
             self.graphics_send_mode(crate::queues::SEND_MIP_HANDLES, pre.is_some(), |_| false);
-        } else if pre.is_none() {
+        } else if !use_upload_q && pre.is_none() {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        let batched = pre.is_some();
+        let batched = !use_upload_q && pre.is_some();
         let mut standalone = if !batched {
             let Some(small) = self.small_list() else {
                 fail(format_args!("no host list for the mip handles' copies"));
             };
-            crate::cardzones::layer(&small.1.list, true, "layer: mip handles' copies");
+            if !use_upload_q {
+                crate::cardzones::layer(&small.1.list, true, "layer: mip handles' copies");
+            }
             Some(small)
         } else {
             None
         };
-        let list: &ID3D12GraphicsCommandList = match pre.as_deref_mut() {
-            Some(batch) => batch.list(),
-            None => &standalone.as_ref().unwrap().1.list,
+        let list: &ID3D12GraphicsCommandList = if batched {
+            pre.as_deref_mut().unwrap().list()
+        } else {
+            &standalone.as_ref().unwrap().1.list
         };
         let t_open = hitch_on.then(std::time::Instant::now);
         let mut seen: Vec<Seen> = Vec::new();
@@ -13122,8 +13699,11 @@ impl Host {
                     barrier_calls += 1;
                 }
                 t_encode = hitch_on.then(std::time::Instant::now);
-                if !batched {
+                if use_upload_q {
+                    list.Close()?;
+                } else if !batched {
                     crate::cardzones::layer_close(list);
+                    self.behind_upload(crate::queues::GRAPHICS);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.clone().into())]);
@@ -13137,6 +13717,13 @@ impl Host {
             Ok(b) => b,
             Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
         };
+        if use_upload_q && let Some(small) = standalone.take() {
+            if waves > 0 || barrier_calls > 0 {
+                self.submit_upload_list(number, small);
+            } else {
+                keep_small(number, small, Vec::new());
+            }
+        }
         let t_record = hitch_on.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
@@ -13178,7 +13765,7 @@ impl Host {
         if let Some(small) = standalone.take() {
             keep_small(number, small, Vec::new());
         }
-        if !batched {
+        if !batched && !use_upload_q {
             self.card_sent(crate::queues::GRAPHICS);
         }
         if let Some((scratch, scratch_size)) = gpu_scratch {
@@ -13232,18 +13819,39 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64, mut pre: Option<&mut PreBatch<'_>>) {
+    fn object_send(&self, number: u64, mut pre: Option<&mut PreBatch<'_>>, runs: &[&HostList]) -> Vec<usize> {
         let _zone = larp_tracy::zone!("object_send");
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
-            return;
+            return Vec::new();
         }
         let t1 = hitch.then(std::time::Instant::now);
-        self.graphics_send_mode(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some(), |t| {
-            uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
-        });
+        let mut ptrs: Vec<usize> = Vec::with_capacity(uploads.len());
+        let mut seen_ptrs = FastSet::default();
+        let mut any_bindless = false;
+        for u in &uploads {
+            any_bindless |= u.host.ever_in_bindless_heap();
+            let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
+            if seen_ptrs.insert(ptr) {
+                ptrs.push(ptr);
+            }
+        }
+        if any_bindless {
+            self.graphics_send_mode(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some(), |_| false);
+        } else {
+            let any_run_names = pre.is_none()
+                && runs.iter().any(|r| {
+                    r.has_named.load(Ordering::Relaxed) && {
+                        let named = r.named.lock().unwrap_or_else(|e| e.into_inner());
+                        ptrs.iter().any(|p| named.contains_key(p))
+                    }
+                });
+            self.graphics_send_targeted(crate::queues::SEND_OBJECT_TEXTURES, any_run_names, |t| {
+                ptrs.iter().any(|p| t.textures.contains_key(p))
+            });
+        }
         let t2 = hitch.then(std::time::Instant::now);
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = FastSet::default();
@@ -13281,7 +13889,11 @@ impl Host {
         let batched = pre.is_some();
         let t3 = hitch.then(std::time::Instant::now);
         if let Some(batch) = pre.as_deref_mut() {
-            record_objs(batch.list());
+            if any_bindless {
+                record_objs(batch.list());
+            } else {
+                record_objs(batch.list_without_sends_at());
+            }
         } else {
             let Some((lease, cmd)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads into texture objects"));
@@ -13336,6 +13948,7 @@ impl Host {
                 );
             }
         }
+        if !any_bindless && batched { ptrs } else { Vec::new() }
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -14912,10 +15525,21 @@ impl Host {
         };
         let mut start = 0;
         let mut last: Option<usize> = None;
+        let mut touched_graphics = false;
         while start < lists.len() {
             let on_compute = is_compute(&lists[start]);
             let end = start + lists[start..].iter().take_while(|l| is_compute(l) == on_compute).count();
             let to = if on_compute { COMPUTE } else { GRAPHICS };
+            if to == GRAPHICS {
+                if !touched_graphics {
+                    // `Host::submit` only placed copy/upload/rt_tiles waits on `COMPUTE`;
+                    // a `DIRECT` list split onto `GRAPHICS` must also wait on them directly.
+                    self.behind_copies(GRAPHICS);
+                    self.behind_upload(GRAPHICS);
+                    let _ = self.behind_rt_tiles(GRAPHICS);
+                }
+                touched_graphics = true;
+            }
             match last {
                 Some(from) if from != to => behind(submitted, to, from, true)?,
                 None if to == GRAPHICS => behind(submitted, GRAPHICS, COMPUTE, false)?,
@@ -14937,6 +15561,10 @@ impl Host {
         }
         if last == Some(GRAPHICS) {
             behind(submitted, COMPUTE, GRAPHICS, true)?;
+        }
+        if touched_graphics {
+            let gfx_sig = self.signalled[GRAPHICS].load(Ordering::Acquire);
+            self.last_rt_touch_fence[GRAPHICS].fetch_max(gfx_sig, Ordering::Release);
         }
         Ok(())
     }
@@ -14988,6 +15616,7 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
         rt: &[(usize, crate::rt::buildq::Boundary)],
+        rt_tiles_wait: Option<(&ID3D12Fence, u64)>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
             self.prepare_execute_flush();
@@ -15020,12 +15649,22 @@ impl Host {
                 crate::queues::marked(queue);
                 e += 1;
             }
-            let signalled = [
-                self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
-                self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
-            ];
+            let other = crate::queues::other(queue);
+            let other_rt_fence = if crate::rt::buildq::targeted_fences_enabled() {
+                self.last_rt_touch_fence[other].load(Ordering::Acquire)
+            } else {
+                self.signalled[other].load(Ordering::Acquire)
+            };
             while let Some((_, b)) = rt.get(r).filter(|b| b.0 == at) {
-                crate::rt::buildq::boundary(queue, &self.queues[queue], &self.fences, mark, signalled, b);
+                crate::rt::buildq::boundary(
+                    queue,
+                    &self.queues[queue],
+                    &self.fences,
+                    mark,
+                    other_rt_fence,
+                    rt_tiles_wait,
+                    b,
+                );
                 r += 1;
             }
         }
@@ -15148,17 +15787,66 @@ impl Host {
         }
     }
 
+    /// Targeted variant of [`Host::graphics_send_mode`] for uploads whose target
+    /// textures have never entered a bindless descriptor heap (`!ever_in_bindless_heap()`):
+    /// orders `GRAPHICS` ONLY behind live compute flights that explicitly match `touches`
+    /// (or have unknown `Touch`), eliminating spurious `WHY_UNTOLD` stalls on e.g. Bink
+    /// video planes.
+    fn graphics_send_targeted(&self, kind: usize, mark_sends_made: bool, touches: impl Fn(&Touch) -> bool) {
+        if mark_sends_made {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+            let mut target = 0u64;
+            let mut unknown = false;
+            for &(fence, t) in flights {
+                if fence <= waited {
+                    continue;
+                }
+                match t {
+                    Some(t) if touches(t) => target = target.max(fence),
+                    None => {
+                        target = target.max(fence);
+                        unknown = true;
+                    }
+                    _ => {}
+                }
+            }
+            (target > 0).then_some((target, unknown))
+        });
+        if let Some(Some((target, unknown))) = decided {
+            let why = if unknown { crate::queues::WHY_UNTOLD } else { crate::queues::WHY_SEND };
+            if self.order(crate::queues::GRAPHICS, target, why) && unknown {
+                crate::queues::untold_send(kind);
+            }
+        }
+    }
+
     /// After a submission's sends to the graphics queue (if it made any):
     /// the graphics queue's fence is signalled behind them, and the value is
     /// what every compute queue submission from here on goes behind
     /// ([`Host::compute_lists`]), whatever ran on the graphics queue after
     /// it.
+    /// Marks that `GRAPHICS` executed RT sparse `UpdateTileMappings` (unmaps or
+    /// legacy maps) so `sends_signal` also updates `last_rt_touch_fence[GRAPHICS]`
+    /// (preventing `id=1047` when `COMPUTE` launches `rt::buildq` or `CopyJob::RtTiles`).
+    #[inline]
+    pub(crate) fn note_rt_graphics_tiles(&self) {
+        self.rt_graphics_tiles_made.store(true, Ordering::Release);
+    }
+
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
+        let rt_tiles = self.rt_graphics_tiles_made.swap(false, Ordering::AcqRel);
         if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
             return;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
-            Ok(value) => self.sends_at.store(value, Ordering::Release),
+            Ok(value) => {
+                self.sends_at.store(value, Ordering::Release);
+                if rt_tiles {
+                    self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                }
+            }
             Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
     }
@@ -15174,13 +15862,71 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            // Order unmaps behind any in-flight `copy_queue` / `stream_copy_queue` uploads
+            // (e.g. `early_copy_kick` `pieces` copies) so `UpdateTileMappings(NULL)` never
+            // overlaps with active DMA into the same reserved buffer.
+            self.behind_copies(crate::queues::GRAPHICS);
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        // Order behind any queued RT new-tile maps on `copy_queue` so `UpdateTileMappings`
+        // on GRAPHICS and `copy_queue` never overlap on the same reserved RT resource (`id=1047`).
+        let _ = self.behind_rt_tiles(crate::queues::GRAPHICS);
         // D3D12 forbids UpdateTileMappings on sparse RT buffers while the async
         // RT build compute queue has in-flight writes (`id=1047`).
         crate::rt::buildq::wait_queue(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS]);
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
+    }
+
+    /// Sends new RT sparse `UpdateTileMappings` (`Class::Positions` / `Class::Structures`)
+    /// onto `copy_queue` via `larp-copy-submit` (`LARP_RT_TILES_COPY_QUEUE=1`) with a
+    /// dedicated `rt_tiles_fence` waited on only by RT submissions and `rt::buildq`, without
+    /// setting `sends_made` or stalling `GRAPHICS` behind `rt::buildq`.
+    pub(crate) fn rt_tiles_send_ops(&self, mut ops: Vec<crate::sparse::Op>) {
+        if ops.is_empty() {
+            return;
+        }
+        if rt_tiles_copy_queue_on() && async_copy_submit_on() {
+            let wait_buildq = crate::rt::buildq::current_fence_for_wait();
+            let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+            let wait_host_rt = [
+                self.last_rt_touch_fence[0].load(Ordering::Acquire),
+                self.last_rt_touch_fence[1].load(Ordering::Acquire),
+            ];
+            let signal_val = self.rt_tiles_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            enqueue_copy_job(CopyJob::RtTiles {
+                ops,
+                wait_buildq,
+                wait_tiles_fence,
+                wait_host_rt,
+                signal_val,
+            });
+            return;
+        }
+        self.tiles_send(false, |q| crate::sparse::update_ops(q, &mut ops));
+        self.note_rt_graphics_tiles();
+    }
+
+    /// Orders host queue `queue` behind any pending RT new-tile mappings on `copy_queue`
+    /// (ensuring `rt_tiles_submitted >= target` first so neither `queue` nor `rt::buildq`
+    /// ever issues Wait-before-Signal on `rt_tiles_fence`). Always issues an explicit
+    /// `ID3D12CommandQueue::Wait` once per new `target` (never eliding via `GetCompletedValue`,
+    /// which can race ahead of `d3d12sdklayers`'s cross-queue tracker and emit `id=1047`) and
+    /// returns `Some((&rt_tiles_fence, target))` so `rt::buildq::boundary` waits once too.
+    fn behind_rt_tiles(&self, queue: usize) -> Option<(&ID3D12Fence, u64)> {
+        let target = self.rt_tiles_queued.load(Ordering::Acquire);
+        if target == 0 {
+            return None;
+        }
+        self.wait_copy_submitted(0, 0, target);
+        if target > self.rt_tiles_waited[queue].load(Ordering::Relaxed) {
+            self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
+            // SAFETY: our host queue and RT tiles fence already signalled on `larp-copy-submit`.
+            if let Err(e) = unsafe { self.queues[queue].Wait(&self.rt_tiles_fence, target) } {
+                fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
+            }
+        }
+        Some((&self.rt_tiles_fence, target))
     }
 
     /// Sends new geometry `UpdateTileMappings` on `stream_copy_queue` (routed
@@ -15434,6 +16180,8 @@ impl Host {
                     number: sent.number,
                     queue: flight_q,
                     fence: flight_f,
+                    marks: sent.marks,
+                    groups_of: sent.groups_of,
                     lists,
                     order,
                     card: sent.card,
@@ -15529,6 +16277,8 @@ impl Host {
                     number,
                     queue: flight_q,
                     fence: flight_f,
+                    marks: sent.marks,
+                    groups_of: sent.groups_of,
                     lists: Vec::new(),
                     order: Vec::new(),
                     card: sent.card,
@@ -15581,6 +16331,8 @@ impl Host {
                 number: this_submission,
                 queue: crate::queues::GRAPHICS,
                 fence,
+                marks: Vec::new(),
+                groups_of: Vec::new(),
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
@@ -15609,12 +16361,12 @@ impl Host {
     /// Nothing happens if nothing flies.
     fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
         self.drain_copy_submitted();
-        if !late() {
-            return;
+        if late() {
+            let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
+            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+            relay_wait(why, |line| line.line.is_empty() && !line.settling);
         }
-        let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
-        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        self.wait_upload_idle();
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -15789,9 +16541,11 @@ impl Host {
                 || runs.iter().any(|r| {
                     r.has_named.load(Ordering::Relaxed) || r.bound_view_heap.load(Ordering::Relaxed) != 0
                 }));
-        if need_object_send {
-            self.object_send(this_submission, pre_lists.as_mut());
-        }
+        let object_writes = if need_object_send {
+            self.object_send(this_submission, pre_lists.as_mut(), runs)
+        } else {
+            Vec::new()
+        };
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t_begin0, t_begin1, t_begin2, t_begin3) {
             let total = t0.elapsed();
             if total.as_micros() >= 4_000 {
@@ -15918,7 +16672,7 @@ impl Host {
             });
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
-        let mut noted = PreludeNotes::default();
+        let mut noted = PreludeNotes { object_writes, ..PreludeNotes::default() };
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -16276,44 +17030,24 @@ impl Host {
                 || queue != crate::queues::GRAPHICS
                 || compute_active
                 || compute_in_flight);
-        // What the lists touch, kept with the flight for the other queue's
-        // work while they may run; the lists behind the other queue's
-        // flights they need. When the opposite queue has no flights above
-        // `floor` (and `!own` so `Flight` retains `lists`/`card`), defer
-        // `Touch::of` construction lazily into `FlightTouch::Later` (`larpcity/larp` #1447).
-        let touch = if !need_touch {
-            None
-        } else if !own && !self.flies_above(crate::queues::other(queue), floor) {
-            if queue == crate::queues::COMPUTE {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
-            }
-            Some(FlightTouch::Later {
-                noted,
-                from: submitted[queue],
-                made: OnceLock::new(),
-            })
-        } else {
-            let t = Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue]));
-            if queue == crate::queues::GRAPHICS {
-                self.graphics_lists(&t, floor);
-            } else {
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-            }
-            Some(FlightTouch::Ready(t))
-        };
-        let staged_directories = self.stage_memory_directories(runs, this_submission);
+        // Prepend `pre_lists` / `card_pre_exec` and finalize `ends` / `rt_at` / `groups_of`
+        // BEFORE `Touch::of` so eager `FlightTouch::Ready` and lazy `FlightTouch::Later`
+        // both use identical final group indices matching `marks`.
+        let mut pre_count = 0usize;
+        let mut pre_needs_sends_at = false;
+        let mut pre_marked = false;
         if late {
-            let mut pre_vec: Vec<Option<ID3D12CommandList>> = match pre_lists {
+            let (mut pre_vec, mut needs_sends) = match pre_lists.take() {
                 Some(batch) => batch.finish(),
-                None => Vec::new(),
+                None => (Vec::new(), false),
             };
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
+                needs_sends = true;
             }
-            let mut pre_count = 0usize;
-            let mut pre_marked = false;
             if !pre_vec.is_empty() {
                 pre_count = pre_vec.len();
+                pre_needs_sends_at = needs_sends;
                 for e in &mut ends {
                     *e += pre_count;
                 }
@@ -16327,12 +17061,12 @@ impl Host {
                     lists = pre_vec;
                 }
                 // When title async compute is actively submitting and title draws
-                // follow `[pre_lists..., card_before...]`, place a fence mark right
-                // after them so subsequent compute submissions wait only for the
-                // upload/card-sync prefix instead of the full graphics render pass.
+                // follow `[pre_lists..., card_before...]` needing `sends_at`, place a
+                // fence mark right after them so subsequent compute submissions wait
+                // only for the upload/card-sync prefix instead of the full render pass.
                 let pre_compute_active = last_c != 0
                     && crate::frame::current().saturating_sub(last_c) <= 4;
-                if pre_count < lists.len() && pre_compute_active {
+                if pre_needs_sends_at && pre_count < lists.len() && pre_compute_active {
                     ends.insert(0, pre_count);
                     for g in &mut groups_of {
                         *g += 1;
@@ -16340,6 +17074,40 @@ impl Host {
                     pre_marked = true;
                 }
             }
+        }
+        // What the lists touch, kept with the flight for the other queue's
+        // work while they may run; the lists behind the other queue's
+        // flights they need. When the opposite queue has no flights above
+        // `floor` (and `!own` so `Flight` retains `lists`/`card`), defer
+        // `Touch::of` construction lazily into `FlightTouch::Later` (`larpcity/larp` #1447).
+        let mut touch = if !need_touch {
+            None
+        } else if !own && !self.flies_above(crate::queues::other(queue), floor) {
+            if queue == crate::queues::COMPUTE {
+                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
+            }
+            Some(FlightTouch::Later {
+                noted,
+                from: submitted[queue],
+                made: OnceLock::new(),
+            })
+        } else {
+            let t = Box::new(Touch::of(runs, &groups_of, card.as_ref(), &noted, submitted[queue]));
+            if queue == crate::queues::GRAPHICS {
+                self.graphics_lists(&t, floor);
+            } else {
+                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+            }
+            Some(FlightTouch::Ready(t))
+        };
+        let staged_directories = self.stage_memory_directories(runs, this_submission);
+        let has_rt_work = !rt_at.is_empty()
+            || runs.iter().any(|r| {
+                r.rt_read.load(Ordering::Relaxed)
+                    || r.rt_write.load(Ordering::Relaxed)
+                    || r.has_rt_boundary.load(Ordering::Relaxed)
+            });
+        if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
             let signalled = crate::submitzones::host(|| {
@@ -16357,10 +17125,16 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                self.behind_upload(queue);
+                let rt_tiles_wait = if has_rt_work {
+                    self.behind_rt_tiles(queue)
+                } else {
+                    None
+                };
                 let res = if rt_at.is_empty() {
                     self.send_groups(&mut submitted, queue, &lists, &ends)
                 } else {
-                    self.send_groups_rt(&mut submitted, queue, &lists, &ends, &rt_at)
+                    self.send_groups_rt(&mut submitted, queue, &lists, &ends, &rt_at, rt_tiles_wait)
                 };
                 // Release `QUEUE_ORDER` immediately after `send_groups`/`send_groups_rt`
                 // has queued any deferred `card_before` lists on `GRAPHICS`.
@@ -16373,12 +17147,18 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if has_rt_work {
+                self.last_rt_touch_fence[queue].fetch_max(fence, Ordering::Release);
+            }
+            if let Some(FlightTouch::Ready(t)) = touch.as_mut() {
+                t.resolve_marks(&marks, fence);
+            }
             sendprep::sent(queue, fence, runs);
             crate::copyback::signalled(this_submission, queue, fence);
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
-            if pre_count > 0 {
+            if pre_count > 0 && pre_needs_sends_at {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
                 self.sends_at.store(pre_fence, Ordering::Release);
             }
@@ -16386,7 +17166,7 @@ impl Host {
             let closed = closed_ranges(runs);
             let mut backs: Vec<(usize, usize)> = Vec::new();
             for l in runs {
-                if !l.has_backs.load(Ordering::Relaxed) {
+                if !l.has_raw_backs.load(Ordering::Relaxed) {
                     continue;
                 }
                 let d = l.deferred();
@@ -16416,6 +17196,8 @@ impl Host {
                 number: this_submission,
                 queue,
                 fence,
+                marks,
+                groups_of,
                 card,
                 back,
                 closed,
@@ -16448,12 +17230,19 @@ impl Host {
         // Always drain `copy_submitted >= copy_queued` before synchronous waits.
         self.drain_copy_submitted();
         self.behind_copies(crate::queues::GRAPHICS);
+        self.behind_upload(crate::queues::GRAPHICS);
+        if has_rt_work {
+            let _ = self.behind_rt_tiles(crate::queues::GRAPHICS);
+        }
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                    if has_rt_work {
+                        self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                    }
                     if !rt_at.is_empty() && i + 1 == groups.len() {
                         crate::rt::buildq::sync_sent(&self.fences[crate::queues::GRAPHICS], value, &rt_at);
                     }
@@ -17197,7 +17986,9 @@ impl HostList {
         }
         *self.has_open_uses.get_mut() = false;
         *self.has_writes.get_mut() = false;
-        *self.has_backs.get_mut() = false;
+        *self.has_raw_backs.get_mut() = false;
+        *self.has_readback_objs.get_mut() = false;
+        *self.has_texture_backs.get_mut() = false;
         *self.list_open.get_mut() = false;
         *self.ends_at_write.get_mut() = false;
         *self.has_budget.get_mut() = false;
@@ -17229,6 +18020,15 @@ impl HostList {
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
         !self.list_open.load(Ordering::Relaxed)
+    }
+
+    /// True if this list recorded any deferred raw readback, readback-object copy,
+    /// or texture copy-back (`has_raw_backs || has_readback_objs || has_texture_backs`).
+    #[inline]
+    pub(crate) fn has_any_backs(&self) -> bool {
+        self.has_raw_backs.load(Ordering::Relaxed)
+            || self.has_readback_objs.load(Ordering::Relaxed)
+            || self.has_texture_backs.load(Ordering::Relaxed)
     }
 
     /// Allocator/list kind (`crate::allocators::{DIRECT, COMPUTE}`).
@@ -17408,7 +18208,9 @@ impl HostList {
         }
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_writes.store(false, Ordering::Relaxed);
-        self.has_backs.store(false, Ordering::Relaxed);
+        self.has_raw_backs.store(false, Ordering::Relaxed);
+        self.has_readback_objs.store(false, Ordering::Relaxed);
+        self.has_texture_backs.store(false, Ordering::Relaxed);
         self.ends_at_write.store(false, Ordering::Relaxed);
         self.has_budget.store(false, Ordering::Relaxed);
         self.has_at_close.store(false, Ordering::Relaxed);
@@ -18882,7 +19684,7 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
-        self.has_backs.store(true, Ordering::Relaxed);
+        self.has_raw_backs.store(true, Ordering::Relaxed);
     }
 
     /// For `crate::copyback`: the textures the list moved into a write
@@ -18917,7 +19719,7 @@ impl HostList {
     pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
         if !backs.is_empty() {
             self.deferred().texture_backs.extend(backs);
-            self.has_backs.store(true, Ordering::Relaxed);
+            self.has_texture_backs.store(true, Ordering::Relaxed);
         }
     }
 
@@ -18952,7 +19754,7 @@ impl HostList {
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         if !backs.is_empty() {
             self.deferred().readback_backs.extend(backs);
-            self.has_backs.store(true, Ordering::Relaxed);
+            self.has_readback_objs.store(true, Ordering::Relaxed);
         }
     }
 
@@ -24150,9 +24952,9 @@ mod lately_slot_tests {
     fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
         use super::{Touch, meet};
         let none = Touch::default();
-        let read = Touch { rt_read: true, ..Touch::default() };
-        let write = Touch { rt_write: true, ..Touch::default() };
-        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+        let read = Touch { rt_read: 1, ..Touch::default() };
+        let write = Touch { rt_write: 1, ..Touch::default() };
+        let both = Touch { rt_read: 1, rt_write: 1, ..Touch::default() };
 
         assert!(meet(&write, &read).order);
         assert!(meet(&read, &write).order);
@@ -24165,6 +24967,126 @@ mod lately_slot_tests {
         assert!(!meet(&none, &write).order);
         assert!(!meet(&read, &none).order);
         assert!(!meet(&none, &none).order);
+    }
+
+    #[test]
+    fn meet_above_respects_per_group_watermarks_without_false_negatives() {
+        use super::{TexUse, Touch, coalesce_grouped_ranges};
+
+        // Flight `other` has 5 group marks [101, 102, 103, 104, 105] and final fence 105:
+        // - Group 0 (mark 101): writes texture `TEX_A`
+        // - Group 2 (mark 103): writes texture `TEX_B`, reads `TEX_C`
+        // - Group 4 (fence 105): unrelated draw on `TEX_D`, plus bracket on `TEX_BRACKET`
+        let marks = [101u64, 102, 103, 104];
+        let fence = 105u64;
+        const TEX_A: usize = 0x1000;
+        const TEX_B: usize = 0x2000;
+        const TEX_C: usize = 0x3000;
+        const TEX_D: usize = 0x4000;
+        const TEX_BRACKET: usize = 0x5000;
+
+        let mut other = Touch::default();
+        other.textures.insert(TEX_A, TexUse { write: 1, read: 0, bracket: 0 }); // group 0 -> 101
+        other.textures.insert(TEX_B, TexUse { write: 3, read: 0, bracket: 0 }); // group 2 -> 103
+        other.textures.insert(TEX_C, TexUse { write: 0, read: 3, bracket: 0 }); // group 2 -> 103
+        other.textures.insert(TEX_D, TexUse { write: 5, read: 0, bracket: 0 }); // group 4 -> 105 (fallback)
+        other.textures.insert(TEX_BRACKET, TexUse { write: 0, read: 0, bracket: u64::MAX }); // end -> 105
+        other.resolve_marks(&marks, fence);
+
+        // (a) Group-0 write (mark=101) with Group-5 draw (fence=105) and floor=101 -> None (no escalation to 105!).
+        let mut reader_a = Touch::default();
+        reader_a.textures.insert(TEX_A, TexUse { write: 0, read: 1, bracket: 0 });
+        assert_eq!(reader_a.meet_above(&other, 101), None);
+        assert_eq!(reader_a.meet_above(&other, 100), Some(101));
+
+        // (b) Group-2 write (mark=103) with floor=101 -> Some(103) (NOT 105!).
+        let mut reader_b = Touch::default();
+        reader_b.textures.insert(TEX_B, TexUse { write: 0, read: 1, bracket: 0 });
+        assert_eq!(reader_b.meet_above(&other, 101), Some(103));
+        assert_eq!(reader_b.meet_above(&other, 103), None);
+
+        // (c) Zero false negatives across every texture conflict kind:
+        // write-write on TEX_B
+        let mut writer_b = Touch::default();
+        writer_b.textures.insert(TEX_B, TexUse { write: 1, read: 0, bracket: 0 });
+        assert_eq!(writer_b.meet_above(&other, 101), Some(103));
+        assert_eq!(writer_b.meet_above(&other, 103), None);
+
+        // write-read (WAR) on TEX_C (other read at 103, self writes)
+        let mut writer_c = Touch::default();
+        writer_c.textures.insert(TEX_C, TexUse { write: 1, read: 0, bracket: 0 });
+        assert_eq!(writer_c.meet_above(&other, 101), Some(103));
+        assert_eq!(writer_c.meet_above(&other, 103), None);
+
+        // read-read on TEX_C -> no conflict even at floor=0
+        let mut reader_c = Touch::default();
+        reader_c.textures.insert(TEX_C, TexUse { write: 0, read: 1, bracket: 0 });
+        assert_eq!(reader_c.meet_above(&other, 0), None);
+
+        // read-bracket & write-bracket on TEX_BRACKET -> end fence 105
+        let mut reader_br = Touch::default();
+        reader_br.textures.insert(TEX_BRACKET, TexUse { write: 0, read: 1, bracket: 0 });
+        assert_eq!(reader_br.meet_above(&other, 104), Some(105));
+        assert_eq!(reader_br.meet_above(&other, 105), None);
+
+        // bracket-read on TEX_C (self brackets, other reads at 103)
+        let mut bracket_c = Touch::default();
+        bracket_c.textures.insert(TEX_C, TexUse { write: 0, read: 0, bracket: u64::MAX });
+        assert_eq!(bracket_c.meet_above(&other, 101), Some(103));
+        assert_eq!(bracket_c.meet_above(&other, 103), None);
+
+        // RT read/write per-group watermarks
+        let mut rt_other = Touch { rt_read: 2, rt_write: 1, ..Touch::default() }; // read@102, write@101
+        rt_other.resolve_marks(&marks, fence);
+        let rt_reader = Touch { rt_read: 1, ..Touch::default() };
+        let rt_writer = Touch { rt_write: 1, ..Touch::default() };
+        assert_eq!(rt_reader.meet_above(&rt_other, 100), Some(101)); // read vs write@101
+        assert_eq!(rt_reader.meet_above(&rt_other, 101), None);      // read vs read@102 = no conflict
+        assert_eq!(rt_writer.meet_above(&rt_other, 101), Some(102)); // write vs read@102 (WAR!)
+        assert_eq!(rt_writer.meet_above(&rt_other, 102), None);
+
+        // Buffer range overlap per-group watermarks (overlapping & disjoint)
+        const BUF: usize = 0x9000;
+        let mut buf_other = Touch::default();
+        let mut w_ranges = vec![(0, 64, 1), (64, 128, 3)]; // [0,64) @ group 0 (101), [64,128) @ group 2 (103)
+        coalesce_grouped_ranges(&mut w_ranges);
+        buf_other.writes.insert(BUF, w_ranges);
+        buf_other.reads.insert(BUF, vec![(256, 512, 2)]); // [256,512) read @ group 1 (102)
+        buf_other.steps.insert(BUF, vec![(512, 640, 4)]); // [512,640) step @ group 3 (104)
+        buf_other.resolve_marks(&marks, fence);
+
+        let mut buf_read_lo = Touch::default();
+        buf_read_lo.reads.insert(BUF, vec![(0, 64, 1)]);
+        assert_eq!(buf_read_lo.meet_above(&buf_other, 100), Some(101));
+        assert_eq!(buf_read_lo.meet_above(&buf_other, 101), None); // no bleed from [64,128) @ 103!
+
+        let mut buf_read_hi = Touch::default();
+        buf_read_hi.reads.insert(BUF, vec![(60, 80, 1)]); // overlaps both 101 and 103 -> max = 103
+        assert_eq!(buf_read_hi.meet_above(&buf_other, 101), Some(103));
+        assert_eq!(buf_read_hi.meet_above(&buf_other, 103), None);
+
+        let mut buf_write_war = Touch::default();
+        buf_write_war.writes.insert(BUF, vec![(300, 320, 1)]); // WAR vs other.reads @ 102
+        assert_eq!(buf_write_war.meet_above(&buf_other, 101), Some(102));
+        assert_eq!(buf_write_war.meet_above(&buf_other, 102), None);
+
+        let mut buf_write_step = Touch::default();
+        buf_write_step.writes.insert(BUF, vec![(600, 620, 1)]); // WAR vs other.steps @ 104
+        assert_eq!(buf_write_step.meet_above(&buf_other, 101), Some(104));
+        assert_eq!(buf_write_step.meet_above(&buf_other, 104), None);
+
+        let mut buf_disjoint = Touch::default();
+        buf_disjoint.writes.insert(BUF, vec![(1024, 2048, 1)]);
+        assert_eq!(buf_disjoint.meet_above(&buf_other, 0), None);
+
+        // Global two-compares (`card` vs `card`) always orders to `end_fence` (105).
+        let mut card_other = Touch::default();
+        card_other.card.insert(0xAAAA);
+        card_other.resolve_marks(&marks, fence);
+        let mut card_self = Touch::default();
+        card_self.card.insert(0xBBBB);
+        assert_eq!(card_self.meet_above(&card_other, 104), Some(105));
+        assert_eq!(card_self.meet_above(&card_other, 105), None);
     }
 
     #[test]
@@ -24388,6 +25310,8 @@ mod pending_write_tests {
             number,
             queue,
             fence,
+            marks: Vec::new(),
+            groups_of: Vec::new(),
             lists: Vec::new(),
             order: Vec::new(),
             card: None,

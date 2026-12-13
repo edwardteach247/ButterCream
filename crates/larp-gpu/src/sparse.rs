@@ -606,10 +606,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-    let (mut maps, mut geo_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped/unmapped on GRAPHICS.
+    let (mut rt_maps, mut legacy_geo_maps, mut geo_maps, mut unmaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // Whether a chunk of the pieces' or RT buffers is among those mapped/unmapped on GRAPHICS.
     let mut geometry = false;
     let mut geo_unmaps = false;
+    let mut rt_unmaps = false;
     let stream_q = crate::host::stream_copy_queue_on();
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
@@ -630,11 +631,15 @@ pub(crate) fn send(host: &crate::host::Host) {
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
             };
-            if stream_q && e.class == Class::Geometry {
-                geo_maps.push(op);
+            if e.class == Class::Geometry {
+                if stream_q {
+                    geo_maps.push(op);
+                } else {
+                    geometry = true;
+                    legacy_geo_maps.push(op);
+                }
             } else {
-                geometry |= e.class == Class::Geometry;
-                maps.push(op);
+                rt_maps.push(op);
             }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
@@ -651,7 +656,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
-            geo_unmaps |= e.class == Class::Geometry;
+            if e.class == Class::Geometry {
+                geo_unmaps = true;
+            } else {
+                rt_unmaps = true;
+            }
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
@@ -662,7 +671,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            geo_unmaps |= e.class == Class::Geometry;
+            if e.class == Class::Geometry {
+                geo_unmaps = true;
+            } else {
+                rt_unmaps = true;
+            }
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
@@ -682,12 +695,19 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
-        if stream_q && geo_unmaps {
+        if rt_unmaps {
+            host.note_rt_graphics_tiles();
+        }
+        if (stream_q && geo_unmaps) || (crate::host::rt_tiles_copy_queue_on() && rt_unmaps) {
             host.geometry_tiles_sent();
         }
     }
-    if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+    let rt_maps_len = rt_maps.len();
+    if !rt_maps.is_empty() {
+        host.rt_tiles_send_ops(rt_maps);
+    }
+    if !legacy_geo_maps.is_empty() {
+        host.tiles_send(false, |queue| update(queue, &mut legacy_geo_maps));
     }
     let geo_maps_len = geo_maps.len();
     if !geo_maps.is_empty() {
@@ -704,7 +724,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         crate::hitch::record_extra(
             crate::hitch::Extra::SparseSend,
             t0.elapsed().as_micros() as u64,
-            (maps.len() + geo_maps_len + unmaps.len()) as u64,
+            (rt_maps_len + legacy_geo_maps.len() + geo_maps_len + unmaps.len()) as u64,
         );
     }
 }

@@ -133,6 +133,35 @@ pub(super) fn copy_compute_enabled() -> bool {
     })
 }
 
+/// Parses `LARP_RT_TARGETED_FENCES` (default ON; `0`/`off`/`false`/`no` disables).
+#[inline]
+fn parse_targeted_fences(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_RT_TARGETED_FENCES` (default ON, `=0` falls back to conservative waits):
+/// enables targeted `rt::buildq` launch source waits (launching queue's `mark` +
+/// opposite queue's `other_rt_touch` + sparse `rt_tiles_fence`) and per-AS
+/// `ready_fence` wait resolution when a boundary specifies exact `known_tlas`.
+#[inline]
+pub(crate) fn targeted_fences_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_TARGETED_FENCES").ok();
+        let on = parse_targeted_fences(raw.as_deref());
+        if !on {
+            tracing::info!("LARP_RT_TARGETED_FENCES=0: using conservative rt::buildq fence waits");
+        }
+        on
+    })
+}
+
+/// Sentinel stored in a `Structure`'s per-AS `ready_fence` when an async
+/// `rt::buildq` build/copy was recorded for it but has not yet launched on
+/// the compute queue. Any wait encountering `READY_PENDING` falls back to a
+/// conservative full wait (`*q.value`).
+pub(super) const READY_PENDING: u64 = u64::MAX;
+
 /// Movable builds: BLAS builds (with no post-build asks, or with GPU-owned
 /// staging post-build asks when `LARP_RT_BUILD_POSTBUILD_COMPUTE=1`), plus
 /// in-place TLAS rebuilds (`LARP_RT_BUILD_TLAS_COMPUTE=1`, default ON).
@@ -210,18 +239,28 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
     if value == 0 || value <= q.waited[slot].load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: plain fence query.
-    if unsafe { q.fence.GetCompletedValue() } >= value {
-        q.waited[slot].store(value, Ordering::Release);
-        return;
-    }
     // SAFETY: our queue and compute build queue's fence at an already-signalled value.
+    // Always issue explicit GPU Wait once per new fence value (no GetCompletedValue skip)
+    // so both GPU hardware and D3D12 debug layer see the cross-queue happens-before edge.
     if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
         guard(TRACE_EARLY);
         tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
     } else {
-        q.waited[slot].store(value, Ordering::Release);
+        q.waited[slot].fetch_max(value, Ordering::AcqRel);
     }
+}
+
+/// Returns `(&fence, val)` for the async-compute RT build queue whenever it has
+/// signaled work (`val > 0`), so `CopyJob::RtTiles` on the copy queue can issue
+/// an explicit `Wait` once per new `val` before `UpdateTileMappings` on sparse RT
+/// resources (`Extra-5A-15` `id=1047` Invariant #1).
+pub(crate) fn current_fence_for_wait() -> Option<(&'static ID3D12Fence, u64)> {
+    let q = QUEUE.get().and_then(|q| q.as_ref())?;
+    let val = q.signaled.load(Ordering::Acquire);
+    if val == 0 {
+        return None;
+    }
+    Some((&q.fence, val))
 }
 
 struct Queue {
@@ -229,12 +268,24 @@ struct Queue {
     fence: ID3D12Fence,
     value: Mutex<u64>,
     signaled: AtomicU64,
+    /// Highest RT-compute fence value that built/updated/rehydrated/copied any
+    /// BLAS (`writes_any_blas == true`). Updated under `value` lock BEFORE
+    /// `signaled`; every TLAS trace wait covers at least `last_blas_fence` so
+    /// BLASes referenced by a TLAS's instance descriptors are always ready
+    /// (`id=1047` BLAS-under-TLAS immunity).
+    last_blas_fence: AtomicU64,
+    /// Highest RT-compute fence value that wrote to the positions pool.
+    #[allow(dead_code)]
+    last_positions_fence: AtomicU64,
     /// Highest RT-compute fence value each host title queue (`GRAPHICS`, `COMPUTE`)
     /// has already executed a `Wait` on, avoiding redundant GPU pipeline flushes.
     waited: [AtomicU64; 2],
     /// Highest host queue (`GRAPHICS`, `COMPUTE`) fence value the RT build compute
     /// queue has already executed a `Wait` on.
     waited_src: [AtomicU64; 2],
+    /// Highest `rt_tiles_fence` value (`CopyJob::RtTiles`) the RT build compute
+    /// queue has already executed a `Wait` on (`Extra-5A-15` `id=1047` Invariant #1/#2).
+    waited_rt_tiles: AtomicU64,
 }
 
 // SAFETY: D3D12 command queues and fences are free-threaded.
@@ -265,8 +316,11 @@ fn queue() -> Option<&'static Queue> {
                         fence,
                         value: Mutex::new(0),
                         signaled: AtomicU64::new(0),
+                        last_blas_fence: AtomicU64::new(0),
+                        last_positions_fence: AtomicU64::new(0),
                         waited: [AtomicU64::new(0), AtomicU64::new(0)],
                         waited_src: [AtomicU64::new(0), AtomicU64::new(0)],
+                        waited_rt_tiles: AtomicU64::new(0),
                     })
                 }
                 Err(e) => {
@@ -278,6 +332,21 @@ fn queue() -> Option<&'static Queue> {
         .as_ref()
 }
 
+/// Per-`Pending` destination metadata recorded alongside builds/copies and
+/// stamped with the signaled compute-queue fence value inside `launch()`.
+/// Leaf lock: never acquires `Pending::list`, `Queue::value`, `rt::MAP`, or
+/// `rt::TOP_CACHE` while held.
+#[derive(Default)]
+struct PendingMeta {
+    #[allow(dead_code)]
+    dests: Vec<u64>,
+    /// Direct handles to destination `Structure::ready_fence` atomics so
+    /// `launch()` stamps them without acquiring `rt::MAP` or `rt::TOP_CACHE`.
+    dest_fences: Vec<Arc<AtomicU64>>,
+    writes_positions: bool,
+    writes_any_blas: bool,
+}
+
 /// Pending compute command list recorded for moved RT builds/copies at a title-list boundary.
 pub(crate) struct Pending {
     list: Mutex<Option<HostList>>,
@@ -286,6 +355,8 @@ pub(crate) struct Pending {
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
     fence: Arc<AtomicU64>,
+    /// Recorded destinations and write flags stamped on `launch()`.
+    meta: Mutex<PendingMeta>,
 }
 
 impl Drop for Pending {
@@ -294,6 +365,44 @@ impl Drop for Pending {
             self.fence.store(u64::MAX, Ordering::Release);
             PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+}
+
+/// Records one async-compute RT build/copy destination on `p` (safe while
+/// `with_list` holds `p.list` because `p.meta` is a strictly separate leaf lock).
+pub(super) fn note_build(
+    p: &Pending,
+    dest: u64,
+    ready_fence: Arc<AtomicU64>,
+    is_blas: bool,
+    writes_positions: bool,
+) {
+    let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
+    if !meta.dests.contains(&dest) {
+        meta.dests.push(dest);
+    }
+    meta.dest_fences.push(ready_fence);
+    meta.writes_any_blas |= is_blas;
+    meta.writes_positions |= writes_positions;
+}
+
+/// Batch variant of [`note_build`]: locks `p.meta` once per `record_jobs` call.
+pub(super) fn note_builds(
+    p: &Pending,
+    notes: impl IntoIterator<Item = (u64, Arc<AtomicU64>, bool, bool)>,
+) {
+    let mut iter = notes.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
+    for (dest, ready_fence, is_blas, writes_positions) in iter {
+        if !meta.dests.contains(&dest) {
+            meta.dests.push(dest);
+        }
+        meta.dest_fences.push(ready_fence);
+        meta.writes_any_blas |= is_blas;
+        meta.writes_positions |= writes_positions;
     }
 }
 
@@ -375,6 +484,14 @@ pub(crate) struct Boundary {
     pub(crate) launches: Vec<Arc<Pending>>,
     pub(crate) wait: bool,
     pub(crate) own: Vec<Arc<Pending>>,
+    /// Known bound TLAS title addresses recorded for the list behind this
+    /// boundary. When empty (or when `wait_all` is true), `boundary()` issues a
+    /// conservative full wait on `*q.value`.
+    pub(crate) known_tlas: Vec<u64>,
+    /// Forces a conservative full wait (`*q.value`) regardless of `known_tlas`.
+    /// Must remain `true` for `buildq::reader()`, heap-picked RTAS,
+    /// `is_positions_slot`, `SLOT_RT_COUNTS`, and parallel-recording unknown TLAS.
+    pub(crate) wait_all: bool,
 }
 
 impl Boundary {
@@ -386,6 +503,21 @@ impl Boundary {
         self.launches.clear();
         self.wait = false;
         self.own.clear();
+        self.known_tlas.clear();
+        self.wait_all = false;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn note_known_tlas(&mut self, title: u64) {
+        if !self.wait_all && !self.known_tlas.contains(&title) {
+            self.known_tlas.push(title);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn note_wait_all(&mut self) {
+        self.wait_all = true;
+        self.known_tlas.clear();
     }
 }
 
@@ -427,6 +559,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
         fence: Arc::new(AtomicU64::new(0)),
+        meta: Mutex::new(PendingMeta::default()),
     });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -437,16 +570,82 @@ pub(super) fn with_list<R>(p: &Pending, f: impl FnOnce(&HostList) -> R) -> Optio
     list.as_ref().map(f)
 }
 
+/// Computes targeted `[GRAPHICS, COMPUTE]` source fence wait values for
+/// `rt::buildq::launch`:
+/// - Launching queue (`queue_idx`): `mark.unwrap_or(0)` (transitively covers
+///   prior commands, `behind_copies`, and `WHY_TITLE`/`WHY_SHARED` waits on it).
+/// - Opposite queue (`other(queue_idx)`): `other_rt_touch` (only flights on the
+///   opposite queue that touched RT, preventing stalls behind unrelated non-RT passes).
+#[inline]
+fn compute_launch_wait_vals(queue_idx: usize, mark: Option<u64>, other_rt_touch: u64) -> [u64; 2] {
+    let slot = queue_idx.min(1);
+    let mut wait_vals = [0u64; 2];
+    wait_vals[slot] = mark.unwrap_or(0);
+    wait_vals[crate::queues::other(slot)] = other_rt_touch;
+    wait_vals
+}
+
+/// Returns `Some(tv)` when `rt_tiles` has an unwaited `rt_tiles_fence` value
+/// (`tv > 0 && tv > waited_rt_tiles`).
+#[inline]
+fn rt_tiles_wait_target(rt_tiles_val: Option<u64>, waited_rt_tiles: u64) -> Option<u64> {
+    let tv = rt_tiles_val?;
+    (tv > 0 && tv > waited_rt_tiles).then_some(tv)
+}
+
+/// Computes the `rt::buildq` fence value a title queue must wait on before
+/// executing a tracing/reading list:
+/// - Returns `0` when nothing has been signaled on `buildq` (`full_value == 0`).
+/// - Returns conservative `full_value` whenever `!targeted` (`LARP_RT_TARGETED_FENCES=0`),
+///   `wait_all` is set (`buildq::reader()`, heap-picked RTAS, `is_positions_slot`,
+///   `SLOT_RT_COUNTS`, or any unlaunched `b.own`), `known_tlas` is empty (e.g.
+///   parallel recording unknown TLAS), or any TLAS in `known_tlas` is absent from
+///   `TOP_CACHE` or still `READY_PENDING`.
+/// - Otherwise returns `max(last_blas_fence, max(tlas.ready_fence for tlas in known_tlas))`.
+///   Including `last_blas_fence` guarantees every BLAS referenced by a TLAS's
+///   instance descriptors is complete (100% immune to `id=1047` BLAS-under-TLAS
+///   races) while still allowing unrelated streaming TLAS rebuilds to overlap.
+fn compute_wait_target(
+    targeted: bool,
+    full_value: u64,
+    last_blas_fence: u64,
+    wait_all: bool,
+    known_tlas: &[u64],
+    mut lookup_tlas_fence: impl FnMut(u64) -> Option<u64>,
+) -> u64 {
+    if full_value == 0 {
+        return 0;
+    }
+    if !targeted || wait_all || known_tlas.is_empty() {
+        return full_value;
+    }
+    let mut target = last_blas_fence;
+    for &tlas in known_tlas {
+        match lookup_tlas_fence(tlas) {
+            None | Some(READY_PENDING) => return full_value,
+            Some(rf) => {
+                target = target.max(rf);
+            }
+        }
+    }
+    target
+}
+
 /// Executes launches and/or places the wait at a submission boundary on `queue`.
-/// `fences` and `signalled` cover both host queues (`GRAPHICS`, `COMPUTE`) so RT
-/// builds wait for earlier sparse `UpdateTileMappings`, inline RT builds, and
-/// `counts`/positions writes regardless of which host queue launched them.
+///
+/// Launch waits cover:
+/// 1. `(queue_idx, mark)` on the launching host queue;
+/// 2. `(other(queue_idx), other_rt_touch)` on the opposite host queue (only RT-touching
+///    flights, or conservative `signalled[other]` when `LARP_RT_TARGETED_FENCES=0`);
+/// 3. `rt_tiles` (`CopyJob::RtTiles` `rt_tiles_fence`) before `UpdateTileMappings`
+///    targets are written on `buildq` (`Extra-5A-15` `id=1047` Invariant #1/#2).
 pub(crate) fn boundary(
     queue_idx: usize,
     queue: &ID3D12CommandQueue,
     fences: &[ID3D12Fence; 2],
     mark: Option<u64>,
-    signalled: [u64; 2],
+    other_rt_touch: u64,
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
     b: &Boundary,
 ) {
     let Some(q) = self::queue() else {
@@ -455,38 +654,50 @@ pub(crate) fn boundary(
         }
         return;
     };
-    let mut wait_vals = signalled;
     let slot = queue_idx.min(1);
-    if let Some(m) = mark {
-        wait_vals[slot] = wait_vals[slot].max(m);
-    }
+    let wait_vals = compute_launch_wait_vals(slot, mark, other_rt_touch);
     for p in &b.launches {
-        launch(q, p, fences, wait_vals);
+        launch(q, p, fences, wait_vals, rt_tiles);
     }
     if b.wait {
-        if b.own.iter().any(|p| !p.launched.load(Ordering::Acquire)) {
+        let own_unlaunched = b.own.iter().any(|p| !p.launched.load(Ordering::Acquire));
+        if own_unlaunched {
             guard(TRACE_EARLY);
         }
-        let value = *q.value.lock().unwrap_or_else(|e| e.into_inner());
-        if value > 0 && value > q.waited[slot].load(Ordering::Acquire) {
-            // SAFETY: plain fence query.
-            if unsafe { q.fence.GetCompletedValue() } >= value {
-                q.waited[slot].store(value, Ordering::Release);
+        let (full_value, last_blas) = {
+            let val = *q.value.lock().unwrap_or_else(|e| e.into_inner());
+            (val, q.last_blas_fence.load(Ordering::Acquire))
+        };
+        let target = compute_wait_target(
+            targeted_fences_enabled(),
+            full_value,
+            last_blas,
+            b.wait_all || own_unlaunched,
+            &b.known_tlas,
+            super::tlas_ready_fence,
+        );
+        if target > 0 && target > q.waited[slot].load(Ordering::Acquire) {
+            // SAFETY: our queue and compute build queue's fence at an already-signalled value.
+            // Always emit explicit Wait once per new `target` (never skipping via GetCompletedValue)
+            // so D3D12 debug layer's cross-queue tracker always observes the happens-before edge.
+            if let Err(e) = unsafe { queue.Wait(&q.fence, target) } {
+                guard(TRACE_EARLY);
+                tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
             } else {
-                // SAFETY: our queue and compute build queue's fence at an already-signalled value.
-                if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
-                    guard(TRACE_EARLY);
-                    tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
-                } else {
-                    q.waited[slot].store(value, Ordering::Release);
-                }
+                q.waited[slot].fetch_max(target, Ordering::AcqRel);
             }
         }
     }
     retire(q);
 }
 
-fn launch(q: &Queue, p: &Pending, fences: &[ID3D12Fence; 2], wait_vals: [u64; 2]) {
+fn launch(
+    q: &Queue,
+    p: &Pending,
+    fences: &[ID3D12Fence; 2],
+    wait_vals: [u64; 2],
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
+) {
     if p.launched.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -500,20 +711,21 @@ fn launch(q: &Queue, p: &Pending, fences: &[ID3D12Fence; 2], wait_vals: [u64; 2]
         guard(WRONG_QUEUE);
     }
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: closed compute list; `wait_vals` were signalled on `fences` ahead of this call.
+    // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let sent = (|| -> windows::core::Result<()> {
         unsafe {
             for src in 0..2 {
-                if src == crate::queues::COMPUTE && !crate::queues::compute_queue() {
-                    continue;
-                }
                 let target = wait_vals[src];
                 if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
-                    if fences[src].GetCompletedValue() < target {
-                        q.queue.Wait(&fences[src], target)?;
-                    }
-                    q.waited_src[src].store(target, Ordering::Release);
+                    q.queue.Wait(&fences[src], target)?;
+                    q.waited_src[src].fetch_max(target, Ordering::AcqRel);
                 }
+            }
+            if let Some((tf, tv)) = rt_tiles
+                && let Some(target) = rt_tiles_wait_target(Some(tv), q.waited_rt_tiles.load(Ordering::Acquire))
+            {
+                q.queue.Wait(tf, target)?;
+                q.waited_rt_tiles.fetch_max(target, Ordering::AcqRel);
             }
             q.queue.ExecuteCommandLists(&[Some(list.list.clone().into())]);
             q.queue.Signal(&q.fence, *value + 1)
@@ -523,11 +735,27 @@ fn launch(q: &Queue, p: &Pending, fences: &[ID3D12Fence; 2], wait_vals: [u64; 2]
         crate::host::fail(format_args!("LARP_RT_BUILD_QUEUE=compute: launch failed ({e})"));
     }
     *value += 1;
+    let sig = *value;
+    // Stamp per-AS `ready_fence`s and BLAS/positions watermarks BEFORE
+    // publishing `q.signaled` so readers observe a consistent snapshot.
+    {
+        let meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
+        for rf in &meta.dest_fences {
+            rf.store(sig, Ordering::Release);
+        }
+        if meta.writes_any_blas {
+            q.last_blas_fence.fetch_max(sig, Ordering::AcqRel);
+        }
+        if meta.writes_positions {
+            q.last_positions_fence.fetch_max(sig, Ordering::AcqRel);
+        }
+    }
     // Publish fence value BEFORE `signaled` and before decrementing `PENDING_UNLAUNCHED`.
-    p.fence.store(*value, Ordering::Release);
-    q.signaled.store(*value, Ordering::Release);
+    p.fence.store(sig, Ordering::Release);
+    q.signaled.store(sig, Ordering::Release);
+    drop(value);
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((*value, IdleList(list)));
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, IdleList(list)));
     RUNNING_COUNT.fetch_add(1, Ordering::Release);
 }
 
@@ -579,11 +807,126 @@ pub(crate) fn sync_sent(fence: &ID3D12Fence, value: u64, boundaries: &[(usize, B
     let fences = [fence.clone(), fence.clone()];
     for (_, b) in boundaries {
         for p in &b.launches {
-            launch(q, p, &fences, [value, 0]);
+            launch(q, p, &fences, [value, 0], None);
         }
         if b.wait {
             guard(TRACE_EARLY);
         }
     }
     retire(q);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targeted_fences_env_parsing() {
+        assert!(parse_targeted_fences(None));
+        assert!(parse_targeted_fences(Some("")));
+        assert!(parse_targeted_fences(Some("1")));
+        assert!(parse_targeted_fences(Some("on")));
+        assert!(parse_targeted_fences(Some("true")));
+        assert!(!parse_targeted_fences(Some("0")));
+        assert!(!parse_targeted_fences(Some("off")));
+        assert!(!parse_targeted_fences(Some("FALSE")));
+        assert!(!parse_targeted_fences(Some(" no ")));
+    }
+
+    #[test]
+    fn launch_wait_vals_target_launching_queue_and_other_rt_touch_only() {
+        // Launching on GRAPHICS with mark=42 and opposite queue other_rt_touch=0
+        // must NOT wait on unrelated COMPUTE work.
+        assert_eq!(
+            compute_launch_wait_vals(crate::queues::GRAPHICS, Some(42), 0),
+            [42, 0]
+        );
+        // Launching on GRAPHICS with opposite queue RT touch at 17 waits on [42, 17].
+        assert_eq!(
+            compute_launch_wait_vals(crate::queues::GRAPHICS, Some(42), 17),
+            [42, 17]
+        );
+        // Launching on COMPUTE with mark=9 and opposite GRAPHICS RT touch=105.
+        assert_eq!(
+            compute_launch_wait_vals(crate::queues::COMPUTE, Some(9), 105),
+            [105, 9]
+        );
+        // No mark on launching queue still honors opposite RT touch.
+        assert_eq!(
+            compute_launch_wait_vals(crate::queues::COMPUTE, None, 33),
+            [33, 0]
+        );
+    }
+
+    #[test]
+    fn rt_tiles_wait_watermark_gating() {
+        assert_eq!(rt_tiles_wait_target(None, 0), None);
+        assert_eq!(rt_tiles_wait_target(Some(0), 0), None);
+        assert_eq!(rt_tiles_wait_target(Some(5), 5), None);
+        assert_eq!(rt_tiles_wait_target(Some(4), 5), None);
+        assert_eq!(rt_tiles_wait_target(Some(6), 5), Some(6));
+    }
+
+    #[test]
+    fn wait_target_preserves_invariants_and_narrows_per_as() {
+        let lookup = |addr: u64| match addr {
+            0x1000 => Some(10),
+            0x2000 => Some(14),
+            0x3000 => Some(0), // built inline
+            0x4000 => Some(READY_PENDING),
+            _ => None,
+        };
+
+        // Nothing signaled yet -> 0.
+        assert_eq!(compute_wait_target(true, 0, 0, false, &[0x1000], lookup), 0);
+
+        // LARP_RT_TARGETED_FENCES=0 -> always conservative full_value.
+        assert_eq!(compute_wait_target(false, 20, 8, false, &[0x1000], lookup), 20);
+
+        // Invariant #4: wait_all (reader, heap RTAS, positions, counts) -> full_value.
+        assert_eq!(compute_wait_target(true, 20, 8, true, &[0x1000], lookup), 20);
+
+        // Invariant #3: empty known_tlas (parallel recording unknown TLAS) -> full_value.
+        assert_eq!(compute_wait_target(true, 20, 8, false, &[], lookup), 20);
+
+        // Unknown TLAS or unlaunched READY_PENDING -> conservative full_value.
+        assert_eq!(compute_wait_target(true, 20, 8, false, &[0x9999], lookup), 20);
+        assert_eq!(compute_wait_target(true, 20, 8, false, &[0x1000, 0x4000], lookup), 20);
+
+        // Known TLAS at ready_fence=10 with last_blas_fence=8 and unrelated TLAS at 20 -> 10.
+        assert_eq!(compute_wait_target(true, 20, 8, false, &[0x1000], lookup), 10);
+
+        // BLAS-under-TLAS immunity: last_blas_fence=12 > tlas.ready_fence=10 -> 12!
+        assert_eq!(compute_wait_target(true, 20, 12, false, &[0x1000], lookup), 12);
+
+        // Multiple known TLASes take max across all + last_blas_fence.
+        assert_eq!(compute_wait_target(true, 20, 12, false, &[0x1000, 0x2000], lookup), 14);
+
+        // Inline TLAS (ready_fence=0): skips wait when last_blas_fence=0, waits on BLAS when >0.
+        assert_eq!(compute_wait_target(true, 20, 0, false, &[0x3000], lookup), 0);
+        assert_eq!(compute_wait_target(true, 20, 7, false, &[0x3000], lookup), 7);
+    }
+
+    #[test]
+    fn boundary_note_known_tlas_and_wait_all_transitions() {
+        let mut b = Boundary::default();
+        b.wait = true;
+        b.note_known_tlas(0x1000);
+        b.note_known_tlas(0x1000);
+        b.note_known_tlas(0x2000);
+        assert_eq!(b.known_tlas, vec![0x1000, 0x2000]);
+        assert!(!b.wait_all);
+
+        // Once wait_all is set, known_tlas is cleared and further notes are ignored.
+        b.note_wait_all();
+        assert!(b.wait_all);
+        assert!(b.known_tlas.is_empty());
+        b.note_known_tlas(0x3000);
+        assert!(b.known_tlas.is_empty());
+
+        b.clear();
+        assert!(b.is_empty());
+        assert!(!b.wait_all);
+        assert!(b.known_tlas.is_empty());
+    }
 }

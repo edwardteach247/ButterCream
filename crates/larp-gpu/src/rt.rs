@@ -1075,6 +1075,10 @@ struct Structure {
     decoded: Option<Arc<CachedDecodes>>,
     /// Lock-free O(1) static rehydrate dedup fingerprint (`P6A`).
     rehydrate_fp: Option<RehydrateFingerprint>,
+    /// Per-AS `rt::buildq` completion fence (`0` = inline/cached,
+    /// `buildq::READY_PENDING` = async compute build recorded but not launched,
+    /// `1..READY_PENDING` = signaled `buildq` fence value).
+    ready_fence: Arc<AtomicU64>,
 }
 
 /// Lightweight descriptor + memory-epoch fingerprint of a static rehydrated BLAS (`P6A`).
@@ -1394,6 +1398,8 @@ struct TopCached {
     holds: Option<Arc<Holds>>,
     ranges: Option<Arc<Vec<Arc<Range>>>>,
     range: Option<Arc<Range>>,
+    /// Shared per-AS `rt::buildq` completion fence (same `Arc` as `Structure::ready_fence`).
+    ready_fence: Arc<AtomicU64>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for TopCached {}
@@ -1410,6 +1416,7 @@ fn top_cache_put(at: u64, s: &Structure) {
         holds: s.holds.clone(),
         ranges: s.ranges.clone(),
         range: s.range.clone(),
+        ready_fence: Arc::clone(&s.ready_fence),
     };
     let mut tops = TOP_CACHE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = tops.iter_mut().find(|(k, _)| *k == at) {
@@ -1417,6 +1424,15 @@ fn top_cache_put(at: u64, s: &Structure) {
     } else {
         tops.push((at, entry));
     }
+}
+
+/// Returns the per-AS `rt::buildq` `ready_fence` for a live top-level structure
+/// at title address `title` (`None` if not currently cached in `TOP_CACHE`).
+pub(super) fn tlas_ready_fence(title: u64) -> Option<u64> {
+    let tops = TOP_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    tops.iter()
+        .find(|(k, _)| *k == title)
+        .map(|(_, s)| s.ready_fence.load(Ordering::Acquire))
 }
 
 fn top_cache_remove(at: u64) {
@@ -3379,6 +3395,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 updated: None,
                 decoded: None,
                 rehydrate_fp,
+                ready_fence: Arc::new(AtomicU64::new(0)),
             },
         )
     };
@@ -3441,7 +3458,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             let Some(p) = buildq::pending_at(next_host) else { return false };
             buildq::with_list(&p, |c| {
                 let Some((block, span)) = block_span.take() else { return false };
-                record_copy(ready, c, t, dest, source, compact, size, block, span, true);
+                record_copy(ready, c, t, dest, source, compact, size, block, span, Some(&p));
                 true
             })
             .unwrap_or(false)
@@ -3453,7 +3470,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some((block, span)) = block_span.take() else { return };
     buildq::reader(list);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        if record_copy(ready, l, l, dest, source, compact, size, block, span, false) {
+        if record_copy(ready, l, l, dest, source, compact, size, block, span, None) {
             state.host_compute_lost();
         }
     });
@@ -3463,8 +3480,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 }
 
 /// Records `CopyRaytracingAccelerationStructure` (plus optional positions copy) on `l`
-/// (`compute`: true when recording onto `buildq`'s dedicated compute list). Returns
-/// whether the host compute positions copy shader was bound/dispatched.
+/// (`compute_pending`: `Some` when recording onto `buildq`'s dedicated compute list).
+/// Returns whether the host compute positions copy shader was bound/dispatched.
 #[allow(clippy::too_many_arguments)]
 fn record_copy(
     ready: &Ready,
@@ -3476,10 +3493,11 @@ fn record_copy(
     size: u64,
     block: ID3D12Resource,
     span: Option<Arc<Span>>,
-    compute: bool,
+    compute_pending: Option<&Arc<buildq::Pending>>,
 ) -> bool {
-    let mut m = map();
-    let m = m.get_or_insert_with(StructureMap::new);
+    let compute = compute_pending.is_some();
+    let mut map_guard = map();
+    let m = map_guard.get_or_insert_with(StructureMap::new);
     let Some(from) = m.get(&source) else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         gone(m, dest);
@@ -3575,7 +3593,8 @@ fn record_copy(
     if let Some(lease) = from_lease {
         l.hold(Box::new(lease));
     }
-    let _old = put(
+    let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
+    let old = put(
         m,
         dest,
         Structure {
@@ -3596,8 +3615,14 @@ fn record_copy(
             updated,
             decoded,
             rehydrate_fp: None,
+            ready_fence: Arc::clone(&ready_fence),
         },
     );
+    drop(map_guard);
+    drop(old);
+    if let Some(p) = compute_pending {
+        buildq::note_build(p, dest, ready_fence, !top, copy_positions);
+    }
     C[C_COPIES].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     if top {
@@ -4639,6 +4664,10 @@ fn record_jobs(
             // SAFETY: open list; decode slabs start every list in COMMON and transition to
             // NON_PIXEL_SHADER_RESOURCE after first read or populate on this list.
             unsafe { l.list.ResourceBarrier(&to_uav) };
+            l.note_rt_write();
+            if compute {
+                defer_list.note_rt_write();
+            }
             ready.decode.bind(l);
             for &k in &populate_indices {
                 if let Some(cached) = &job_decoded[k] {
@@ -4814,6 +4843,10 @@ fn record_jobs(
             recycle.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
         ready.copies.instances.bind(l);
+        l.note_rt_write();
+        if compute {
+            defer_list.note_rt_write();
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -4892,6 +4925,9 @@ fn record_jobs(
     // Collect replaced `Structure`s to drop AFTER `MAP.write()` is released so
     // `Span`/`Lease`/`Range` drops never nest `POOL`/`SPARSE`/`SLABS` locks inside `MAP`.
     let mut dropped_structures: Vec<Structure> = Vec::new();
+    // Per-AS `ready_fence` registrations for `compute_pending`, flushed once
+    // outside `MAP.write()` after scratch allocation succeeds.
+    let mut pending_notes: Vec<(u64, Arc<AtomicU64>, bool, bool)> = Vec::new();
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
     let prealloc_ranges: Vec<Option<Arc<Range>>> = if crate::shader_replace::positions_read()
         && !crate::posfetch::skip_copies()
@@ -5167,6 +5203,11 @@ fn record_jobs(
             } else {
                 None
             };
+            let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
+            if compute {
+                let writes_pos = if job.top { instances.is_some() } else { range.is_some() };
+                pending_notes.push((job.dest, Arc::clone(&ready_fence), !job.top, writes_pos));
+            }
             if let Some(old) = put(
                 m,
                 job.dest,
@@ -5188,6 +5229,7 @@ fn record_jobs(
                     updated,
                     decoded,
                     rehydrate_fp: job.rehydrate_fp.take(),
+                    ready_fence,
                 },
             ) {
                 dropped_structures.push(old);
@@ -5276,6 +5318,9 @@ fn record_jobs(
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
+    if let Some(p) = compute_pending {
+        buildq::note_builds(p, pending_notes);
+    }
     // Before builds and position copies: on non-rehydrate graphics lists, earlier
     // compute shaders on this list may have written skinned vertices; on static
     // rehydrate or dedicated-compute RT builds, only the positions pool (if written)

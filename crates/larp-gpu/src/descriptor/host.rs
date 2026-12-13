@@ -3164,7 +3164,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make_with_shadow(&view, self.cpu(index), out_shadow.as_deref_mut())
+                make_with_shadow(&view, self.cpu(index), out_shadow.as_deref_mut(), !self.sampler)
             };
             let mut skip_keep_none = false;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
@@ -4881,13 +4881,14 @@ fn fetch_resource(view: &View) -> Option<Box<dyn std::any::Any>> {
 }
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
-    make_with_shadow(view, at, None)
+    make_with_shadow(view, at, None, false)
 }
 
 fn make_with_shadow(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+    bindless: bool,
 ) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
@@ -4913,7 +4914,7 @@ fn make_with_shadow(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            if let Some((copy, _)) = crate::resource::host_side_ref(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
@@ -4948,6 +4949,9 @@ fn make_with_shadow(
                 {
                     return None;
                 }
+                if bindless {
+                    copy.mark_in_bindless_heap();
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4968,7 +4972,7 @@ fn make_with_shadow(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some((copy, twin_opt)) = crate::resource::host_side_ref(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, out_shadow)
@@ -4993,27 +4997,27 @@ fn make_with_shadow(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none. Peek first so asking about a
             // depth-plane UAV does not falsely mark the stencil twin as used.
-            let twin = crate::resource::twin_peek(resource).and_then(|twin| {
+            let twin = twin_opt.as_deref().and_then(|twin| {
                 if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
                     twin.mark_colour_asked();
-                    Some((&twin.colour.texture, view))
+                    Some((&*twin.colour, view))
                 } else if let Some(plane) = &twin.plane
                     && let Some(view) = twin_uav(&plane.texture, desc.as_ref())
                 {
                     // A view of the depth plane of a texture with a stencil
                     // plane: of that plane's own twin.
                     twin.mark_plane_asked();
-                    Some((&plane.texture, view))
+                    Some((&**plane, view))
                 } else {
                     None
                 }
             });
-            let texture = match twin {
-                Some((twin, view)) => {
+            let (texture, bound_twin) = match twin {
+                Some((twin_tex, view)) => {
                     desc = Some(view);
-                    twin
+                    (&twin_tex.texture, Some(twin_tex))
                 }
-                None => texture,
+                None => (&copy.texture, None),
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
@@ -5022,6 +5026,12 @@ fn make_with_shadow(
                 && !in_texture(texture, &view_words(d), 2, true)
             {
                 return None;
+            }
+            if bindless {
+                copy.mark_in_bindless_heap();
+                if let Some(twin_tex) = bound_twin {
+                    twin_tex.mark_in_bindless_heap();
+                }
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
@@ -5057,7 +5067,7 @@ fn make_with_shadow(
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_with_shadow(&view, at, None, bindless);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
