@@ -303,7 +303,36 @@ unsafe extern "C" {
     fn larp_track_load_second();
     fn larp_track_store_second();
     fn larp_track_clear_first();
+    fn larp_track_inline_load_first();
+    fn larp_track_inline_store_first();
+    fn larp_track_inline_clear_second();
+    fn larp_track_inline_load_second();
+    fn larp_track_inline_store_second();
+    fn larp_track_inline_clear_first();
 }
+
+/// Phase 19A: Default ON (`LARP_INLINE_TRACK_SLOTS=0` falls back to legacy
+/// `larp_track_cell` + 6-YMM saves + `TRACK` map). Grows `tex_alloc_state_track`
+/// allocations by `+0x40` B so slots `5..=7` live inline at `[rec + word[rec+0x82] - 0x40]`.
+fn inline_track_slots_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_INLINE_TRACK_SLOTS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// `cmove rbx, rdx; add rbx, 0x40; mov rdx, rbx; ret` — preserves entry ZF from
+/// `test sil, 0x60` at `0x48_D868`, adds 64-byte tail for slots `5..=7`
+/// (`first_use_rec` at `tail+0x00..0x18`, `worker_xrec` at `tail+0x18..0x30`),
+/// which `memset` immediately zeroes and `[r15 + 0x82]` records verbatim.
+const TRACK_ALLOC_SIZE_STUB: &[u8] = &[
+    0x48, 0x0F, 0x44, 0xDA, // cmove rbx, rdx
+    0x48, 0x83, 0xC3, 0x40, // add rbx, 0x40
+    0x48, 0x89, 0xDA,       // mov rdx, rbx
+    0xC3,                   // ret
+];
 
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
@@ -527,6 +556,86 @@ larp_track_clear_first:
     call larp_track_cell
     lea rsp, [rsp + 24]
     mov qword ptr [rax], 0
+    pop rax
+    popfq
+    ret
+
+    .globl larp_track_inline_load_first
+larp_track_inline_load_first:
+    cmp edi, 5
+    jae 1f
+    mov r12, [r13 + rdi*8]
+    ret
+1:  movzx r12d, word ptr [r13 + 0x82]
+    lea r12, [r13 + r12 - 0x68]
+    mov r12, [r12 + rdi*8]
+    ret
+
+    .globl larp_track_inline_store_first
+larp_track_inline_store_first:
+    cmp edi, 5
+    jae 1f
+    mov [r13 + rdi*8], r12
+    ret
+1:  push rax
+    movzx eax, word ptr [r13 + 0x82]
+    lea rax, [r13 + rax - 0x68]
+    mov [rax + rdi*8], r12
+    pop rax
+    ret
+
+    .globl larp_track_inline_clear_second
+larp_track_inline_clear_second:
+    pushfq
+    cmp edi, 5
+    jae 1f
+    mov qword ptr [r13 + rdi*8 + 0x28], 0
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r13 + 0x82]
+    lea rax, [r13 + rax - 0x50]
+    mov qword ptr [rax + rdi*8], 0
+    pop rax
+    popfq
+    ret
+
+    .globl larp_track_inline_load_second
+larp_track_inline_load_second:
+    cmp r12d, 5
+    jae 1f
+    mov rbx, [r14 + r12*8 + 0x28]
+    ret
+1:  movzx ebx, word ptr [r14 + 0x82]
+    lea rbx, [r14 + rbx - 0x50]
+    mov rbx, [rbx + r12*8]
+    ret
+
+    .globl larp_track_inline_store_second
+larp_track_inline_store_second:
+    cmp r12d, 5
+    jae 1f
+    mov [r14 + r12*8 + 0x28], rbx
+    ret
+1:  push rax
+    movzx eax, word ptr [r14 + 0x82]
+    lea rax, [r14 + rax - 0x50]
+    mov [rax + r12*8], rbx
+    pop rax
+    ret
+
+    .globl larp_track_inline_clear_first
+larp_track_inline_clear_first:
+    pushfq
+    cmp r12d, 5
+    jae 1f
+    mov qword ptr [r14 + r12*8], 0
+    popfq
+    ret
+1:  push rax
+    movzx eax, word ptr [r14 + 0x82]
+    lea rax, [r14 + rax - 0x68]
+    mov qword ptr [rax + r12*8], 0
     pop rax
     popfq
     ret
@@ -850,6 +959,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
+            inline_track_slots = inline_track_slots_enabled(),
             "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -933,14 +1043,30 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     for bound in &s.rank_bounds {
         patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
     }
-    let routines: [unsafe extern "C" fn(); 6] = [
-        larp_track_load_first,
-        larp_track_store_first,
-        larp_track_clear_second,
-        larp_track_load_second,
-        larp_track_store_second,
-        larp_track_clear_first,
-    ];
+    let inline_track = inline_track_slots_enabled();
+    let routines: [unsafe extern "C" fn(); 6] = if inline_track {
+        [
+            larp_track_inline_load_first,
+            larp_track_inline_store_first,
+            larp_track_inline_clear_second,
+            larp_track_inline_load_second,
+            larp_track_inline_store_second,
+            larp_track_inline_clear_first,
+        ]
+    } else {
+        [
+            larp_track_load_first,
+            larp_track_store_first,
+            larp_track_clear_second,
+            larp_track_load_second,
+            larp_track_store_second,
+            larp_track_clear_first,
+        ]
+    };
+    if inline_track {
+        unsafe { larp_loader::call_stub(base + s.track_alloc.rva, s.track_alloc.old, TRACK_ALLOC_SIZE_STUB) }
+            .map_err(|e| format!("state track tail growth at title+{:#x} not patched: {e}", s.track_alloc.rva))?;
+    }
     for (site, routine) in s.track_slots.iter().zip(routines) {
         // `jmp [rip]` and the routine's address: the title's call of the
         // stub goes on into the routine, which returns to the title.
@@ -956,8 +1082,10 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
-    unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
-        .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
+    if !inline_track {
+        unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
+            .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
+    }
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
@@ -989,6 +1117,82 @@ mod tests {
         unsafe {
             assert_eq!((*c0).load(Ordering::Relaxed), 0);
             assert_eq!((*c5).load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn inline_track_slots_tail_offsets_match_allocated_tail() {
+        // Synthetic texture state-track record: 0x90 base + 0x40 inline tail = 0xD0 bytes.
+        let mut rec = [0u64; 0xD0 / 8];
+        let base = rec.as_mut_ptr().cast::<u8>();
+        unsafe {
+            *(base.add(0x82).cast::<u16>()) = 0xD0;
+            // Verify slots 0..8 store/load/clear for both first_use_rec and worker_xrec without clobbering neighbors.
+            for slot in 0usize..8 {
+                let v1 = 0x1111_0000_0000_0000u64 | (slot as u64);
+                let v2 = 0x2222_0000_0000_0000u64 | (slot as u64);
+                std::arch::asm!(
+                    "call {store_first}",
+                    in("r13") base,
+                    in("rdi") slot,
+                    in("r12") v1,
+                    store_first = sym larp_track_inline_store_first,
+                    clobber_abi("C"),
+                );
+                let mut got1: u64;
+                std::arch::asm!(
+                    "call {load_first}",
+                    in("r13") base,
+                    in("rdi") slot,
+                    out("r12") got1,
+                    load_first = sym larp_track_inline_load_first,
+                    clobber_abi("C"),
+                );
+                assert_eq!(got1, v1, "first_use_rec mismatch at slot {slot}");
+
+                // `rbx` is reserved by LLVM, so wrap via `push rbx; mov rbx, ...; pop rbx`.
+                let got2: u64;
+                std::arch::asm!(
+                    "push rbx",
+                    "mov rbx, rcx",
+                    "call {store_second}",
+                    "xor ebx, ebx",
+                    "call {load_second}",
+                    "mov rax, rbx",
+                    "pop rbx",
+                    in("r14") base,
+                    in("r12") slot,
+                    in("rcx") v2,
+                    out("rax") got2,
+                    store_second = sym larp_track_inline_store_second,
+                    load_second = sym larp_track_inline_load_second,
+                    clobber_abi("C"),
+                );
+                assert_eq!(got2, v2, "worker_xrec mismatch at slot {slot}");
+            }
+            // Clear slot 6 second and slot 7 first, verifying flags preserved and adjacent slots untouched.
+            std::arch::asm!(
+                "call {clear_second}",
+                in("r13") base,
+                in("rdi") 6usize,
+                clear_second = sym larp_track_inline_clear_second,
+                clobber_abi("C"),
+            );
+            std::arch::asm!(
+                "call {clear_first}",
+                in("r14") base,
+                in("r12") 7usize,
+                clear_first = sym larp_track_inline_clear_first,
+                clobber_abi("C"),
+            );
+            assert_eq!(*(base.add(0x82).cast::<u16>()), 0xD0);
+            // Tail starts at 0x90: first[5..8] at 0x90,0x98,0xA0; second[5..8] at 0xA8,0xB0,0xB8.
+            assert_eq!(*(base.add(0x90).cast::<u64>()), 0x1111_0000_0000_0005);
+            assert_eq!(*(base.add(0x98).cast::<u64>()), 0x1111_0000_0000_0006);
+            assert_eq!(*(base.add(0xA0).cast::<u64>()), 0);
+            assert_eq!(*(base.add(0xA8).cast::<u64>()), 0x2222_0000_0000_0005);
+            assert_eq!(*(base.add(0xB0).cast::<u64>()), 0);
+            assert_eq!(*(base.add(0xB8).cast::<u64>()), 0x2222_0000_0000_0007);
         }
     }
 }

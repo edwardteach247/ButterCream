@@ -204,6 +204,11 @@ pub struct Subrender {
     /// [rax + rdx]` (rax 16 times the index byte, rdx the row) and the load
     /// of view rcx into r12 at the first, into r15 at the second.
     pub shadow_views: [Site; 2],
+    /// In `tex_alloc_state_track`, `cmove rbx, rdx; mov rdx, rbx` right before
+    /// `xmem_alloc(8, size)` so Phase 19A can grow every state-track allocation
+    /// by `+0x40` bytes (automatically zeroed by `memset` and recorded in
+    /// `[record + 0x82]`) for zero-YMM inline `track_slots` indexing.
+    pub track_alloc: Site,
     /// In `tex_alloc_state_track`, the call that clears a record just
     /// allocated (rcx).
     pub track_made: crate::mips::CallSite,
@@ -258,6 +263,7 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x106_4B45, old: &[0x48, 0x8B, 0x04, 0x10, 0x4C, 0x8B, 0x24, 0xC8] },
         Site { rva: 0x106_5347, old: &[0x48, 0x8B, 0x04, 0x10, 0x4C, 0x8B, 0x3C, 0xC8] },
     ],
+    track_alloc: Site { rva: 0x48_D86A, old: &[0x48, 0x0F, 0x44, 0xDA, 0x48, 0x89, 0xDA] },
     track_made: CallSite { rva: 0x48_D881, bytes: [0xE8, 0xFA, 0x2C, 0xAB, 0x05] },
     async_queue: AsyncQueue {
         alloc: Site { rva: 0x247_89AC, old: &[0xB9, 0x60, 0x08, 0x00, 0x00] },
