@@ -40,7 +40,7 @@ static const float INV_PI = 0.318309873f;
 
 uint table_word_at(uint table_dw_base, uint entry_byte_off)
 {
-    return t_tables.Load(table_dw_base + (entry_byte_off >> 3u));
+    return WaveReadLaneFirst(t_tables.Load(table_dw_base + (entry_byte_off >> 3u)));
 }
 
 ByteAddressBuffer open_cbv_word(uint w, out uint base_off)
@@ -55,8 +55,7 @@ ByteAddressBuffer open_cbv_word(uint w, out uint base_off)
 ByteAddressBuffer open_raw_word(uint w, out uint base_off)
 {
     bool hi = (w >> 31u) != 0u;
-    uint sh = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    base_off = select(hi, w << 4u, sh);
+    base_off = hi ? (w << 4u) : WaveReadLaneFirst(t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u));
     uint slot = min(select(hi, HEAP_VIEW_SLOT, w), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
@@ -156,19 +155,19 @@ float3 eval_probe_sh(ByteAddressBuffer shBuf, uint shBase, int probeIdx, SHBasis
 [numthreads(8, 4, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
-    const uint groupId = gid.x + ud[1].z;
-    const uint t0Base  = (ud[1].x >> 5u) << 2u;
-    const uint t1Base  = (ud[1].y >> 5u) << 2u;
+    const uint groupId = WaveReadLaneFirst(gid.x + ud[1].z);
+    const uint t0Base  = (WaveReadLaneFirst(ud[1].x) >> 5u) << 2u;
+    const uint t1Base  = (WaveReadLaneFirst(ud[1].y) >> 5u) << 2u;
 
     // 1. Load main CBV and resolve tile-dispatched pixel coordinate.
     uint cbMainBase;
     ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 576u), cbMainBase);
-    uint4 cbMain496 = cbMain.Load4(min(cbMainBase + 496u, RAW_MAX_OFFSET));
+    uint4 cbMain496 = WaveReadLaneFirst(cbMain.Load4(min(cbMainBase + 496u, RAW_MAX_OFFSET)));
     const int   maxLayers        = asint(cbMain496.y);
     const uint  checkerboardMode = cbMain496.z;
     const float bentPowDefault   = asfloat(cbMain496.w);
 
-    uint2 tab1_000 = t_tables.Load2(t1Base); // +0 probeColorBuf, +32 tileListBuf
+    uint2 tab1_000 = WaveReadLaneFirst(t_tables.Load2(t1Base)); // +0 probeColorBuf, +32 tileListBuf
     Buffer<float4> tileListBuf = ResourceDescriptorHeap[min(tab1_000.y, NULL_VIEW_SLOT)];
     uint shiftAmt = select(checkerboardMode != 0u, 2u, 3u);
     uint maskAmt  = select(checkerboardMode != 0u, 2u, 6u);
@@ -180,13 +179,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint pixY   = (tileWord >> 16u) + select(checkerboardMode != 0u, ((tileWord + localX) & 1u) + (localY << 1u), localY);
     const uint2 pix = uint2(pixX, pixY);
 
-    float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
+    float4 screenParams = WaveReadLaneFirst(asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET))));
     if (((float)pixX > screenParams.x - 1.0f) | ((float)pixY > screenParams.y - 1.0f))
     {
         return;
     }
 
-    uint2 cbMain32zw = cbMain.Load2(min(cbMainBase + 40u, RAW_MAX_OFFSET)); // +32 .zw
+    uint2 cbMain32zw = WaveReadLaneFirst(cbMain.Load2(min(cbMainBase + 40u, RAW_MAX_OFFSET))); // +32 .zw
     const uint frameIndex = cbMain32zw.x;
     const uint packFlag   = cbMain32zw.y;
 
@@ -201,7 +200,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         cbTileWord = table_word_at(t0Base, 3936u);
         ByteAddressBuffer cbTileCheck = open_cbv_word(cbTileWord, cbTileBase);
-        uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
+        uint2 tileEnable = WaveReadLaneFirst(cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET))); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
             Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
@@ -209,7 +208,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    uint4 tab1_448 = t_tables.Load4(t1Base + 56u); // +448 outDiffU, +480 outDiffP, +512 outHalf, +544 cbCam
+    uint4 tab1_448 = WaveReadLaneFirst(t_tables.Load4(t1Base + 56u)); // +448 outDiffU, +480 outDiffP, +512 outHalf, +544 cbCam
     if (doClear)
     {
         if (packFlag != 0u)
@@ -228,15 +227,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
 
     // 3. Load G-buffer, camera basis, blue noise, and heightfield tint.
-    uint4 tab1_320 = t_tables.Load4(t1Base + 40u); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
+    uint4 tab1_320 = WaveReadLaneFirst(t_tables.Load4(t1Base + 40u)); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
     const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
 
     uint camBase;
     ByteAddressBuffer camBuf = open_raw_word(table_word_at(t1Base, 96u), camBase);
-    float4 cam8  = asfloat(camBuf.Load4(raw_off(camBase, 8u)));
-    float4 cam24 = asfloat(camBuf.Load4(raw_off(camBase, 24u)));
-    float3 cam40 = asfloat(camBuf.Load3(raw_off(camBase, 40u)));
-    float4 cam68 = asfloat(camBuf.Load4(raw_off(camBase, 68u)));
+    float4 cam8  = WaveReadLaneFirst(asfloat(camBuf.Load4(raw_off(camBase, 8u))));
+    float4 cam24 = WaveReadLaneFirst(asfloat(camBuf.Load4(raw_off(camBase, 24u))));
+    float3 cam40 = WaveReadLaneFirst(asfloat(camBuf.Load3(raw_off(camBase, 40u))));
+    float4 cam68 = WaveReadLaneFirst(asfloat(camBuf.Load4(raw_off(camBase, 68u))));
 
     float2 fullPixF = cam68.xy * uv;
     uint2  fullPix  = uint2(fullPixF);
@@ -246,7 +245,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 rayDir   = reconstruct_ray(fullNdc, cam8, cam24, cam40);
     float3 viewDir  = normalize(rayDir);
 
-    bool useAltDepth = (cbMain.Load(min(cbMainBase + 324u, RAW_MAX_OFFSET)) & 1u) != 0u;
+    bool useAltDepth = (WaveReadLaneFirst(cbMain.Load(min(cbMainBase + 324u, RAW_MAX_OFFSET))) & 1u) != 0u;
     Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 3008u), NULL_VIEW_SLOT)];
     float fullDepth = useAltDepth
         ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
@@ -258,7 +257,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     uint cbCamBase;
     ByteAddressBuffer cbCam = open_cbv_word(tab1_448.w, cbCamBase);
-    float3 camNegPos = asfloat(cbCam.Load3(min(cbCamBase + 192u, RAW_MAX_OFFSET)));
+    float3 camNegPos = WaveReadLaneFirst(asfloat(cbCam.Load3(min(cbCamBase + 192u, RAW_MAX_OFFSET))));
     float3 worldPos  = posRel - camNegPos;
 
     Texture2D<float4> gbufNormRoughTex = ResourceDescriptorHeap[min(table_word_at(t1Base, 160u), NULL_VIEW_SLOT)];
@@ -283,18 +282,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     ByteAddressBuffer envBuf = open_raw_word(table_word_at(t0Base, 992u), envBase);
     ByteAddressBuffer giBuf  = open_raw_word(table_word_at(t0Base, 896u), giBase);
 
-    float  hfMinZ = asfloat(envBuf.Load(raw_off(envBase, 1744u)));
-    float3 hfP0   = asfloat(envBuf.Load3(raw_off(envBase, 1756u))); // maxZ, scaleX, scaleY
-    float2 hfBias = asfloat(envBuf.Load2(raw_off(envBase, 1772u)));
+    float  hfMinZ = WaveReadLaneFirst(asfloat(envBuf.Load(raw_off(envBase, 1744u))));
+    float3 hfP0   = WaveReadLaneFirst(asfloat(envBuf.Load3(raw_off(envBase, 1756u)))); // maxZ, scaleX, scaleY
+    float2 hfBias = WaveReadLaneFirst(asfloat(envBuf.Load2(raw_off(envBase, 1772u))));
 
-    uint3  gridMeta = giBuf.Load3(raw_off(giBase, 1796u)); // gridW, gridH, cellSize
+    uint3  gridMeta = WaveReadLaneFirst(giBuf.Load3(raw_off(giBase, 1796u))); // gridW, gridH, cellSize
     const uint  gridW = gridMeta.x;
     const uint  gridH = gridMeta.y;
     const float cellSizeF = (float)gridMeta.z;
 
-    float4 gi1944 = asfloat(giBuf.Load4(raw_off(giBase, 1944u))); // fogSlope, fogBias, hfFadeRange, hfStrength
-    float4 gi1960 = asfloat(giBuf.Load4(raw_off(giBase, 1960u))); // tintA.rgb, tintB.r
-    float4 gi1976 = asfloat(giBuf.Load4(raw_off(giBase, 1976u))); // tintB.g, tintB.b, unused, hfHeightBias
+    float4 gi1944 = WaveReadLaneFirst(asfloat(giBuf.Load4(raw_off(giBase, 1944u)))); // fogSlope, fogBias, hfFadeRange, hfStrength
+    float4 gi1960 = WaveReadLaneFirst(asfloat(giBuf.Load4(raw_off(giBase, 1960u)))); // tintA.rgb, tintB.r
+    float4 gi1976 = WaveReadLaneFirst(asfloat(giBuf.Load4(raw_off(giBase, 1976u)))); // tintB.g, tintB.b, unused, hfHeightBias
 
     float2 hfUV = mad(hfP0.yz, worldPos.xy, hfBias);
     Texture2D<float4> hfTexA = ResourceDescriptorHeap[min(table_word_at(t0Base, 1664u), NULL_VIEW_SLOT)];
@@ -302,7 +301,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float hfTex0 = hfTexA.SampleLevel(s0, hfUV, 0.0f).x;
     float hfTex1 = hfTexB.SampleLevel(s0, hfUV, 0.0f).x;
 
-    float invHfRange = 1.0f / gi1944.z;
+    float invHfRange = WaveReadLaneFirst(1.0f / gi1944.z);
     invHfRange = select(isinf(invHfRange), abs(invHfRange), invHfRange);
     float hfDelta = mad(-(hfP0.x - hfMinZ), hfTex0, worldPos.z - hfMinZ) - gi1976.w;
     float tHeight = saturate(mad(-gi1944.z, hfTex1, hfDelta) * invHfRange);
@@ -312,7 +311,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
     // Jittered probe-grid coordinate with surface-plane attenuation.
-    float  jitterScale = asfloat(cbMain.Load(min(cbMainBase + 104u, RAW_MAX_OFFSET))); // +96 .z
+    float  jitterScale = WaveReadLaneFirst(asfloat(cbMain.Load(min(cbMainBase + 104u, RAW_MAX_OFFSET)))); // +96 .z
     float2 jitterDir   = bnXY * jitterScale;
     uint2  jitPix      = uint2(mad(cellSizeF, jitterDir, fullPixF));
     float2 jitNdc      = float2(
@@ -454,18 +453,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 bentVec = normalize(bnAvg) * bnLenAvg;
     float  bentLen = length(bentVec);
 
-    float4 cbMain224 = asfloat(cbMain.Load4(min(cbMainBase + 224u, RAW_MAX_OFFSET)));
+    float4 cbMain224 = WaveReadLaneFirst(asfloat(cbMain.Load4(min(cbMainBase + 224u, RAW_MAX_OFFSET))));
     float3 shDir   = N;
     float  aoFinal = bentLen;
     float  coneCos = -1.0f;
     if (bentLen < 1.0f)
     {
-        float camScale = asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET))); // +80 .y
+        float camScale = WaveReadLaneFirst(asfloat(cbCam.Load(min(cbCamBase + 84u, RAW_MAX_OFFSET)))); // +80 .y
         float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, select(isFoliage, cbMain224.y, bentPowDefault), distT);
         aoFinal        = exp2(pExp * log2(bentLen));
 
-        float aoWeight = asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET))); // +208 .w
+        float aoWeight = WaveReadLaneFirst(asfloat(cbMain.Load(min(cbMainBase + 220u, RAW_MAX_OFFSET)))); // +208 .w
         float aoBlend  = mad(aoWeight, aoFinal - 1.0f, 1.0f);
         coneCos        = saturate(1.0f - aoBlend);
         if (aoBlend > 0.0f)
@@ -530,7 +529,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     uint expBase;
     ByteAddressBuffer expBuf = open_raw_word(table_word_at(t0Base, 736u), expBase);
-    float2 expCur = asfloat(expBuf.Load2(raw_off(expBase, 0u)));
+    float2 expCur = WaveReadLaneFirst(asfloat(expBuf.Load2(raw_off(expBase, 0u))));
 
     float3 diffIrr;
     if (shWSum > 0.0f)
@@ -545,24 +544,24 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 7. Distant ambient tint and sky fallback.
-    float4 cbMain416  = asfloat(cbMain.Load4(min(cbMainBase + 416u, RAW_MAX_OFFSET)));
-    float  cbMain464z = asfloat(cbMain.Load(min(cbMainBase + 472u, RAW_MAX_OFFSET))); // +464 .z
+    float4 cbMain416  = WaveReadLaneFirst(asfloat(cbMain.Load4(min(cbMainBase + 416u, RAW_MAX_OFFSET))));
+    float  cbMain464z = WaveReadLaneFirst(asfloat(cbMain.Load(min(cbMainBase + 472u, RAW_MAX_OFFSET)))); // +464 .z
     float  distFade   = lerp(
         saturate(mad(linearZ, cbMain416.x, cbMain416.y)),
         saturate(mad(linearZ, cbMain416.z, cbMain416.w)),
         cbMain464z);
 
-    float3 ambientTint = asfloat(giBuf.Load3(raw_off(giBase, 2016u)));
+    float3 ambientTint = WaveReadLaneFirst(asfloat(giBuf.Load3(raw_off(giBase, 2016u))));
     diffIrr = mad(ambientTint, distFade * foliageMask, diffIrr);
 
-    float skyWeight = asfloat(giBuf.Load(raw_off(giBase, 1860u)));
+    float skyWeight = WaveReadLaneFirst(asfloat(giBuf.Load(raw_off(giBase, 1860u))));
     if (skyWeight > 0.0f)
     {
-        float2 cbMain432  = asfloat(cbMain.Load2(min(cbMainBase + 432u, RAW_MAX_OFFSET)));
-        float  skyExp     = asfloat(giBuf.Load(raw_off(giBase, 1868u)));
-        float  skyLodMax  = asfloat(cbTile.Load(min(cbTileBase + 2220u, RAW_MAX_OFFSET))); // +2208 .w
-        float4 skyUVXform = asfloat(cbTile.Load4(min(cbTileBase + 2224u, RAW_MAX_OFFSET)));
-        float3 envSkyTint = asfloat(envBuf.Load3(raw_off(envBase, 1276u)));
+        float2 cbMain432  = WaveReadLaneFirst(asfloat(cbMain.Load2(min(cbMainBase + 432u, RAW_MAX_OFFSET))));
+        float  skyExp     = WaveReadLaneFirst(asfloat(giBuf.Load(raw_off(giBase, 1868u))));
+        float  skyLodMax  = WaveReadLaneFirst(asfloat(cbTile.Load(min(cbTileBase + 2220u, RAW_MAX_OFFSET)))); // +2208 .w
+        float4 skyUVXform = WaveReadLaneFirst(asfloat(cbTile.Load4(min(cbTileBase + 2224u, RAW_MAX_OFFSET))));
+        float3 envSkyTint = WaveReadLaneFirst(asfloat(envBuf.Load3(raw_off(envBase, 1276u))));
 
         float hTerm  = exp2(skyExp * log2(saturate(mad(worldPos.z, cbMain432.x, cbMain432.y))));
         float skyLod = skyLodMax * saturate(1.0f - hTerm);
@@ -571,8 +570,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         Texture2D<float4> skyMapTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2944u), NULL_VIEW_SLOT)];
         float3 skySample = skyMapTex.SampleLevel(s1, skyUV, skyLod).xyz;
 
-        float4 skyCircle = asfloat(cbTile.Load4(min(cbTileBase + 2256u, RAW_MAX_OFFSET)));
-        float3 skyAdd    = asfloat(cbTile.Load3(min(cbTileBase + 2884u, RAW_MAX_OFFSET))); // +2880 .yzw
+        float4 skyCircle = WaveReadLaneFirst(asfloat(cbTile.Load4(min(cbTileBase + 2256u, RAW_MAX_OFFSET))));
+        float3 skyAdd    = WaveReadLaneFirst(asfloat(cbTile.Load3(min(cbTileBase + 2884u, RAW_MAX_OFFSET)))); // +2880 .yzw
 
         float skyGain  = skyWeight * (distFade * aoFinal);
         float nzBias   = 0.100000001f - N.z;
@@ -605,7 +604,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
     Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(table_word_at(t0Base, 1472u), NULL_VIEW_SLOT)];
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
-    float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
+    float agePow  = WaveReadLaneFirst(asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET))));
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
     float bentDotN = saturate(1.17647052f * dot(shDir * bentLen, N));
@@ -635,8 +634,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (doSpec1 | doSpec2)
     {
         Texture2D<float4> probeAtlasTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2528u), NULL_VIEW_SLOT)];
-        float2 invAtlasSize = asfloat(giBuf.Load2(raw_off(giBase, 1812u)));
-        float  mipScale     = asfloat(cbMain.Load(min(cbMainBase + 260u, RAW_MAX_OFFSET))); // +256 .y
+        float2 invAtlasSize = WaveReadLaneFirst(asfloat(giBuf.Load2(raw_off(giBase, 1812u))));
+        float  mipScale     = WaveReadLaneFirst(asfloat(cbMain.Load(min(cbMainBase + 260u, RAW_MAX_OFFSET)))); // +256 .y
         float3 pN           = decode_norm8x3(selProbeRaw.z);
 
         // Shared Frisvad/Duff tangent basis and atlas tile origin for both specular lobes.
@@ -730,7 +729,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float pRayZ = mad(cam40.x, pNdc.x, mad(cam40.y, pNdc.y, cam40.z));
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 
-        float invRange = asfloat(cbTile.Load(min(cbTileBase + 2764u, RAW_MAX_OFFSET))); // +2752 .w
+        float invRange = WaveReadLaneFirst(asfloat(cbTile.Load(min(cbTileBase + 2764u, RAW_MAX_OFFSET)))); // +2752 .w
         Buffer<float4> probeColorBuf = ResourceDescriptorHeap[min(tab1_000.x, NULL_VIEW_SLOT)];
         uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
 

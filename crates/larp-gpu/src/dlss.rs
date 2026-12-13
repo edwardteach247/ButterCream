@@ -2098,6 +2098,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", safe_delta);
+            crate::cardzones::own(
+                list,
+                if rr { "layer: DLSS Ray Reconstruction" } else { "layer: DLSS Super Resolution" },
+            );
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result, now);

@@ -99,6 +99,10 @@ pub(crate) struct Caps {
     pub(crate) typed_uav_loads: bool,
     /// SM 6.2+ native 16-bit shader ops (`half` / `i16`).
     pub(crate) native_16bit: bool,
+    /// `D3D12_RENDER_PASS_TIER` (0: emulated, 1: native writes, 2: native reads+writes).
+    pub(crate) render_passes_tier: i32,
+    /// `D3D12_WORK_GRAPHS_TIER` (0: unsupported, 10: tier 1.0).
+    pub(crate) work_graphs_tier: i32,
 }
 
 impl Caps {
@@ -119,6 +123,8 @@ impl Caps {
             wave_ops: true,
             typed_uav_loads: true,
             native_16bit: true,
+            render_passes_tier: 0,
+            work_graphs_tier: 0,
         }
     }
 
@@ -187,6 +193,8 @@ impl Caps {
             if asked.is_ok() { data } else { T::default() }
         }
         let shader_model = [
+            D3D_SHADER_MODEL(0x6a), // SM 6.10 (Triangle Position Fetch)
+            D3D_SHADER_MODEL(0x69), // SM 6.9 (DXR 1.2 SER)
             D3D_SHADER_MODEL_6_8,
             D3D_SHADER_MODEL_6_7,
             D3D_SHADER_MODEL_6_6,
@@ -239,6 +247,11 @@ impl Caps {
             D3D12_FEATURE_D3D12_OPTIONS16,
             D3D12_FEATURE_DATA_D3D12_OPTIONS16::default(),
         );
+        let o21 = ask(
+            device,
+            D3D12_FEATURE_D3D12_OPTIONS21,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS21::default(),
+        );
         Caps {
             shader_model,
             mesh: o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
@@ -254,6 +267,8 @@ impl Caps {
             wave_ops: o1.WaveOps.as_bool(),
             typed_uav_loads: o.TypedUAVLoadAdditionalFormats.as_bool(),
             native_16bit: o4.Native16BitShaderOpsSupported.as_bool(),
+            render_passes_tier: o5.RenderPassesTier.0,
+            work_graphs_tier: o21.WorkGraphsTier.0,
         }
     }
 

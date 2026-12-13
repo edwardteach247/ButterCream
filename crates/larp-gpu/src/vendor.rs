@@ -191,7 +191,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     let sm = caps.shader_model;
     let line = format!(
         "{} {card} (vendor {:#06x}, device {:#06x}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
-         tracing tier {}.{}, int64 ops {}, GPU upload heaps (ReBAR) {}, {} MiB own memory; {}",
+         tracing tier {}.{}, render passes tier {}, work graphs tier {}.{}, int64 ops {}, GPU upload heaps (ReBAR) {}, {} MiB own memory; {}",
         name(desc.VendorId),
         desc.VendorId,
         desc.DeviceId,
@@ -208,6 +208,9 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         if caps.mesh { "yes" } else { "no" },
         caps.rt_tier / 10,
         caps.rt_tier % 10,
+        caps.render_passes_tier,
+        caps.work_graphs_tier / 10,
+        caps.work_graphs_tier % 10,
         if caps.int64 { "yes" } else { "no" },
         if caps.upload_heaps { "yes" } else { "no" },
         desc.DedicatedVideoMemory >> 20,

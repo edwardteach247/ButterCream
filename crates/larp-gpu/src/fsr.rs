@@ -436,6 +436,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if runtime.library == ffx::Library::Amd {
                 d.pre_exposure = effective_pre_exposure(d.pre_exposure, host[3].is_some());
             }
+            crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
