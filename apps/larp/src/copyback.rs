@@ -265,7 +265,8 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
             return 0;
         }
         let texture = get::<usize>(get::<usize>(object) + 8);
-        put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget));
+        let address = buffers::water_target(get::<usize>(texture + 0x20), width as u32, height as u32);
+        put::<u64>(object + 0x10, address as u64);
     }
     0
 }

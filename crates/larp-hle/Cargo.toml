@@ -68,6 +68,8 @@ mimalloc = ["larp-gpu/mimalloc"]
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Profile-guided optimization: flush LLVM `.profraw` before `TerminateProcess` (`27-cnf-kittygasm 794cf4c`).
+pgo-generate = []
 
 [lints]
 workspace = true

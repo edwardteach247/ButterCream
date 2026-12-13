@@ -13,9 +13,10 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
@@ -31,11 +32,108 @@ const FORMAT_VERSION: u32 = 4;
 const CACHE_VERSION: u32 = 2;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static DISK_PAUSED: AtomicBool = AtomicBool::new(false);
+static DISK_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum free disk space reserved before shader-cache writes pause (`4 GiB` default,
+/// `LARP_CACHE_MIN_FREE_MIB=0` disables; 512 MiB hysteresis before resuming).
+const DEFAULT_MIN_FREE_MIB: u64 = 4096;
+const HYSTERESIS_BYTES: u64 = 512 << 20;
+
+fn min_free_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mib = std::env::var("LARP_CACHE_MIN_FREE_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MIN_FREE_MIB);
+        mib.saturating_mul(1 << 20)
+    })
+}
+
+fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    // SAFETY: valid NUL-terminated UTF-16 directory path and writable out-pointer.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+fn update_disk_pause(paused: bool, avail: u64, floor: u64) -> bool {
+    if floor == 0 {
+        return false;
+    }
+    if paused {
+        avail < floor.saturating_add(HYSTERESIS_BYTES)
+    } else {
+        avail < floor
+    }
+}
+
+fn disk_space_allows_write() -> bool {
+    let floor = min_free_bytes();
+    if floor == 0 {
+        return true;
+    }
+    let Some(dir) = CACHE_DIR.get() else {
+        return true;
+    };
+    let n = DISK_CHECK_COUNT.fetch_add(1, Ordering::Relaxed);
+    let was_paused = DISK_PAUSED.load(Ordering::Relaxed);
+    // Re-check every 32 writes when healthy, or at most every 5 s while paused.
+    static LAST_CHECK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if !was_paused && n % 32 != 0 {
+        return true;
+    }
+    let now = Instant::now();
+    {
+        let mut last = LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *last
+            && now.duration_since(prev) < Duration::from_secs(if was_paused { 5 } else { 1 })
+        {
+            return !was_paused;
+        }
+        *last = Some(now);
+    }
+    let Some(avail) = free_disk_bytes(dir) else {
+        return !was_paused;
+    };
+    let now_paused = update_disk_pause(was_paused, avail, floor);
+    if now_paused != was_paused {
+        DISK_PAUSED.store(now_paused, Ordering::Relaxed);
+        if now_paused {
+            tracing::warn!(
+                free_mib = avail >> 20,
+                reserve_mib = floor >> 20,
+                dir = %dir.display(),
+                "shader cache: free disk space below reserve; pausing cache writes until {} MiB free",
+                (floor.saturating_add(HYSTERESIS_BYTES)) >> 20
+            );
+        } else {
+            tracing::info!(
+                free_mib = avail >> 20,
+                "shader cache: free disk space recovered; resuming cache writes"
+            );
+        }
+    }
+    !now_paused
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let _ = CACHE_DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -224,12 +322,16 @@ fn cached(
         let _zone = larp_tracy::zone!("shader cache: encode");
         encode(&shader)
     };
-    let stored = match cache.store_at(&path, &encoded) {
-        Ok(()) => Some(path.clone()),
-        Err(e) => {
-            tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
-            None
+    let stored = if disk_space_allows_write() {
+        match cache.store_at(&path, &encoded) {
+            Ok(()) => Some(path.clone()),
+            Err(e) => {
+                tracing::debug!(path = %path.display(), error = %e, "shader cache: write skipped");
+                None
+            }
         }
+    } else {
+        None
     };
     MISSES.fetch_add(1, Ordering::Relaxed);
     tracing::trace!(path = %path.display(), "shader cache: translated and cached");

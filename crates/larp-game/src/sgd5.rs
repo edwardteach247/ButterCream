@@ -87,10 +87,16 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+    // Where the previous record ends: the next one's length byte cannot sit before it (#4255).
+    let mut floor = None;
+    memchr::memmem::find_iter(file, &MARKER).filter_map(move |at| {
+        let r = record(file, at, floor)?;
+        floor = Some(at + 12 + r.packed.len());
+        Some(r)
+    })
 }
 
-fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+fn record(file: &[u8], at: usize, floor: Option<usize>) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
@@ -103,7 +109,7 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let nul = at.checked_sub(6)?;
     Some(Record {
         offset: at,
-        name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
+        name: (file[nul] == 0).then(|| name_before(file, nul, floor)).flatten(),
         kind: file[at - 5],
         packed: file.get(at + 12..at + n)?,
         unpacked_size,
@@ -111,7 +117,12 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
 }
 
 /// The printable name that ends at `nul` and follows its length byte.
-fn name_before(file: &[u8], nul: usize) -> Option<&str> {
+/// `floor` is where the previous record ends, if there is one.
+fn name_before(file: &[u8], nul: usize, floor: Option<usize>) -> Option<&str> {
+    ascii_name(file, nul).or_else(|| utf8_name(file, nul, floor))
+}
+
+fn ascii_name(file: &[u8], nul: usize) -> Option<&str> {
     let run = file[..nul]
         .iter()
         .rposition(|b| !b.is_ascii_graphic())
@@ -120,4 +131,39 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+/// A name holding a multi-byte UTF-8 character (`#4255`): accept a length byte
+/// only at or after `floor` whose payload is valid UTF-8, and reject ambiguity.
+fn utf8_name(file: &[u8], nul: usize, floor: Option<usize>) -> Option<&str> {
+    let run = file[..nul]
+        .iter()
+        .rposition(|&b| !b.is_ascii_graphic() && b < 0x80)
+        .map_or(0, |p| p + 1);
+    let from = run
+        .saturating_sub(1)
+        .max(floor.filter(|&f| f < nul).unwrap_or(0));
+    let mut names = (from..nul)
+        .filter(|&l| usize::from(file[l]) == nul - l)
+        .filter_map(|l| std::str::from_utf8(&file[l + 1..nul]).ok());
+    let name = names.next()?;
+    names.next().is_none().then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_record_name_respects_previous_record_floor() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"prev");
+        let floor = buf.len();
+        let name = "caf\u{00e9}";
+        buf.push((name.len() + 1) as u8);
+        buf.extend_from_slice(name.as_bytes());
+        let nul = buf.len();
+        buf.push(0);
+        assert_eq!(name_before(&buf, nul, Some(floor)), Some(name));
+    }
 }

@@ -1556,11 +1556,6 @@ pub fn precompile(used_only: bool) -> Result<u64, &'static str> {
     make::precompile(used_only)
 }
 
-/// The pipeline cache folder, if there is one.
-pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
-    blobs::dir()
-}
-
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
@@ -1607,6 +1602,16 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// Notes that `frame_render_phases_create` is hooked (`09-darner 8741ec24`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
+}
+
+/// Whether the title's render phases are built (`make::render_phases_ready`).
+pub(crate) fn render_phases_ready() -> bool {
+    make::render_phases_ready()
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

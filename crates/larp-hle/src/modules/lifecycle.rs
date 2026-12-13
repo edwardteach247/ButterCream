@@ -443,6 +443,16 @@ pub fn wait_for_previous() {
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // A profile-recording build writes its profile now: TerminateProcess skips the exit hook (`794cf4c`).
+    #[cfg(feature = "pgo-generate")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the LLVM profiler runtime's own writer, linked by `-C profile-generate`.
+        let written = unsafe { __llvm_profile_write_file() };
+        tracing::info!("PGO profile written (status {written})");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

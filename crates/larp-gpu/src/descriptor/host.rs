@@ -74,7 +74,6 @@ impl KeptSlots {
         self.slots.len()
     }
 
-    #[cfg(feature = "diagnostics")]
     #[inline]
     fn present_bit(&self, idx: usize) -> bool {
         self.present
@@ -199,14 +198,12 @@ impl KeptSlots {
             .is_some_and(|p| p.load(std::sync::atomic::Ordering::Acquire) == raw as usize)
     }
 
-    #[cfg(feature = "diagnostics")]
     #[inline]
     fn raw_ptr(&self, idx: usize) -> Option<usize> {
         let p = self.raw_ptrs.get(idx)?.load(std::sync::atomic::Ordering::Acquire);
         (p != 0).then_some(p)
     }
 
-    #[cfg(feature = "diagnostics")]
     #[inline]
     fn clone_at(&self, idx: usize) -> Option<ID3D12Resource> {
         if idx >= self.slots.len() || !self.present_bit(idx) {
@@ -508,6 +505,41 @@ pub(crate) enum By {
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+}
+
+/// Whether a making of a title slot takes the slot's record for changed
+/// (`02-larpcity #6070`).
+#[derive(Clone, Copy)]
+enum Again<'a> {
+    No,
+    Yes,
+    Placed(&'a [usize]),
+}
+
+/// Whether a slot made from `view` (unchanged since) still shows what `view`
+/// names now (`02-larpcity #6070`).
+fn still_shows(view: &View, copied: impl FnOnce(u64) -> bool, written: impl FnOnce(u64) -> bool) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        &View::Constant(address, _) => copied(address),
+        View::Placed(_, resource, _) if resource[0] == BUFFER => {
+            buffer_range(view).is_some_and(|(address, _)| copied(address))
+        }
+        View::Placed(_, _, desc) => written(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
+/// Whether making a slot from `view` looks at a title texture object that the
+/// title may release concurrently outside a draw (`02-larpcity #6070`).
+fn names_title_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(..) | View::Unordered(..) => true,
+        View::Placed(_, resource, _) => resource[0] != BUFFER,
+        View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2390,7 +2422,67 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from_with(index, handle, by, true, true, None, None, false, None);
+        let _ = self.make_from_with(index, handle, by, Again::Yes, true, None, None, false, None);
+    }
+
+    /// The title slots that have to let go of a resource placed in one of
+    /// `heaps` (replaced layouts of the alias pool, `02-larpcity #6070`).
+    pub(crate) fn slots_placed_in(&self, heaps: &[usize], handle: impl Fn(u32) -> u64) -> Vec<u32> {
+        if self.sampler {
+            return Vec::new();
+        }
+        let mut asked: crate::host::FastMap<usize, bool> = Default::default();
+        let mut slots = Vec::new();
+        for index in 0..self.count {
+            let Some(raw) = self.kept.raw_ptr(index as usize) else {
+                continue;
+            };
+            let placed = if let Some(&hit) = asked.get(&raw) {
+                hit
+            } else if let Some(kept) = self.kept.clone_at(index as usize) {
+                let hit = crate::poolheap::heap_of(&kept).is_some_and(|heap| heaps.contains(&heap));
+                asked.insert(raw, hit);
+                hit
+            } else {
+                false
+            };
+            if !placed {
+                continue;
+            }
+            let (_stripe, made) = self.lock_made_slot(index);
+            let [tag, i, generation] = super::read_record::<3>(handle(index));
+            let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
+                slots.push(index);
+            }
+        }
+        slots
+    }
+
+    /// Remakes title slot `index` from its record if it still holds a resource
+    /// in one of `heaps` (`02-larpcity #6070`). Flights must be settled.
+    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+        let before = self.kept.clone_at(index as usize)?;
+        let heap = crate::poolheap::heap_of(&before)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        let _ = self.make_from_with(index, handle, By::Drain, Again::Placed(heaps), true, None, None, false, None);
+        let after = self.kept.clone_at(index as usize);
+        (after.as_ref() != Some(&before)).then_some(which)
+    }
+
+    fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
+        let kept = self.kept.clone_at(index as usize)?;
+        let heap = crate::poolheap::heap_of(&kept)?;
+        let which = heaps.iter().position(|&h| h == heap)?;
+        let stays = unchanged
+            && view.is_some_and(|view| {
+                still_shows(
+                    view,
+                    |address| crate::shadow::copies(address, &kept),
+                    |address| crate::resource::written_is(address, &kept),
+                )
+            });
+        (!stays).then_some(which)
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2412,7 +2504,7 @@ impl HostHeap {
     ) -> Option<(View, Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         let mut hint = None;
         let mut entry = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true, None)?;
+        let view = self.make_from_with(index, handle, By::Draw, Again::No, false, Some(&mut hint), Some(&mut entry), true, None)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((view, entry, watched))
     }
@@ -2459,7 +2551,7 @@ impl HostHeap {
         }
         let mut hint = None;
         let mut entry = None;
-        let view = self.make_from_with(index, handle, By::Draw, false, false, Some(&mut hint), Some(&mut entry), true, None)?;
+        let view = self.make_from_with(index, handle, By::Draw, Again::No, false, Some(&mut hint), Some(&mut entry), true, None)?;
         let watched = buffer_copy_watched_with_hint(&view, hint);
         Some((entry, watched))
     }
@@ -2493,7 +2585,7 @@ impl HostHeap {
             }
         }
         if self.sampler || index >= self.count {
-            let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false, None);
+            let _ = self.make_from_with(index, handle, By::Write, if again { Again::Yes } else { Again::No }, true, None, None, false, None);
             return;
         }
         // Precompute pure view properties before acquiring `made_locks` so the
@@ -2552,7 +2644,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, again, true, None, None, false, None);
+        let _ = self.make_from_with(index, handle, By::Write, if again { Again::Yes } else { Again::No }, true, None, None, false, None);
     }
 
     /// Specialized fast path of [`HostHeap::mirror_written_buffer`] for
@@ -2584,7 +2676,7 @@ impl HostHeap {
             return;
         }
         if self.sampler {
-            let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false, None);
+            let _ = self.make_from_with(index, handle, By::Write, Again::No, true, None, None, false, None);
             return;
         }
         let wanted = NULL_KIND_BUF_SRV;
@@ -2648,7 +2740,7 @@ impl HostHeap {
             }
         }
         drop(guard);
-        let _ = self.make_from_with(index, handle, By::Write, false, true, None, None, false, None);
+        let _ = self.make_from_with(index, handle, By::Write, Again::No, true, None, None, false, None);
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -2656,21 +2748,21 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from_with(index, handle, by, false, true, None, None, true, None)
+        self.make_from_with(index, handle, by, Again::No, true, None, None, true, None)
     }
 
     /// Like [`HostHeap::mirror_by`], for write/copy callers that discard the
     /// returned `Option<View>`: skips `view_at` reconstruction completely when
     /// `!again && prev_made == key` on a permanent inline key.
     pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
-        let _ = self.make_from_with(index, handle, by, false, true, None, None, false, None);
+        let _ = self.make_from_with(index, handle, by, Again::No, true, None, None, false, None);
     }
 
     /// Like [`HostHeap::mirror_by_discard`], when the caller (`copy_run`) already
     /// holds `[tag, i, generation]` in registers right after copying the slot:
     /// skips `super::read_record::<3>(handle)` seqlock reads on the lock-free fast return.
     pub(crate) fn mirror_by_discard_known(&self, index: u32, handle: u64, head: [u32; 3], by: By) {
-        let _ = self.make_from_with(index, handle, by, false, true, None, None, false, Some(head));
+        let _ = self.make_from_with(index, handle, by, Again::No, true, None, None, false, Some(head));
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2742,13 +2834,14 @@ impl HostHeap {
         index: u32,
         handle: u64,
         by: By,
-        again: bool,
+        again_mode: Again<'_>,
         mark_changed: bool,
         mut out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
         out_entry: Option<&mut Option<u32>>,
         need_view: bool,
         known_head: Option<[u32; 3]>,
     ) -> Option<View> {
+        let again = !matches!(again_mode, Again::No);
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2911,7 +3004,13 @@ impl HostHeap {
             }
             return None;
         }
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Again::Placed(heaps) = again_mode {
+            self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
+            view = view.filter(|view| !names_title_texture(view));
+        }
+        #[cfg(feature = "diagnostics")]
+        let pass = matches!(again_mode, Again::Placed(_));
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2928,7 +3027,7 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if prev_made != 0 {
+            if prev_made != 0 || (matches!(again_mode, Again::Placed(_)) && self.kept.is_some(index as usize)) {
                 #[cfg(feature = "diagnostics")]
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
@@ -2939,7 +3038,11 @@ impl HostHeap {
                         Some(View::Shader(0, _)) | Some(View::Unordered(0, _, _)) => {
                             "a view of no resource (a null view of the title's)".to_string()
                         }
-                        // (A view in the table is of a resource the title has not released.)
+                        // (A view in the table is of a resource the title has not released;
+                        // it may release it under the pass, which does not look at it.)
+                        Some(View::Shader(..)) | Some(View::Unordered(..)) if pass => {
+                            "a view of an object".to_string()
+                        }
                         Some(View::Shader(r, _)) | Some(View::Unordered(r, _, _)) => {
                             format!("a view of an object, {}", crate::resource::shape(r as crate::object::This))
                         }
@@ -5804,6 +5907,28 @@ mod tests {
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
     /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
+    #[test]
+    fn still_shows_and_names_title_texture_match_view_kind() {
+        let shows = |view: &View, copied: Option<u64>, written: Option<u64>| {
+            still_shows(view, |at| copied == Some(at), |at| written == Some(at))
+        };
+        assert!(shows(&View::Shader(0x10, None), None, None));
+        assert!(shows(&View::Constant(0x9000, 256), Some(0x9000), None));
+        assert!(!shows(&View::Constant(0x9000, 256), None, Some(0x9000)));
+        let mut desc = [0; 16];
+        (desc[10], desc[11]) = (0x9000, 0x2);
+        let mut tex_res = [0; 14];
+        tex_res[0] = 3;
+        let tex_view = View::Placed(false, tex_res, desc);
+        assert!(shows(&tex_view, None, Some(0x2_0000_9000)));
+        assert!(!shows(&tex_view, Some(0x2_0000_9000), None));
+        assert!(names_title_texture(&tex_view));
+        let mut buf_res = [0; 14];
+        buf_res[0] = 1;
+        assert!(!names_title_texture(&View::Placed(false, buf_res, [0; 16])));
+        assert!(!names_title_texture(&View::Constant(0x9000, 256)));
+    }
+
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};

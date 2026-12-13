@@ -15,6 +15,17 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { ::larp_core::out::stdout(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stdout(format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { ::larp_core::out::stderr(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stderr(format_args!($($arg)*)) };
+}
+
 mod submitzones;
 pub mod bench_ipc;
 pub mod antilag;
@@ -28,6 +39,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod background;
+mod bgidle;
 mod fgresume;
 mod texheap;
 mod barriers;
@@ -171,8 +183,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, erase_background, is_title_window, on_bulk_thread, on_every_report, on_failure,
-    on_frame_thread, on_report, presentation_hwnd, set_borderless, window_destroyed,
+    alt_enter, dred_mark_folder, erase_background, is_title_window, on_bulk_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, presentation_hwnd, set_borderless,
+    window_destroyed,
 };
 pub use stall::our_wait_open;
 pub use output_mode::set_present_size;

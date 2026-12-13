@@ -425,6 +425,11 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             return Some(ad);
         }
     }
+    if let Some((_, luid)) = crate::host::chosen_adapter()
+        && let Some(ad) = output_desc_for_adapter_luid(luid)
+    {
+        return Some(ad);
+    }
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let adapter = factory.EnumAdapters1(0).ok()?;

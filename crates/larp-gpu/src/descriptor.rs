@@ -593,6 +593,43 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     }
 }
 
+/// The view slots, as `(title heap, index)`, that show a resource placed in
+/// one of `heaps` (replaced layouts of the alias pool, `02-larpcity #6070`)
+/// which their records no longer name.
+pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut slots = Vec::new();
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed when dropped under the lock).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
+            slots.extend(there.into_iter().map(|index| (at, index)));
+        }
+    }
+    slots
+}
+
+/// Remakes each slot in `slots` (`slots_placed_in`) from its record after
+/// settling flights so replaced alias-pool heaps can be freed (`02-larpcity #6070`).
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut let_go = vec![0; heaps.len()];
+    for &(at, index) in slots {
+        if !live.iter().any(|h| h.2 == at) {
+            continue;
+        }
+        // SAFETY: as in `slots_placed_in`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
+            && let Some(which) = host.remake_placed_in(index, handle, heaps)
+        {
+            let_go[which] += 1;
+        }
+    }
+    let_go
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
@@ -1208,8 +1245,11 @@ struct Views {
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). Constant views (and placed views when `LARP_CAP_GUARD=0`)
-    /// use this FIFO cap.
+    /// use this second-chance (clock) cap (`#3237`).
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit per entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -1233,6 +1273,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
     placed_queue: std::collections::VecDeque::new(),
     placed_live: 0,
@@ -1935,13 +1976,36 @@ impl Views {
         let existing = self.index.get(hash, &view, &self.list);
         let fresh = existing.is_none();
         let words = self.entry_made(view, hash, existing, placed_guarded, guard);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            if cap != 0 {
+                if self.asked_again.len() <= i / 64 {
+                    self.asked_again.resize(i / 64 + 1, 0);
+                }
+                self.asked_again[i / 64] |= bit;
+            }
+            return words;
+        }
+        if let Some(word) = self.asked_again.get_mut(i / 64) {
+            *word &= !bit;
+        }
+        // Make room before queueing the new entry so it is never the one passed over.
+        while cap != 0 && self.ownerless.len() >= cap {
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
                 self.free_ownerless(i, generation);
             }
         }
+        self.ownerless.push_back((words[0], words[1]));
         words
     }
 

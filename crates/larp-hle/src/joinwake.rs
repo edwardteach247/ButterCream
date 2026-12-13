@@ -6,17 +6,15 @@
 //!
 //! Ported from Gimzzy larp v4.0.4 (`joinwake.rs`) with ButterCreme hardening:
 //! - Uses ButterCreme's 256-bit YMM-safe `larp_loader::callhook::hook_entry`.
-//! - Zero startup `thread::sleep` TSC calibration (uses `Instant` only when
-//!   duration telemetry is active).
-//! - In default Release live mode (`1`/`all` without `LARP_JOIN_WAKE_STATS=1`
-//!   or `diagnostics`), skips the `WAIT_END` hook, timestamp reads, and 5 s
-//!   background logging thread so hot-path overhead is minimal.
-//! - Verifies the executable BLAKE3 hash and all 8 code sites byte-for-byte
-//!   before patching a single byte.
+//! - Hooks ONLY `TaskGraph_WaitAndReset` function entry (`0x145098940`), never
+//!   the mid-function `WAIT_END` (`0x145098990`) whose 16-byte-aligned stack
+//!   caused 8-byte misalignment GPFs (`0xC0000005`) under `callhook::hook_entry`
+//!   (`27-cnf-kittygasm b856123`).
+//! - Verifies the executable BLAKE3 hash and all 7 code sites byte-for-byte
+//!   before patching a single byte, and guards all pointer derefs inside `hookguard`.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use larp_loader::callhook::{self, Regs};
 use windows_sys::Win32::System::Threading::{
@@ -78,10 +76,6 @@ fn stats_requested(mode: Mode) -> bool {
 const WAIT_RESET: usize = 0x0509_8940;
 const WAIT_RESET_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 
-const WAIT_END: usize = 0x0509_8990;
-const WAIT_END_BYTES: [u8; 7] = [0xc7, 0x41, 0x48, 0x00, 0x00, 0x00, 0x00];
-const WAIT_END_AFTER: [u8; 2] = [0xeb, 0xb3];
-
 const CREATE_POOL: usize = 0x0582_cab0;
 const CREATE_POOL_BYTES: [u8; 21] = [
     0x89, 0xc8, 0x49, 0x89, 0xd0, 0x89, 0xca, 0x48, 0x8d, 0x0d, 0x42, 0x32, 0x99, 0x01, 0x48, 0xc1, 0xe0, 0x06,
@@ -133,7 +127,6 @@ static TRACK_STATS: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static MARK_US: AtomicU64 = AtomicU64::new(12_000);
 static SEEN_MADE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 struct Counters {
@@ -145,16 +138,8 @@ struct Counters {
     woken: [AtomicU64; 2],
     woken_spill: AtomicU64,
     would_wake: AtomicU64,
-    under_woke: AtomicU64,
-    over_woke: AtomicU64,
-    under_not: AtomicU64,
-    over_not: AtomicU64,
-    us_total: AtomicU64,
-    ended: AtomicU64,
-    longest_us: AtomicU64,
     bad_pool: AtomicU64,
     bad_link: AtomicU64,
-    nested: AtomicU64,
     before_main: AtomicU64,
 }
 
@@ -167,23 +152,10 @@ static C: Counters = Counters {
     woken: [AtomicU64::new(0), AtomicU64::new(0)],
     woken_spill: AtomicU64::new(0),
     would_wake: AtomicU64::new(0),
-    under_woke: AtomicU64::new(0),
-    over_woke: AtomicU64::new(0),
-    under_not: AtomicU64::new(0),
-    over_not: AtomicU64::new(0),
-    us_total: AtomicU64::new(0),
-    ended: AtomicU64::new(0),
-    longest_us: AtomicU64::new(0),
     bad_pool: AtomicU64::new(0),
     bad_link: AtomicU64::new(0),
-    nested: AtomicU64::new(0),
     before_main: AtomicU64::new(0),
 };
-
-thread_local! {
-    /// Active join when duration tracking is enabled: (graph, start_instant, woke).
-    static OPEN: Cell<(u64, Option<Instant>, bool)> = const { Cell::new((0, None, false)) };
-}
 
 fn mode() -> Mode {
     match MODE.load(Relaxed) {
@@ -273,7 +245,8 @@ fn title_wake(pool: usize, ask: u32) {
 unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let (graph, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
-    if graph == 0 {
+    // Reject null, kernel/non-canonical, or unaligned graph pointers before any dereference.
+    if !(0x1_0000..0x0000_8000_0000_0000).contains(&graph) || (graph & 7) != 0 {
         return;
     }
     // SAFETY: a plain Win32 query.
@@ -284,43 +257,40 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
         if ret_off == MAIN_JOIN_RET {
             MAIN_TID.store(tid, Relaxed);
         } else {
-            // SAFETY: title is about to read graph+0x48 and +0xb0.
-            let (count, nodes) = unsafe {
-                (
-                    ((graph + 0x48) as *const u32).read_volatile(),
-                    ((graph + 0xb0) as *const u32).read_volatile(),
-                )
-            };
-            if count != 0 && nodes != 0 {
-                C.before_main.fetch_add(1, Relaxed);
-            }
+            crate::hookguard::guard("join wake (LARP_JOIN_WAKE) before main", || {
+                // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
+                let (count, nodes) = unsafe {
+                    (
+                        ((graph + 0x48) as *const u32).read_volatile(),
+                        ((graph + 0xb0) as *const u32).read_volatile(),
+                    )
+                };
+                if count != 0 && nodes != 0 {
+                    C.before_main.fetch_add(1, Relaxed);
+                }
+            });
             return;
         }
     } else if main != tid {
         return;
     }
 
-    // SAFETY: title is about to read graph+0x48; +0xb0 is in the same graph object.
-    let (count, nodes) = unsafe {
-        (
-            ((graph + 0x48) as *const u32).read_volatile(),
-            ((graph + 0xb0) as *const u32).read_volatile(),
-        )
-    };
-    if count == 0 || nodes == 0 {
-        return;
-    }
-
     let track = TRACK_STATS.load(Relaxed);
-    let started = if track { Some(Instant::now()) } else { None };
     let m = mode();
 
-    // Guard our Rust inspection; invoke the title's wake loop outside catch_unwind.
+    // Guard our Rust inspection (including graph+0x48/+0xb0 reads); invoke the title's wake loop outside catch_unwind.
     let plan: [(usize, u32); 3] = crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
-        C.joins.fetch_add(1, Relaxed);
-        if track && OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
-            C.nested.fetch_add(1, Relaxed);
+        // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
+        let (count, nodes) = unsafe {
+            (
+                ((graph + 0x48) as *const u32).read_volatile(),
+                ((graph + 0xb0) as *const u32).read_volatile(),
+            )
+        };
+        if count == 0 || nodes == 0 {
+            return [(0usize, 0u32); 3];
         }
+        C.joins.fetch_add(1, Relaxed);
         let mut plan = [(0usize, 0u32); 3];
         let s: [Option<PoolState>; 2] = [state(0), state(1)];
         for i in 0..2 {
@@ -390,48 +360,18 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
         plan
     });
 
-    let mut woke = false;
     if m.wakes() {
         for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
             C.wake_calls.fetch_add(1, Relaxed);
             title_wake(pool, ask);
-            woke = true;
         }
     }
-    if track {
-        let _ = OPEN.try_with(|o| o.set((graph, started, woke)));
-    }
-}
-
-unsafe extern "C" fn wait_ended(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved registers.
-    let graph = unsafe { (*regs).rcx };
-    let Ok(open) = OPEN.try_with(Cell::get) else { return };
-    if open.0 == 0 || open.0 != graph {
-        return;
-    }
-    let _ = OPEN.try_with(|o| o.set((0, None, false)));
-    let Some(t0) = open.1 else { return };
-    let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join's end", || {
-        let over = us >= MARK_US.load(Relaxed);
-        let c = match (open.2, over) {
-            (true, false) => &C.under_woke,
-            (true, true) => &C.over_woke,
-            (false, false) => &C.under_not,
-            (false, true) => &C.over_not,
-        };
-        c.fetch_add(1, Relaxed);
-        C.ended.fetch_add(1, Relaxed);
-        C.us_total.fetch_add(us, Relaxed);
-        C.longest_us.fetch_max(us, Relaxed);
-    });
 }
 
 // ---- install & reporting ----
 
 unsafe fn verify_all_sites(base: usize) -> bool {
-    let checks: [(&str, usize, &[u8]); 9] = [
+    let checks: [(&str, usize, &[u8]); 7] = [
         ("Job_CreatePoolN", CREATE_POOL, &CREATE_POOL_BYTES),
         ("Job_PoolPop", POOL_POP, &POOL_POP_BYTES),
         ("Job_QueueEmpty", QUEUE_EMPTY, &QUEUE_EMPTY_BYTES),
@@ -439,8 +379,6 @@ unsafe fn verify_all_sites(base: usize) -> bool {
         ("Job_PoolSignalPending", SIGNAL_PENDING, &SIGNAL_BYTES),
         ("Job_PoolWakeWorkers", WAKE_WORKERS, &WAKE_BYTES),
         ("TaskGraph_WaitAndReset", WAIT_RESET, &WAIT_RESET_PROLOGUE),
-        ("TaskGraph_WaitAndReset end", WAIT_END, &WAIT_END_BYTES),
-        ("TaskGraph_WaitAndReset end+7", WAIT_END + WAIT_END_BYTES.len(), &WAIT_END_AFTER),
     ];
     for (what, off, want) in checks {
         // SAFETY: caller guarantees mapped image at `base`.
@@ -476,20 +414,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !unsafe { verify_all_sites(base) } {
         return;
     }
-    if let Some(v) = std::env::var("LARP_JOIN_WAKE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        MARK_US.store(v.clamp(1, 1000) * 1000, Relaxed);
-    }
     let track = stats_requested(m);
-    if track {
-        // SAFETY: bytes verified above; no title threads running.
-        if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, wait_ended) } {
-            tracing::warn!("join wake: failed to hook WAIT_END ({e}); nothing placed");
-            return;
-        }
-    }
+    // Only hook function entry `TaskGraph_WaitAndReset` (`WAIT_RESET`); never hook
+    // mid-function `WAIT_END` (its 16B-aligned stack caused 8B misalignment GPFs, `b856123`).
     // SAFETY: bytes verified above; no title threads running.
     if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
@@ -508,10 +435,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     TRACK_STATS.store(track, Relaxed);
     ACTIVE.store(true, Relaxed);
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}): hooked TaskGraph_WaitAndReset 0x145098940{}",
+        "join wake (LARP_JOIN_WAKE={}, stats={}): hooked TaskGraph_WaitAndReset 0x145098940",
         m.text(),
         if track { "on" } else { "off" },
-        if track { " + end 0x145098990" } else { "" },
     );
 
     if track {
@@ -524,7 +450,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 let now = take();
                 let d: Vec<u64> = now.iter().zip(before.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
                 before = now;
-                if std::panic::catch_unwind(|| log_line(&d, ": 5 s", None)).is_err() {
+                if std::panic::catch_unwind(|| log_line(&d, ": 5 s")).is_err() {
                     return;
                 }
             }
@@ -532,7 +458,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
-const N: usize = 19;
+const N: usize = 12;
 
 fn take() -> [u64; N] {
     [
@@ -545,22 +471,14 @@ fn take() -> [u64; N] {
         C.woken[1].load(Relaxed),
         C.woken_spill.load(Relaxed),
         C.would_wake.load(Relaxed),
-        C.under_woke.load(Relaxed),
-        C.over_woke.load(Relaxed),
-        C.under_not.load(Relaxed),
-        C.over_not.load(Relaxed),
-        C.us_total.load(Relaxed),
-        C.ended.load(Relaxed),
         C.bad_pool.load(Relaxed),
         C.bad_link.load(Relaxed),
-        C.nested.load(Relaxed),
         C.before_main.load(Relaxed),
     ]
 }
 
-fn log_line(d: &[u64], when: &str, longest_us: Option<u64>) {
+fn log_line(d: &[u64], when: &str) {
     let m = mode();
-    let mark_ms = MARK_US.load(Relaxed) / 1000;
     let wakes = match m {
         Mode::Report => format!("report only: would wake {} workers", d[8]),
         _ => format!(
@@ -572,34 +490,17 @@ fn log_line(d: &[u64], when: &str, longest_us: Option<u64>) {
             d[7]
         ),
     };
-    let longest = longest_us
-        .map(|l| format!(", longest {:.1} ms", l as f64 / 1000.0))
-        .unwrap_or_default();
-    let mean_ms = if d[14] > 0 {
-        d[13] as f64 / d[14] as f64 / 1000.0
-    } else {
-        0.0
-    };
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, mark {mark_ms} ms){when}: joins {} (q0 {}, q_any {}, could_help {}); \
-         {wakes}; ended under/over {}/{} (woke {}/{}, not {}/{}), mean {:.2} ms{longest}; \
-         MUST BE ZERO: bad_pool {}, bad_link {}, nested {}; before_main {}",
+        "join wake (LARP_JOIN_WAKE={}){when}: joins {} (q0 {}, q_any {}, could_help {}); \
+         {wakes}; MUST BE ZERO: bad_pool {}, bad_link {}; before_main {}",
         m.text(),
         d[0],
         d[1],
         d[2],
         d[3],
-        d[9] + d[11],
-        d[10] + d[12],
         d[9],
         d[10],
         d[11],
-        d[12],
-        mean_ms,
-        d[15],
-        d[16],
-        d[17],
-        d[18],
     );
 }
 
@@ -609,11 +510,11 @@ pub fn at_exit() {
         return;
     }
     let snap = take();
-    if TRACK_STATS.load(Relaxed) || snap[15] > 0 || snap[16] > 0 || snap[17] > 0 {
-        log_line(&snap, ": summary at exit", Some(C.longest_us.load(Relaxed)));
+    if TRACK_STATS.load(Relaxed) || snap[9] > 0 || snap[10] > 0 {
+        log_line(&snap, ": summary at exit");
     } else {
         tracing::info!(
-            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, spill {}); bad_pool=0 bad_link=0 nested=0",
+            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, spill {}); bad_pool=0 bad_link=0",
             mode().text(),
             snap[0],
             snap[4],

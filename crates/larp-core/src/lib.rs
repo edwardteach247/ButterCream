@@ -8,6 +8,7 @@
 pub mod config;
 pub mod i18n;
 pub mod logging;
+pub mod out;
 pub mod pad;
 pub mod policy;
 pub mod sense;

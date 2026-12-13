@@ -309,15 +309,22 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+/// On native Windows Intel Arc (`is_intel_windows`, `12-funk-larp 35c366e` /
+/// `#2246/#3990`), non-integer targets with `RenderTargetWriteMask == 0` get a
+/// no-op blend (`0 * src + 1 * dst`) to prevent `igc-default64.dll` null reads
+/// when compiling pixel shaders with discard.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    host_blend_for(blend, targets, crate::host::is_intel_windows())
+}
+
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let masked = intel
+        && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+    if !integer_blend && !masked {
         return *blend;
     }
     let mut host = *blend;
@@ -325,9 +332,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if integer_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if masked {
+        for i in 0..count {
+            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -1027,7 +1054,8 @@ fn compute_pipeline(
         });
     // SAFETY: the description points at live data; the blob, if any, outlives the call.
     let create = |cached: Option<&[u8]>| unsafe {
-        device.CreateComputePipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+        let mode = if cached.is_some() { "load" } else { "make" };
+        super::blobs::create_compute_pso(device, &*with_cached(desc, cached, |d, c| d.CachedPSO = c), mode)
     };
     super::blobs::pipeline(name, "compute", cache && !bypass, create)
 }
@@ -1956,7 +1984,12 @@ impl HostPipeline {
                     // SAFETY: the description points at live data; the cached
                     // blob outlives the call.
                     |cached| unsafe {
-                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                        let mode = if cached.is_some() { "load" } else { "make" };
+                        super::blobs::create_graphics_pso(
+                            &host.device,
+                            &*with_cached(desc, cached, |d, c| d.CachedPSO = c),
+                            mode,
+                        )
                     },
                 )
             })
@@ -2152,7 +2185,7 @@ fn stream_pipeline<S>(
         cache,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { super::blobs::create_stream_pso(&device, &desc, "make") },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -2165,7 +2198,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { super::blobs::create_stream_pso(&device, &desc, "load") }
             }
         },
     )

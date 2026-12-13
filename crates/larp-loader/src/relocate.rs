@@ -88,49 +88,98 @@ struct Layout {
 /// # Safety
 /// `base` is a mapped PE32+ image.
 unsafe fn layout(base: usize) -> Option<Layout> {
-    // SAFETY: the headers of a mapped image, each read inside its first
-    // page or where the headers say a directory lies.
+    const RVA_COUNT: usize = 108;
+    const DIRECTORIES: usize = 112;
+    const DIRECTORIES_READ: usize = 6; // directories 3 (exceptions) and 5 (base relocations)
+    // SAFETY: a mapped image keeps its first committed page (DOS header, PE header,
+    // and optional header through `SizeOfImage` at optional+56). Every subsequent read
+    // and directory extent is checked against `[base, base + SizeOfImage)` (`#4383`).
     unsafe {
-        let u16_at = |at: usize| ((base + at) as *const u16).read_unaligned();
-        let u32_at = |at: usize| ((base + at) as *const u32).read_unaligned();
-        if u16_at(0) != 0x5A4D {
+        let header_u16 = |at: usize| ((base + at) as *const u16).read_unaligned();
+        let header_u32 = |at: usize| ((base + at) as *const u32).read_unaligned();
+        if header_u16(0) != 0x5A4D {
             return None;
         }
-        let pe = u32_at(0x3C) as usize;
-        if u32_at(pe) != 0x4550 || u16_at(pe + 24) != 0x20B {
+        let pe = header_u32(0x3C) as usize;
+        let optional = pe.checked_add(24)?;
+        if optional.checked_add(60)? > 0x1000 {
             return None;
         }
-        let sections = u16_at(pe + 6) as usize;
-        let optional = pe + 24;
-        let first = optional + u16_at(pe + 20) as usize;
-        let directory = |i: usize| (u32_at(optional + 112 + 8 * i), u32_at(optional + 112 + 8 * i + 4));
+        if header_u32(pe) != 0x4550 || header_u16(optional) != 0x20B {
+            return None;
+        }
+        let len = header_u32(optional.checked_add(56)?) as usize;
+        if len == 0 {
+            return None;
+        }
+        let image_end = base.checked_add(len)?;
+        let u16_at = |at: usize| -> Option<u16> {
+            let p = base.checked_add(at)?;
+            (p.checked_add(2)? <= image_end).then(|| (p as *const u16).read_unaligned())
+        };
+        let u32_at = |at: usize| -> Option<u32> {
+            let p = base.checked_add(at)?;
+            (p.checked_add(4)? <= image_end).then(|| (p as *const u32).read_unaligned())
+        };
+        let sections = u16_at(pe + 6)? as usize;
+        let optional_size = u16_at(pe + 20)? as usize;
+        if optional_size < DIRECTORIES + 8 * DIRECTORIES_READ
+            || (u32_at(optional.checked_add(RVA_COUNT)?)? as usize) < DIRECTORIES_READ
+        {
+            return None;
+        }
+        let first = optional.checked_add(optional_size)?;
+        let directory = |i: usize| -> Option<(u32, u32)> {
+            let at = optional.checked_add(DIRECTORIES)?.checked_add(8 * i)?;
+            Some((u32_at(at)?, u32_at(at.checked_add(4)?)?))
+        };
         let mut code = Vec::new();
         for s in 0..sections {
-            let at = first + 40 * s;
-            if u32_at(at + 36) & 0x2000_0000 != 0 {
-                code.push(u32_at(at + 12)..u32_at(at + 12) + u32_at(at + 8));
+            let at = first.checked_add(40 * s)?;
+            let begin = u32_at(at.checked_add(12)?)?;
+            let size = u32_at(at.checked_add(8)?)?;
+            if u32_at(at.checked_add(36)?)? & 0x2000_0000 == 0 {
+                continue;
             }
+            let end = begin.checked_add(size)?;
+            if end as usize > len {
+                return None;
+            }
+            code.push(begin..end);
         }
-        let (table, size) = directory(3);
+        let (table, size) = directory(3)?;
+        if (table as usize).checked_add(size as usize)? > len {
+            return None;
+        }
         let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
-            .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
-            .filter(|&(b, e)| b < e)
-            .collect();
+            .map(|i| {
+                let at = (table as usize).checked_add(12 * i)?;
+                Some((u32_at(at)?, u32_at(at.checked_add(4)?)?))
+            })
+            .collect::<Option<Vec<(u32, u32)>>>()?;
+        functions.retain(|&(b, e)| b < e && e as usize <= len);
         functions.sort_unstable();
-        let (relocations, size) = directory(5);
+        let (relocations, size) = directory(5)?;
+        if (relocations as usize).checked_add(size as usize)? > len {
+            return None;
+        }
         let mut pointers = Vec::new();
         let mut at = relocations as usize;
         let end = at + size as usize;
         while at + 8 <= end {
-            let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 {
+            let (page, block) = (u32_at(at)?, u32_at(at + 4)? as usize);
+            if block < 8 || at + block > end {
                 break;
             }
             for e in (at + 8..at + block).step_by(2) {
-                let entry = u16_at(e);
+                let entry = u16_at(e)?;
                 // IMAGE_REL_BASED_DIR64
                 if entry >> 12 == 10 {
-                    pointers.push(page + (entry & 0xFFF) as u32);
+                    let slot = page.checked_add((entry & 0xFFF) as u32)?;
+                    if (slot as usize).checked_add(8)? > len {
+                        return None;
+                    }
+                    pointers.push(slot);
                 }
             }
             at += block;

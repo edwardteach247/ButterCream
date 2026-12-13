@@ -419,12 +419,14 @@ fn cached_pattern(
 
 const MAX_MIPS: u32 = 16;
 
-/// The largest width, height and depth (or array size) accepted, in texels.
-/// GFX10's image descriptors hold at most 16384 texels per side, so no
-/// texture the GPU can use is refused. The bound also keeps every size
-/// computed below within `u64` (and its `u32` steps), which unchecked
-/// values from a title would otherwise overflow.
+/// D3D12_REQ_TEXTURE1D_U_DIMENSION / D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION.
+/// Array and 3D limits are smaller. These bounds also keep layout arithmetic
+/// within `u64` (and its `u32` steps), which unchecked title values could overflow.
 const MAX_EXTENT: u32 = 1 << 14;
+// D3D12_REQ_TEXTURE1D_ARRAY_AXIS_DIMENSION / D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION.
+// D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION has the same 2048 limit.
+const MAX_ARRAY_SIZE: u32 = 1 << 11;
+const MAX_3D_EXTENT: u32 = 1 << 11;
 
 /// 256-byte micro tile dimensions by log2 element size, 2D and 3D.
 const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
@@ -435,17 +437,38 @@ impl Layout {
     #[inline]
     fn validate_desc(d: Desc) -> Result<u32, Error> {
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
-        let valid = (1..=MAX_EXTENT).contains(&d.width)
-            && (1..=MAX_EXTENT).contains(&d.height)
-            && (1..=MAX_EXTENT).contains(&d.depth)
+        let dimensions_valid = match d.dimension {
+            Dimension::Tex1d => {
+                (1..=MAX_EXTENT).contains(&d.width)
+                    && d.height == 1
+                    && (1..=MAX_ARRAY_SIZE).contains(&d.depth)
+            }
+            Dimension::Tex2d => {
+                (1..=MAX_EXTENT).contains(&d.width)
+                    && (1..=MAX_EXTENT).contains(&d.height)
+                    && (1..=MAX_ARRAY_SIZE).contains(&d.depth)
+            }
+            Dimension::Tex3d => {
+                (1..=MAX_3D_EXTENT).contains(&d.width)
+                    && (1..=MAX_3D_EXTENT).contains(&d.height)
+                    && (1..=MAX_3D_EXTENT).contains(&d.depth)
+            }
+        };
+        let max_dimension = match d.dimension {
+            Dimension::Tex1d => d.width,
+            Dimension::Tex2d => d.width.max(d.height),
+            Dimension::Tex3d => d.width.max(d.height).max(d.depth),
+        };
+        let max_mips = 32 - max_dimension.max(1).leading_zeros();
+        let valid = dimensions_valid
             && (1..=MAX_MIPS).contains(&d.mips)
+            && d.mips <= max_mips
             && d.element_bytes.is_power_of_two()
             && d.element_bytes <= 16
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
-            && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
         if !valid {

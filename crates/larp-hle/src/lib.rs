@@ -28,6 +28,17 @@ macro_rules! assert_layout {
     }};
 }
 
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { ::larp_core::out::stdout(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stdout(format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { ::larp_core::out::stderr(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stderr(format_args!($($arg)*)) };
+}
+
 pub mod achievements;
 pub mod exitgame;
 pub mod firstperson;

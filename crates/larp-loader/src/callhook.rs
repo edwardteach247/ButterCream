@@ -199,17 +199,57 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 }
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
-/// (refuses, changing nothing, otherwise; the error names what is there).
+/// and `[at, at + new.len())` lies inside `[base, base + size)` (`09-darner ec8010af`).
+///
+/// # Safety
+/// `[base, base + size)` is a mapped title image that no thread runs yet.
+pub unsafe fn patch_bytes_in(
+    base: usize,
+    size: usize,
+    at: usize,
+    expected: &[u8],
+    new: &[u8],
+) -> Result<()> {
+    if new.len() != expected.len() {
+        bail!(
+            "a patch of {} bytes over the {} checked at {at:#x} would write what it did not check",
+            new.len(),
+            expected.len()
+        );
+    }
+    if at
+        .checked_sub(base)
+        .and_then(|offset| offset.checked_add(new.len()))
+        .is_none_or(|end| end > size)
+    {
+        bail!(
+            "a patch of {} bytes at {at:#x} is not inside the image at {base:#x} ({size} bytes)",
+            new.len()
+        );
+    }
+    // SAFETY: checked to lie within `[base, base + size)` with equal lengths.
+    unsafe { patch_bytes(at, expected, new) }
+}
+
+/// Writes `new` over the code at `at` if the bytes there are `expected`
+/// (refuses, changing nothing, if lengths differ or bytes differ).
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
+    if new.len() != expected.len() {
+        bail!(
+            "a patch of {} bytes over the {} checked at {at:#x} would write what it did not check",
+            new.len(),
+            expected.len()
+        );
+    }
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
         bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
     }
-    // SAFETY: the caller's promise.
+    // SAFETY: the caller's promise; same length as checked above.
     unsafe { write_code(at, new) }
 }
 

@@ -3,6 +3,17 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { ::larp_core::out::stdout(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stdout(format_args!($($arg)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { ::larp_core::out::stderr(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stderr(format_args!($($arg)*)) };
+}
+
 mod advisor;
 mod agility;
 #[cfg(not(feature = "diagnostics"))]

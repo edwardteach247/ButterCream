@@ -625,15 +625,23 @@ impl Installed {
         };
         // SAFETY: the table's addresses in the image's data.
         let c = unsafe {
-            // (every address checked, so the log names each that differs)
+            // (every address checked, so the log names each that differs; accept
+            // `Q3_SAFE_ROUGH` too when startup `ultra_reflection_ranges` already
+            // replaced `[1, 1, 1, 1]` -> `[1, 2, 1, 1]` at `0x06b4_dac0`.)
             let q3_rough_ok = t
                 .q3_rough_table
-                .map(|rva| same("Ultra row roughness vector", rva, self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC))
+                .map(|rva| {
+                    let v = self.get::<[f32; 4]>(rva);
+                    same("Ultra row roughness vector", rva, v == Q3_STOCK_VEC || v == Q3_SAFE_ROUGH)
+                })
                 .iter()
                 .all(|&b| b);
             let q3_nan_ok = t
                 .q3_nan_table
-                .map(|rva| same("Ultra row remap vector", rva, self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC))
+                .map(|rva| {
+                    let v = self.get::<[f32; 4]>(rva);
+                    same("Ultra row remap vector", rva, v == Q3_STOCK_VEC || v == Q3_SAFE_ROUGH)
+                })
                 .iter()
                 .all(|&b| b);
             let q3_tier_ok = same(
@@ -724,7 +732,8 @@ impl Installed {
         for &rva in &self.table.q3_nan_table {
             // SAFETY: as above.
             unsafe {
-                if self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC {
+                let v = self.get::<[f32; 4]>(rva);
+                if v == Q3_STOCK_VEC || v == Q3_SAFE_ROUGH {
                     self.put(rva, Q3_SAFE_REMAP_Q2);
                     n += 1;
                 }

@@ -8,7 +8,8 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! `LARP_WEATHER_FIX` defaults ON; set `LARP_WEATHER_FIX=0` or `off` to disable.
+//! `LARP_WEATHER_FIX` defaults OFF (opt-in via `LARP_WEATHER_FIX=1` / `on` / `true`,
+//! citing MiniXS RC4 `#668` TDR reports); `LARP_RAIN_FIX` remains independent and ON by default.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1269,18 +1270,26 @@ fn parse_disabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn parse_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn env_disabled(var: &str) -> bool {
     parse_disabled(std::env::var(var).ok().as_deref())
 }
 
-/// Installs the dynamic weather/season fixes (`LARP_WEATHER_FIX`) and universal
-/// rain fix (`LARP_RAIN_FIX`) in the mapped image at `base` (`size` bytes).
+fn env_enabled(var: &str) -> bool {
+    parse_enabled(std::env::var(var).ok().as_deref())
+}
+
+/// Installs the dynamic weather/season fixes (`LARP_WEATHER_FIX`, opt-in) and
+/// universal rain fix (`LARP_RAIN_FIX`) in the mapped image at `base` (`size` bytes).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize, size: usize) {
-    let weather_on = !env_disabled("LARP_WEATHER_FIX");
+    let weather_on = env_enabled("LARP_WEATHER_FIX");
     let rain_on = !env_disabled("LARP_RAIN_FIX");
     if !weather_on {
-        tracing::info!("weather: fix off (LARP_WEATHER_FIX)");
+        tracing::info!("weather: fix off by default (set LARP_WEATHER_FIX=1 to enable)");
     }
     if !rain_on {
         tracing::info!("weather: rain fix off (LARP_RAIN_FIX)");
@@ -1430,14 +1439,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_defaults_on_and_respects_opt_out() {
+    fn env_defaults_off_and_respects_opt_in() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
+        assert!(!parse_enabled(Some("0")));
+        assert!(!parse_enabled(Some("off")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("YES")));
         assert!(!parse_disabled(None));
-        assert!(!parse_disabled(Some("")));
-        assert!(!parse_disabled(Some("1")));
-        assert!(!parse_disabled(Some("on")));
         assert!(parse_disabled(Some("0")));
         assert!(parse_disabled(Some("off")));
-        assert!(parse_disabled(Some("false")));
         assert!(parse_disabled(Some("NO")));
     }
 
