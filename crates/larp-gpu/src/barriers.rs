@@ -1513,6 +1513,7 @@ const GROUP_BUFFER: u32 = 2;
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Group {
     kind: u32,
     count: u32,
@@ -3586,6 +3587,93 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
+/// Phase 19B: snapshots a title `BarrierX(count, groups)` call by value into flat
+/// 8-byte-aligned arenas (`out_groups`: `(kind, count, word_offset)`, `out_words`:
+/// packed `BufferRecord`/`TextureRecord` words) so an async encode worker can call
+/// [`title_groups_from_snapshot`] after the title overwrites its stack/scratch buffer.
+/// Returns `(start_group_idx, group_len)`.
+pub(crate) fn snapshot_groups_into(
+    count: u32,
+    groups: *const u8,
+    out_groups: &mut Vec<(u32, u32, u32)>,
+    out_words: &mut Vec<u64>,
+) -> (u32, u32) {
+    const _: () = assert!(size_of::<BufferRecord>().is_multiple_of(8));
+    const _: () = assert!(size_of::<TextureRecord>().is_multiple_of(8));
+    let start = out_groups.len() as u32;
+    if count == 0 {
+        return (start, 0);
+    }
+    if groups.is_null() || count > MOST_GROUPS {
+        // Sentinel telling `title_groups_from_snapshot` to emit the exact same `FULL` fallback.
+        out_groups.push((u32::MAX, count, u32::MAX));
+        return (start, 1);
+    }
+    // SAFETY: the title passes `count` `D3D12_BARRIER_GROUP` structs.
+    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for group in slice {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            out_groups.push((group.kind, 0, u32::MAX));
+            continue;
+        }
+        let words_per = match group.kind {
+            GROUP_BUFFER => size_of::<BufferRecord>() / 8,
+            GROUP_TEXTURE => size_of::<TextureRecord>() / 8,
+            _ => {
+                out_groups.push((group.kind, group.count, u32::MAX));
+                continue;
+            }
+        };
+        let total_words = (group.count as usize) * words_per;
+        let word_off = out_words.len() as u32;
+        out_words.reserve(total_words);
+        // SAFETY: `group.records` holds `group.count` records of size `words_per * 8` bytes;
+        // copying as bytes into `out_words`'s spare capacity handles arbitrary source alignment
+        // while guaranteeing 8-byte alignment in `out_words`.
+        unsafe {
+            let dst = out_words.as_mut_ptr().add(out_words.len()).cast::<u8>();
+            std::ptr::copy_nonoverlapping(group.records, dst, total_words * 8);
+            out_words.set_len(out_words.len() + total_words);
+        }
+        out_groups.push((group.kind, group.count, word_off));
+    }
+    (start, (out_groups.len() as u32) - start)
+}
+
+/// Phase 19B: reconstructs `D3D12_BARRIER_GROUP` headers pointing into `words`
+/// and runs [`title_groups`] on `list`.
+pub(crate) fn title_groups_from_snapshot(
+    list: &HostList,
+    groups: &[(u32, u32, u32)],
+    words: &[u64],
+) -> bool {
+    if groups.is_empty() {
+        return false;
+    }
+    if groups.len() == 1 && groups[0].0 == u32::MAX {
+        return title_groups(list, groups[0].1.max(1), std::ptr::null());
+    }
+    let build_group = |&(kind, count, word_off): &(u32, u32, u32)| -> Group {
+        let records = if word_off == u32::MAX {
+            std::ptr::null()
+        } else {
+            // SAFETY: `word_off` was produced by `snapshot_groups_into` within `words`.
+            unsafe { words.as_ptr().add(word_off as usize).cast::<u8>() }
+        };
+        Group { kind, count, records }
+    };
+    if groups.len() <= 16 {
+        let mut stack = [Group { kind: 0, count: 0, records: std::ptr::null() }; 16];
+        for (i, g) in groups.iter().enumerate() {
+            stack[i] = build_group(g);
+        }
+        title_groups(list, groups.len() as u32, stack.as_ptr().cast::<u8>())
+    } else {
+        let heap: Vec<Group> = groups.iter().map(build_group).collect();
+        title_groups(list, heap.len() as u32, heap.as_ptr().cast::<u8>())
+    }
+}
+
 /// Maps a typeless DXGI format to a concrete render-target format of the same
 /// bit width so `ClearRenderTargetView([0, 0, 0, 0])` zeroes all bits via
 /// hardware fast-clear. Returns `None` for non-render-target formats.
@@ -4970,5 +5058,84 @@ mod scoped_copy_tests {
         let mut k_after_wrap = vec![0x7770usize];
         tracker.process_buffers(&mut b_after_wrap, &mut k_after_wrap, 1, 0, 0, 0);
         assert_eq!(b_after_wrap.len(), 1);
+    }
+
+    #[test]
+    fn barrier_group_snapshot_roundtrip() {
+        let buf_recs = [
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT],
+                resource: 0,
+                offset: 64,
+                size: 256,
+            },
+        ];
+        let tex_recs = [TextureRecord {
+            sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            resource: 0,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        }];
+        let src_groups = [
+            Group { kind: GROUP_BUFFER, count: 2, records: buf_recs.as_ptr().cast() },
+            Group { kind: GROUP_TEXTURE, count: 1, records: tex_recs.as_ptr().cast() },
+            Group { kind: 99, count: 1, records: buf_recs.as_ptr().cast() },
+        ];
+        let mut out_groups = Vec::new();
+        let mut out_words = Vec::new();
+        let (start, len) = snapshot_groups_into(
+            src_groups.len() as u32,
+            src_groups.as_ptr().cast(),
+            &mut out_groups,
+            &mut out_words,
+        );
+        assert_eq!((start, len), (0, 3));
+        assert_eq!(out_groups[0].0, GROUP_BUFFER);
+        assert_eq!(out_groups[0].1, 2);
+        assert_eq!(out_groups[1].0, GROUP_TEXTURE);
+        assert_eq!(out_groups[1].1, 1);
+        assert_eq!(out_groups[2], (99, 1, u32::MAX));
+        assert_eq!(out_words.len(), 2 * (size_of::<BufferRecord>() / 8) + (size_of::<TextureRecord>() / 8));
+
+        // Verify reconstructed records match byte-for-byte via `read()` and raw pointer copy.
+        let rebuilt: Vec<Group> = out_groups
+            .iter()
+            .map(|&(kind, count, word_off)| Group {
+                kind,
+                count,
+                records: if word_off == u32::MAX {
+                    std::ptr::null()
+                } else {
+                    unsafe { out_words.as_ptr().add(word_off as usize).cast::<u8>() }
+                },
+            })
+            .collect();
+        // Verify exact record contents for buffer & texture groups.
+        let got_bufs = unsafe { std::slice::from_raw_parts(rebuilt[0].records.cast::<BufferRecord>(), 2) };
+        assert_eq!(got_bufs[0].sync, buf_recs[0].sync);
+        assert_eq!(got_bufs[1].offset, 64);
+        assert_eq!(got_bufs[1].size, 256);
+        let got_tex = unsafe { &*rebuilt[1].records.cast::<TextureRecord>() };
+        assert_eq!(got_tex.layout, tex_recs[0].layout);
+        assert_eq!(got_tex.sub, WHOLE);
+
+        let mut orig = Read::default();
+        let mut snap = Read::default();
+        read(src_groups.len() as u32, src_groups.as_ptr().cast(), &mut orig);
+        read(rebuilt.len() as u32, rebuilt.as_ptr().cast(), &mut snap);
+        assert_eq!(orig.kept, snap.kept);
+        assert_eq!(orig.orders_indirect, snap.orders_indirect);
+        assert_eq!(orig.dropped, snap.dropped);
     }
 }

@@ -95,6 +95,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod encode;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
