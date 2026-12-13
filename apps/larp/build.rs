@@ -159,11 +159,39 @@ fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<Pa
     false
 }
 
-fn dxc_6_10() -> Option<PathBuf> {
-    std::env::var_os("DXC_6_10")
+fn supports_cs_6_10(dxc: &Path) -> bool {
+    let probe = std::env::temp_dir().join(format!("larp-probe-610-{}.hlsl", std::process::id()));
+    let out = probe.with_extension("dxil");
+    if std::fs::write(&probe, "[numthreads(1,1,1)] void main() {}\n").is_err() {
+        return false;
+    }
+    let ok = Command::new(dxc)
+        .args(["-nologo", "-T", "cs_6_10", "-E", "main", "-HV", "2021"])
+        .arg(&probe)
+        .arg("-Fo")
+        .arg(&out)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&out);
+    ok
+}
+
+fn dxc_6_10(primary: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("DXC_6_10")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let preview = PathBuf::from(local).join(r"dilih\sm610-preview\dxc\bin\x64\dxc.exe");
+        if preview.is_file() {
+            return Some(preview);
+        }
+    }
+    supports_cs_6_10(primary).then(|| primary.to_path_buf())
 }
 
 fn replacements() {
@@ -184,8 +212,9 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
-    let compiler_6_10 = dxc_6_10();
+    let primary_dxc = dxc();
+    let compiler_6_10 = dxc_6_10(&primary_dxc);
+    let mut compiler: Option<PathBuf> = Some(primary_dxc);
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool)> = Vec::new();
