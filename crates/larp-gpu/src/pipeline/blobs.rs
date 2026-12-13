@@ -378,6 +378,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    super::flush_store_flags_cache();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled

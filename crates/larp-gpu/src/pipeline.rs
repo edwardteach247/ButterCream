@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -734,18 +735,146 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+const STORE_FLAGS_MAGIC: &[u8; 8] = b"LCSF\x01\x00\x00\x00";
+const STORE_FLAGS_RECORD: usize = 33;
+
+struct StoreFlagsCache {
+    map: std::sync::RwLock<crate::host::FastMap<[u8; 32], u8>>,
+    dirty: std::sync::atomic::AtomicBool,
+    flushing: std::sync::Mutex<()>,
+}
+
+fn store_flags_disk_enabled() -> bool {
+    !std::env::var("LARP_STORE_FLAGS_CACHE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+fn store_flags_path() -> Option<std::path::PathBuf> {
+    store_flags_disk_enabled().then(|| blobs::dir().map(|d| d.join("store_flags_v1.bin"))).flatten()
+}
+
+fn decode_store_flags(bytes: &[u8]) -> crate::host::FastMap<[u8; 32], u8> {
+    let mut map = crate::host::FastMap::default();
+    if bytes.len() < STORE_FLAGS_MAGIC.len() || &bytes[..STORE_FLAGS_MAGIC.len()] != STORE_FLAGS_MAGIC {
+        return map;
+    }
+    let body = &bytes[STORE_FLAGS_MAGIC.len()..];
+    map.reserve(body.len() / STORE_FLAGS_RECORD);
+    for rec in body.chunks_exact(STORE_FLAGS_RECORD) {
+        if let Ok(key) = <[u8; 32]>::try_from(&rec[..32]) {
+            map.insert(key, rec[32]);
+        }
+    }
+    map
+}
+
+fn encode_store_flags(entries: &[([u8; 32], u8)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(STORE_FLAGS_MAGIC.len() + entries.len() * STORE_FLAGS_RECORD);
+    out.extend_from_slice(STORE_FLAGS_MAGIC);
+    for &(key, bits) in entries {
+        out.extend_from_slice(&key);
+        out.push(bits);
+    }
+    out
+}
+
+static STORE_FLAGS_CACHE: OnceLock<StoreFlagsCache> = OnceLock::new();
+
+fn store_flags_cache() -> &'static StoreFlagsCache {
+    STORE_FLAGS_CACHE.get_or_init(|| {
+        let map = store_flags_path()
+            .and_then(|p| std::fs::read(&p).ok())
+            .map(|b| decode_store_flags(&b))
+            .unwrap_or_default();
+        if !map.is_empty() {
+            tracing::info!(entries = map.len(), "pipeline store flags: loaded from cache (LARP_STORE_FLAGS_CACHE=1)");
+        }
+        StoreFlagsCache {
+            map: std::sync::RwLock::new(map),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            flushing: std::sync::Mutex::new(()),
+        }
+    })
+}
+
+/// Persists newly classified GFX10 store-flag entries (`[u8; 32] -> u8`) beside
+/// the pipeline blob cache so subsequent boots skip `gfx10::decode` + `quicksort`.
+pub(crate) fn flush_store_flags_cache() {
+    let Some(cache) = STORE_FLAGS_CACHE.get() else { return };
+    if !cache.dirty.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(path) = store_flags_path() else { return };
+    let _guard = cache.flushing.lock().unwrap_or_else(|e| e.into_inner());
+    let entries: Vec<([u8; 32], u8)> = {
+        let r = cache.map.read().unwrap_or_else(|e| e.into_inner());
+        r.iter().map(|(&k, &v)| (k, v)).collect()
+    };
+    let bytes = encode_store_flags(&entries);
+    let tmp = path.with_extension("bin.tmp");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                cache.dirty.store(true, Ordering::Release);
+            }
+        }
+    } else {
+        cache.dirty.store(true, Ordering::Release);
+    }
+}
+
+/// Per-(encoding, opcode) fast cache for GFX10 store classification (`0 = uncached`,
+/// `1 = no`, `2 = yes`) so `Instruction::name()` + `str::contains` runs at most once
+/// per distinct opcode in the process lifetime.
+#[inline(always)]
+fn classify_opcode_store_bit(i: &larp_shader::gfx10::Instruction, enc_idx: usize) -> bool {
+    use std::sync::atomic::AtomicU8;
+    // 7 encodings x 256 opcodes = 1,792 bytes total (fits in 28 L1 cache lines).
+    static OP_CACHE: [AtomicU8; 7 * 256] = [const { AtomicU8::new(0) }; 7 * 256];
+    let op = usize::from(i.opcode);
+    if op < 256 {
+        let slot = &OP_CACHE[enc_idx * 256 + op];
+        let v = slot.load(Ordering::Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+        let hit = classify_opcode_slow(i, enc_idx);
+        slot.store(if hit { 2 } else { 1 }, Ordering::Relaxed);
+        hit
+    } else {
+        classify_opcode_slow(i, enc_idx)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn classify_opcode_slow(i: &larp_shader::gfx10::Instruction, enc_idx: usize) -> bool {
+    match enc_idx {
+        // 0..=4: Mubuf, Mtbuf, Smem, Flat, Global
+        0..=4 => i.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")),
+        // 5: Mimg
+        5 => i.name().is_none_or(|n| n.contains("store") || n.contains("atomic")),
+        // 6: Sop1
+        _ => i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+    }
+}
+
 /// Single-pass GFX10 instruction decode computing `(stores, stores_by_address,
 /// stores_images)` across `programs` instead of decoding every program three
 /// times (`VIctory-xmem` `c7878cd`, adapted to ButterCreme's exact 3 flags).
-/// Memoized per program bytecode hash so shared shaders across pipelines and
-/// quad-mask/space0 variants are decoded at most once.
+/// Memoized per program bytecode hash in memory AND persisted in `store_flags_v1.bin`
+/// beside the pipeline cache so warm boots skip `gfx10::decode` completely.
 fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
-    static CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<[u8; 32], u8>>> = OnceLock::new();
     if programs.is_empty() {
         return (true, true, true);
     }
-    let cache = CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()));
+    let cache = store_flags_cache();
     let mut flags = (false, false, false);
     for program in programs {
         // SAFETY: `program.code` is a contiguous slice of plain integer words.
@@ -756,42 +885,45 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
             )
         };
         let key = *blake3::hash(bytes).as_bytes();
-        let bits = if let Some(&cached) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let bits = if let Some(&cached) = cache.map.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             cached
         } else {
             let mut b = 0u8;
             if let Ok(code) = decode(&program.code) {
                 for i in &code {
                     match i.encoding {
-                        Encoding::Mubuf | Encoding::Mtbuf => {
-                            if (b & 1) == 0
-                                && i.name().is_none_or(|n| {
-                                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                                })
-                            {
+                        Encoding::Mubuf => {
+                            if (b & 1) == 0 && classify_opcode_store_bit(i, 0) {
                                 b |= 1;
                             }
                         }
-                        Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                            if (b & 3) != 3
-                                && i.name().is_none_or(|n| {
-                                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                                })
-                            {
+                        Encoding::Mtbuf => {
+                            if (b & 1) == 0 && classify_opcode_store_bit(i, 1) {
+                                b |= 1;
+                            }
+                        }
+                        Encoding::Smem => {
+                            if (b & 3) != 3 && classify_opcode_store_bit(i, 2) {
+                                b |= 3;
+                            }
+                        }
+                        Encoding::Flat => {
+                            if (b & 3) != 3 && classify_opcode_store_bit(i, 3) {
+                                b |= 3;
+                            }
+                        }
+                        Encoding::Global => {
+                            if (b & 3) != 3 && classify_opcode_store_bit(i, 4) {
                                 b |= 3;
                             }
                         }
                         Encoding::Mimg => {
-                            if (b & 4) == 0
-                                && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-                            {
+                            if (b & 4) == 0 && classify_opcode_store_bit(i, 5) {
                                 b |= 4;
                             }
                         }
                         Encoding::Sop1 => {
-                            if (b & 3) != 3
-                                && i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
-                            {
+                            if (b & 3) != 3 && classify_opcode_store_bit(i, 6) {
                                 b |= 3;
                             }
                         }
@@ -804,7 +936,8 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
             } else {
                 b = 7;
             }
-            cache.write().unwrap_or_else(|e| e.into_inner()).insert(key, b);
+            cache.map.write().unwrap_or_else(|e| e.into_inner()).insert(key, b);
+            cache.dirty.store(true, Ordering::Release);
             b
         };
         flags.0 |= (bits & 1) != 0;
@@ -1635,5 +1768,23 @@ mod stream_tests {
             code: vec![0xFF, 0xFF],
         };
         check(&[bad]);
+    }
+
+    #[test]
+    fn store_flags_disk_roundtrip() {
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let bytes = super::encode_store_flags(&[(k1, 0b101), (k2, 0b011)]);
+        let decoded = super::decode_store_flags(&bytes);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.get(&k1), Some(&0b101));
+        assert_eq!(decoded.get(&k2), Some(&0b011));
+        // Wrong magic or truncated payload is cleanly ignored.
+        assert!(super::decode_store_flags(b"BAD!").is_empty());
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        let dec2 = super::decode_store_flags(&truncated);
+        assert_eq!(dec2.len(), 1);
+        assert_eq!(dec2.get(&k1), Some(&0b101));
     }
 }
