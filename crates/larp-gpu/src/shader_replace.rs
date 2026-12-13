@@ -46,8 +46,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLES_PS,
+    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -775,7 +775,10 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
     match b.kind {
         2 => {
-            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
+            (b.space == USER_DATA_SPACE
+                && register == u32::from(host.user_data_reg)
+                && host.user_data_dwords() > 0)
+                || root(&host.root_cbvs)
         }
         4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
         7 => root(&host.root_uavs),
@@ -1031,7 +1034,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             NvidiaShadowPolicy::UseO3 => {}
         }
     }
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1044,6 +1047,38 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Phase 20A/20B compatibility: precompiled HLSL replacements bind `b0, space0`,
+    // `t252, space1` (unpacked heap slots), and `t253, space1` (`view_shifts`). Adapt the
+    // translated interface before binding validation so replacements never refuse when
+    // translated shaders use `GlobalGfx` (`b1`/`t247`) or packed `t252` (no `t253`).
+    with.user_data_reg = 0;
+    with.packed_t252 = false;
+    let mut had_ps_tables = false;
+    for slot in &mut with.root_srvs {
+        if *slot == SLOT_TABLES_PS {
+            *slot = SLOT_TABLES;
+            had_ps_tables = true;
+        }
+    }
+    if had_ps_tables {
+        with.root_srvs.sort_unstable();
+        with.root_srvs.dedup();
+    }
+    let wants_shifts = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && !b.structure
+            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
+    });
+    if wants_shifts
+        && !with.root_srvs.contains(&SLOT_SHIFTS)
+        && (file.heap
+            || with.root_srvs.contains(&SLOT_TABLES)
+            || with.root_srvs.contains(&SLOT_STRIDES)
+            || with.user_data.iter().any(|u| u.root == RootType::Table))
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1165,6 +1200,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         stage: native.stage,
         dxil: Vec::new(),
         user_data: Vec::new(),
+        user_data_reg: 0,
+        packed_t252: false,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         global_samplers_mask: 0,

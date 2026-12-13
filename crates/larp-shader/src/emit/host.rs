@@ -146,7 +146,7 @@ impl Host {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
+                        ShaderRegister: u32::from(s.user_data_reg),
                         RegisterSpace: super::USER_DATA_SPACE,
                         Num32BitValues: s.user_data_dwords().max(1),
                     },
@@ -591,5 +591,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        user_data_reg: 0,
+        packed_t252: false,
     }
 }

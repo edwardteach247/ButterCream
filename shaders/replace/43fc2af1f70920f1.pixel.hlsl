@@ -35,7 +35,7 @@ static const uint RAW_MAX_OFFSET   = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
@@ -52,7 +52,7 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
+    base_off = hi ? (w << 4u) : WaveReadLaneFirst(t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u));
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
@@ -87,15 +87,15 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint tabA   = WaveReadLaneFirst(ud[2].x);
+    const uint tabB   = WaveReadLaneFirst(ud[2].y);
+    const uint tabC   = WaveReadLaneFirst(ud[2].z);
+    const uint matOff = WaveReadLaneFirst(ud[3].z);
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
-    uint frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
+    uint frameIdx = WaveReadLaneFirst(frameBuf.Load(raw_off(frameBase, 1520u)));
     float ignPhase = (float)((frameIdx + 9u) & 63u);
 
     float2 ignCoord = input.pos.xy + ignPhase * 5.58823776f;
@@ -110,12 +110,12 @@ PSOutput main(PSInput input)
     // 2. Material CBV (tabC + 0) + depth fade dither #2.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
+    uint depthFadeEnabled = WaveReadLaneFirst(cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET)));
 
     // Sample LOD before potential depth-fade discard so derivatives remain valid across quads.
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
-    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
+    uint3 texSlots = WaveReadLaneFirst(matBuf.Load3(raw_off(matBase, matOff)));
 
     Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
     SamplerState samp82 = SamplerDescriptorHeap[82];
@@ -142,13 +142,13 @@ PSOutput main(PSInput input)
     float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
 
     // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
-    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
-    float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
+    float  normalScale       = asfloat(WaveReadLaneFirst(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET))));
+    float4 cbC176            = asfloat(WaveReadLaneFirst(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET))));
+    float  grazingRoughBoost = asfloat(WaveReadLaneFirst(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET))));
 
     uint alphaBase;
     ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
-    float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
+    float globalAlpha = asfloat(WaveReadLaneFirst(alphaBuf.Load(raw_off(alphaBase, 628u))));
 
     // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);

@@ -24,8 +24,11 @@ impl Scratch {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("larp-pso-test-{}-{nonce}", std::process::id()));
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+            .join("target")
+            .join(format!("pso-t-{}-{nonce:x}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }

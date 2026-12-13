@@ -133,16 +133,21 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
-    global_root_sig_enabled, hdr_clamp_on, host_amd, host_float_bits, host_max_wave,
-    host_native_16bit, host_nvidia, host_uses_wave32, nan_guard_on, ps_keep_waterfall_enabled,
-    set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
-    set_ps_keep_waterfall_default, with_space0_samplers,
+    global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on, host_amd, host_float_bits,
+    host_max_wave, host_native_16bit, host_nvidia, host_uses_wave32, nan_guard_on,
+    packed_t252_enabled, pingpong_exchange_enabled, ps_keep_waterfall_enabled,
+    raw_store_i16_enabled, set_host_amd, set_host_max_wave, set_host_native_16bit,
+    set_host_nvidia, set_ps_keep_waterfall_default, with_space0_samplers,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLOBAL_SAMPLER_SPACE, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLOBAL_SAMPLER_SPACE, MEMORY_FAULTS,
+    MEMORY_PAGES, PS_USER_DATA_REG, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS,
+    TABLE_SHIFT_SHIFT, TABLE_SLOT_MASK, TABLE_STRUCTURE, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER,
+    VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
+    heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -466,6 +471,13 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// User-data CBV register in [`USER_DATA_SPACE`] (`0` = `b0`, `1` = `b1` for
+    /// Pixel Shaders under unified `GlobalGfx`).
+    pub user_data_reg: u8,
+    /// Whether this shader unpacks `(shift >> 2)` & `is_structure` from bits
+    /// `28..30` of non-heap [`SLOT_TABLES`] / [`SLOT_TABLES_PS`] words and
+    /// masks heap slots by [`TABLE_SLOT_MASK`] (`LARP_PACKED_T252=1`).
+    pub packed_t252: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -555,6 +567,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let ud_reg = s.user_data_reg() as u8;
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
@@ -571,6 +584,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        user_data_reg: ud_reg,
+        packed_t252: false,
     })
 }
 
@@ -1735,6 +1750,8 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        user_data_reg: l.user_data_reg,
+        packed_t252: l.packed_t252,
     };
     Ok((shader, wave_size))
 }

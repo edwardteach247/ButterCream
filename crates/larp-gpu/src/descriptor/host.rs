@@ -450,9 +450,10 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
-    /// Shadow copy of `strides` in normal RAM so no-op writes skip touching
-    /// write-combined GPU memory (avoiding PCIe WC buffer flushes on subsequent locks).
-    strides_held: Box<[std::sync::atomic::AtomicU32]>,
+    /// Shadow copy of `strides` (`SLOT_META`, `t255`) in normal RAM so no-op writes
+    /// skip touching write-combined GPU memory AND `write_stride` / `write_shift`
+    /// compose disjoint bitfields (`0..26, 30..31` vs `27..29`) lock-free.
+    strides_held: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
@@ -899,8 +900,25 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
+        let strides_held: std::sync::Arc<[std::sync::atomic::AtomicU32]> = if strides.is_some() {
+            let len = (size as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
+            (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+        } else {
+            std::sync::Arc::new([])
+        };
+        let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
+            let s = match &strides {
+                Some((sbuf, _, sdata)) => Shifts::new_fused(
+                    buffer,
+                    data as *mut u32,
+                    sbuf.clone(),
+                    *sdata as *mut u32,
+                    std::sync::Arc::clone(&strides_held),
+                ),
+                None => Shifts::new(buffer, data as *mut u32),
+            };
+            (gpu, std::sync::Arc::new(s))
+        });
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -939,12 +957,7 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect(), Vec::new())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
-                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
-                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
-            } else {
-                Box::new([])
-            },
+            strides_held,
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -1643,6 +1656,16 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    /// Current raw-view shift (0, 4, 8, 12, or `SHIFT_STRUCTURE`) of host slot
+    /// `index` from the lock-free CPU shadow (`Shifts::held`, 1-cycle relaxed load).
+    #[inline(always)]
+    pub(crate) fn shift_of(&self, index: u32) -> u32 {
+        self.shifts
+            .as_ref()
+            .and_then(|s| s.1.held.get(index as usize))
+            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -1900,25 +1923,36 @@ impl HostHeap {
 
     #[inline]
     fn write_stride_lockfree(&self, index: u32, stride_val: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const STRIDE_BITS_MASK: u32 = larp_shader::emit::VIEW_STRIDE_BITS
+            | larp_shader::emit::VIEW_INTEGER
+            | larp_shader::emit::VIEW_SIGNED;
+        const SHIFT_META_MASK: u32 =
+            larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
-            let write_wc = if crate::perf_flags::opt_view_mirror()
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                if held.load(std::sync::atomic::Ordering::Relaxed) != stride_val {
-                    held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
-                    true
-                } else {
-                    false
+            let stride_bits = stride_val & STRIDE_BITS_MASK;
+            if let Some(held) = self.strides_held.get(index as usize) {
+                let mut cur = held.load(Relaxed);
+                loop {
+                    let next = (cur & SHIFT_META_MASK) | stride_bits;
+                    if next == cur {
+                        return;
+                    }
+                    match held.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                        Ok(_) => {
+                            // SAFETY: inside the mapping; shaders read it while we write (a
+                            // dword, either value is one the slot had).
+                            unsafe { (*data as *mut u32).add(index as usize).write_volatile(next) };
+                            return;
+                        }
+                        Err(actual) => cur = actual,
+                    }
                 }
             } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                // SAFETY: inside the mapping (`index < SLOT_STRIDES_COUNT`).
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_bits) };
             }
         }
     }
@@ -2003,27 +2037,7 @@ impl HostHeap {
     fn note_buffer_known(&self, index: u32, stride_and_kind: Option<u32>, mark_changed: bool) {
         let opt = crate::perf_flags::opt_view_mirror();
         let stride_val = stride_and_kind.unwrap_or(0);
-        if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
-        {
-            let write_wc = if opt
-                && let Some(held) = self.strides_held.get(index as usize)
-            {
-                if held.load(std::sync::atomic::Ordering::Relaxed) != stride_val {
-                    held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            };
-            if write_wc {
-                // SAFETY: inside the mapping; shaders read it while we write (a
-                // dword, either value is one the slot had).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
-            }
-        }
+        self.write_stride_lockfree(index, stride_val);
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
@@ -3823,11 +3837,15 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     /// long as any `Arc<Shifts>` (including `stage::REGION`) exists.
     buffer: B,
     card: *mut u32,
-    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
+    /// The shift each dword holds (0, 4, 8, 12, or `SHIFT_STRUCTURE`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// Phase 20B fused `SLOT_META` (`t255`) mirror: keeps `strides` buffer alive alongside
+    /// `Shifts` so both `HostHeap::set_shift` and `stage::Heap` updates fuse bits 27..29
+    /// (`VIEW_SHIFT_MASK | VIEW_STRUCTURE`) into `t255` atomically.
+    fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>)>,
 }
-// SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
-// dword has one writer at a time ([`write_shift`]).
+// SAFETY: `buffer` (and `fused_strides.0`) own the mappings for as long as `Shifts` lives;
+// a slot's shift dword has one writer at a time and `fused_strides` uses atomic CAS.
 unsafe impl Send for Shifts<ID3D12Resource> {}
 // SAFETY: as above.
 unsafe impl Sync for Shifts<ID3D12Resource> {}
@@ -3842,7 +3860,18 @@ impl<B> Shifts<B> {
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held }
+        Self { buffer, card, held, fused_strides: None }
+    }
+
+    fn new_fused(
+        buffer: B,
+        card: *mut u32,
+        strides_buf: B,
+        strides_card: *mut u32,
+        strides_held: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+    ) -> Self {
+        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        Self { buffer, card, held, fused_strides: Some((strides_buf, strides_card, strides_held)) }
     }
 }
 
@@ -3853,6 +3882,8 @@ impl<B> Shifts<B> {
 #[inline]
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
+    const SHIFT_META_MASK: u32 =
+        larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
@@ -3868,6 +3899,30 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    if let Some((_, strides_card, strides_held)) = &shifts.fused_strides
+        && let Some(sh) = strides_held.get(index as usize)
+    {
+        let shift_bits = if shift == larp_shader::emit::SHIFT_STRUCTURE {
+            larp_shader::emit::VIEW_STRUCTURE
+        } else {
+            ((shift >> 2) & 3) << larp_shader::emit::VIEW_SHIFT_SHIFT
+        };
+        let mut cur = sh.load(Relaxed);
+        loop {
+            let next = (cur & !SHIFT_META_MASK) | shift_bits;
+            if next == cur {
+                break;
+            }
+            match sh.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                Ok(_) => {
+                    // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
+                    unsafe { strides_card.add(index as usize).write_volatile(next) };
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// The report's line (diagnostics builds).
@@ -5982,5 +6037,40 @@ mod tests {
 
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fused_slot_meta_preserves_stride_and_shift_bits() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use larp_shader::emit::{
+            SHIFT_STRUCTURE, VIEW_INTEGER, VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED,
+            VIEW_STRIDE_BITS, VIEW_STRUCTURE,
+        };
+
+        let mut shift_mem = vec![0u32; 64].into_boxed_slice();
+        let mut stride_mem = vec![0u32; 64].into_boxed_slice();
+        let shift_ptr = shift_mem.as_mut_ptr();
+        let stride_ptr = stride_mem.as_mut_ptr();
+        let held: Arc<[AtomicU32]> = (0..64).map(|_| AtomicU32::new(0)).collect();
+        // Pre-populate stride=16 + VIEW_INTEGER | VIEW_SIGNED at slot 5.
+        let initial_stride = 16u32 | VIEW_INTEGER | VIEW_SIGNED;
+        held[5].store(initial_stride, Ordering::Relaxed);
+        unsafe { stride_ptr.add(5).write_volatile(initial_stride) };
+
+        let shifts = Shifts::new_fused((), shift_ptr, (), stride_ptr, Arc::clone(&held));
+        write_shift(Some(&shifts), 5, 12);
+        let w = unsafe { stride_ptr.add(5).read_volatile() };
+        assert_eq!(w & VIEW_STRIDE_BITS, 16);
+        assert_eq!(w & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!((w >> (VIEW_SHIFT_SHIFT - 2)) & 12, 12);
+        assert_eq!(w & VIEW_STRUCTURE, 0);
+
+        write_shift(Some(&shifts), 5, SHIFT_STRUCTURE);
+        let w2 = unsafe { stride_ptr.add(5).read_volatile() };
+        assert_eq!(w2 & VIEW_STRIDE_BITS, 16);
+        assert_eq!(w2 & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!(w2 & VIEW_SHIFT_MASK, 0);
+        assert_eq!(w2 & VIEW_STRUCTURE, VIEW_STRUCTURE);
     }
 }

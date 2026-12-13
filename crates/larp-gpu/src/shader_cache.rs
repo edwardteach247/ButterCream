@@ -26,7 +26,7 @@ use larp_shader::{HwStage, RootType};
 /// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 /// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
 const CACHE_VERSION: u32 = 2;
 
@@ -348,6 +348,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, entry);
     }
     word(&mut out, s.global_samplers_mask);
+    word(&mut out, u32::from(s.user_data_reg) | (u32::from(s.packed_t252) << 8));
     out
 }
 
@@ -434,10 +435,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     let global_samplers_mask = r.word()?;
+    let meta = r.word()?;
+    let user_data_reg = (meta & 0xFF) as u8;
+    let packed_t252 = (meta >> 8) & 1 != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
         user_data,
+        user_data_reg,
+        packed_t252,
         samplers,
         static_samplers,
         global_samplers_mask,
@@ -461,6 +467,8 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
         stage: HwStage::Ps,
         dxil: payload.clone(),
         user_data: Vec::new(),
+        user_data_reg: larp_shader::emit::PS_USER_DATA_REG as u8,
+        packed_t252: true,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         global_samplers_mask: 0,
@@ -481,6 +489,8 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
     assert_eq!(&enc[off..off + payload.len()], payload.as_slice());
     let dec = decode(&enc).expect("decode round-trip");
     assert_eq!(dec.dxil, payload);
+    assert_eq!(u32::from(dec.user_data_reg), larp_shader::emit::PS_USER_DATA_REG);
+    assert!(dec.packed_t252);
 }
 
 #[cfg(test)]

@@ -565,21 +565,97 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        let mut memo: Map<Bool, Bool> = Map::default();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                memo.clear();
-                b = self.restrict(b, v, true, &mut memo);
-            } else if self.implies(known, nx) {
-                memo.clear();
-                b = self.restrict(b, v, false, &mut memo);
+    /// `b` with each atom that `known` decides replaced by its value, in a single
+    /// antichain frontier walk over `known` + one memoized restriction pass over `b`
+    /// (replacing O(V * |b|) repeated `implies` + `restrict` traversals).
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        if known == Bool::FALSE {
+            // Vacuously implies every atom true (matches `implies(FALSE, x) == true`).
+            let mut memo: Map<Bool, Bool> = Map::default();
+            return self.restrict_all_true(b, &mut memo);
+        }
+        // Extract all atoms forced to a constant by `known` in one antichain sweep:
+        // `frontier` holds the active non-FALSE ROBDD nodes ordered by variable id.
+        let mut forced: Map<u32, bool> = Map::default();
+        let mut frontier: Vec<(u32, Bool)> = vec![(self.nodes[known.0 as usize].0, known)];
+        let mut next: Vec<(u32, Bool)> = Vec::new();
+        while !frontier.is_empty() {
+            let min_v = frontier.iter().map(|&(v, _)| v).min().unwrap();
+            if min_v == TERMINAL {
+                break;
+            }
+            let all_at_min = frontier.iter().all(|&(v, _)| v == min_v);
+            let mut all_lo_false = all_at_min;
+            let mut all_hi_false = all_at_min;
+            next.clear();
+            for &(v, node) in &frontier {
+                if v == min_v {
+                    let (_, lo, hi) = self.nodes[node.0 as usize];
+                    if lo != Bool::FALSE {
+                        all_lo_false = false;
+                        next.push((self.nodes[lo.0 as usize].0, lo));
+                    }
+                    if hi != Bool::FALSE {
+                        all_hi_false = false;
+                        next.push((self.nodes[hi.0 as usize].0, hi));
+                    }
+                } else {
+                    next.push((v, node));
+                }
+            }
+            if all_lo_false {
+                forced.insert(min_v, true);
+            } else if all_hi_false {
+                forced.insert(min_v, false);
+            }
+            next.sort_unstable();
+            next.dedup();
+            std::mem::swap(&mut frontier, &mut next);
+            if frontier.iter().any(|&(_, n)| n == Bool::TRUE) {
+                // Once Bool::TRUE is reachable, every larger variable can be skipped.
+                break;
             }
         }
-        b
+        if forced.is_empty() {
+            return b;
+        }
+        let mut memo: Map<Bool, Bool> = Map::default();
+        self.restrict_many(b, &forced, &mut memo)
+    }
+
+    fn restrict_all_true(&mut self, b: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        let (bv, _, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = self.restrict_all_true(hi, memo);
+        memo.insert(b, r);
+        r
+    }
+
+    fn restrict_many(&mut self, b: Bool, forced: &Map<u32, bool>, memo: &mut Map<Bool, Bool>) -> Bool {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = if let Some(&val) = forced.get(&bv) {
+            self.restrict_many(if val { hi } else { lo }, forced, memo)
+        } else {
+            let l = self.restrict_many(lo, forced, memo);
+            let h = self.restrict_many(hi, forced, memo);
+            self.mk(bv, l, h)
+        };
+        memo.insert(b, r);
+        r
     }
 }
 
@@ -1866,5 +1942,81 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod given_tests {
+    use super::*;
+
+    fn given_reference(bools: &mut Bools, mut b: Bool, known: Bool) -> Bool {
+        let mut memo: Map<Bool, Bool> = Map::default();
+        for v in bools.vars(b) {
+            let x = bools.mk(v, Bool::FALSE, Bool::TRUE);
+            let nx = bools.not(x);
+            if bools.implies(known, x) {
+                memo.clear();
+                b = bools.restrict(b, v, true, &mut memo);
+            } else if bools.implies(known, nx) {
+                memo.clear();
+                b = bools.restrict(b, v, false, &mut memo);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn single_pass_given_matches_reference_exhaustively() {
+        let mut bools = Bools::new();
+        let vars: Vec<Bool> = (0..6u32)
+            .map(|i| bools.atom(Atom::Lane(Value(i)), i as usize))
+            .collect();
+        // Build a rich pool of non-trivial BDDs (including non-spine cut-vertex cases).
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        for &v in &vars {
+            pool.push(v);
+            pool.push(bools.not(v));
+        }
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..80 {
+            let a = pool[(next_u64() as usize) % pool.len()];
+            let b = pool[(next_u64() as usize) % pool.len()];
+            let combined = match next_u64() % 4 {
+                0 => bools.and(a, b),
+                1 => bools.or(a, b),
+                2 => bools.not(a),
+                _ => {
+                    let c = pool[(next_u64() as usize) % pool.len()];
+                    bools.ite(a, b, c)
+                }
+            };
+            pool.push(combined);
+        }
+        // Specific non-spine diamond: (a & b & c) | (!a & d & c) forces c=true while skipping b/d.
+        let t1 = bools.and(vars[0], vars[1]);
+        let t1 = bools.and(t1, vars[4]);
+        let na = bools.not(vars[0]);
+        let t2 = bools.and(na, vars[2]);
+        let t2 = bools.and(t2, vars[4]);
+        let diamond = bools.or(t1, t2);
+        pool.push(diamond);
+
+        for _ in 0..1000 {
+            let b = pool[(next_u64() as usize) % pool.len()];
+            let known = pool[(next_u64() as usize) % pool.len()];
+            let got = bools.given(b, known);
+            let want = given_reference(&mut bools, b, known);
+            assert_eq!(got, want, "given mismatch for b={b:?} known={known:?}");
+        }
+        // Explicitly test the diamond with every target in pool.
+        for &b in &pool {
+            assert_eq!(bools.given(b, diamond), given_reference(&mut bools, b, diamond));
+        }
     }
 }

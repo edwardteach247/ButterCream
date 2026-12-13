@@ -459,10 +459,35 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream up to `expected` bytes using thread-local
+/// `libdeflate 1.27` with a single pre-sized buffer (eliminating `Vec::resize`
+/// zero-fill churn on shader decode), falling back to incremental `zlib_rs`
+/// only when `expected` is disproportionately larger than `source` (zip-bomb
+/// defense on untrusted headers).
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
+    // Fast single-shot libdeflate path for all plausible XBCH shader blobs.
+    if expected <= source.len().saturating_mul(64).max(65_536) {
+        thread_local! {
+            static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+                std::cell::RefCell::new(larp_deflate::Decompressor::new());
+        }
+        let fast = DECOMP.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let d = guard.as_mut()?;
+            let mut out = Vec::with_capacity(expected);
+            // SAFETY: libdeflate writes `written` bytes into `out[..expected]`
+            // without reading uninitialized memory; on error or short output
+            // `out` is dropped before returning `None`.
+            unsafe { out.set_len(expected) };
+            match d.zlib(source, &mut out) {
+                Ok(written) if written == expected => Some(Some(out)),
+                _ => Some(None),
+            }
+        });
+        if let Some(result) = fast {
+            return result;
+        }
+    }
     let mut state = zlib_rs::Inflate::new(true, 15);
     let mut out = Vec::new();
     let (mut in_pos, mut out_pos) = (0usize, 0usize);

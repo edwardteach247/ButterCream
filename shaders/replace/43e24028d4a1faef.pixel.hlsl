@@ -39,7 +39,7 @@ static const uint RAW_MAX_OFFSET   = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
@@ -56,7 +56,7 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
+    base_off = hi ? (w << 4u) : WaveReadLaneFirst(t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u));
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
@@ -97,16 +97,16 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint tabA   = WaveReadLaneFirst(ud[2].x);
+    const uint tabB   = WaveReadLaneFirst(ud[2].y);
+    const uint tabC   = WaveReadLaneFirst(ud[2].z);
+    const uint matOff = WaveReadLaneFirst(ud[3].z);
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
-    uint4 m0 = matBuf.Load4(raw_off(matBase, matOff));
-    uint2 m1 = matBuf.Load2(raw_off(matBase, matOff + 16u));
+    uint4 m0 = WaveReadLaneFirst(matBuf.Load4(raw_off(matBase, matOff)));
+    uint2 m1 = WaveReadLaneFirst(matBuf.Load2(raw_off(matBase, matOff + 16u)));
 
     // 2. Issue primary material texture fetches early to hide texture latency.
     Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(m0.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
@@ -127,10 +127,10 @@ PSOutput main(PSInput input)
     // 3. Camera/screen parameters (tabB + 96) and camera world pos (tabB + 160).
     uint camBase;
     ByteAddressBuffer camBuf = open_raw(tabB, 96u, camBase);
-    float4 c16 = asfloat(camBuf.Load4(raw_off(camBase, 16u)));
-    float4 c32 = asfloat(camBuf.Load4(raw_off(camBase, 32u))); // .xy = +32, .zw = +40..44
-    float  c48 = asfloat(camBuf.Load(raw_off(camBase, 48u)));  // +48
-    float4 c68 = asfloat(camBuf.Load4(raw_off(camBase, 68u))); // width, height, invW, invH
+    float4 c16 = asfloat(WaveReadLaneFirst(camBuf.Load4(raw_off(camBase, 16u))));
+    float4 c32 = asfloat(WaveReadLaneFirst(camBuf.Load4(raw_off(camBase, 32u)))); // .xy = +32, .zw = +40..44
+    float  c48 = asfloat(WaveReadLaneFirst(camBuf.Load(raw_off(camBase, 48u))));  // +48
+    float4 c68 = asfloat(WaveReadLaneFirst(camBuf.Load4(raw_off(camBase, 68u)))); // width, height, invW, invH
 
     float ndcX = mad(input.pos.x * 2.0f, c68.z, -1.0f);
     float ndcY = mad(-input.pos.y * 2.0f, c68.w, 1.0f);
@@ -142,20 +142,20 @@ PSOutput main(PSInput input)
 
     uint cbB160Base;
     ByteAddressBuffer cbB160 = open_cbv(tabB, 160u, cbB160Base);
-    float3 camPos = asfloat(cbB160.Load3(min(cbB160Base + 192u, RAW_MAX_OFFSET)));
+    float3 camPos = asfloat(WaveReadLaneFirst(cbB160.Load3(min(cbB160Base + 192u, RAW_MAX_OFFSET))));
     float3 relPos = input.tc3 - camPos;
 
     // 4. Wetness / rain shadow occlusion (tabA + 1600).
     uint buf1600Base;
     ByteAddressBuffer bufA1600 = open_raw(tabA, 1600u, buf1600Base);
-    uint2 r532 = bufA1600.Load2(raw_off(buf1600Base, 532u));
-    uint  p504 = bufA1600.Load(raw_off(buf1600Base, 504u));
+    uint2 r532 = WaveReadLaneFirst(bufA1600.Load2(raw_off(buf1600Base, 532u)));
+    uint  p504 = WaveReadLaneFirst(bufA1600.Load(raw_off(buf1600Base, 504u)));
     float rainOcc;
     if ((r532.x & 1u) != 0u)
     {
-        float4 p172 = asfloat(bufA1600.Load4(raw_off(buf1600Base, 172u)));
-        float2 p188 = asfloat(bufA1600.Load2(raw_off(buf1600Base, 188u)));
-        uint2  p468 = bufA1600.Load2(raw_off(buf1600Base, 468u));
+        float4 p172 = asfloat(WaveReadLaneFirst(bufA1600.Load4(raw_off(buf1600Base, 172u))));
+        float2 p188 = asfloat(WaveReadLaneFirst(bufA1600.Load2(raw_off(buf1600Base, 188u))));
+        uint2  p468 = WaveReadLaneFirst(bufA1600.Load2(raw_off(buf1600Base, 468u)));
 
         float2 rainUV = float2(mad(p172.x, relPos.x, p172.w), mad(p172.y, relPos.y, p188.x));
         float  rainZ  = saturate(mad(p172.z, relPos.z, p188.y));

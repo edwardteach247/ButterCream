@@ -40,7 +40,7 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
 }
 
 uint view_slot(uint table_base, uint byte_off)
@@ -60,13 +60,13 @@ ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
 
 uint raw_shift(uint word)
 {
-    return t_shifts.Load(min(word, SHIFT_MAX_SLOT) << 2u);
+    return WaveReadLaneFirst(t_shifts.Load(min(word, SHIFT_MAX_SLOT) << 2u));
 }
 
-#define CB4(off) asfloat(cb.Load4(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB3(off) asfloat(cb.Load3(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB2(off) asfloat(cb.Load2(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB1(off) asfloat(cb.Load(min(cbBase + (off##u), RAW_MAX_OFFSET)))
+#define CB4(off) asfloat(WaveReadLaneFirst(cb.Load4(min(cbBase + (off##u), RAW_MAX_OFFSET))))
+#define CB3(off) asfloat(WaveReadLaneFirst(cb.Load3(min(cbBase + (off##u), RAW_MAX_OFFSET))))
+#define CB2(off) asfloat(WaveReadLaneFirst(cb.Load2(min(cbBase + (off##u), RAW_MAX_OFFSET))))
+#define CB1(off) asfloat(WaveReadLaneFirst(cb.Load(min(cbBase + (off##u), RAW_MAX_OFFSET))))
 
 float med3(float x, float a, float b)
 {
@@ -101,8 +101,8 @@ struct PSInput
 
 float4 main(PSInput inp) : SV_Target0
 {
-    const uint tabA = ud[2].x;
-    const uint tabB = ud[2].y;
+    const uint tabA = WaveReadLaneFirst(ud[2].x);
+    const uint tabB = WaveReadLaneFirst(ud[2].y);
     const float2 uv = inp.tc0.xy;
 
     // Main post-process constant buffer (table B + 0x540).

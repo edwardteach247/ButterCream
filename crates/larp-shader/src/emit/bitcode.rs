@@ -749,6 +749,42 @@ impl Module {
         g
     }
 
+    /// Statically proves that integer value `v` is always even (bit 0 == 0),
+    /// conservatively returning `false` on unknown/complex ops. Used to emit
+    /// native SM 6.2 `rawBufferStore.i16` on guaranteed 2-byte-aligned offsets.
+    pub(crate) fn is_known_even(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(c) => matches!(self.consts.get(c as usize), Some((_, Const::Int(k))) if (*k & 1) == 0),
+            V::Inst(i) if depth > 0 => match &self.insts[i as usize].op {
+                Op::Bin(Bin::Shl, _, shift) => matches!(
+                    shift,
+                    V::Const(c) if matches!(self.consts.get(*c as usize), Some((_, Const::Int(s))) if *s >= 1 && *s < 32)
+                ),
+                Op::Bin(Bin::Mul | Bin::And, a, b) => {
+                    self.is_known_even(*a, depth - 1) || self.is_known_even(*b, depth - 1)
+                }
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b) => {
+                    self.is_known_even(*a, depth - 1) && self.is_known_even(*b, depth - 1)
+                }
+                Op::Select(_, t, f) => {
+                    self.is_known_even(*t, depth - 1) && self.is_known_even(*f, depth - 1)
+                }
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.len() == 3
+                        && matches!(
+                            args[0],
+                            V::Const(c) if matches!(self.consts.get(c as usize), Some((_, Const::Int(39 | 40))))
+                        ) =>
+                {
+                    self.is_known_even(args[1], depth - 1) && self.is_known_even(args[2], depth - 1)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1

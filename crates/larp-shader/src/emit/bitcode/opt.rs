@@ -60,8 +60,8 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 use crate::emit::shader::{
-    CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
-    SLOT_TABLES, USER_DATA_SPACE,
+    CONSTANTS_REACH, PS_USER_DATA_REG, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, USER_DATA_SPACE,
 };
 
 /// Dead-code elimination.
@@ -4475,7 +4475,10 @@ impl Module {
     fn host_table_slot(&self, handle: V) -> Option<u8> {
         let (reg, space, class) = self.singleton_binding(handle)?;
         let reg = u8::try_from(reg).ok()?;
-        (matches!(reg, SLOT_TABLES | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES)
+        (matches!(
+            reg,
+            SLOT_TABLES | SLOT_TABLES_PS | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES
+        )
             && space == u64::from(ROOT_CBV_SPACE)
             && class == 0)
             .then_some(reg)
@@ -4547,7 +4550,7 @@ impl Module {
             && self.int_k(V::Const(*kind)) == Some((8, 0))
             && matches!(
                 slot_u8,
-                SLOT_TABLES | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES
+                SLOT_TABLES | SLOT_TABLES_PS | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES
             )
     }
 
@@ -4635,7 +4638,10 @@ impl Module {
     }
 
     fn is_table_entry(&self, v: V, depth: u32) -> bool {
-        if self.host_table_dword(v) == Some(SLOT_TABLES)
+        if matches!(
+            self.host_table_dword(v),
+            Some(SLOT_TABLES | SLOT_TABLES_PS)
+        )
             || self
                 .int_k(v)
                 .is_some_and(|(bits, value)| bits == 32 && value >> 31 == 0)
@@ -4661,7 +4667,12 @@ impl Module {
 
     fn userdata_row(&self, v: V) -> bool {
         matches!(self.call_args(v, "dx.op.cbufferLoadLegacy.i32"), Some([_, h, row])
-            if self.singleton_binding(*h) == Some((0, u64::from(USER_DATA_SPACE), 2))
+            if matches!(
+                self.singleton_binding(*h),
+                Some((reg, space, 2))
+                    if (reg == 0 || reg == u64::from(PS_USER_DATA_REG))
+                        && space == u64::from(USER_DATA_SPACE)
+            )
                 && self.int_k(*row).is_some())
     }
 
@@ -4759,7 +4770,10 @@ impl Module {
             }
             let r = u8::try_from(reg(0)?).ok()?;
             Some(
-                matches!(r, SLOT_TABLES | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES)
+                matches!(
+                    r,
+                    SLOT_TABLES | SLOT_TABLES_PS | SLOT_SHIFTS | SLOT_MEMORY | SLOT_STRIDES
+                )
                     && reg(2)? == u64::from(ROOT_CBV_SPACE)
                     && reg(3)? == 0,
             )
@@ -4894,7 +4908,7 @@ impl Module {
                     [_, h, at, unused, load_mask, _],
                 ) if self.undef_value(*unused) && at != unused => {
                     let slot = self.host_table_slot(*h)?;
-                    let safe = if slot == SLOT_TABLES {
+                    let safe = if matches!(slot, SLOT_TABLES | SLOT_TABLES_PS) {
                         matches!(self.int_k(*load_mask), Some((8, 1 | 3 | 7 | 15)))
                             && self.fixed_table_offset(*at)
                     } else {
