@@ -491,6 +491,16 @@ pub(crate) fn own_moves(host: &Host) -> bool {
     mode() == Mode::Live && parts().1 && side(host).is_some_and(|s| s.own_queue.is_some())
 }
 
+/// Returns a clone of the `own` direct queue when `LARP_PRESENT_QUEUE=1` (part `own`) is live,
+/// allowing `Host`'s async upload queue (`LARP_ASYNC_UPLOAD_QUEUE=1`) to reuse it instead of
+/// creating an extra `DIRECT` command queue.
+pub(crate) fn own_queue(host: &Host) -> Option<ID3D12CommandQueue> {
+    if !own_moves(host) {
+        return None;
+    }
+    side(host).and_then(|s| s.own_queue.clone())
+}
+
 /// Executes a closed first-fill texture upload list (leaving textures in `COMMON`) on `own_queue`,
 /// orders both graphics & compute queues behind `own` fence, and records a tiny graphics-queue
 /// transition from `COMMON` to `read`.

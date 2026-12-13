@@ -8487,6 +8487,7 @@ impl State {
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
                         return false;
                     };
+                    list.note_rt_read();
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
@@ -8495,6 +8496,7 @@ impl State {
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
                     let Some(gpu) = crate::rt::counters() else { return false };
+                    list.note_rt_read();
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;

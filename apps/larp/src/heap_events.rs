@@ -278,7 +278,42 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
-    original()
+    let result = original();
+    if let Some((t, image)) = TABLE.get() {
+        // SAFETY: `original()` (`frameheap_flip`) just rotated `g_frameheap_base[h]`
+        // to the newly-active frame's buffer while the render thread is still idle.
+        // Publish Frame Heaps 1–3 active slices so `17E-1` selective ReBAR always
+        // sees `current` = newly-active frame and `prev_rings[0]` = frame that just
+        // finished flipping (after `flip_ranges` flushed its `Event::Flip` tail!).
+        unsafe { publish_active_frame_heaps(t, *image) };
+    }
+    result
+}
+
+/// Publishes the newly-active `(base, size, count)` slices of Frame Heaps 1–3
+/// (`f.written_back`) into `larp_gpu::heapfeed` right after `frameheap_flip()`
+/// rotates `g_frameheap_base[h]` (`17E-1` selective ReBAR during frame-ahead).
+///
+/// # Safety
+/// `t` is the table of the image at `image`, whose frame heaps are laid out,
+/// called on the update thread right after `frameheap_flip()` with the render
+/// thread idle.
+unsafe fn publish_active_frame_heaps(t: &HeapEvents, image: usize) {
+    let f = &t.frame_heaps;
+    let mut fh_slots = [(0usize, 0usize, 0usize); 3];
+    for (slot, &heap) in fh_slots.iter_mut().zip(&f.written_back) {
+        // SAFETY: by the contract, 8 bytes per heap for `base` and 4 bytes per
+        // heap for `sizes` and `counts`.
+        let (base, size, count) = unsafe {
+            (
+                global::<usize>(image + f.base + size_of::<u64>() * heap),
+                global::<u32>(image + f.sizes + size_of::<u32>() * heap) as usize,
+                global::<u32>(image + f.counts + size_of::<u32>() * heap) as usize,
+            )
+        };
+        *slot = (base, size, count);
+    }
+    heapfeed::publish_frame_heap_slots(&fh_slots);
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the

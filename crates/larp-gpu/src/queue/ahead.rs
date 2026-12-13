@@ -1,12 +1,17 @@
 //! `LARP_FRAME_AHEAD=1|verify|0` (default ON = `1`; `0`/`off` disables): lets
 //! the title's render thread advance up to 1 frame ahead of GPU completion once
 //! frame N-1's present fence signal is in the late-submission line with zero
-//! flights ahead of it that still write back to title memory ("strict" release
-//! point).
+//! flights ahead of it that still have unsettled raw write-backs into title
+//! memory ("strict" release point; under `17E-2` `LARP_AHEAD_UNBLOCK_READBACKS=1`,
+//! host-only `texture_backs` and on-demand-settled `readback_backs` are excluded
+//! from `flight_effects()`, while raw readbacks remain guarded by `ahead_strict`
+//! and [`landing`]).
 //!
 //! GPU-side `ID3D12CommandQueue::Wait` barriers guard the first copy-queue send
 //! and first cross-queue send after a release so frame N+1 never overwrites GPU
-//! buffers frame N-1 is still reading, while the CPU render thread does not stall.
+//! buffers frame N-1 is still reading (while `17E-1` `LARP_AHEAD_SELECTIVE_REBAR=1`
+//! keeps verified 3-buffered Frame Heaps 1–3 on direct ReBAR when disjoint from
+//! the previous 2 frames), while the CPU render thread does not stall.
 //! Any of the 5 must-be-zero hazard checks automatically falls back to the title's
 //! normal fence wait for the rest of the run.
 //!
@@ -142,6 +147,14 @@ const Z_MARKER: usize = 2;
 const Z_DEPTH: usize = 3;
 const Z_FENCE: usize = 4;
 static HAZARDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+#[cfg(feature = "diagnostics")]
+static DIAG_EARLY_RELEASES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static DIAG_BLOCKED_EFFECTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static DIAG_BLOCKED_DEPTH: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static DIAG_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn hazard(i: usize, what: std::fmt::Arguments) {
     let count = HAZARDS[i].fetch_add(1, Relaxed);
@@ -218,6 +231,25 @@ pub(crate) fn note_frame_draws(draws: u64) {
         && crate::pipeline::making() == 0
     {
         WORLD_READY.store(true, Release);
+    }
+    #[cfg(feature = "diagnostics")]
+    if on() {
+        let f = DIAG_FRAMES.fetch_add(1, Relaxed) + 1;
+        if f % 120 == 0 {
+            let early = DIAG_EARLY_RELEASES.load(Relaxed);
+            let blk_eff = DIAG_BLOCKED_EFFECTS.load(Relaxed);
+            let blk_dep = DIAG_BLOCKED_DEPTH.load(Relaxed);
+            let h = HAZARDS.each_ref().map(|a| a.load(Relaxed));
+            tracing::debug!(
+                frames = f,
+                world_ready = WORLD_READY.load(Relaxed),
+                early_releases = early,
+                blocked_effects = blk_eff,
+                blocked_depth = blk_dep,
+                hazards = ?h,
+                "frame ahead (LARP_FRAME_AHEAD) diag summary"
+            );
+        }
     }
 }
 
@@ -408,11 +440,17 @@ fn try_release(value: u64, take: bool) -> bool {
     }
     let fence = present();
     if fence == 0 || crate::host::ahead_strict(fence, value) != Some(true) {
+        #[cfg(feature = "diagnostics")]
+        if fence != 0 {
+            DIAG_BLOCKED_EFFECTS.fetch_add(1, Relaxed);
+        }
         return false;
     }
     if let Some((other, _)) = outstanding()
         && other != value
     {
+        #[cfg(feature = "diagnostics")]
+        DIAG_BLOCKED_DEPTH.fetch_add(1, Relaxed);
         return false;
     }
     let targets = with(|s| {
@@ -434,6 +472,8 @@ fn try_release(value: u64, take: bool) -> bool {
     }
     RELEASED.store(value, Release);
     PRESENTS_SINCE.store(0, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    DIAG_EARLY_RELEASES.fetch_add(1, Relaxed);
     take
 }
 
@@ -489,6 +529,11 @@ pub(crate) fn queue_barrier(queue: usize, completed: [u64; 2]) -> Option<u64> {
     (mode() == ONE).then_some(targets[other])
 }
 
+/// Verifies under `LINE.lock()` that no flight with `flight.effects == true`
+/// (matching the exact `flight_effects()` predicate checked by `ahead_strict`:
+/// raw title-memory write-backs; excluding host-only `texture_backs` and, when
+/// `LARP_AHEAD_UNBLOCK_READBACKS=1`, on-demand-settled `readback_backs`) is
+/// landing ahead of an already-released present fence `value`.
 pub(crate) fn landing(effects_before: impl FnOnce(usize, u64) -> bool) {
     let Some((value, _)) = outstanding() else { return };
     let fence = present();

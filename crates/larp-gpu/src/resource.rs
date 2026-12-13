@@ -1356,6 +1356,10 @@ pub(crate) struct HostTexture {
     /// Allows `HostList::uses` to skip locking `deferred.wrote` on the 99.5% of write
     /// textures that the CPU never reads back (`LARP_UAV_USES_FAST=1`).
     copyback_tracked: std::sync::atomic::AtomicBool,
+    /// True once a shader/UAV view of this host texture has ever been mirrored
+    /// into a shader-visible title descriptor heap slot (`0..count`), so shaders
+    /// could index it bindlessly without naming it in `Touch::textures` (`17D-A2`).
+    ever_in_bindless_heap: std::sync::atomic::AtomicBool,
     /// Pins a loaded handle's `Hosted` alive until after `self.texture` drops
     /// (declared AFTER `texture` so `ID3D12Resource::drop` releases its COM ref
     /// first, letting `Hosted::drop` -> `texheap::make::park` observe `refs == 1`).
@@ -2234,8 +2238,25 @@ impl HostTexture {
             aliased: false,
             rest: None,
             copyback_tracked: std::sync::atomic::AtomicBool::new(false),
+            ever_in_bindless_heap: std::sync::atomic::AtomicBool::new(false),
             _hosted: None,
         }
+    }
+
+    /// Marks that a shader/UAV view of this texture has been mirrored into a
+    /// shader-visible title descriptor heap slot (`0..count`) (`17D-A2`).
+    #[inline]
+    pub(crate) fn mark_in_bindless_heap(&self) {
+        if !self.ever_in_bindless_heap.load(std::sync::atomic::Ordering::Relaxed) {
+            self.ever_in_bindless_heap.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether a shader/UAV view of this texture has ever been mirrored into a
+    /// shader-visible title descriptor heap slot (`17D-A2`).
+    #[inline]
+    pub(crate) fn ever_in_bindless_heap(&self) -> bool {
+        self.ever_in_bindless_heap.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Marks this host texture as having a CPU readback buffer (`crate::copyback::buffers`).
