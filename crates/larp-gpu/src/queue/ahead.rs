@@ -103,6 +103,13 @@ fn present() -> usize {
     PRESENT.load(Relaxed)
 }
 
+/// Returns `true` when `addr` is the title's registered frame-present fence,
+/// so cross-signal submit coalescing never merges Frame `N+1` ahead of Frame `N`'s
+/// present fence (`Phase 17C-2` Guard #2).
+pub(crate) fn is_present_fence(addr: usize) -> bool {
+    addr != 0 && addr == present()
+}
+
 fn present_value() -> Option<u64> {
     match present() {
         0 => None,

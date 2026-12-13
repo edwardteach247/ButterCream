@@ -8423,6 +8423,7 @@ MemoryBlock::MemoryBlock(
 
 extern "C" ID3D12Heap* larp_texheap_take_spare(UINT64 size, UINT64 alignment, UINT32 flags);
 extern "C" int larp_texheap_return_heap(ID3D12Heap* heap, UINT64 size, UINT64 alignment, UINT32 flags);
+extern "C" void larp_texheap_record_sync_create_heap(UINT64 us, UINT64 bytes);
 
 MemoryBlock::~MemoryBlock()
 {
@@ -8479,6 +8480,10 @@ HRESULT MemoryBlock::Init(
     }
     if (m_Heap == NULL)
     {
+#ifdef _WIN32
+        LARGE_INTEGER qpcStart = {};
+        QueryPerformanceCounter(&qpcStart);
+#endif
 #ifdef __ID3D12Device4_INTERFACE_DEFINED__
         ID3D12Device4* const device4 = m_Allocator->GetDevice4();
         if (device4)
@@ -8491,6 +8496,19 @@ HRESULT MemoryBlock::Init(
             else
                 hr = E_NOINTERFACE;
         }
+#ifdef _WIN32
+        LARGE_INTEGER qpcEnd = {};
+        LARGE_INTEGER qpcFreq = {};
+        QueryPerformanceCounter(&qpcEnd);
+        QueryPerformanceFrequency(&qpcFreq);
+        if (qpcFreq.QuadPart > 0 && qpcEnd.QuadPart >= qpcStart.QuadPart)
+        {
+            const UINT64 ticks = static_cast<UINT64>(qpcEnd.QuadPart - qpcStart.QuadPart);
+            const UINT64 freq = static_cast<UINT64>(qpcFreq.QuadPart);
+            const UINT64 us = (ticks / freq) * 1000000ULL + ((ticks % freq) * 1000000ULL) / freq;
+            larp_texheap_record_sync_create_heap(us, heapDesc.SizeInBytes);
+        }
+#endif
     }
 
     if (SUCCEEDED(hr))

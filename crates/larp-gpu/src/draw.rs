@@ -3608,6 +3608,24 @@ fn heap_pass_async_enabled() -> bool {
     })
 }
 
+/// `LARP_HEAP_PASS_PREWARM` (default ON; `0`/`off`/`false`/`no` disables):
+/// incrementally mirrors cold buffer descriptors on `larp-heap-pass` during
+/// the loading screen (`world_frames_drawn() == 0`) so World Frame 0 runs a
+/// small incremental delta (~1–3 ms) instead of an 85k–90k-slot `all=true` cliff.
+fn heap_pass_prewarm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_HEAP_PASS_PREWARM").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        if !on {
+            tracing::info!("LARP_HEAP_PASS_PREWARM=0: loading-screen heap_pass prewarm disabled");
+        }
+        on
+    })
+}
+
 /// `LARP_VIEW_PASS_CATCHUP` (default ON; `0`/`off` disables; `DropItLikeItsHot`
 /// `viewpass.rs` adapted onto `LARP_HEAP_PASS_ASYNC`): catches up mid-frame
 /// buffer descriptor writes after the frame's async heap pass claimed its stamp,
@@ -3638,6 +3656,7 @@ static ASYNC_HEAP_LAST_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic:
 
 struct AsyncHeapState {
     queue: std::collections::VecDeque<(usize, u64, u64)>,
+    busy: bool,
     completed: u64,
     pending_refresh: Option<(u64, u64, std::sync::Arc<crate::host::HeapPassSpans>)>,
     /// Last active shader-visible view heap (one owned ref held across frames
@@ -3658,6 +3677,7 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
         let worker: &'static AsyncHeapWorker = Box::leak(Box::new(AsyncHeapWorker {
             state: std::sync::Mutex::new(AsyncHeapState {
                 queue: std::collections::VecDeque::new(),
+                busy: false,
                 completed: 0,
                 pending_refresh: None,
                 last_heap: 0,
@@ -3681,6 +3701,7 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                     let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(job) = st.queue.pop_front() {
+                            st.busy = true;
                             break job;
                         }
                         st = worker.work_cond.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -3691,19 +3712,36 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                 let result = heap.host().map(|host| run_heap_pass_core(heap, host, frame));
                 {
                     let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((spans, ..)) = result.as_ref() {
-                        st.pending_refresh = Some((stamp, frame, spans.clone()));
-                        ASYNC_HEAP_PENDING_REFRESH.store(true, Ordering::Release);
+                    // `stamp == 0` is a loading-screen prewarm (`prewarm_heap_pass_tick`):
+                    // mirror cold buffer slots into `Picks` and advance `picks.passes`
+                    // without touching `pending_refresh` or `ASYNC_HEAP_COMPLETED`.
+                    if stamp != 0 {
+                        if let Some((spans, ..)) = result.as_ref() {
+                            st.pending_refresh = Some((stamp, frame, spans.clone()));
+                            ASYNC_HEAP_PENDING_REFRESH.store(true, Ordering::Release);
+                        }
+                        if stamp > st.completed {
+                            st.completed = stamp;
+                            ASYNC_HEAP_COMPLETED.store(stamp, Ordering::Release);
+                        }
                     }
-                    if stamp > st.completed {
-                        st.completed = stamp;
-                        ASYNC_HEAP_COMPLETED.store(stamp, Ordering::Release);
-                    }
+                    st.busy = false;
                     worker.done_cond.notify_all();
                 }
                 crate::descriptor::release_heap(heap_this);
                 if let Some((spans, slots_len, started, t_collect, t_pool, t_mirror, all)) = result {
-                    record_heap_pass_stats(frame, slots_len, &spans, started, t_collect, t_pool, t_mirror, all);
+                    if stamp != 0 {
+                        record_heap_pass_stats(frame, slots_len, &spans, started, t_collect, t_pool, t_mirror, all);
+                    } else if slots_len > 0 {
+                        tracing::debug!(
+                            frame,
+                            all,
+                            slots = slots_len,
+                            spans = spans.all.len(),
+                            ms = started.elapsed().as_millis(),
+                            "heap_pass: load-screen prewarm completed"
+                        );
+                    }
                 }
             }
         });
@@ -3718,6 +3756,59 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
             }
         }
     })
+}
+
+/// Periodic loading-screen tick (called from `Host::present` every ~250 ms
+/// while `world_frames_drawn() == 0`) that pre-mirrors cold buffer views on
+/// `larp-heap-pass` (`stamp = 0`) so World Frame 0 hits the fast incremental
+/// path (`17F-2`). Allocates 0 bytes VRAM (`buffer_srv`/`buffer_uav` call
+/// read-only `shadow::found()`).
+pub(crate) fn prewarm_heap_pass_tick() {
+    if !heap_pass_prewarm_enabled()
+        || !heap_pass_async_enabled()
+        || crate::hitch::world_frames_drawn() != 0
+    {
+        return;
+    }
+    let heaps = crate::descriptor::initialized_view_heaps();
+    if heaps.is_empty() {
+        return;
+    }
+    let mut enqueued = false;
+    for heap_this in heaps {
+        let mut transferred = false;
+        if !enqueued {
+            let heap = crate::descriptor::heap(heap_this);
+            if let Some(host) = heap.host() {
+                let mut needs_work = host.has_buffer_changes();
+                if !needs_work && host.has_buffers()
+                    && let Ok(kept) = HEAP_PICKS.try_lock()
+                {
+                    let passes = kept
+                        .as_ref()
+                        .and_then(|m| m.get(&(std::ptr::from_ref(host) as usize)))
+                        .map_or(0, |p| p.passes);
+                    needs_work = passes == 0;
+                }
+                if needs_work
+                    && let Some(worker) = async_heap_worker()
+                {
+                    let frame = crate::frame::current();
+                    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.queue.is_empty() && !st.busy {
+                        st.queue.push_back((heap_this as usize, 0, frame));
+                        drop(st);
+                        worker.work_cond.notify_one();
+                        transferred = true;
+                        enqueued = true;
+                    }
+                }
+            }
+        }
+        if !transferred {
+            crate::descriptor::release_heap(heap_this);
+        }
+    }
 }
 
 /// Ensures any off-thread `HeapPass` up through `need_stamp` has completed
@@ -3855,7 +3946,24 @@ fn run_heap_pass_core(
             why[2] = (slots.len() - released) as u64;
             false
         }
-        _ => {
+        (passes, changes_opt, entries_opt) => {
+            if passes > 0 {
+                static LOGGED_FALLBACK: AtomicU64 = AtomicU64::new(0);
+                let n = LOGGED_FALLBACK.fetch_add(1, Ordering::Relaxed);
+                if n < 16 || n.is_power_of_two() {
+                    tracing::warn!(
+                        frame,
+                        passes,
+                        changes_overflow = changes_opt.is_none(),
+                        entries_overflow = entries_opt.is_none(),
+                        picks_seq = picks.seq,
+                        seq,
+                        picks_ended = picks.ended,
+                        ended,
+                        "heap_pass: mid-run all=true fallback triggered (log overflow)"
+                    );
+                }
+            }
             slots.extend(host.buffer_slots());
             for (page_idx, page) in picks.slots.iter().enumerate() {
                 if let Some(page) = page.as_deref() {
@@ -3876,8 +3984,9 @@ fn run_heap_pass_core(
         why[3] = slots.len() as u64;
         if picks.passes == 0 && slots.len() > 1024 {
             picks.by_entry.reserve(slots.len());
-            picks.by_watch_small.reserve((slots.len() / 16).max(1024));
+            picks.by_watch_small.reserve((slots.len() / 8).max(2048));
             picks.spans.reserve(8192);
+            picks.span_index.reserve(8192);
         }
     }
     picks.seq = seq;
@@ -4154,12 +4263,13 @@ struct Picks {
     by_watch_small: crate::host::FastMap<u64, Vec<(u64, u64, u32)>>,
     /// Rare watched ranges larger than `SMALL_WATCH_MAX` with intrusive O(1) `swap_remove`.
     by_watch_large: crate::host::FastMap<(u64, u64), Vec<u32>>,
-    /// Per host copy that slots' views read (by the copy's address): what
-    /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
-    /// refreshes each copy over the span its views cover, and working the
-    /// spans out from every slot at every pass was most of the pass (some
-    /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    /// Per host copy that slots' views read: dense `Vec<Span>` indexed by
+    /// `span_index` (`shadow_ptr -> vec index`) with a 1-entry MRU cache
+    /// (`last_span = (shadow_ptr, vec_index)`) so contiguous descriptor slots
+    /// referencing the same shadow skip repeated `FastMap` probes (`17F-2`).
+    spans: Vec<Span>,
+    span_index: crate::host::FastMap<usize, usize>,
+    last_span: (usize, usize),
     /// Cached pre-partitioned snapshot of `spans` (rebuilt only when `spans` mutates).
     spans_cache: Option<std::sync::Arc<crate::host::HeapPassSpans>>,
     /// Deferred invalidation flag so multi-slot `picks.replace` batches drop/rebuild
@@ -4756,11 +4866,18 @@ impl Picks {
                     }
                 }
                 if let Some((needs_update, key, old_f, old_t, new_f, new_t)) = same_shadow_range {
-                    if needs_update
-                        && let Some(span) = self.spans.get_mut(&key)
-                        && span.ends.replace_range(old_f, old_t, new_f, new_t)
-                    {
-                        self.invalidate_spans_cache();
+                    if needs_update {
+                        let idx = if self.last_span.0 == key {
+                            Some(self.last_span.1)
+                        } else {
+                            self.span_index.get(&key).copied()
+                        };
+                        if let Some(idx) = idx {
+                            self.last_span = (key, idx);
+                            if self.spans[idx].ends.replace_range(old_f, old_t, new_f, new_t) {
+                                self.invalidate_spans_cache();
+                            }
+                        }
                     }
                 } else if !same_copy {
                     if let Some((shadow, from, to)) = was.copy {
@@ -4787,15 +4904,35 @@ impl Picks {
 
     fn remove_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let outcome = self.spans.get_mut(&key).map(|span| span.ends.remove(from, to));
-        if let Some((is_empty, bounds_changed)) = outcome {
+        let idx = if self.last_span.0 == key {
+            Some(self.last_span.1)
+        } else {
+            self.span_index.get(&key).copied()
+        };
+        if let Some(idx) = idx {
+            let (is_empty, bounds_changed) = self.spans[idx].ends.remove(from, to);
             if is_empty {
-                if let Some(removed) = self.spans.remove(&key) {
-                    self.retire_shadow(removed.shadow);
+                self.span_index.remove(&key);
+                let removed = self.spans.swap_remove(idx);
+                if idx < self.spans.len() {
+                    let moved_key = std::sync::Arc::as_ptr(&self.spans[idx].shadow) as usize;
+                    if let Some(entry) = self.span_index.get_mut(&moved_key) {
+                        *entry = idx;
+                    }
+                    if self.last_span.0 == moved_key {
+                        self.last_span.1 = idx;
+                    }
                 }
+                if self.last_span.0 == key {
+                    self.last_span = (0, 0);
+                }
+                self.retire_shadow(removed.shadow);
                 self.invalidate_spans_cache();
-            } else if bounds_changed {
-                self.invalidate_spans_cache();
+            } else {
+                self.last_span = (key, idx);
+                if bounds_changed {
+                    self.invalidate_spans_cache();
+                }
             }
             self.views -= 1;
         }
@@ -4803,16 +4940,33 @@ impl Picks {
 
     fn insert_span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: u64, to: u64) {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let bounds_changed = match self.spans.entry(key) {
+        if self.last_span.0 == key
+            && let Some(span) = self.spans.get_mut(self.last_span.1)
+        {
+            debug_assert_eq!(std::sync::Arc::as_ptr(&span.shadow) as usize, key);
+            if span.ends.insert(from, to) {
+                self.invalidate_spans_cache();
+            }
+            self.views += 1;
+            return;
+        }
+        let (idx, bounds_changed) = match self.span_index.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(Span {
+                let idx = self.spans.len();
+                v.insert(idx);
+                self.spans.push(Span {
                     shadow: shadow.clone(),
                     ends: SpanEnds::new_for_shadow(shadow, from, to),
                 });
-                true
+                (idx, true)
             }
-            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().ends.insert(from, to),
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let idx = *o.get();
+                let changed = self.spans[idx].ends.insert(from, to);
+                (idx, changed)
+            }
         };
+        self.last_span = (key, idx);
         if bounds_changed {
             self.invalidate_spans_cache();
         }
@@ -4944,7 +5098,7 @@ impl Picks {
         all_ptrs.reserve(n);
         let mut direct_bufobjs = Vec::new();
         let mut total_bytes = 0u64;
-        for span in self.spans.values() {
+        for span in &self.spans {
             let Some((from, to)) = span.ends.bounds() else {
                 continue;
             };

@@ -581,12 +581,15 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
-struct Op {
+pub(crate) struct Op {
     resource: ID3D12Resource,
     tile: u32,
     tiles: u32,
     heap: Option<(ID3D12Heap, u32)>,
 }
+
+// SAFETY: D3D12 resources and heaps are free-threaded.
+unsafe impl Send for Op {}
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
@@ -686,8 +689,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
+    let geo_maps_len = geo_maps.len();
     if !geo_maps.is_empty() {
-        host.stream_tiles_send(|queue| update(queue, &mut geo_maps));
+        host.stream_tiles_send_ops(geo_maps);
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -700,9 +704,15 @@ pub(crate) fn send(host: &crate::host::Host) {
         crate::hitch::record_extra(
             crate::hitch::Extra::SparseSend,
             t0.elapsed().as_micros() as u64,
-            (maps.len() + geo_maps.len() + unmaps.len()) as u64,
+            (maps.len() + geo_maps_len + unmaps.len()) as u64,
         );
     }
+}
+
+/// Applies `ops` on `queue` via coalesced `UpdateTileMappings` calls (used by
+/// `larp-copy-submit` for sole-queue ownership of `stream_copy_queue`).
+pub(crate) fn update_ops(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+    update(queue, ops);
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),

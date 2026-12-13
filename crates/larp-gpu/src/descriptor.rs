@@ -304,6 +304,33 @@ fn shader_slot_overflow<'a>(snap: &ShaderHeapSnap, handle: u64) -> Option<(&'a H
     Some((heap, heap.index(handle)?))
 }
 
+/// Returns owned COM references (`add_ref` already called; caller must call
+/// [`release_heap`]) to every live shader-visible view heap whose `HostHeap`
+/// is already initialized. Used by `draw::prewarm_heap_pass_tick()` during
+/// loading screens (`17F-2`).
+pub(crate) fn initialized_view_heaps() -> Vec<This> {
+    // Take write lock so we are mutually exclusive with both `Heap::drop`
+    // (which removes itself under `SHADER_HEAPS.write()`) and any concurrent
+    // caller. Every heap with `host.get().is_some_and(Option::is_some)` has
+    // already completed `hand_out()` (`refs >= 1`); if `release_boxed` just
+    // dropped its last ref (`1 -> 0`) and is paused inside `Heap::drop`,
+    // `object::add_ref` observes `0 -> 1` (returns `1`) and we skip it without
+    // calling `release_heap`.
+    let heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: `Heap::drop` cannot drop struct fields while we hold `SHADER_HEAPS.write()`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() && heap.host.get().is_some_and(Option::is_some) {
+            let this = at as This;
+            if object::add_ref(this) >= 2 {
+                out.push(this);
+            }
+        }
+    }
+    out
+}
+
 /// Mirrors already-resolved `(heap, index)` at `handle`.
 #[inline]
 fn mirror_slot(heap: &Heap, index: u32, handle: u64, by: host::By) {
@@ -346,6 +373,164 @@ fn mirror(handle: u64, by: host::By) {
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
+}
+
+/// `LARP_BATCH_MIRRORS` (default ON; `0`/`off`/`false`/`no` disables):
+/// resolves `texture_drain` mirrors in a single batched `FREED` + `REGISTRY` +
+/// `HELD` pass before fanning out lock-free descriptor writes in parallel,
+/// eliminating the 7-thread `REGISTRY` + `HELD` lock convoy (`17A-2`).
+fn batch_mirrors_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_BATCH_MIRRORS").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        if !on {
+            tracing::info!("LARP_BATCH_MIRRORS=0: using per-handle mirror_now");
+        }
+        on
+    })
+}
+
+fn mirror_now_ref(handle: &u64) {
+    mirror_now(*handle);
+}
+
+/// 2-phase batch-resolved equivalent of calling [`mirror_now`] on every
+/// handle in `handles` (`Host::texture_drain`, `17A-2`):
+/// - Step 0: claims each registry-texture slot with `BATCH_PENDING` under its
+///   `made_locks` stripe so concurrent writers/makers wait cleanly.
+/// - Phase 1: resolves all claimed slots in ONE `FREED` + ONE `REGISTRY` +
+///   ONE `HELD` pass (`texevents::hold_batch`).
+/// - Phase 2: executes `CreateShaderResourceView` + `keep_shown` + `made`
+///   publication in parallel via `host::run_parallel_slice` with zero
+///   `REGISTRY` / `HELD` locks.
+pub(crate) fn mirror_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    if !batch_mirrors_enabled() || handles.len() < 8 {
+        if handles.len() >= 256 {
+            crate::host::run_parallel_slice(handles, mirror_now_ref);
+        } else {
+            let _retire_batch = (handles.len() >= 8).then(host::batch_retire_guard);
+            for &handle in handles {
+                mirror_now(handle);
+            }
+        }
+        return;
+    }
+
+    struct ClaimedSlot {
+        host: *const host::HostHeap,
+        index: u32,
+        handle: u64,
+        key: u64,
+        prev_made: u64,
+        view: View,
+        was_reg_tex: bool,
+    }
+
+    struct BatchPendingCleanup {
+        slots: Vec<(*const host::HostHeap, u32)>,
+    }
+
+    impl Drop for BatchPendingCleanup {
+        fn drop(&mut self) {
+            for &(host_ptr, index) in &self.slots {
+                // SAFETY: `host_ptr` remains valid for the synchronous duration of `mirror_batch`.
+                unsafe { (*host_ptr).clear_batch_pending_if_set(index) };
+            }
+        }
+    }
+
+    let mut claimed: Vec<ClaimedSlot> = Vec::with_capacity(handles.len());
+    let mut cleanup = BatchPendingCleanup { slots: Vec::with_capacity(handles.len()) };
+    let mut reverted: Vec<u64> = Vec::new();
+    let mut fallback: Vec<u64> = Vec::new();
+
+    // Step 0: filter to shader-visible slots and claim `BATCH_PENDING`.
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(host_opt) = heap.host.get() else {
+            fallback.push(handle);
+            continue;
+        };
+        let Some(host_ref) = host_opt.as_ref() else {
+            continue;
+        };
+        match host_ref.try_claim_batch_mirror(index, handle) {
+            host::BatchClaim::Skip => {}
+            host::BatchClaim::Reverted => reverted.push(handle),
+            host::BatchClaim::Fallback => fallback.push(handle),
+            host::BatchClaim::Claimed { key, prev_made, view, was_reg_tex } => {
+                let host_ptr = std::ptr::from_ref(host_ref);
+                cleanup.slots.push((host_ptr, index));
+                claimed.push(ClaimedSlot { host: host_ptr, index, handle, key, prev_made, view, was_reg_tex });
+            }
+        }
+    }
+
+    // Phase 1: single batched `FREED` + `REGISTRY` + `HELD` resolution.
+    if !claimed.is_empty() || !reverted.is_empty() {
+        let decisions = {
+            let inputs: Vec<crate::texevents::BatchHoldInput<'_>> = claimed
+                .iter()
+                .map(|c| crate::texevents::BatchHoldInput {
+                    handle: c.handle,
+                    key: c.key,
+                    view: &c.view,
+                    was_reg_tex: c.was_reg_tex,
+                })
+                .collect();
+            crate::texevents::hold_batch(&inputs, &reverted)
+        };
+        let mut resolved: Vec<host::ResolvedMirror> = Vec::with_capacity(claimed.len());
+        for (slot, decision) in claimed.into_iter().zip(decisions.into_iter()) {
+            match decision {
+                crate::texevents::Hold::Keep => {
+                    // SAFETY: `slot.host` stays valid for `mirror_batch`.
+                    unsafe { (*slot.host).restore_batch_pending(slot.index, slot.prev_made) };
+                }
+                crate::texevents::Hold::Make(making, found) => {
+                    resolved.push(host::ResolvedMirror {
+                        host: slot.host,
+                        index: slot.index,
+                        handle: slot.handle,
+                        key: slot.key,
+                        prev_made: slot.prev_made,
+                        view: slot.view,
+                        making,
+                        found: found.take(),
+                    });
+                }
+            }
+        }
+
+        // Phase 2: parallel lock-free descriptor writes (`CreateSRV` + `keep_shown` + `made`).
+        if resolved.len() >= 64 {
+            crate::host::run_parallel_slice(&resolved, host::apply_resolved_mirror);
+        } else if !resolved.is_empty() {
+            let _retire_batch = host::batch_retire_guard();
+            for item in &resolved {
+                host::apply_resolved_mirror(item);
+            }
+        }
+    }
+
+    // Scrub any residual `BATCH_PENDING` in case a worker panicked inside `catch_unwind`.
+    drop(cleanup);
+
+    // Step 3: rare non-registry / null / uninitialized fallback slots.
+    if !fallback.is_empty() {
+        let _retire_batch = (fallback.len() >= 8).then(host::batch_retire_guard);
+        for handle in fallback {
+            mirror_now(handle);
+        }
+    }
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
@@ -2160,9 +2345,19 @@ static HAS_STATED_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    let mut g = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.push(resource);
-    HAS_STATED_LATE.store(true, std::sync::atomic::Ordering::Release);
+    let added = {
+        let mut g = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(&resource) {
+            false
+        } else {
+            g.push(resource);
+            HAS_STATED_LATE.store(true, std::sync::atomic::Ordering::Release);
+            true
+        }
+    };
+    if added {
+        crate::texevents::preload_stated_copy(resource);
+    }
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -2992,7 +3187,7 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// making holds its host heap's lock over the slot's records
 /// (`host::HostHeap::mirror_by`) from its read of the record to the end of
 /// its judgement; the record and its note as the slot's own are written
-/// under that lock ([`apart_from_makings`]), so a making reads both before
+/// under that lock ([`apart_from_makings_resolved`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
     let [i, generation] = match &view {
@@ -3002,23 +3197,27 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    apart_from_makings(handle, || {
-        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+    if let Some((heap, index)) = shader_slot(handle) {
+        apart_from_makings_resolved(heap, index, || {
+            crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+            write_words(handle, i, generation, Some(carried));
+        });
+        crate::texevents::slot_written(handle);
+    } else {
+        // Non-shader CPU descriptor slot: `mirror_now` is a no-op and `hold`
+        // only ever runs on shader-visible `HostHeap` slots, so skip both
+        // `REGISTRY.written` (`slot_writing`) and `QUEUE.mirrors` (`slot_written`).
         write_words(handle, i, generation, Some(carried));
-    });
-    crate::texevents::slot_written(handle);
+    }
 }
 
-/// Runs `f`, a write at `handle`, while no making of the slot's host slot
-/// runs: under its host heap's lock over the slots' records
-/// (`host::HostHeap::apart`), or, before the host heap is made, under the
-/// lock its making replays the slots written by then under ([`Heap::host`]).
-/// `f` may take the texture registry's lock (after those, as every making
-/// does) and no lock of this module's.
-fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, index)) = shader_slot(handle) else {
-        return f();
-    };
+/// Runs `f`, a write at an already-resolved shader-visible `(heap, index)`,
+/// while no making of the slot's host slot runs: under its host heap's lock
+/// over the slots' records (`host::HostHeap::apart`), or, before the host heap
+/// is made, under the lock its making replays the slots written by then under
+/// ([`Heap::host`]). `f` may take the texture registry's lock (after those, as
+/// every making does) and no lock of this module's.
+fn apart_from_makings_resolved<R>(heap: &Heap, index: u32, f: impl FnOnce() -> R) -> R {
     if let Some(host) = heap.host.get() {
         return match host {
             Some(host) => host.apart(index, f),

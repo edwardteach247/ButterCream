@@ -344,8 +344,9 @@ fn prewarm_enabled() -> bool {
     })
 }
 
-/// Bit 15 of `WARM_MASK` signals off-thread `DestroyHeap` retirement work.
-const RETIRE_BIT: u16 = 1u16 << 15;
+/// Per-kind bitmask of pools awaiting background `create_resident_heap` prewarm.
+/// Off-thread `DestroyHeap` drops run on a dedicated `larp-heap-retire` thread so
+/// slow WDDM destruction never delays urgent prewarm heap creation.
 static WARM_MASK: AtomicU16 = AtomicU16::new(0);
 static WARM_LOCK: Mutex<()> = Mutex::new(());
 static WARM_WAKE: Condvar = Condvar::new();
@@ -359,6 +360,7 @@ struct RetiredHeap {
 unsafe impl Send for RetiredHeap {}
 
 static RETIRE: Mutex<Vec<RetiredHeap>> = Mutex::new(Vec::new());
+static RETIRE_WAKE: Condvar = Condvar::new();
 
 fn kind_from_index(i: usize) -> Option<Kind> {
     match i {
@@ -386,6 +388,10 @@ const fn warm_threshold(kind: Kind) -> u64 {
         // background `CreateHeap(32 MiB)` once no active heap has >= 24 MiB
         // free (6 chunks of runway while the 35 ms driver CreateHeap completes).
         Kind::CardGeometry => (hs * 3) / 4,
+        // Long-lived pinned small buffers fill gradually; lazily prewarm a single
+        // 32 MiB spare only once no active heap has >= 8 MiB free (retired after
+        // `IDLE_MS` if unused -> 0 MiB steady-state VRAM cost).
+        Kind::CardPinned => hs / 4,
         // For other 32 MiB card/PC pools, prewarm once no active heap has >= 16 MiB free.
         _ => hs / 2,
     }
@@ -396,14 +402,14 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
     match kind {
         // Under VRAM budget pressure, drop all empty card spares immediately;
         // otherwise keep 2 spares for `CardGeometry` while VRAM headroom is
-        // ample (<85% target) to absorb teleport bursts without 67 ms back-to-back
-        // CreateHeap stalls, tapering to 1 spare at >=85% / low-VRAM GPUs.
+        // ample (<88% target) to absorb teleport bursts without 67 ms back-to-back
+        // CreateHeap stalls, tapering to 1 spare at >=88% / low-VRAM GPUs.
         4 => if card_pressure { 0 } else if tight_vram { 1 } else { 2 },
         0 | 5 => if card_pressure { 0 } else { 1 },
-        // ReBAR `CardUpload` heats up during streaming bursts (direct bufobjs +
-        // taken rings): keep 1 spare when VRAM headroom is ample (<85%), 0 when tight.
-        7 => if card_pressure || tight_vram { 0 } else { 1 },
-        6 => 0,
+        // `CardPinned` (lazy <8 MiB spare, retired after IDLE_MS) and ReBAR
+        // `CardUpload` keep 1 spare when VRAM headroom is ample (<88%), 0 when
+        // tight or under pressure.
+        6 | 7 => if card_pressure || tight_vram { 0 } else { 1 },
         // Upload (64 MiB PC RAM) keeps 2 empty spares during active bursts
         // (128 MiB = 4 x 32 MiB upload rings, 0 MiB VRAM) so world-entry and
         // teleport bursts never hit a 51 ms synchronous `CreateHeap(64 MiB)`.
@@ -418,6 +424,8 @@ const fn spare_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> us
 const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -> usize {
     match kind {
         1 => 1,
+        // Idle `CardPinned` spares retire after `IDLE_MS` -> 0 MiB steady-state VRAM cost.
+        6 => 0,
         _ => spare_cap_for(kind, card_pressure, tight_vram),
     }
 }
@@ -425,7 +433,7 @@ const fn trim_idle_cap_for(kind: usize, card_pressure: bool, tight_vram: bool) -
 #[inline]
 fn tight_card_vram(kind: usize) -> bool {
     is_card_idx(kind)
-        && (crate::cardmem::low_vram() || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 78))
+        && (crate::cardmem::low_vram() || crate::cardmem::used_target_percent().is_some_and(|pct| pct >= 88))
 }
 
 #[inline]
@@ -454,6 +462,28 @@ fn card_transient_has_headroom(hs: u64) -> bool {
         .is_some_and(|f| f.used.saturating_add(hs).saturating_add(HEADROOM) <= f.budget)
 }
 
+fn start_retirer() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-heap-retire".into()).spawn(|| {
+            loop {
+                let drained = {
+                    let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = RETIRE_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *q)
+                };
+                for RetiredHeap { heap, place, bytes } in drained {
+                    drop(heap);
+                    crate::hostmem::heap_of_pieces_gone(place, bytes);
+                    COUNT[3].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    });
+}
+
 fn start_warmer() {
     static STARTED: Once = Once::new();
     if !prewarm_enabled() {
@@ -462,8 +492,9 @@ fn start_warmer() {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-heap-warm".into()).spawn(|| {
             // Keep default NORMAL priority: this thread sleeps on a condvar 99.99%
-            // of the time and only wakes to asynchronously CreateHeap/DestroyHeap
-            // before a foreground render/submit thread runs out of runway.
+            // of the time and only wakes to asynchronously CreateHeap before a
+            // foreground render/submit thread runs out of runway. DestroyHeap drops
+            // run on the dedicated `larp-heap-retire` thread so they never block here.
             loop {
                 let mask = {
                     let mut g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,23 +506,6 @@ fn start_warmer() {
                         g = WARM_WAKE.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                // Drain retired heaps FIRST so freed VRAM returns to DXGI before any
-                // speculative prewarm CreateHeap runs, and DestroyHeap never stalls
-                // the submit/retire thread.
-                if mask & RETIRE_BIT != 0 {
-                    let drained = {
-                        let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
-                        std::mem::take(&mut *q)
-                    };
-                    for RetiredHeap { heap, place, bytes } in drained {
-                        drop(heap);
-                        crate::hostmem::heap_of_pieces_gone(place, bytes);
-                        COUNT[3].fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                if mask & !RETIRE_BIT == 0 {
-                    continue;
-                }
                 let Some(host) = crate::host::host() else { continue };
                 for idx in 0..KINDS {
                     if mask & (1u16 << idx) == 0 {
@@ -504,9 +518,13 @@ fn start_warmer() {
                     loop {
                         let card_pressure = if kind == Kind::CardTransient {
                             crate::cardmem::low_vram()
+                                || crate::cardmem::settling()
                                 || (crate::cardmem::over_target() && !card_transient_has_headroom(hs))
                         } else {
-                            kind.is_card() && (crate::cardmem::low_vram() || crate::cardmem::over_target())
+                            kind.is_card()
+                                && (crate::cardmem::low_vram()
+                                    || crate::cardmem::over_target()
+                                    || crate::cardmem::settling())
                         };
                         let tight = tight_card_vram(idx);
                         let target_spares = spare_cap_for(idx, card_pressure, tight);
@@ -563,25 +581,33 @@ fn retire_heap(heap: ID3D12Heap, place: crate::hostmem::Place, bytes: u64) {
         drop(heap);
         return;
     }
-    start_warmer();
-    RETIRE.lock().unwrap_or_else(|e| e.into_inner()).push(RetiredHeap { heap, place, bytes });
-    if WARM_MASK.fetch_or(RETIRE_BIT, Ordering::AcqRel) & RETIRE_BIT == 0 {
-        let _g = WARM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        WARM_WAKE.notify_one();
+    start_retirer();
+    let mut q = RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+    let was_empty = q.is_empty();
+    q.push(RetiredHeap { heap, place, bytes });
+    if was_empty {
+        RETIRE_WAKE.notify_one();
     }
 }
 
-/// Asynchronously prewarms burst-critical buffer heaps (`Kind::Upload` PC RAM
-/// and `Kind::CardGeometry` VRAM) during startup/menu so world-entry never
-/// stalls on a synchronous 50 ms `CreateHeap` on the render or streaming thread.
-/// Must be called *outside* `host::HOST.get_or_init` so `larp-heap-warm` never
-/// blocks waiting on `crate::host::host()`.
+/// Asynchronously prewarms burst-critical buffer heaps during startup/menu so
+/// world-entry never stalls on synchronous `CreateHeap` calls on render/submit
+/// threads: all PC-memory pools (`Upload`, `ReadBack`, `Shared` — 0 MiB VRAM)
+/// plus device-local `CardGeometry`, `Card`, and `CardTransient` (each gated by
+/// `cardmem::may_grow`). Must be called *outside* `host::HOST.get_or_init` so
+/// `larp-heap-warm` never blocks waiting on `crate::host::host()`.
 pub(crate) fn prewarm_boot() {
     if !prewarm_enabled() {
         return;
     }
+    // PC-memory pools (0 MiB VRAM).
     request_warm(Kind::Upload);
+    request_warm(Kind::ReadBack);
+    request_warm(Kind::Shared);
+    // Device-local pools (gated by `may_grow` in `request_warm` and `larp-heap-warm`).
     request_warm(Kind::CardGeometry);
+    request_warm(Kind::Card);
+    request_warm(Kind::CardTransient);
 }
 
 fn request_warm(kind: Kind) {
@@ -757,9 +783,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let target_spares = spare_cap_for(kind as usize, false, tight_card_vram(kind as usize));
     // After a synchronous foreground miss, immediately replenish up to
     // `target_spares` off-thread so rapid streaming bursts never chain two
-    // synchronous 35 ms CreateHeap stalls back-to-back.
-    let should_warm = (target_spares > 0 && pool.empty_count < target_spares)
-        || pool_needs_warm(&pool, kind, hs, target_spares);
+    // synchronous 35 ms CreateHeap stalls back-to-back. `CardPinned` stays lazy
+    // until its active heap drops below `warm_threshold` (8 MiB free).
+    let should_warm = if kind == Kind::CardPinned {
+        pool_needs_warm(&pool, kind, hs, target_spares)
+    } else {
+        (target_spares > 0 && pool.empty_count < target_spares)
+            || pool_needs_warm(&pool, kind, hs, target_spares)
+    };
     drop(pool);
     drop(_creating);
     if recovered {
@@ -1258,12 +1289,19 @@ mod tests {
         assert_eq!(heap_size(Kind::Upload), 64 << 20);
         assert!(warm_threshold(Kind::Upload) > MOST);
         assert_eq!(warm_threshold(Kind::CardGeometry), 24 << 20);
+        assert_eq!(warm_threshold(Kind::CardPinned), 8 << 20);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, false), 2);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, false, true), 1);
         assert_eq!(spare_cap_for(Kind::CardGeometry as usize, true, true), 0);
         assert_eq!(spare_cap_for(Kind::Upload as usize, false, false), 2);
         assert_eq!(trim_idle_cap_for(Kind::Upload as usize, false, false), 1);
-        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 0);
+        // CardPinned lazily allows 1 spare when VRAM has headroom (<88%), drops to 0 when
+        // tight/pressured, has 0 burst slack, and retires idle spares to 0 after IDLE_MS.
+        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, false), 1);
+        assert_eq!(spare_cap_for(Kind::CardPinned as usize, false, true), 0);
+        assert_eq!(spare_cap_for(Kind::CardPinned as usize, true, true), 0);
+        assert_eq!(burst_slack_for(Kind::CardPinned as usize), 0);
+        assert_eq!(trim_idle_cap_for(Kind::CardPinned as usize, false, false), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, false), 1);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, false, true), 0);
         assert_eq!(spare_cap_for(Kind::CardUpload as usize, true, true), 0);
@@ -1271,8 +1309,7 @@ mod tests {
             assert_eq!(spare_cap_for(k as usize, false, false), 1);
             assert_eq!(spare_cap_for(k as usize, true, true), 0);
         }
-        // RETIRE_BIT must not collide with any kind bit.
-        assert_eq!(RETIRE_BIT & ((1u16 << KINDS) - 1), 0);
+        assert!(KINDS <= u16::BITS as usize);
     }
 
     #[test]
@@ -1284,8 +1321,10 @@ mod tests {
         assert!(!should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK, 2, false));
         assert!(should_release_immediately(Kind::Upload as usize, 2 + BURST_SLACK + 1, 2, false));
 
-        // CardPinned / CardUpload shed empty heaps immediately even without VRAM pressure.
+        // CardPinned / CardUpload have 0 burst slack: shed immediately above spare_cap.
         assert!(should_release_immediately(Kind::CardPinned as usize, 1, 0, false));
+        assert!(!should_release_immediately(Kind::CardPinned as usize, 1, 1, false));
+        assert!(should_release_immediately(Kind::CardPinned as usize, 2, 1, false));
         assert!(should_release_immediately(Kind::CardUpload as usize, 1, 0, false));
 
         // Under VRAM pressure, card pools shed immediately whenever empty_count > spare_cap (0).

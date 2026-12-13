@@ -290,10 +290,18 @@ pub extern "system" fn XMemVirtualAlloc(
     } else if !at.is_null() && kind & MEM_COMMIT != 0 {
         track_valloc_commit(at as usize, size, flags & GPU_OPTIMAL_BIT != 0);
     }
-    // What physical pages are mapped into, for their places
-    // (`Physical::wanted`).
+    // What physical pages are mapped into, for their places (`PageTable`) and
+    // per-reservation VA/placeholder tracking (seeded with the initial whole
+    // reservation placeholder so initial `join()`/`split()` know exact bounds).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+        let res_va = if split_lock_enabled() {
+            Arc::new(Mutex::new(ReservationVa::seeded(at as usize, size)))
+        } else {
+            let va = Arc::clone(&FALLBACK_VA);
+            lock_va(&va).placeholders.one(at as usize, size);
+            va
+        };
+        pages_table().register_reservation(at as usize, size, res_va);
     }
     at
 }
@@ -640,24 +648,56 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`PageTable::slice`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
 }
 
+/// Env toggle for the `PAGES` / per-reservation `ReservationVa` lock split and
+/// out-of-lock `title_memory_remapping` retry loop (`LARP_XMEM_SPLIT_LOCK=1`, default ON).
+fn split_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_XMEM_SPLIT_LOCK")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Per-reservation virtual-address view & placeholder state. Windows
+/// placeholders and mapped views never cross `XMemVirtualAlloc` reservation
+/// boundaries, so locking per reservation isolates placeholder split/coalesce
+/// and `map_joined` neighbor mutations without global cross-reservation contention.
 #[derive(Default)]
-struct Physical {
-    next_page: usize,
-    pages: HashMap<usize, Page>,
-    /// The title's reservations that take physical pages, by base: their
-    /// length ([`Physical::wanted`]).
-    reservations: BTreeMap<usize, usize>,
+struct ReservationVa {
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+}
+
+impl ReservationVa {
+    fn seeded(base: usize, size: usize) -> Self {
+        let mut va = Self::default();
+        va.placeholders.one(base, size);
+        va
+    }
+}
+
+/// Leaf lock holding physical-page allocations and reservation descriptors.
+/// NEVER held across `ReservationVa`, kernel VM syscalls, or `larp_gpu` callbacks.
+#[derive(Default)]
+struct PageTable {
+    next_page: usize,
+    pages: HashMap<usize, Page>,
+    /// The title's reservations that take physical pages, by base: their
+    /// length ([`PageTable::reservation_and_wanted`]) and per-reservation VA lock.
+    reservations: BTreeMap<usize, (usize, Arc<Mutex<ReservationVa>>)>,
 }
 
 /// Placeholders known to cover exactly `[start, start + len)`, by start:
@@ -676,6 +716,19 @@ impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
+    }
+
+    /// Whether a known placeholder begins at `base`.
+    fn starts_at(&self, base: usize) -> bool {
+        self.0.contains_key(&base)
+    }
+
+    /// Whether a known placeholder ends at `end`.
+    fn ends_at(&self, end: usize) -> bool {
+        self.0
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&start, &len)| start.checked_add(len) == Some(end))
     }
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
@@ -720,13 +773,13 @@ impl Placeholders {
     }
 }
 
-impl Physical {
+impl PageTable {
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
     /// where, and maps one allocation over a whole reservation in an order
     /// of its own (its graphics heap: the fourth region first); with the
-    /// place taken from the address ([`Physical::wanted`]) the section
+    /// place taken from the address ([`PageTable::reservation_and_wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
     fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
@@ -748,25 +801,54 @@ impl Physical {
         Some(Slice { section: p.section.clone(), index: p.place? })
     }
 
-    /// The place that keeps a page mapped at `address` in the order of
-    /// the addresses: its distance in pages from the start of the
-    /// reservation it is mapped into.
-    fn wanted(&self, address: usize) -> Option<usize> {
-        let (&base, &len) = self.reservations.range(..=address).next_back()?;
-        (address < base + len).then(|| (address - base) / PAGE)
+    fn register_reservation(&mut self, base: usize, size: usize, va: Arc<Mutex<ReservationVa>>) {
+        self.reservations.insert(base, (size, va));
+    }
+
+    /// Returns the per-reservation `ReservationVa` holding `address`, or the
+    /// shared fallback lock if `address` is outside recorded reservations.
+    fn reservation_for(&self, address: usize) -> Arc<Mutex<ReservationVa>> {
+        if let Some((&base, (len, va))) = self.reservations.range(..=address).next_back()
+            && address < base + *len
+        {
+            return Arc::clone(va);
+        }
+        Arc::clone(&FALLBACK_VA)
+    }
+
+    /// Returns `(reservation_va, wanted_section_page_index)` for `address`.
+    fn reservation_and_wanted(&self, address: usize) -> (Arc<Mutex<ReservationVa>>, Option<usize>) {
+        if let Some((&base, (len, va))) = self.reservations.range(..=address).next_back()
+            && address < base + *len
+        {
+            return (Arc::clone(va), Some((address - base) / PAGE));
+        }
+        (Arc::clone(&FALLBACK_VA), None)
     }
 }
 
-static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
-    Mutex::new(Physical {
+static PAGES: LazyLock<Mutex<PageTable>> = LazyLock::new(|| {
+    Mutex::new(PageTable {
         // Page numbers are opaque to titles; 0 stays unused.
         next_page: 0x10_0000,
         ..Default::default()
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+/// Shared fallback `ReservationVa` used when `LARP_XMEM_SPLIT_LOCK=0` or for
+/// any address outside a recorded `XMemVirtualAlloc` reservation.
+static FALLBACK_VA: LazyLock<Arc<Mutex<ReservationVa>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(ReservationVa::default())));
+
+/// Total live mapped views across all reservations (for diagnostics telemetry).
+static TOTAL_VIEWS: AtomicUsize = AtomicUsize::new(0);
+
+fn pages_table() -> MutexGuard<'static, PageTable> {
+    PAGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_va(va: &Mutex<ReservationVa>) -> MutexGuard<'_, ReservationVa> {
+    va.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -830,15 +912,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let gpu_optimal = flags & GPU_OPTIMAL_BIT != 0;
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, gpu_optimal));
-    let mut physical = physical();
-    let first = physical.next_page;
-    physical.next_page += n * FRAMES;
+    let mut tbl = pages_table();
+    let first = tbl.next_page;
+    tbl.next_page += n * FRAMES;
     for index in 0..n {
         let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
+        tbl.pages.insert(number, Page { section: section.clone(), place: None });
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    drop(tbl);
     PHYS_PAGES_TOTAL.fetch_add(n, Ordering::Relaxed);
     if gpu_optimal {
         PHYS_PAGES_GPU_OPT.fetch_add(n, Ordering::Relaxed);
@@ -856,19 +939,19 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
-    let mut physical = physical();
+    let mut tbl = pages_table();
     let mut freed_total = 0usize;
     let mut freed_gpu_opt = 0usize;
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        if let Some(page) = physical.pages.remove(&unsafe { *pages.add(i) }) {
+        if let Some(page) = tbl.pages.remove(&unsafe { *pages.add(i) }) {
             freed_total += 1;
             if page.section.5 {
                 freed_gpu_opt += 1;
             }
         }
     }
-    drop(physical);
+    drop(tbl);
     if freed_total > 0 {
         atomic_sub_sat(&PHYS_PAGES_TOTAL, freed_total);
     }
@@ -888,84 +971,104 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
-    // Pages already shown where the title maps them are left as they are.
-    // Each change of mapping takes whole views away and maps them again,
-    // and under Wine each of those holds the lock over the process's memory
-    // map across wineserver requests, which every write-watch asking and
-    // protection change of ours waits for. Pages that stay where they are
-    // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
+    // Acquire leaf lock `PAGES` briefly (< 1 us) to look up the reservation's
+    // `ReservationVa` and resolve `Slice`s (assigning section places for pages
+    // mapped for the first time), then drop `PAGES` BEFORE taking `ReservationVa`,
+    // waiting on `larp_gpu::title_memory_remapping`, or issuing any VM syscall.
+    let (res_va, slices): (Arc<Mutex<ReservationVa>>, Vec<(usize, Option<Slice>)>) = {
+        let mut tbl = pages_table();
+        let (res_va, wanted) = tbl.reservation_and_wanted(base);
+        let slices = if !pages.is_null() && n > 0 {
+            // SAFETY: the title passes `n` page numbers.
+            let page_nums = unsafe { std::slice::from_raw_parts(pages, n) };
+            page_nums
+                .iter()
+                .enumerate()
+                .map(|(k, &page)| (page, tbl.slice(page, wanted.map(|w| w + k))))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (res_va, slices)
+    };
+    let compute_range = |va: &ReservationVa| -> (usize, usize) {
+        let (from, to) = reach(va, base, n * PAGE);
+        if pages.is_null() { (from, to) } else { joins(va, from, to) }
+    };
+    let execute_locked = |va: &mut ReservationVa| -> *mut c_void {
+        unmap(va, base, n * PAGE);
+        if pages.is_null() {
+            return address;
+        }
+        let mut i = 0;
+        while i < n {
+            let (_, Some(ref first)) = slices[i] else {
+                tracing::warn!(page = slices[i].0, "XMemMapPhysicalPages: unknown page");
+                return std::ptr::null_mut();
+            };
+            let first = first.clone();
+            // One view per run of consecutive slices of one section.
+            let run = 1 + slices[i + 1..]
+                .iter()
+                .zip(1..)
+                .take_while(|&((_, slice), k)| {
+                    slice.as_ref().is_some_and(|s| {
+                        Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                    })
+                })
+                .count();
+            if let Some((_, Some(next))) = slices.get(i + run) {
+                let why = if Arc::ptr_eq(&next.section, &first.section) {
+                    larp_gpu::ViewShort::Place
+                } else {
+                    larp_gpu::ViewShort::Section
+                };
+                larp_gpu::title_memory_view_short(why, 1);
+            }
+            if !map_joined(va, base + i * PAGE, run * PAGE, first) {
+                return std::ptr::null_mut();
+            }
+            i += run;
+        }
+        address
+    };
+    if !split_lock_enabled() {
+        let mut va = lock_va(&res_va);
+        if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
             larp_gpu::mapping_note(3, n as u64);
             return address;
         }
+        let (from, to) = compute_range(&va);
+        let _changing = larp_gpu::title_memory_remapping(from, to - from);
+        return execute_locked(&mut va);
     }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`larp_gpu::title_memory_remapping`); reads of other
-    // bytes go on.
-    //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
-    if pages.is_null() {
-        return address;
-    }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-    // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
-    let wanted = physical.wanted(base);
-    for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
-    }
-    let mut i = 0;
-    while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
-        // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
-            .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
-                larp_gpu::ViewShort::Place
-            } else {
-                larp_gpu::ViewShort::Section
-            };
-            larp_gpu::title_memory_view_short(why, 1);
+    // Lock order is strictly `watch::SPANS` (`title_memory_remapping` wait) ->
+    // `ReservationVa` -> `watch::BLOCK_STRIPES` -> `watch::GUARDS` -> `titleviews::VIEWS`.
+    // `PAGES` is a leaf lock never held across `ReservationVa` or `larp_gpu`.
+    let (mut from, mut to) = {
+        let va = lock_va(&res_va);
+        if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
+            larp_gpu::mapping_note(3, n as u64);
+            return address;
         }
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
-            return std::ptr::null_mut();
+        compute_range(&va)
+    };
+    loop {
+        let _changing = larp_gpu::title_memory_remapping(from, to - from);
+        let mut va = lock_va(&res_va);
+        if !slices.is_empty() && shown_already_slices(&va, base, &slices) {
+            larp_gpu::mapping_note(3, n as u64);
+            return address;
         }
-        i += run;
+        let (from2, to2) = compute_range(&va);
+        if from2 >= from && to2 <= to {
+            return execute_locked(&mut va);
+        }
+        drop(va);
+        drop(_changing);
+        from = from.min(from2);
+        to = to.max(to2);
     }
-    address
 }
 
 #[cfg(feature = "diagnostics")]
@@ -996,27 +1099,14 @@ fn count_change(n: usize, map: bool) {
     larp_gpu::mapping_change(origin, map, n as u64);
 }
 
-/// For the alias pool's layout on the host and its diagnostics line
-/// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
-/// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
-/// lives). The views are what is mapped, so nothing more is kept for it.
-/// `false`, with nothing listed, while a mapping call holds the table: the
-/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
-/// call waits for the title memory's readers under the table's lock).
-fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
-    let physical = match PHYSICAL.try_lock() {
-        Ok(physical) => physical,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return false,
-    };
-    let first = physical
+fn collect_views_in_range(va: &ReservationVa, from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) {
+    let first = va
         .views
         .range(..=from)
         .next_back()
         .filter(|(base, (len, _))| **base + len > from)
         .map_or(from, |(&base, _)| base);
-    for (&base, (len, slice)) in physical.views.range(first..to) {
+    for (&base, (len, slice)) in va.views.range(first..to) {
         let section = Arc::as_ptr(&slice.section) as usize;
         let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
         while at < (base + len).min(to) {
@@ -1024,25 +1114,88 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
             at += PAGE;
         }
     }
+}
+
+/// For the alias pool's layout on the host and its diagnostics line
+/// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
+/// the physical page it shows, named by its section and its place there
+/// ([`PageTable::slice`]: one place for each page, kept while the page
+/// lives). The views are what is mapped, so nothing more is kept for it.
+/// Finds the owning reservation via `PAGES.try_lock()`, drops `PAGES`, and
+/// `try_lock()`s only that reservation's `ReservationVa` so mappings in other
+/// reservations never starve `mapped_pages`.
+fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    if from >= to {
+        return true;
+    }
+    let tbl = match PAGES.try_lock() {
+        Ok(tbl) => tbl,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    // Fast path: `[from, to)` lies inside a single reservation (zero heap allocations).
+    if let Some((&base, (len, va))) = tbl.reservations.range(..=from).next_back()
+        && base + *len >= to
+    {
+        let va = Arc::clone(va);
+        drop(tbl);
+        let va = match va.try_lock() {
+            Ok(va) => va,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        collect_views_in_range(&va, from, to, out);
+        return true;
+    }
+    let mut vas: Vec<Arc<Mutex<ReservationVa>>> = Vec::new();
+    if let Some((&base, (len, va))) = tbl.reservations.range(..=from).next_back()
+        && base + *len > from
+    {
+        vas.push(Arc::clone(va));
+    }
+    for (_, (_, va)) in tbl.reservations.range(from.saturating_add(1)..to) {
+        if !vas.iter().any(|existing| Arc::ptr_eq(existing, va)) {
+            vas.push(Arc::clone(va));
+        }
+    }
+    drop(tbl);
+    if vas.is_empty() {
+        vas.push(Arc::clone(&FALLBACK_VA));
+    }
+    let start_len = out.len();
+    for va in vas {
+        let va = match va.try_lock() {
+            Ok(va) => va,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                out.truncate(start_len);
+                return false;
+            }
+        };
+        collect_views_in_range(&va, from, to, out);
+    }
     true
 }
 
-/// Whether every page of `pages` is shown at `base` on, page after page, by
-/// the views mapped now: mapping them there again changes nothing.
-fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
-        let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+/// Whether `want` is already shown at `at` by a view in `va`.
+fn shown_already_one(va: &ReservationVa, at: usize, want: &Slice) -> bool {
+    va.views
+        .range(..=at)
+        .next_back()
+        .filter(|(start, (size, _))| at < *start + size)
+        .is_some_and(|(start, (_, slice))| {
+            Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
+        })
+}
+
+/// Whether every page of `slices` is already shown at `base` on, page after page,
+/// by the views mapped now in `va`: mapping them there again changes nothing.
+fn shown_already_slices(va: &ReservationVa, base: usize, slices: &[(usize, Option<Slice>)]) -> bool {
+    slices.iter().enumerate().all(|(k, (_, want))| {
+        let Some(want) = want.as_ref() else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
+        shown_already_one(va, base + k * PAGE, want)
     })
 }
 
@@ -1099,15 +1252,48 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
+    // whole, a gap over a page that does not change). Resolve slices + owning
+    // reservations under leaf lock `PAGES` first, then drop `PAGES` before
+    // locking at most one `ReservationVa` at a time.
+    let shown: Vec<bool> = if n == 0 || pages.is_null() {
+        vec![false; n]
+    } else {
+        let probes: Vec<Option<(usize, Arc<Mutex<ReservationVa>>, Slice)>> = {
+            let tbl = pages_table();
+            (0..n)
+                .map(|i| {
+                    if clear(i) {
+                        return None;
+                    }
+                    // SAFETY: inside the title's `n` pages.
+                    let page = unsafe { *pages.add(i) };
+                    let slice = tbl.placed(page)?;
+                    let at = address(i) as usize;
+                    let va = tbl.reservation_for(at);
+                    Some((at, va, slice))
+                })
+                .collect()
+        };
+        let mut out = vec![false; n];
+        let mut i = 0;
+        while i < n {
+            let Some((_, ref va, _)) = probes[i] else {
+                i += 1;
+                continue;
+            };
+            let guard = lock_va(va);
+            while i < n {
+                let Some((at, ref next_va, ref want)) = probes[i] else {
+                    break;
+                };
+                if !Arc::ptr_eq(va, next_va) {
+                    break;
+                }
+                out[i] = shown_already_one(&guard, at, want);
+                i += 1;
+            }
+        }
+        out
     };
     let mut i = 0;
     while i < n {
@@ -1151,50 +1337,50 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// of a process's views: 0.3 to 0.4 ms a call with 50,000 of them,
 /// in two runs). The caller's change of mapping holds the neighbours
 /// too ([`joins`]).
-fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
+fn map_joined(va: &mut ReservationVa, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
     let mut joined = 0;
-    if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
+    if let Some((&at, (size, s))) = va.views.range(..base).next_back()
         && at + size == base
         && size + len <= VIEW_MOST
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index + size / PAGE == slice.index
     {
         let (size, s) = (*size, s.clone());
-        lift(physical, at);
+        lift(va, at);
         (base, len, slice) = (at, len + size, s);
         joined += 1;
     }
-    if let Some((size, s)) = physical.views.get(&(base + len))
+    if let Some((size, s)) = va.views.get(&(base + len))
         && size + len <= VIEW_MOST
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
     {
         let size = *size;
-        lift(physical, base + len);
+        lift(va, base + len);
         len += size;
         joined += 1;
     }
     if joined > 0 {
         larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Joined, joined);
         // One placeholder under the view to be: `map` then maps at once.
-        join(physical, base, len);
+        join(va, base, len);
     }
-    map(physical, base, len, slice, fresh)
+    map(va, base, len, slice, fresh)
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
 /// [`map_joined`] may join: the view ending at `from` and the one starting
 /// at `to`, where they could still grow.
-fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
+fn joins(va: &ReservationVa, from: usize, to: usize) -> (usize, usize) {
     let mut reach = (from, to);
-    if let Some((&at, &(size, _))) = physical.views.range(..from).next_back()
+    if let Some((&at, &(size, _))) = va.views.range(..from).next_back()
         && at + size == from
         && size < VIEW_MOST
     {
         reach.0 = at;
     }
-    if let Some(&(size, _)) = physical.views.get(&to)
+    if let Some(&(size, _)) = va.views.get(&to)
         && size < VIEW_MOST
     {
         reach.1 = to + size;
@@ -1206,31 +1392,33 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
 /// of a longer one: what it shows does not change, and the GPU side is
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
-fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
+fn lift(va: &mut ReservationVa, at: usize) {
+    let Some((size, _)) = va.views.remove(&at) else {
         return;
     };
+    let total_views = TOTAL_VIEWS.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
     larp_gpu::title_memory_view_again(at, size);
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
         UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
     });
     if unmapped != 0 {
-        physical.placeholders.one(at, size);
+        va.placeholders.one(at, size);
     }
-    larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+    larp_gpu::title_memory_view_call(false, size / PAGE, total_views);
 }
 
 /// Joins the placeholders `[base, base + len)` lies over into one of
-/// exactly that range: its first and last page are split out of the
-/// placeholders that hold them, which makes the range's ends placeholder
-/// ends, and those between are joined. Whether it is one now. None of that
-/// asks the server anything under Wine.
-fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
-    if physical.placeholders.exact(base, len) {
+/// exactly that range: skips splitting an edge when `Placeholders` already
+/// knows a placeholder boundary there (`starts_at(base)` / `ends_at(base + len)`),
+/// eliminating redundant `VirtualFree(SPLIT)` syscalls during boot `map_joined`
+/// coalescing. If `MEM_COALESCE_PLACEHOLDERS` fails (stale belief), falls back
+/// to the unconditional 2-edge split + coalesce.
+fn join(va: &mut ReservationVa, base: usize, len: usize) -> bool {
+    if va.placeholders.exact(base, len) {
         return true;
     }
-    for edge in [base, base + len - PAGE] {
+    let split_edge = |va: &mut ReservationVa, edge: usize| {
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
@@ -1240,20 +1428,43 @@ fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
             |&split| split,
         );
         if split {
-            physical.placeholders.split(edge, PAGE);
+            va.placeholders.split(edge, PAGE);
         }
+    };
+    let coalesce = |va: &mut ReservationVa| {
+        // SAFETY: joins placeholders that lie side by side over exactly the
+        // range; fails and changes nothing otherwise.
+        let joined = larp_gpu::mapping_call_of(
+            larp_gpu::MappingCall::Split,
+            || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 },
+            |&joined| joined,
+        );
+        if joined {
+            va.placeholders.one(base, len);
+        }
+        joined
+    };
+    let skip_start = va.placeholders.starts_at(base);
+    let skip_end = va.placeholders.ends_at(base + len);
+    if !skip_start {
+        split_edge(va, base);
     }
-    // SAFETY: joins placeholders that lie side by side over exactly the
-    // range; fails and changes nothing otherwise.
-    let joined = larp_gpu::mapping_call_of(
-        larp_gpu::MappingCall::Split,
-        || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 },
-        |&joined| joined,
-    );
-    if joined {
-        physical.placeholders.one(base, len);
+    if !skip_end {
+        split_edge(va, base + len - PAGE);
     }
-    joined
+    if coalesce(va) {
+        return true;
+    }
+    // Stale-belief safety fallback: forget stale beliefs in `[base, base + len)`
+    // and execute the unconditional 2-edge split + coalesce.
+    if skip_start || skip_end {
+        va.placeholders.forget(base, len);
+        for edge in [base, base + len - PAGE] {
+            split_edge(va, edge);
+        }
+        return coalesce(va);
+    }
+    false
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
@@ -1262,7 +1473,7 @@ fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
 /// pages a moment ago in a view taken away for this one (what stays of a
 /// view cut, a neighbour joined), and the GPU side is told nothing of it
 /// but the view.
-fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+fn map(va: &mut ReservationVa, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
     // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
@@ -1287,12 +1498,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // If that fails the belief was wrong; it is forgotten and the mapping
     // goes on as it would have: split, map.
     let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
-    if physical.placeholders.exact(base, len) {
+    if va.placeholders.exact(base, len) {
         larp_gpu::mapping_note(4, 1);
         view = replace();
         if view.Value as usize != base {
             larp_gpu::mapping_note(5, 1);
-            physical.placeholders.forget(base, len);
+            va.placeholders.forget(base, len);
         }
     }
     if view.Value as usize != base {
@@ -1305,14 +1516,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
             |&split| split,
         );
         if split {
-            physical.placeholders.split(base, len);
+            va.placeholders.split(base, len);
         }
         view = replace();
     }
     // A range of several pages may lie over several placeholders (pages
     // taken away one by one leave one each, and the split above only works
     // inside one): they are joined into one, which the view replaces.
-    if view.Value as usize != base && len > PAGE && join(physical, base, len) {
+    if view.Value as usize != base && len > PAGE && join(va, base, len) {
         view = replace();
     }
     // Still not: page by page, each inside the placeholder that holds it.
@@ -1320,7 +1531,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
         larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
         return (0..len / PAGE).all(|k| {
             let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
+            map(va, base + k * PAGE, PAGE, slice, fresh)
         });
     }
     if view.Value as usize != base {
@@ -1333,11 +1544,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
         return false;
     }
     // A view now: no placeholder there.
-    physical.placeholders.forget(base, len);
+    va.placeholders.forget(base, len);
     if !commit(base, len, &slice) {
         // SAFETY: the view just mapped, back to a placeholder.
         if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
-            physical.placeholders.one(base, len);
+            va.placeholders.one(base, len);
         }
         return false;
     }
@@ -1349,8 +1560,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
     larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
-    larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
+    let total_views = if va.views.insert(base, (len, slice)).is_none() {
+        TOTAL_VIEWS.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        TOTAL_VIEWS.load(Ordering::Relaxed)
+    };
+    larp_gpu::title_memory_view_call(true, len / PAGE, total_views);
     true
 }
 
@@ -1413,11 +1628,11 @@ fn commit_limit_message(
     message
 }
 
-/// Start and end of the bytes whose mapping `unmap(physical, base, len)`
+/// Start and end of the bytes whose mapping `unmap(va, base, len)`
 /// and mapping `[base, base + len)` again change: the range, and the whole
 /// of the views reaching out of it (`unmap` takes them away and maps what
 /// stays of them again).
-fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
+fn reach(va: &ReservationVa, base: usize, len: usize) -> (usize, usize) {
     let end = base.saturating_add(len);
     if len == 0 {
         return (base, end); // `unmap` changes nothing
@@ -1425,12 +1640,12 @@ fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
     let mut reach = (base, end);
     // As `unmap` finds them: the view holding `base`, the last starting
     // inside (views do not overlap).
-    if let Some((&at, &(size, _))) = physical.views.range(..=base).next_back()
+    if let Some((&at, &(size, _))) = va.views.range(..=base).next_back()
         && at + size > base
     {
         reach = (at, end.max(at + size));
     }
-    if let Some((&at, &(size, _))) = physical.views.range(base + 1..end).next_back() {
+    if let Some((&at, &(size, _))) = va.views.range(base + 1..end).next_back() {
         reach.1 = reach.1.max(at + size);
     }
     reach
@@ -1438,7 +1653,7 @@ fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(va: &mut ReservationVa, base: usize, len: usize) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
@@ -1448,7 +1663,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside.
-    let first = physical
+    let first = va
         .views
         .range(..=base)
         .next_back()
@@ -1456,12 +1671,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .map(|(at, _)| *at);
     let hit: Vec<usize> = first
         .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
+        .chain(va.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = va.views.remove(&at) else {
             continue;
         };
+        let total_views = TOTAL_VIEWS.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
         // The part that goes shows nothing from here on; the rest is mapped
         // again below at the same addresses and shows what it showed: the
         // GPU side gives up its guards there (the new views are read-write)
@@ -1488,19 +1704,19 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // A placeholder of exactly the view's range (what is mapped again
         // of it below splits it).
         if unmapped != 0 {
-            physical.placeholders.one(at, size);
+            va.placeholders.one(at, size);
         }
-        larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+        larp_gpu::title_memory_view_call(false, size / PAGE, total_views);
         let again = base.saturating_sub(at) + (at + size).saturating_sub(end);
         if again > 0 {
             larp_gpu::title_memory_view_cut(again / PAGE);
         }
         if at < base {
-            map(physical, at, base - at, slice.clone(), (at, at));
+            map(va, at, base - at, slice.clone(), (at, at));
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+            map(va, end, at + size - end, Slice { index, ..slice }, (end, end));
         }
     }
 }
@@ -1806,5 +2022,121 @@ mod working_set_tests {
             after.game_used_peak >= before_free_peak,
             "peak must stay monotonic after frees"
         );
+    }
+
+    #[test]
+    fn placeholders_starts_at_and_ends_at_track_seeded_and_split_bounds() {
+        let mut p = Placeholders::default();
+        assert!(!p.starts_at(0x10_0000));
+        assert!(!p.ends_at(0));
+        assert!(!p.ends_at(0x10_0000));
+
+        // Seed a 4-page reservation `[base, base + 4*PAGE)` as `XMemVirtualAlloc` does.
+        let base = 0x4000_0000usize;
+        p.one(base, 4 * PAGE);
+        assert!(p.exact(base, 4 * PAGE));
+        assert!(p.starts_at(base));
+        assert!(p.ends_at(base + 4 * PAGE));
+        assert!(!p.starts_at(base + PAGE));
+        assert!(!p.ends_at(base + PAGE));
+
+        // Split the first page out: `[base, base + PAGE)` and remainder `[base + PAGE, base + 4*PAGE)`.
+        p.split(base, PAGE);
+        assert!(p.exact(base, PAGE));
+        assert!(p.exact(base + PAGE, 3 * PAGE));
+        assert!(p.starts_at(base));
+        assert!(p.ends_at(base + PAGE));
+        assert!(p.starts_at(base + PAGE));
+        assert!(p.ends_at(base + 4 * PAGE));
+        assert!(!p.ends_at(base + 2 * PAGE));
+
+        // Mapping `[base, base + PAGE)` forgets that page while keeping the remainder intact.
+        p.forget(base, PAGE);
+        assert!(!p.starts_at(base));
+        assert!(!p.ends_at(base + PAGE));
+        assert!(p.starts_at(base + PAGE));
+        assert!(p.ends_at(base + 4 * PAGE));
+
+        // Lifting `[base, base + PAGE)` restores it as an exact placeholder before joining
+        // `[base, base + 2*PAGE)`: front boundary is already known (`starts_at(base)`),
+        // back boundary (`base + 2*PAGE`) is not yet a boundary (`!ends_at(base + 2*PAGE)`).
+        p.one(base, PAGE);
+        assert!(p.starts_at(base));
+        assert!(!p.ends_at(base + 2 * PAGE));
+
+        // Split the 2nd page out and coalesce `[base, base + 2*PAGE)`: both ends are now known.
+        p.split(base + PAGE, PAGE);
+        assert!(p.ends_at(base + 2 * PAGE));
+        p.one(base, 2 * PAGE);
+        assert!(p.exact(base, 2 * PAGE));
+        assert!(p.starts_at(base));
+        assert!(p.ends_at(base + 2 * PAGE));
+        assert!(p.starts_at(base + 2 * PAGE));
+        assert!(p.ends_at(base + 4 * PAGE));
+    }
+
+    #[test]
+    fn split_lock_isolates_reservations_and_keeps_pages_table_unblocked() {
+        // Reserve two distinct 64 KiB placeholder reservations via `XMemVirtualAlloc`.
+        let size = 4 * PAGE;
+        let a_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        let b_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        assert!(!a_ptr.is_null());
+        assert!(!b_ptr.is_null());
+        let a = a_ptr as usize;
+        let b = b_ptr as usize;
+
+        let (va_a, wanted_a, va_b, wanted_b) = {
+            let tbl = pages_table();
+            let (va_a, wanted_a) = tbl.reservation_and_wanted(a + PAGE);
+            let (va_b, wanted_b) = tbl.reservation_and_wanted(b + 2 * PAGE);
+            (va_a, wanted_a, va_b, wanted_b)
+        };
+        assert_eq!(wanted_a, Some(1));
+        assert_eq!(wanted_b, Some(2));
+        assert!(!Arc::ptr_eq(&va_a, &va_b), "distinct reservations must use distinct ReservationVa locks");
+
+        // Both reservations must be pre-seeded with their full initial placeholder bounds.
+        {
+            let g_a = lock_va(&va_a);
+            assert!(g_a.placeholders.exact(a, size));
+            assert!(g_a.placeholders.starts_at(a));
+            assert!(g_a.placeholders.ends_at(a + size));
+        }
+
+        // Hold Reservation B's lock and verify:
+        // 1. `XMemAllocatePhysicalPages` / `XMemFreePhysicalPages` (`PAGES` leaf lock) never block.
+        // 2. `mapped_pages` on Reservation A succeeds without cross-reservation starvation.
+        // 3. `mapped_pages` on Reservation B returns `false` via `try_lock()` without deadlocking.
+        let guard_b = lock_va(&va_b);
+        assert!(guard_b.placeholders.exact(b, size));
+
+        let mut count = 1usize;
+        let mut page = [0usize; 1];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, page.as_mut_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, page.as_ptr()), 1);
+
+        let mut out_a = Vec::new();
+        assert!(mapped_pages(a, a + size, &mut out_a));
+        assert!(out_a.is_empty());
+
+        let mut out_b = Vec::new();
+        assert!(!mapped_pages(b, b + size, &mut out_b));
+        drop(guard_b);
+
+        let mut out_b_after = Vec::new();
+        assert!(mapped_pages(b, b + size, &mut out_b_after));
+
+        // Clean up both reservations from our test process address space and PageTable.
+        {
+            let mut tbl = pages_table();
+            tbl.reservations.remove(&a);
+            tbl.reservations.remove(&b);
+        }
+        // SAFETY: releasing the two unsplit placeholder reservations allocated above.
+        unsafe {
+            VirtualFree(a_ptr, 0, MEM_RELEASE);
+            VirtualFree(b_ptr, 0, MEM_RELEASE);
+        }
     }
 }

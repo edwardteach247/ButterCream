@@ -903,7 +903,7 @@ impl Drop for Hosted {
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         let state = if self.ready() { self.rest } else { self.first_state() };
-        if let Some(texture) = crate::texheap::make::park(
+        match crate::texheap::make::park(
             self.make_kind(),
             &self.desc,
             texture,
@@ -911,8 +911,14 @@ impl Drop for Hosted {
             state,
             self.queued.load(Relaxed),
         ) {
-            // A running submission may still read it; release-only COM drop goes via larp-reaper.
-            crate::host::retire_release(0, texture);
+            crate::texheap::make::ParkOutcome::Parked => {}
+            crate::texheap::make::ParkOutcome::Deferred(deferred) => {
+                crate::host::retire_release(0, deferred);
+            }
+            crate::texheap::make::ParkOutcome::Retire(texture) => {
+                // A running submission may still read it; release-only COM drop goes via larp-reaper.
+                crate::host::retire_release(0, texture);
+            }
         }
     }
 }
@@ -1350,12 +1356,14 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
 enum TexTask {
     Detile(Arc<Late>),
     Precreate(Arc<Hosted>),
+    StatedCopy(usize),
     WarmArena,
 }
 
 #[derive(Default)]
 struct TexQueueState {
     precreate: std::collections::VecDeque<Arc<Hosted>>,
+    stated_copy: std::collections::VecDeque<usize>,
     detile: std::collections::VecDeque<Arc<Late>>,
     warm_arena: bool,
 }
@@ -1364,6 +1372,9 @@ impl TexQueueState {
     fn pop(&mut self) -> Option<TexTask> {
         if let Some(hosted) = self.precreate.pop_front() {
             return Some(TexTask::Precreate(hosted));
+        }
+        if let Some(resource) = self.stated_copy.pop_front() {
+            return Some(TexTask::StatedCopy(resource));
         }
         if let Some(late) = self.detile.pop_front() {
             return Some(TexTask::Detile(late));
@@ -1416,6 +1427,9 @@ fn tex_pool() -> Option<&'static (Mutex<TexQueueState>, std::sync::Condvar)> {
                                 hosted.make_early();
                             }
                             PRECREATE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                        TexTask::StatedCopy(resource) => {
+                            let _ = crate::resource::host_copy_stated(resource as crate::object::This);
                         }
                         TexTask::WarmArena => warm_arena_worker(),
                     }
@@ -1489,6 +1503,20 @@ pub(crate) fn prewarm_textures(batch: Vec<Arc<Hosted>>) {
             pool.1.notify_one();
         } else if added > 1 {
             pool.1.notify_all();
+        }
+    }
+}
+
+/// Preloads a late-stated title texture object (`descriptor::stated_late`) off
+/// `larp-submit` on `larp-textures` so `resource::host_copy_stated` + `object_made`
+/// detiling finish ahead of `descriptor::make_waiting()` (`17A-4`).
+pub(crate) fn preload_stated_copy(resource: usize) {
+    if let Some(pool) = tex_pool() {
+        let mut q = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.stated_copy.contains(&resource) {
+            q.stated_copy.push_back(resource);
+            drop(q);
+            pool.1.notify_one();
         }
     }
 }
@@ -2749,6 +2777,222 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
     }
     Hold::Make(Some(Making { class, early, diag }), texture)
+}
+
+/// One candidate slot passed into [`hold_batch`] (`17A-2` batch-resolved mirrors).
+pub(crate) struct BatchHoldInput<'a> {
+    pub(crate) handle: u64,
+    pub(crate) key: u64,
+    pub(crate) view: &'a View,
+    pub(crate) was_reg_tex: bool,
+}
+
+/// Batched equivalent of [`freed_held`] + [`hold`] (with `for_draw == false`)
+/// plus [`record_as_made`] for `reverted`, acquiring `FREED` at most once,
+/// `REGISTRY` once, and `HELD` at most once (in strict `REGISTRY -> HELD` order)
+/// across an entire `texture_drain` mirror burst.
+pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<Hold> {
+    if items.is_empty() && reverted.is_empty() {
+        return Vec::new();
+    }
+    // Step 1: clear any `FREED` entries overwritten by a new view (exact match to
+    // `freed_held(handle, Some(&view), false)` before `hold`).
+    if FREED_COUNT.load(Relaxed) > 0 && items.iter().any(|item| item.was_reg_tex) {
+        let mut all = freed();
+        for item in items {
+            if item.was_reg_tex && all.remove(&item.handle).is_some() {
+                FREED_COUNT.fetch_sub(1, Relaxed);
+                add(FREED_WRITTEN, 1);
+            }
+        }
+    }
+    if items.is_empty() {
+        if HOLDING.load(Relaxed) > 0 {
+            let mut hmap = held();
+            let mut evicted = Vec::new();
+            for &handle in reverted {
+                if let Some(h) = hmap.remove(&handle) {
+                    HOLDING.fetch_sub(1, Relaxed);
+                    h.given_up(GAVE_UP_REVERTED);
+                    if Arc::strong_count(&h.hosted) == 1 {
+                        evicted.push(h.hosted);
+                    }
+                }
+            }
+            drop(hmap);
+            if !evicted.is_empty() {
+                crate::host::reap_now(0, evicted);
+            }
+        }
+        return Vec::new();
+    }
+    #[cfg(feature = "diagnostics")]
+    let mut diag_exposed_holds: Vec<(usize, Option<bool>, u64, u64)> = Vec::new();
+    let out = with_registry(|r| {
+        let mut held_guard = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
+        if let Some(hmap) = held_guard.as_mut() {
+            for &handle in reverted {
+                if let Some(h) = hmap.remove(&handle) {
+                    HOLDING.fetch_sub(1, Relaxed);
+                    h.given_up(GAVE_UP_REVERTED);
+                    r.evict_hosted(h.hosted);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let handle = item.handle;
+            let key = item.key;
+            let view = item.view;
+            let View::Placed(false, resource, desc) = view else {
+                out.push(Hold::Make(None, Found::none(Miss::Other, None)));
+                continue;
+            };
+            if held_guard
+                .as_ref()
+                .and_then(|hmap| hmap.get(&handle))
+                .is_some_and(|h| h.key == key && !h.due)
+            {
+                out.push(Hold::Keep);
+                continue;
+            }
+            let address = address(desc);
+            let new_key = crate::resource::placed_desc_key(resource);
+            let texture = find(r, view);
+            let (showing, released) = match r.by_handle.get(&handle) {
+                Some(s) => (Some((s, &s.hosted)), false),
+                None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+            };
+            let found_new = match &texture.texture {
+                Ok((hosted, _)) => Some(hosted.clone()),
+                Err(Miss::Other) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
+                Err(_) => None,
+            };
+            let Some(new) = found_new else {
+                let released = released && showing.is_some();
+                if !released {
+                    r.show(handle, view, &texture);
+                }
+                if let Some(h) = held_guard.as_mut().and_then(|hmap| hmap.remove(&handle)) {
+                    HOLDING.fetch_sub(1, Relaxed);
+                    h.given_up(GAVE_UP_NO_TEXTURE);
+                    r.evict_hosted(h.hosted);
+                }
+                if released {
+                    add(LINGER_KEPT, 1);
+                    out.push(Hold::Keep);
+                } else {
+                    out.push(Hold::Make(None, texture));
+                }
+                continue;
+            };
+            let own = r.written.get(&handle) == Some(&key);
+            let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
+            let class = match showing {
+                None => SHOWED_NOTHING,
+                Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
+                Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
+                Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
+                    if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+                }
+                Some((s, _)) if same_but_place(&s.key, &s.view, &new_key, desc) => {
+                    if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
+                }
+                Some(_) => SHOWED_OTHER,
+            };
+            if released && showing.is_some() {
+                add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !r.waiting.is_empty() && r.waiting.contains_key(&address) {
+                add(HANDLE_MADE_WAITING, 1);
+            }
+            if desc[1] == 8 && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED) {
+                add(VOLUME_SAME, 1);
+            }
+            #[cfg(feature = "diagnostics")]
+            let diag = {
+                let shown = showing.map(|(s, _)| s);
+                let moved = matches!(class, SHOWED_OTHER | SHOWED_MOVED).then_some(shown).flatten().and_then(|s| {
+                    (s.address != address && same_but_place(&s.key, &s.view, &new_key, desc)).then(|| {
+                        r.entries
+                            .get(&s.address)
+                            .is_some_and(|e| showing.is_some_and(|(_, o)| Arc::ptr_eq(o, &e.hosted)))
+                    })
+                });
+                MakingSeen {
+                    handle,
+                    before_sub: copy_before(&new),
+                    moved,
+                    before: if own { crate::texlevels::BEFORE_OWN } else { crate::texlevels::BEFORE_COPIED },
+                    address,
+                    first: crate::resource::first_mip(desc),
+                    key: new_key,
+                    old_address: shown.map(|s| s.address),
+                }
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let diag = ();
+            let early = if class == SHOWED_SAME { None } else { exposure(&new) };
+            let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+            if keep {
+                let hmap = held_guard.get_or_insert_with(self::held);
+                match hmap.get_mut(&handle) {
+                    Some(h) => {
+                        if !Arc::ptr_eq(&h.hosted, &new) {
+                            add(HELD_NEWER, 1);
+                        }
+                        let prev = std::mem::replace(&mut h.hosted, new);
+                        r.evict_hosted(prev);
+                        (h.key, h.due) = (key, false);
+                        h.nothing &= class == SHOWED_NOTHING;
+                    }
+                    None => {
+                        hmap.insert(
+                            handle,
+                            Held {
+                                key,
+                                hosted: new,
+                                started: crate::host::started(),
+                                frame: crate::frame::current(),
+                                due: false,
+                                nothing: class == SHOWED_NOTHING,
+                            },
+                        );
+                        HOLDING.fetch_add(1, Relaxed);
+                        exposed(class, early);
+                        #[cfg(feature = "diagnostics")]
+                        if early == Some(false) {
+                            diag_exposed_holds.push((class, diag.moved, handle, diag.before_sub));
+                        }
+                    }
+                }
+                out.push(Hold::Keep);
+                continue;
+            }
+            r.show(handle, view, &texture);
+            if let Some(h) = held_guard.as_mut().and_then(|hmap| hmap.remove(&handle)) {
+                HOLDING.fetch_sub(1, Relaxed);
+                match class {
+                    SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
+                    SHOWED_NOTHING if h.nothing => h.flipped(),
+                    SHOWED_NOTHING => h.given_up(GAVE_UP_NOTHING),
+                    SHOWED_SAME => h.flipped(),
+                    _ => h.given_up(GAVE_UP_OTHER),
+                }
+                r.evict_hosted(h.hosted);
+            }
+            out.push(Hold::Make(Some(Making { class, early, diag }), texture));
+        }
+        drop(held_guard);
+        out
+    });
+    #[cfg(feature = "diagnostics")]
+    for (class, moved, handle, before_sub) in diag_exposed_holds {
+        let in_flight = crate::texlevels::in_flight(handle, before_sub);
+        crate::texlevels::exposed(class, true, moved, 0, in_flight, String::new);
+    }
+    out
 }
 
 /// Whether a slot's view `old` (its resource description key and view

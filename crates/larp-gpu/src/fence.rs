@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -30,6 +30,8 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Number of queued `SetEventOnCompletion` waiters in `waiters`.
+    waiter_count: AtomicUsize,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -50,6 +52,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        waiter_count: AtomicUsize::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -111,6 +114,91 @@ pub(crate) fn wake_address_single(addr: *const c_void) {
     }
 }
 
+/// Lock-free fixed-slot registry of active 8-byte `wait_on_address` addresses
+/// (such as the title's `WaitOnAddress` fence-wait detour waiting on
+/// `&fence.value`), avoiding any pointer arithmetic on arbitrary futex words.
+struct AddrWaitTable<const N: usize> {
+    count: AtomicUsize,
+    overflow: AtomicUsize,
+    slots: [AtomicUsize; N],
+}
+
+impl<const N: usize> AddrWaitTable<N> {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            overflow: AtomicUsize::new(0),
+            slots: [const { AtomicUsize::new(0) }; N],
+        }
+    }
+
+    fn enter(&self, addr: *const c_void, size: usize) -> (Option<usize>, bool) {
+        if size != 8 || addr.is_null() {
+            return (None, false);
+        }
+        let key = addr as usize;
+        let mut claimed = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot
+                .compare_exchange(0, key, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                claimed = Some(i);
+                break;
+            }
+        }
+        if claimed.is_none() {
+            self.overflow.fetch_add(1, Ordering::Release);
+        }
+        self.count.fetch_add(1, Ordering::Release);
+        (claimed, true)
+    }
+
+    fn leave(&self, slot: Option<usize>, active: bool) {
+        if !active {
+            return;
+        }
+        if let Some(i) = slot {
+            self.slots[i].store(0, Ordering::Release);
+        } else {
+            self.overflow.fetch_sub(1, Ordering::Release);
+        }
+        self.count.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn contains(&self, key: usize) -> bool {
+        if key == 0 || self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if self.overflow.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.slots.iter().any(|slot| slot.load(Ordering::Acquire) == key)
+    }
+}
+
+static ADDR_WAITERS: AddrWaitTable<16> = AddrWaitTable::new();
+
+struct AddrWaitGuard<'a, const N: usize> {
+    table: &'a AddrWaitTable<N>,
+    slot: Option<usize>,
+    active: bool,
+}
+
+impl<'a, const N: usize> AddrWaitGuard<'a, N> {
+    fn enter(table: &'a AddrWaitTable<N>, addr: *const c_void, size: usize) -> Self {
+        let (slot, active) = table.enter(addr, size);
+        Self { table, slot, active }
+    }
+}
+
+impl<const N: usize> Drop for AddrWaitGuard<'_, N> {
+    fn drop(&mut self) {
+        self.table.leave(self.slot, self.active);
+    }
+}
+
 /// Wait for a value change, or a short fallback sleep if `WaitOnAddress` is unavailable.
 ///
 /// # Safety
@@ -119,6 +207,7 @@ pub(crate) fn wake_address_single(addr: *const c_void) {
 /// bytes for the full duration of the call, and `size` must be one of the
 /// widths accepted by `WaitOnAddress` (1, 2, 4, or 8 bytes).
 pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usize, timeout_ms: u32) -> bool {
+    let _guard = AddrWaitGuard::enter(&ADDR_WAITERS, addr, size);
     if let Some(wait) = address_wait().wait {
         // SAFETY: the caller passes live equally sized values.
         unsafe { wait(addr, cmp, size, timeout_ms) != 0 }
@@ -190,6 +279,22 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// Whether any CPU waiter is currently waiting on fence `addr` (either via
+/// `SetEventOnCompletion` or an active 8-byte `wait_on_address` on its value).
+///
+/// Caller must guarantee `addr` refers to a live [`Fence`] (e.g. via a held
+/// [`FenceRef`]).
+#[inline]
+pub(crate) fn has_waiters(addr: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let f = fence(addr as This);
+    if f.waiter_count.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    ADDR_WAITERS.contains((&raw const f.value) as usize)
+}
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
@@ -219,6 +324,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize));
+    fence.waiter_count.fetch_add(1, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -230,15 +336,20 @@ pub(crate) fn set(this: This, value: u64) {
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         fence.value.store(value, Ordering::Release);
         crate::framewaits::reached(this as usize, value);
+        let mut removed = 0usize;
         waiters.retain(|&(wanted, event)| {
             let reached = wanted <= value;
             if reached {
                 set_event(event);
+                removed += 1;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::fence_set(event);
             }
             !reached
         });
+        if removed > 0 {
+            fence.waiter_count.fetch_sub(removed, Ordering::Release);
+        }
     }
     wake_address((&raw const fence.value).cast());
 }
@@ -271,3 +382,96 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_test_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        let hr = create(std::ptr::null(), initial, 0, FENCE_IIDS.as_ptr(), &mut out);
+        assert_eq!(hr, S_OK);
+        assert!(!out.is_null());
+        out
+    }
+
+    #[test]
+    fn waiter_count_tracks_events_and_wakes() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::CreateEventW;
+
+        assert!(!has_waiters(0));
+        let f = new_test_fence(10);
+        let addr = f as usize;
+        assert!(!has_waiters(addr));
+
+        // SAFETY: creating two standard manual-reset Win32 events for test.
+        let ev1 = unsafe { CreateEventW(None, true, false, None) }.expect("event 1");
+        let ev2 = unsafe { CreateEventW(None, true, false, None) }.expect("event 2");
+
+        // Already reached value: sets event immediately without leaving a waiter.
+        assert_eq!(set_event_on_completion(f, 10, ev1.0), S_OK);
+        assert!(!has_waiters(addr));
+
+        // Queue two pending waiters at 20 and 30.
+        assert_eq!(set_event_on_completion(f, 20, ev1.0), S_OK);
+        assert_eq!(set_event_on_completion(f, 30, ev2.0), S_OK);
+        assert!(has_waiters(addr));
+        assert_eq!(fence(f).waiter_count.load(Ordering::Acquire), 2);
+
+        // Reaching 20 wakes 1 waiter and leaves 1 pending.
+        set(f, 20);
+        assert!(has_waiters(addr));
+        assert_eq!(fence(f).waiter_count.load(Ordering::Acquire), 1);
+
+        // Reaching 30 wakes the remaining waiter.
+        set(f, 30);
+        assert!(!has_waiters(addr));
+        assert_eq!(fence(f).waiter_count.load(Ordering::Acquire), 0);
+
+        // SAFETY: handles created above.
+        unsafe {
+            let _ = CloseHandle(ev1);
+            let _ = CloseHandle(ev2);
+        }
+        release(f);
+    }
+
+    #[test]
+    fn addr_wait_guard_tracks_8_byte_waiters_and_overflow() {
+        let f = new_test_fence(0);
+        let f_addr = f as usize;
+        let val_ptr = gpu_address(f) as *const c_void;
+        assert!(!has_waiters(f_addr));
+
+        {
+            // 4-byte futex waits are ignored.
+            let _futex = AddrWaitGuard::enter(&ADDR_WAITERS, val_ptr, 4);
+            assert!(!has_waiters(f_addr));
+
+            // 8-byte fence value wait is detected and cleared on drop.
+            let _wait = AddrWaitGuard::enter(&ADDR_WAITERS, val_ptr, 8);
+            assert!(has_waiters(f_addr));
+        }
+        assert!(!has_waiters(f_addr));
+        release(f);
+
+        // Isolated table verifies overflow conservatively returns true until drained.
+        let small: AddrWaitTable<2> = AddrWaitTable::new();
+        let g1 = AddrWaitGuard::enter(&small, 0x1000 as *const c_void, 8);
+        let g2 = AddrWaitGuard::enter(&small, 0x2000 as *const c_void, 8);
+        assert!(small.contains(0x1000));
+        assert!(small.contains(0x2000));
+        assert!(!small.contains(0x3000));
+        {
+            let _g3 = AddrWaitGuard::enter(&small, 0x3000 as *const c_void, 8);
+            assert!(small.contains(0x3000));
+            assert!(small.contains(0x4000)); // conservative under overflow
+        }
+        assert!(!small.contains(0x4000));
+        drop(g1);
+        drop(g2);
+        assert!(!small.contains(0x1000));
+        assert_eq!(small.count.load(Ordering::Acquire), 0);
+    }
+}
