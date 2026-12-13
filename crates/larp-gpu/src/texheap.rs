@@ -86,7 +86,8 @@ fn warmer_count() -> usize {
 /// - `65–82%`: `6` spares (`4 non-RTDS + 2 RTDS`).
 /// - `83–91%`: `4` spares (`3 non-RTDS + 1 RTDS`) — absorbs 1440p cutscene/streaming bursts
 ///   with zero `texheap_spare_miss` while saving ~256 MiB vs flat 12 spares.
-/// - `>= 92%`: `2` spares (`1 non-RTDS + 1 RTDS` — near-cap VRAM protection).
+/// - `92–97%`: `3` spares (`2 non-RTDS + 1 RTDS`, strictly gated by `may_grow(block)`).
+/// - `>= 98%`: `1` emergency non-RT/DS spare (`0` when over target by `>= 2 * block`).
 #[inline]
 fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
     const MIB: u64 = 1024 * 1024;
@@ -94,7 +95,8 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
         Some(0) => return 0,
         Some(v) => v.min(16),
         None => match used_pct {
-            Some(pct) if pct >= 92 => 2,
+            Some(pct) if pct >= 98 => 1,
+            Some(pct) if pct >= 92 => 3,
             Some(pct) if pct >= 83 => 4,
             Some(pct) if pct >= 65 => 6,
             _ => 12,
@@ -124,10 +126,12 @@ fn effective_spare_target() -> usize {
         base = base.max(10);
     }
     if env.is_none() && crate::cardmem::settling() {
-        base.min(2)
-    } else {
-        base
+        base = base.min(2);
     }
+    if env.is_none() && (TRIM_EXCESS.load(Ordering::Acquire) > 0 || crate::cardmem::over_target()) {
+        base = base.min(1);
+    }
+    base
 }
 
 /// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
@@ -184,13 +188,19 @@ static TRIM_EXCESS: AtomicU64 = AtomicU64::new(0);
 static SPARE_NEEDED: AtomicBool = AtomicBool::new(false);
 
 /// Extra headroom below `cardmem::Figures::target()` required before the
-/// background prewarmer mints *additional* spare heaps (`have >= 1`). The
-/// first spare per bucket (`have == 0`) uses `0` extra headroom so it matches
-/// D3D12MA's exact `may_grow(block_size())` gate and never leaves the render
-/// thread exposed to a 50-78 ms synchronous `CreateHeap` lock-convoy stall.
+/// background prewarmer mints *additional* spare heaps. Non-RT/DS keeps `0`
+/// extra headroom for `have < 2` (so both spares covering the 4 non-RT/DS
+/// shards use exact `may_grow(block)`), and RT/DS keeps `0` for `have == 0`;
+/// further spares require 1 full `block` of extra headroom.
 #[inline]
-fn prewarm_headroom(have: usize, block: u64) -> u64 {
-    if have == 0 { 0 } else { block }
+fn prewarm_headroom(have: usize, block: u64, is_rtds: bool) -> u64 {
+    if is_rtds {
+        if have == 0 { 0 } else { block }
+    } else if have < 2 {
+        0
+    } else {
+        block
+    }
 }
 
 /// Computes how many spare heaps to drop when VRAM exceeds `target()` by
@@ -221,7 +231,13 @@ fn is_rtds(spec: SpareSpec) -> bool {
 
 #[inline]
 fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
-    let rtds_share = if effective_base >= 6 { 2 } else { effective_base.min(1) };
+    let rtds_share = if effective_base >= 6 {
+        2
+    } else if effective_base >= 2 {
+        1
+    } else {
+        0
+    };
     if is_rtds(spec) {
         rtds_share
     } else if has_rtds && effective_base > rtds_share {
@@ -312,7 +328,13 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     let mut to_drop = Vec::with_capacity(drop_n);
                                     let mut dropped_bytes = 0u64;
                                     for _ in 0..drop_n {
-                                        if let Some(b) = st.buckets.iter_mut().max_by_key(|b| b.heaps.len())
+                                        // Drop from the fullest bucket first, breaking 1-vs-1 ties in favor of
+                                        // dropping RT/DS so any single surviving emergency spare is non-RT/DS.
+                                        if let Some(b) = st
+                                            .buckets
+                                            .iter_mut()
+                                            .filter(|b| !b.heaps.is_empty())
+                                            .max_by_key(|b| (b.heaps.len(), is_rtds(b.spec)))
                                             && let Some(h) = b.heaps.pop()
                                         {
                                             dropped_bytes += b.spec.size;
@@ -337,11 +359,22 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 let effective = effective_spare_target();
                                 let total_heaps: usize = st.buckets.iter().map(|b| b.heaps.len()).sum();
                                 if total_heaps > effective {
+                                    let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
                                     let drop_n = total_heaps - effective;
                                     let mut to_drop = Vec::with_capacity(drop_n);
                                     let mut dropped_bytes = 0u64;
                                     for _ in 0..drop_n {
-                                        if let Some(b) = st.buckets.iter_mut().max_by_key(|b| b.heaps.len())
+                                        if let Some(b) = st
+                                            .buckets
+                                            .iter_mut()
+                                            .filter(|b| !b.heaps.is_empty())
+                                            .max_by_key(|b| {
+                                                let excess_here = b
+                                                    .heaps
+                                                    .len()
+                                                    .saturating_sub(bucket_target(b.spec, effective, has_rtds));
+                                                (excess_here, is_rtds(b.spec), b.heaps.len())
+                                            })
                                             && let Some(h) = b.heaps.pop()
                                         {
                                             dropped_bytes += b.spec.size;
@@ -364,6 +397,8 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                 }
                                 let total_planned: usize =
                                     st.buckets.iter().map(|b| b.heaps.len() + b.in_flight).sum();
+                                let in_flight_bytes: u64 =
+                                    st.buckets.iter().map(|b| (b.in_flight as u64).saturating_mul(b.spec.size)).sum();
                                 let has_rtds = st.buckets.iter().any(|b| is_rtds(b.spec));
                                 // Fill the emptiest eligible bucket first, breaking ties in favor of
                                 // non-RTDS (`!is_rtds`) since streamed textures consume ~95% of blocks.
@@ -381,8 +416,12 @@ fn spare_pool() -> &'static Arc<SparePool> {
                                     None
                                 };
                                 SPARE_NEEDED.store(needed.is_some(), Ordering::Relaxed);
-                                if let Some((planned, _, idx, spec, target)) = needed
-                                    && crate::cardmem::may_grow(spec.size + prewarm_headroom(planned, spec.size))
+                                if let Some((planned, rtds, idx, spec, target)) = needed
+                                    && crate::cardmem::may_grow(
+                                        in_flight_bytes
+                                            .saturating_add(spec.size)
+                                            .saturating_add(prewarm_headroom(planned, spec.size, rtds)),
+                                    )
                                 {
                                     st.buckets[idx].in_flight += 1;
                                     st.warming_workers += 1;
@@ -573,6 +612,13 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
     }
 }
 
+/// Called from `D3D12MA::MemoryBlock::Init` (`d3d12ma/D3D12MemAlloc.cpp`) when
+/// the synchronous `CreateHeap`/`CreateHeap1` fallback executes after a spare miss.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_texheap_record_sync_create_heap(us: u64, bytes: u64) {
+    crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, us, bytes);
+}
+
 unsafe extern "C" {
     fn larp_d3d12ma_create(
         device: *mut c_void,
@@ -657,23 +703,36 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
-/// Pre-registers the standard non-RT/DS (`0x1044`) texture heap bucket at D3D12MA
-/// startup so background warmers mint boot spares during the menu screen rather
-/// than racing the 10-heap world-entry streaming burst.
+/// Pre-registers BOTH active D3D12MA texture heap buckets at startup:
+/// - Non-RT/DS (`CREATE_NOT_ZEROED | ALLOW_ONLY_NON_RT_DS_TEXTURES`, 64 KiB align)
+/// - RT/DS (`CREATE_NOT_ZEROED | ALLOW_ONLY_RT_DS_TEXTURES`, 4 MiB align)
+/// Called BEFORE `larp_d3d12ma_create()` so background warmers start minting boot
+/// spares ahead of `CreatePool(MinBlockCount = 1)` and world-entry bursts.
+/// Deadlock-free: `HOST` is already initialized (caller holds `&Host`), `block_size()`
+/// is already initialized, and `texheap::bytes()` uses non-blocking `ALLOCATOR.get()`.
 fn preseed_boot_spares(block: u64) {
     if !spare_pool_enabled() {
         return;
     }
-    let spec = SpareSpec {
-        size: block,
-        alignment: 64 << 10,
-        flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
-    };
+    let specs = [
+        SpareSpec {
+            size: block,
+            alignment: 64 << 10,
+            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
+        },
+        SpareSpec {
+            size: block,
+            alignment: 4 << 20,
+            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
+        },
+    ];
     let pool = spare_pool();
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 4 {
-            st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+        for spec in specs {
+            if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 4 {
+                st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
+            }
         }
         SPARE_NEEDED.store(true, Ordering::Relaxed);
     }
@@ -683,6 +742,8 @@ fn preseed_boot_spares(block: u64) {
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let block = block_size();
+            preseed_boot_spares(block);
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -690,7 +751,6 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    let block = block_size();
                     larp_d3d12ma_create(
                         host.device.as_raw(),
                         adapter.as_raw(),
@@ -704,8 +764,6 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
-                    let block = block_size();
-                    preseed_boot_spares(block);
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
@@ -936,11 +994,15 @@ mod tests {
 
     #[test]
     fn first_spare_matches_d3d12ma_grow_gate_and_trim_is_gradual() {
-        // First spare per bucket requires zero extra headroom so it matches D3D12MA's
-        // exact `may_grow(block_size())` gate; extra spares require 1 block of headroom.
-        assert_eq!(prewarm_headroom(0, BLOCK), 0);
-        assert_eq!(prewarm_headroom(1, BLOCK), BLOCK);
-        assert_eq!(prewarm_headroom(4, BLOCK), BLOCK);
+        // Non-RT/DS keeps 0 extra headroom for `have < 2` (both spares match exact `may_grow(block)`);
+        // RT/DS keeps 0 for `have == 0`; additional spares require 1 block of headroom.
+        assert_eq!(prewarm_headroom(0, BLOCK, false), 0);
+        assert_eq!(prewarm_headroom(1, BLOCK, false), 0);
+        assert_eq!(prewarm_headroom(2, BLOCK, false), BLOCK);
+        assert_eq!(prewarm_headroom(4, BLOCK, false), BLOCK);
+        assert_eq!(prewarm_headroom(0, BLOCK, true), 0);
+        assert_eq!(prewarm_headroom(1, BLOCK, true), BLOCK);
+        assert_eq!(prewarm_headroom(4, BLOCK, true), BLOCK);
 
         // Minor VRAM overshoot (< 2 blocks) trims only the excess while keeping 1 emergency spare.
         assert_eq!(heaps_to_trim(5, 1, BLOCK), 1);
@@ -978,12 +1040,19 @@ mod tests {
         assert_eq!(super::bucket_target(non_rtds, 5, true), 4);
         assert_eq!(super::bucket_target(rtds, 4, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 4, true), 3);
+        assert_eq!(super::bucket_target(rtds, 3, true), 1);
+        assert_eq!(super::bucket_target(non_rtds, 3, true), 2);
         assert_eq!(super::bucket_target(rtds, 8, true), 2);
         assert_eq!(super::bucket_target(non_rtds, 8, true), 6);
         assert_eq!(super::bucket_target(rtds, 2, true), 1);
         assert_eq!(super::bucket_target(non_rtds, 2, true), 1);
+        assert_eq!(super::bucket_target(rtds, 1, true), 0);
+        assert_eq!(super::bucket_target(non_rtds, 1, true), 1);
+        assert_eq!(super::bucket_target(rtds, 0, true), 0);
+        assert_eq!(super::bucket_target(non_rtds, 0, true), 0);
 
-        // Adaptive VRAM-aware spare target curve: 12 (<65%), 6 (65-82%), 4 (83-91%), 2 (>=92%), with RAM taper.
+        // Adaptive VRAM-aware spare target curve: 12 (<65%), 6 (65-82%), 4 (83-91%),
+        // 3 (92-97%: 2 non-RTDS + 1 RTDS), 1 (>=98%: 1 emergency non-RTDS), with RAM taper.
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(super::adaptive_spare_target(None, None, Some(8 * GIB)), 12);
         assert_eq!(super::adaptive_spare_target(None, Some(40), Some(8 * GIB)), 12);
@@ -991,8 +1060,10 @@ mod tests {
         assert_eq!(super::adaptive_spare_target(None, Some(82), Some(8 * GIB)), 6);
         assert_eq!(super::adaptive_spare_target(None, Some(83), Some(8 * GIB)), 4);
         assert_eq!(super::adaptive_spare_target(None, Some(91), Some(8 * GIB)), 4);
-        assert_eq!(super::adaptive_spare_target(None, Some(92), Some(8 * GIB)), 2);
-        assert_eq!(super::adaptive_spare_target(None, Some(95), Some(8 * GIB)), 2);
+        assert_eq!(super::adaptive_spare_target(None, Some(92), Some(8 * GIB)), 3);
+        assert_eq!(super::adaptive_spare_target(None, Some(97), Some(8 * GIB)), 3);
+        assert_eq!(super::adaptive_spare_target(None, Some(98), Some(8 * GIB)), 1);
+        assert_eq!(super::adaptive_spare_target(None, Some(105), Some(8 * GIB)), 1);
         assert_eq!(super::adaptive_spare_target(Some(0), Some(20), Some(8 * GIB)), 0);
         assert_eq!(super::adaptive_spare_target(Some(6), Some(90), Some(8 * GIB)), 6);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(768 << 20)), 2);

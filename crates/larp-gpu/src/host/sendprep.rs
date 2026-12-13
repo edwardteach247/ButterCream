@@ -1,12 +1,18 @@
-//! `LARP_SEND_AS_PREPARED=1` (opt-in, off by default): splits large title
-//! submissions at closed title-list boundaries into halving-weight groups so
-//! early groups execute on the GPU while later groups are still being prepared.
+//! `LARP_SEND_AS_PREPARED=1` (default ON; `0`/`off`/`false` disables): splits
+//! large graphics submissions at closed title-list boundaries into
+//! halving-weight groups so early groups execute on the GPU while later groups
+//! are still being prepared.
 //!
 //! Automatically disabled when `StagedDirectory` (`crate::memory::staged::active()`)
 //! is active on non-ReBAR GPUs.
 //!
-//! `LARP_SEND_AS_PREPARED_PARTS`: maximum groups per call (`2..=8`, default `3`).
-//! When unset/0, every hook is a single cached check with zero overhead.
+//! - `LARP_SEND_AS_PREPARED_PARTS` (or alias `LARP_SENDPREP_PARTS` when unset):
+//!   maximum groups per call (`1..=8`, default `3`; `1` cleanly disables splitting).
+//! - `LARP_SENDPREP_FIRST_ONLY` (default ON; `0`/`off`/`false` reverts to splitting
+//!   every mid-frame batch): restricts splitting to the first heavy graphics batch
+//!   of each frame or when `Host::graphics_gpu_idle()` reports the GPU is idle.
+//!
+//! When disabled (or `parts == 1`), every hook is a single cached check with zero overhead.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -23,22 +29,28 @@ fn active() -> bool {
     static MODE: OnceLock<bool> = OnceLock::new();
     let requested = *MODE.get_or_init(|| {
         let v = std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default();
-        let on = match v.trim().to_ascii_lowercase().as_str() {
+        let flag = match v.trim().to_ascii_lowercase().as_str() {
             "" | "1" | "on" | "true" => true,
-            "0" | "off" | "false" => false,
+            "0" | "off" | "false" | "no" => false,
             other => {
                 tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: 0 or 1; anything else uses default (on)");
                 true
             }
         };
+        let p = parts();
+        let on = flag && p > 1;
         if on {
             tracing::info!(
-                parts = parts(),
+                parts = p,
+                first_only = first_only(),
                 min_weight = MIN_WEIGHT,
                 "send as prepared (LARP_SEND_AS_PREPARED=1): splitting closed title submissions by halving weight"
             );
         } else {
-            tracing::info!("send as prepared (LARP_SEND_AS_PREPARED=0): disabled");
+            tracing::info!(
+                parts = p,
+                "send as prepared (LARP_SEND_AS_PREPARED=0 or parts=1): disabled"
+            );
         }
         on
     });
@@ -55,16 +67,45 @@ fn active() -> bool {
     true
 }
 
+fn parse_parts(primary: Option<&str>, alias: Option<&str>) -> usize {
+    primary
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| alias.map(str::trim).filter(|v| !v.is_empty()))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3usize)
+        .clamp(1, 8)
+}
+
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        std::env::var("LARP_SEND_AS_PREPARED_PARTS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3usize)
-            .clamp(2, 8)
+        let primary = std::env::var("LARP_SEND_AS_PREPARED_PARTS").ok();
+        let alias = std::env::var("LARP_SENDPREP_PARTS").ok();
+        parse_parts(primary.as_deref(), alias.as_deref())
     })
 }
+
+fn first_only() -> bool {
+    static FIRST_ONLY: OnceLock<bool> = OnceLock::new();
+    *FIRST_ONLY.get_or_init(|| {
+        let v = std::env::var("LARP_SENDPREP_FIRST_ONLY").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" | "no" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "LARP_SENDPREP_FIRST_ONLY: 0 or 1; anything else uses default (on)"
+                );
+                true
+            }
+        }
+    })
+}
+
+/// Frame number of the last heavy graphics batch split under `LARP_SENDPREP_FIRST_ONLY=1`.
+static LAST_SPLIT_FRAME: AtomicU64 = AtomicU64::new(0);
 
 // Must-be-zero safety counters.
 static ORDER_BAD: AtomicU64 = AtomicU64::new(0);
@@ -194,7 +235,8 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<&'static str> {
 
 fn plan(lists: &[This]) -> Vec<usize> {
     let n = lists.len();
-    if n < 2 {
+    let p = parts();
+    if n < 2 || p <= 1 {
         return vec![0, n];
     }
     for i in 1..n {
@@ -232,7 +274,6 @@ fn plan(lists: &[This]) -> Vec<usize> {
     if total < MIN_WEIGHT {
         return vec![0, n];
     }
-    let p = parts();
     let targets: Vec<u64> = (1..p).map(|k| total >> (p - k)).collect();
     let mut bounds = vec![0];
     let mut t = 0;
@@ -286,13 +327,13 @@ impl Drop for Clear {
     }
 }
 
-/// Called from `crate::queue::submit_cut` for immediate late submissions.
-/// Returns `false` when disabled (caller uses normal path).
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_queue: usize) -> bool {
-    if !active() {
-        return false;
-    }
-    let bounds = plan(lists);
+fn dispatch_groups(
+    host: &super::Host,
+    lists: &[This],
+    queue: usize,
+    title_queue: usize,
+    bounds: Vec<usize>,
+) {
     let groups = bounds.len() - 1;
     let _clear = Clear;
     let tracked = groups > 1 && CALL_QUEUE.compare_exchange(0, title_queue, Relaxed, Relaxed).is_ok();
@@ -326,6 +367,60 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_qu
     if tracked {
         CALL_QUEUE.store(0, Relaxed);
     }
+}
+
+/// Checks whether `LARP_SENDPREP_FIRST_ONLY` permits running `plan()` for this
+/// submission. Returns `(allowed, first_of_frame)`.
+#[inline]
+fn first_only_gate(
+    frame: u64,
+    last_split_frame: &AtomicU64,
+    gpu_idle: impl FnOnce() -> bool,
+) -> (bool, bool) {
+    let first_of_frame = frame != last_split_frame.load(Relaxed);
+    if first_of_frame || gpu_idle() {
+        (true, first_of_frame)
+    } else {
+        (false, false)
+    }
+}
+
+/// Called from `crate::queue::submit_cut` for immediate late submissions.
+/// Returns `false` when disabled or unsplit (caller uses normal path).
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_queue: usize) -> bool {
+    if !active() || lists.len() < 2 {
+        return false;
+    }
+    if first_only() {
+        // Restrict splitting to graphics queue wakes (first heavy graphics batch
+        // of each frame, or mid-frame whenever the graphics GPU has drained idle).
+        if queue != crate::queues::GRAPHICS {
+            return false;
+        }
+        let frame = crate::frame::current();
+        let (allowed, first_of_frame) = first_only_gate(frame, &LAST_SPLIT_FRAME, || host.graphics_gpu_idle());
+        if !allowed {
+            return false;
+        }
+        let bounds = plan(lists);
+        if bounds.len() <= 2 {
+            return false;
+        }
+        // Atomically claim the frame's first-split slot once a heavy split is confirmed.
+        if first_of_frame
+            && LAST_SPLIT_FRAME.swap(frame, Relaxed) == frame
+            && !host.graphics_gpu_idle()
+        {
+            return false;
+        }
+        dispatch_groups(host, lists, queue, title_queue, bounds);
+        return true;
+    }
+    let bounds = plan(lists);
+    if bounds.len() <= 2 {
+        return false;
+    }
+    dispatch_groups(host, lists, queue, title_queue, bounds);
     true
 }
 
@@ -387,5 +482,40 @@ pub(crate) fn title_signal(title_queue: usize) {
     if title_queue != 0 && CALL_QUEUE.load(Relaxed) == title_queue && PENDING.load(Relaxed) > 0 {
         SIGNAL_EARLY.fetch_add(1, Relaxed);
         warn_mbz("fence_before_last_group", format_args!("{} groups still unsent", PENDING.load(Relaxed)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_parts_clamps_to_one_through_eight_and_supports_alias() {
+        assert_eq!(parse_parts(None, None), 3);
+        assert_eq!(parse_parts(Some("1"), None), 1);
+        assert_eq!(parse_parts(Some("0"), None), 1);
+        assert_eq!(parse_parts(Some("8"), None), 8);
+        assert_eq!(parse_parts(Some("99"), None), 8);
+        // Alias used only when primary is unset or blank.
+        assert_eq!(parse_parts(None, Some("1")), 1);
+        assert_eq!(parse_parts(Some("   "), Some("4")), 4);
+        assert_eq!(parse_parts(Some("2"), Some("6")), 2);
+    }
+
+    #[test]
+    fn first_only_gate_splits_first_batch_or_idle_gpu_only() {
+        let last = AtomicU64::new(0);
+        // First batch of frame 1 allowed even when GPU is busy.
+        assert_eq!(first_only_gate(1, &last, || false), (true, true));
+        assert_eq!(last.swap(1, Relaxed), 0);
+
+        // Subsequent mid-frame batch with busy GPU skips splitting.
+        assert_eq!(first_only_gate(1, &last, || false), (false, false));
+
+        // Subsequent mid-frame batch when GPU actually drained idle is allowed.
+        assert_eq!(first_only_gate(1, &last, || true), (true, false));
+
+        // New frame 2 is allowed again even when GPU is busy.
+        assert_eq!(first_only_gate(2, &last, || false), (true, true));
     }
 }

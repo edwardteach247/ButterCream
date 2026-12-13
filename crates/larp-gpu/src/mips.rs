@@ -602,18 +602,53 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+/// Lock-free shadow of `!OPS.is_empty()` for `has_pending()` and encoder wakeups.
+static OPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Registered wake callback for the background `larp-mips-encode` thread (`17A-2`).
+static ENCODER_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Lock-free flag set whenever any urgent `Op::Shows` may reside in `OPS`
 /// (`object_asked` -> `mark_urgent` or pushing an already-urgent `Shows`),
 /// allowing `take_paced()` to skip the O(N) reverse `rposition` scan in O(1)
 /// during normal streaming bursts.
 static HAS_URGENT_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Registers the wake callback invoked whenever new mip ops are pushed to `OPS`.
+pub(crate) fn register_encoder_wake(f: fn()) {
+    let _ = ENCODER_WAKE.set(f);
+    if has_pending() {
+        f();
+    }
+}
+
+/// Lock-free check for whether `OPS` currently has queued mip work waiting.
+#[inline]
+pub(crate) fn has_pending() -> bool {
+    OPS_PENDING.load(Ordering::Acquire)
+}
+
+#[inline]
+fn wake_encoder() {
+    if let Some(&f) = ENCODER_WAKE.get() {
+        f();
+    }
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let start = queued.len();
-    queued.extend(ops);
-    if queued[start..].iter().any(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent())) {
-        HAS_URGENT_OPS.store(true, Ordering::Release);
+    let pushed = {
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = queued.len();
+        queued.extend(ops);
+        if queued[start..].iter().any(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent())) {
+            HAS_URGENT_OPS.store(true, Ordering::Release);
+        }
+        let added = queued.len() > start;
+        if added {
+            OPS_PENDING.store(true, Ordering::Release);
+        }
+        added
+    };
+    if pushed {
+        wake_encoder();
     }
 }
 
@@ -699,6 +734,7 @@ static PACED_FRAME_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 pub(crate) fn take() -> Vec<Op> {
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     HAS_URGENT_OPS.store(false, Ordering::Release);
+    OPS_PENDING.store(false, Ordering::Release);
     std::mem::take(&mut *queued)
 }
 
@@ -719,6 +755,7 @@ pub(crate) fn take_paced() -> Vec<Op> {
     let frame_budget = mips_frame_budget();
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     if queued.is_empty() {
+        OPS_PENDING.store(false, Ordering::Release);
         return Vec::new();
     }
     // Normal loaded handles already defer visibility safely through
@@ -749,11 +786,13 @@ pub(crate) fn take_paced() -> Vec<Op> {
         return Vec::new();
     }
     PACED_FRAME_OPS.fetch_add(cut, Relaxed);
-    if cut >= queued.len() {
+    let out = if cut >= queued.len() {
         std::mem::take(&mut *queued)
     } else {
         queued.drain(..cut).collect()
-    }
+    };
+    OPS_PENDING.store(!queued.is_empty(), Ordering::Release);
+    out
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1839,12 +1878,16 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let urgent = hosted.is_urgent();
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
-    if urgent {
-        HAS_URGENT_OPS.store(true, Ordering::Release);
+    {
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+        queued.extend(ops);
+        if urgent {
+            HAS_URGENT_OPS.store(true, Ordering::Release);
+        }
+        OPS_PENDING.store(true, Ordering::Release);
     }
+    wake_encoder();
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2336,16 +2379,23 @@ static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// check has already run, and uses non-blocking `try_lock` so the critical
 /// submit thread never stalls behind background `dstorage` workers.
 pub(crate) fn submission() {
-    if KEPT_COUNT.load(Relaxed) == 0 {
-        return;
-    }
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+    static LAST_VRAM_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let trim_park = LAST_VRAM_TRIM_FRAME.load(Relaxed) != frame;
+    let trim_kept = KEPT_COUNT.load(Relaxed) != 0 && LAST_TRIM_FRAME.load(Relaxed) != frame;
+    if !trim_park && !trim_kept {
         return;
     }
     // Refresh DXGI budget snapshot outside `MIPS.lock()` so `Store::trim()` never
     // acquires `cardmem::LOOK` or calls `QueryVideoMemoryInfo` while holding `MIPS`.
     let _ = crate::cardmem::figures();
+    if trim_park {
+        LAST_VRAM_TRIM_FRAME.store(frame, Relaxed);
+        crate::texheap::make::trim_for_vram();
+    }
+    if !trim_kept {
+        return;
+    }
     let Ok(mut g) = MIPS.try_lock() else {
         return;
     };
@@ -2565,12 +2615,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             *h = handle;
             let urgent = hosted.is_urgent();
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
-            if urgent {
-                HAS_URGENT_OPS.store(true, Ordering::Release);
+            {
+                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+                queued.extend(ops);
+                if urgent {
+                    HAS_URGENT_OPS.store(true, Ordering::Release);
+                }
+                OPS_PENDING.store(true, Ordering::Release);
             }
+            wake_encoder();
         }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
@@ -2688,6 +2742,9 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         Ok(hosted) => hosted,
         Err(answer) => return answer,
     };
+    if has_pending() {
+        wake_encoder();
+    }
     // Made outside the handles' lock (the object names the handle already,
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {

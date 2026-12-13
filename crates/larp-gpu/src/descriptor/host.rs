@@ -490,6 +490,11 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+/// Sentinel stored in `HostHeap::made[index]` while `descriptor::mirror_batch`
+/// owns slot `index` across Phase 1 (`texevents::hold_batch`) and parallel
+/// Phase 2 (`apply_resolved_mirror`). Generation bits are 0 (`!= 0` and
+/// `!= REMADE_AWAY`), so it never equals any valid record key.
+const BATCH_PENDING: u64 = (u32::MAX - 1) as u64;
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1686,19 +1691,61 @@ impl HostHeap {
         self.kept.is_some(index as usize)
     }
 
+    /// Waits lock-free while a parallel `mirror_batch` Phase 2 write owns `index`.
+    #[cold]
+    #[inline(never)]
+    fn wait_batch_pending(&self, index: u32) {
+        let mut spins = 0u32;
+        while self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == BATCH_PENDING {
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Acquires `made_locks[made_stripe(index)]`, waiting if `made[index]` is
+    /// currently claimed by an active `mirror_batch` Phase 2 worker.
+    #[inline]
+    fn lock_made_slot(&self, index: u32) -> (std::sync::MutexGuard<'_, ()>, u64) {
+        let stripe = &self.made_locks[made_stripe(index)].0;
+        loop {
+            let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            if prev != BATCH_PENDING {
+                return (guard, prev);
+            }
+            drop(guard);
+            self.wait_batch_pending(index);
+        }
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
         let lock = &self.made_locks[made_stripe(index)].0;
-        let _made = match lock.try_lock() {
-            Ok(made) => made,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(feature = "diagnostics")]
-                super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                lock.lock().unwrap_or_else(|e| e.into_inner())
+        let _made = loop {
+            let made = match lock.try_lock() {
+                Ok(made) => made,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(feature = "diagnostics")]
+                    super::RECORDS[super::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lock.lock().unwrap_or_else(|e| e.into_inner())
+                }
+            };
+            if self
+                .made
+                .get(index as usize)
+                .is_none_or(|m| m.load(std::sync::atomic::Ordering::Acquire) != BATCH_PENDING)
+            {
+                break made;
             }
+            drop(made);
+            self.wait_batch_pending(index);
         };
         f()
     }
@@ -1751,6 +1798,12 @@ impl HostHeap {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Whether any title slots hold buffer views (used by loading-screen
+    /// `draw::prewarm_heap_pass_tick`).
+    pub(crate) fn has_buffers(&self) -> bool {
+        !self.buffers.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Lock-free check for whether any buffer view slot has changed since the
@@ -1932,6 +1985,9 @@ impl HostHeap {
         }
         let key = u64::from(generation) << 32 | u64::from(i);
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        if prev_made == BATCH_PENDING {
+            return false;
+        }
         if prev_made == key && super::key_never_expires(i, generation) {
             return true;
         }
@@ -2356,39 +2412,32 @@ impl HostHeap {
         handle: u64,
     ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
         if index < self.count {
-            let reg_word = (index as usize) >> 6;
-            let reg_bit = 1u64 << (index & 63);
-            let was_reg_tex = self
-                .is_registry_tex
-                .get(reg_word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
-            if !was_reg_tex {
-                let [tag, i, generation] = super::read_record::<3>(handle);
-                let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
-                if tag != VIEW_TAG {
-                    if prev_made == 0
-                        && self
-                            .is_buffer
-                            .get(reg_word)
-                            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit == 0)
-                    {
-                        #[cfg(feature = "diagnostics")]
-                        drawstat::add(drawstat::LOOKED, 1);
-                        return None;
-                    }
-                } else {
-                    let key = u64::from(generation) << 32 | u64::from(i);
-                    if key != 0 && prev_made == key {
-                        if let Some(view) = view_at(i, generation) {
-                            #[cfg(feature = "diagnostics")]
-                            drawstat::add(drawstat::LOOKED, 1);
-                            let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
-                            let watched = if view.is_buffer() {
-                                buffer_copy_watched(&view)
-                            } else {
-                                None
-                            };
-                            return Some((entry, watched));
+            let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+            // Skip pre-lock `read_record::<3>` completely for cold slots (`prev_made == 0`),
+            // letting `make_from_with` read the slot once under `made_locks`.
+            if prev_made != 0 {
+                let reg_word = (index as usize) >> 6;
+                let reg_bit = 1u64 << (index & 63);
+                let was_reg_tex = self
+                    .is_registry_tex
+                    .get(reg_word)
+                    .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+                if !was_reg_tex {
+                    let [tag, i, generation] = super::read_record::<3>(handle);
+                    if tag == VIEW_TAG {
+                        let key = u64::from(generation) << 32 | u64::from(i);
+                        if key != 0 && prev_made == key {
+                            if let Some(view) = view_at(i, generation) {
+                                #[cfg(feature = "diagnostics")]
+                                drawstat::add(drawstat::LOOKED, 1);
+                                let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
+                                let watched = if view.is_buffer() {
+                                    buffer_copy_watched(&view)
+                                } else {
+                                    None
+                                };
+                                return Some((entry, watched));
+                            }
                         }
                     }
                 }
@@ -2446,9 +2495,7 @@ impl HostHeap {
         } else {
             None
         };
-        let stripe = &self.made_locks[made_stripe(index)].0;
-        let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let (guard, prev_made) = self.lock_made_slot(index);
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
         let was_reg_tex = self
@@ -2547,9 +2594,7 @@ impl HostHeap {
         if self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, false) {
             return;
         }
-        let stripe = &self.made_locks[made_stripe(index)].0;
-        let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let (guard, prev_made) = self.lock_made_slot(index);
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
         let was_reg_tex = self
@@ -2798,25 +2843,32 @@ impl HostHeap {
         } else {
             None
         };
-        let stripe = &self.made_locks[made_stripe(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let (_made_guard, prev_made) = self.lock_made_slot(index);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let _made_guard = {
-            let free = if for_draw {
-                drawstat::add(drawstat::LOOKED, 1);
-                stripe.try_lock().ok()
-            } else {
-                None
-            };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                stripe.lock().unwrap_or_else(|e| e.into_inner())
-            })
+        let (_made_guard, prev_made) = {
+            let stripe = &self.made_locks[made_stripe(index)].0;
+            loop {
+                let free = if for_draw {
+                    drawstat::add(drawstat::LOOKED, 1);
+                    stripe.try_lock().ok()
+                } else {
+                    None
+                };
+                let guard = free.unwrap_or_else(|| {
+                    let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                    stripe.lock().unwrap_or_else(|e| e.into_inner())
+                });
+                let prev = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+                if prev != BATCH_PENDING {
+                    break (guard, prev);
+                }
+                drop(guard);
+                self.wait_batch_pending(index);
+            }
         };
-        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         if let Some(slot) = out_entry {
             *slot = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
@@ -3021,6 +3073,7 @@ impl HostHeap {
             // whose lists that fill would be sent behind: there the slot
             // waits and the next submission makes copy and slot
             // (`super::stated_late`).
+            let mut stated_by_drain = false;
             let waiting = if for_draw { None } else { view.waiting_texture() };
             let waiting = waiting.filter(|&texture| {
                 let object = texture as crate::object::This;
@@ -3028,7 +3081,7 @@ impl HostHeap {
                     return true;
                 }
                 if by == By::Drain {
-                    super::stated_late(texture);
+                    stated_by_drain = true;
                 }
                 #[cfg(feature = "diagnostics")]
                 super::MAKINGS[if by == By::Drain { super::COPY_LEFT_BY_DRAIN } else { super::COPY_AT_WRITE }]
@@ -3037,13 +3090,20 @@ impl HostHeap {
             });
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
-                // A statement recorded between the question above and the
-                // slot's waiting found no slot to make the copy for
-                // (`crate::texevents` `feed`): asked again now that the
-                // slot waits, and the next submission makes the copy.
-                let object = texture as crate::object::This;
-                if by != By::Drain && crate::resource::title_fills(object) && crate::texevents::object_told(object) {
+                // Record late-stated textures AFTER `wait_for` so background
+                // `larp-textures` `StatedCopy` preloading (`17A-4`) sees
+                // `descriptor::waits(texture) == true` immediately.
+                if stated_by_drain {
                     super::stated_late(texture);
+                } else {
+                    // A statement recorded between the question above and the
+                    // slot's waiting found no slot to make the copy for
+                    // (`crate::texevents` `feed`): asked again now that the
+                    // slot waits, and the next submission makes the copy.
+                    let object = texture as crate::object::This;
+                    if by != By::Drain && crate::resource::title_fills(object) && crate::texevents::object_told(object) {
+                        super::stated_late(texture);
+                    }
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
@@ -3168,6 +3228,142 @@ impl HostHeap {
             }
         }
         Some(view)
+    }
+
+    /// Step 0 of `descriptor::mirror_batch` (`17A-2`): briefly locks
+    /// `made_locks[stripe]` to verify the slot's record and claim exclusive
+    /// ownership via `BATCH_PENDING` for registry texture views.
+    pub(super) fn try_claim_batch_mirror(&self, index: u32, handle: u64) -> BatchClaim {
+        if self.sampler || index >= self.count {
+            return BatchClaim::Fallback;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
+        }
+        let stripe = &self.made_locks[made_stripe(index)].0;
+        let _guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
+        if prev_made == BATCH_PENDING {
+            return BatchClaim::Skip;
+        }
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        let reg_word = (index as usize) >> 6;
+        let reg_bit = 1u64 << (index & 63);
+        let was_reg_tex = self
+            .is_registry_tex
+            .get(reg_word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+        if tag != VIEW_TAG {
+            if !was_reg_tex && prev_made == 0 && Self::copy_run_fast_enabled() {
+                return BatchClaim::Skip;
+            }
+            return BatchClaim::Fallback;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if prev_made == key && prev_made != 0 && super::key_never_expires(i, generation) {
+            return if was_reg_tex { BatchClaim::Reverted } else { BatchClaim::Skip };
+        }
+        let Some(view) = view_at(i, generation) else {
+            return BatchClaim::Fallback;
+        };
+        if prev_made == key {
+            return if was_reg_tex { BatchClaim::Reverted } else { BatchClaim::Skip };
+        }
+        if !crate::texevents::takes(&view) {
+            return BatchClaim::Fallback;
+        }
+        if !was_reg_tex
+            && let Some(w) = self.is_registry_tex.get(reg_word)
+        {
+            w.fetch_or(reg_bit, std::sync::atomic::Ordering::Release);
+        }
+        self.made[index as usize].store(BATCH_PENDING, std::sync::atomic::Ordering::Release);
+        BatchClaim::Claimed { key, prev_made, view, was_reg_tex }
+    }
+
+    /// Restores `prev_made` for a slot claimed in Step 0 whose Phase 1
+    /// `texevents::hold_batch` decision returned `Hold::Keep`.
+    #[inline]
+    pub(super) fn restore_batch_pending(&self, index: u32, prev_made: u64) {
+        self.made[index as usize].store(prev_made, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Panic-safety scrub: clears any residual `BATCH_PENDING` sentinel to `0`.
+    #[inline]
+    pub(super) fn clear_batch_pending_if_set(&self, index: u32) {
+        let slot = &self.made[index as usize];
+        if slot.load(std::sync::atomic::Ordering::Relaxed) == BATCH_PENDING {
+            let _ = slot.compare_exchange(
+                BATCH_PENDING,
+                0,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// Phase 2 of `descriptor::mirror_batch` (`17A-2`): writes the host SRV
+    /// (or neutral/null stand-in), shift, kept resource, and final `made` key
+    /// in parallel with zero `REGISTRY` / `HELD` / `FREED` locks on the happy path.
+    fn apply_resolved(&self, item: &ResolvedMirror) {
+        let index = item.index;
+        let handle = item.handle;
+        self.note_buffer(index, Some(&item.view), true);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::nullviews as n;
+            n::clear();
+            n::path(n::PATH_WRITTEN);
+        }
+        let event = make_event_found_ref(self.cpu(index), &item.found);
+        let mut final_made = item.key;
+        match (&event, item.making) {
+            (None, _) => {
+                final_made = 0;
+                crate::texevents::unshown(handle);
+            }
+            (Some(_), Some(m)) => crate::texevents::slot_made(m),
+            (Some(_), None) => {}
+        }
+        let mut skip_keep_none = false;
+        let mut stand_in: Option<&'static ID3D12Resource> = None;
+        let mut publish_null_kind: Option<u8> = None;
+        if event.is_none() && !self.sampler {
+            let wanted = null_kind_for(&item.view);
+            if crate::perf_flags::opt_view_mirror()
+                && item.prev_made == 0
+                && wanted != NULL_KIND_OTHER
+                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+            {
+                skip_keep_none = true;
+            } else {
+                stand_in = neutral_for(&item.view, self.cpu(index));
+                publish_null_kind = Some(wanted);
+            }
+        } else if event.is_some() {
+            self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
+        }
+        self.set_shift(index, 0);
+        #[cfg(feature = "diagnostics")]
+        self.set_null_why(
+            index,
+            Some(crate::nullviews::last())
+                .filter(|&w| w != crate::nullviews::NOT_FILLED)
+                .unwrap_or(0),
+        );
+        if !skip_keep_none {
+            match (event.map(|(t, _)| t), stand_in) {
+                (Some(t), _) => self.keep_shown(index, t),
+                (None, Some(t)) => self.keep_shown(index, t),
+                (None, None) => self.keep(index, None),
+            }
+        }
+        if let Some(wanted) = publish_null_kind {
+            self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+        }
+        self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -3339,6 +3535,46 @@ impl HostHeap {
         }
         text
     }
+}
+
+/// Outcome of [`HostHeap::try_claim_batch_mirror`] in Step 0 of `mirror_batch`.
+pub(super) enum BatchClaim {
+    Skip,
+    Reverted,
+    Fallback,
+    Claimed {
+        key: u64,
+        prev_made: u64,
+        view: View,
+        was_reg_tex: bool,
+    },
+}
+
+/// Resolved registry-texture mirror passed into Phase 2 parallel workers
+/// (`crate::host::run_parallel_slice`) by `descriptor::mirror_batch` (`17A-2`).
+pub(super) struct ResolvedMirror {
+    pub(super) host: *const HostHeap,
+    pub(super) index: u32,
+    pub(super) handle: u64,
+    pub(super) key: u64,
+    pub(super) prev_made: u64,
+    pub(super) view: View,
+    pub(super) making: Option<crate::texevents::Making>,
+    pub(super) found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+}
+
+// SAFETY: `host` points to a live `HostHeap` for the entire synchronous duration
+// of `mirror_batch` (which joins `run_parallel_slice` before returning); all
+// other fields are `Send + Sync`.
+unsafe impl Send for ResolvedMirror {}
+unsafe impl Sync for ResolvedMirror {}
+
+/// Phase 2 worker entry point for `descriptor::mirror_batch`.
+pub(super) fn apply_resolved_mirror(item: &ResolvedMirror) {
+    // SAFETY: `item.host` stays valid until `mirror_batch` returns, and
+    // `made[item.index] == BATCH_PENDING` grants exclusive write ownership of
+    // slot `item.index` until `apply_resolved` publishes `final_made`.
+    unsafe { (*item.host).apply_resolved(item) };
 }
 
 /// Logs `what` the first time it happens.
@@ -4880,14 +5116,14 @@ pub(crate) fn slot_textures_created() -> u64 {
 
 /// [`make_event`] of what the registry had for the view when it was read
 /// (`crate::texevents` `lookup`; a title slot's making: what
-/// `crate::texevents::hold` judged).
-fn make_event_found(
+/// `crate::texevents::hold` judged), borrowing `found` without cloning COM refs.
+fn make_event_found_ref<'a>(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
+    found: &'a Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+) -> Option<(&'a ID3D12Resource, &'a std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
-        Ok(found) => found,
+        Ok((hosted, words)) => (hosted, words),
         Err(_miss) => {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::made(match _miss {
@@ -4910,7 +5146,7 @@ fn make_event_found(
     if !was_made {
         SLOT_TEXTURES_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let mut desc = srv_desc(&words);
+    let mut desc = srv_desc(words);
     let tex_desc = hosted.desc();
     if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
@@ -4922,7 +5158,18 @@ fn make_event_found(
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
+    Some((texture, hosted))
+}
+
+/// [`make_event`] of what the registry had for the view when it was read
+/// (`crate::texevents` `lookup`; a title slot's making: what
+/// `crate::texevents::hold` judged).
+fn make_event_found(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
+    let (texture, hosted) = make_event_found_ref(at, &found)?;
+    Some((Some(texture.clone()), hosted.clone()))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

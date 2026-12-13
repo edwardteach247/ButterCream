@@ -1,16 +1,24 @@
-//! `LARP_TEX_MAKE=off|recycle|ahead` (opt-in, off by default):
-//! - `recycle`: parks dropped mip-handle textures by host resource shape (up to
-//!   `LARP_TEX_RECYCLE_MB`, default VRAM-tiered: 64 MiB on <9 GiB, 128 MiB on 9-13 GiB,
-//!   256 MiB on >=13 GiB) and hands them back to matching makes once their last submission
-//!   has finished, skipping `CreatePlacedResource` + D3D12MA pool-mutex allocation overhead.
-//!   Evicted in a single batch before kept textures under VRAM budget pressure (`evict_for_budget`).
-//!   Note: kept opt-in because parked textures pin 32 MiB D3D12MA blocks on 12 GB GPUs (+226 MiB VRAM).
+//! `LARP_TEX_MAKE=off|recycle|ahead` + `LARP_TEX_RECYCLE_SHARDED=1` (default ON):
+//! - `recycle` (auto-enabled on >= 10 GiB GPUs): parks dropped mip-handle textures by
+//!   host resource shape in a 64-shard non-blocking cache with dynamic VRAM-headroom-gated
+//!   ceilings (`2 MiB -> 512 KiB -> 128 KiB -> 0` on 12 GiB; `256 MiB / 2 MiB` on 16+ GiB)
+//!   and hands them back to matching makes once their last submission has finished,
+//!   skipping `CreatePlacedResource` + D3D12MA pool-mutex allocation overhead.
+//!   Textures rejected at drop time only because an external COM ref (`HostList`/`KeptSlots`)
+//!   is still live return `ParkOutcome::Deferred(DeferredPark)` so `larp-reaper` re-parks
+//!   them straight into the shard with `started = 0` once the GPU fence completes.
+//!   Evicted proactively on VRAM tier transitions (`trim_for_vram`) and in a single batch
+//!   before kept textures under VRAM budget pressure (`evict_for_budget`), dropping to
+//!   `0 MiB` at `>= 95%` / over target on 12 GiB GPUs.
 //! - `ahead`: `recycle` plus an off-thread worker that pre-creates mip-handle
 //!   textures as soon as a kept-store miss opens a change.
-//! - `off` / `0` (default): disables parking and pre-creation.
+//! - `off` / `0`: disables parking and pre-creation.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::collections::VecDeque;
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -35,20 +43,41 @@ fn parse_mode(text: &str) -> Option<u8> {
     }
 }
 
-/// Small-texture-only recycler mode (`3`) for 10–13.5 GiB GPUs (e.g. 12 GB RTX 3080 Ti):
-/// parks only <= 128 KiB 4K-pool textures (strictly capped at 32 MiB) so 32 MiB large
-/// blocks in `pools[0]` are never pinned while high-churn small mip creates bypass D3D12MA.
+/// Env toggle for the 64-shard non-blocking recycler + dynamic VRAM tiers + `DeferredPark`
+/// (`LARP_TEX_RECYCLE_SHARDED=1`, default ON). Setting `0`/`off`/`false`/`no` falls back to
+/// single-shard blocking lock, static legacy limits, and no deferred re-parking.
+fn sharded_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_TEX_RECYCLE_SHARDED")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Small-texture-only legacy recycler limits (used when `LARP_TEX_RECYCLE_SHARDED=0` in mode `3`).
 const SMALL_ONLY_MAX_BYTES: u64 = 128 << 10;
 const SMALL_ONLY_CAP_BYTES: u64 = 32 << 20;
 
+/// 13.5 GiB target threshold separating 16+ GiB GPUs from 12 GiB-class GPUs (`14_495_514_624`).
+const HIGH_VRAM_TARGET: u64 = (13 << 30) + (512 << 20);
+const TIER_HIGH_MAX_ITEM: u64 = 2 << 20;
+const TIER_MID_MAX_ITEM: u64 = 512 << 10;
+const TIER_TIGHT_MAX_ITEM: u64 = 128 << 10;
+const TIER_HIGH_CAP_16G: u64 = 256 << 20;
+const TIER_HIGH_CAP_12G: u64 = 64 << 20;
+const TIER_MID_CAP_12G: u64 = 48 << 20;
+const TIER_TIGHT_CAP_12G: u64 = 32 << 20;
+
 /// Auto-enable full `recycle` (`1`) on >= 16 GiB GPUs (VRAM target >= 13.5 GiB)
-/// and small-only 4K-pool `recycle` (`3`, <= 128 KiB, 32 MiB cap) on 10–13.5 GiB GPUs;
-/// stay OFF (`0`) on <= 8 GiB GPUs.
+/// and bounded/dynamic `recycle` (`3`) on 10–13.5 GiB GPUs; stay OFF (`0`) on <= 8 GiB GPUs.
 fn default_mode_for_target(target: Option<u64>) -> u8 {
-    const HIGH_VRAM_AUTO_RECYCLE: u64 = (13 << 30) + (512 << 20);
     const MID_VRAM_SMALL_RECYCLE: u64 = 9 << 30;
     match target {
-        Some(t) if t >= HIGH_VRAM_AUTO_RECYCLE => 1,
+        Some(t) if t >= HIGH_VRAM_TARGET => 1,
         Some(t) if t >= MID_VRAM_SMALL_RECYCLE => 3,
         _ => 0,
     }
@@ -68,19 +97,33 @@ fn mode() -> u8 {
                 }
             },
         };
+        let sharded = sharded_enabled();
         if m == 1 {
-            tracing::info!(cap_mb = recycle_cap() >> 20, "LARP_TEX_MAKE=recycle: shape-keyed texture park enabled");
+            tracing::info!(
+                cap_mb = recycle_cap() >> 20,
+                sharded,
+                "LARP_TEX_MAKE=recycle: shape-keyed texture park enabled"
+            );
         } else if m == 2 {
             tracing::info!(
                 cap_mb = recycle_cap() >> 20,
+                sharded,
                 "LARP_TEX_MAKE=ahead: shape-keyed texture park + off-thread pre-creation enabled"
             );
         } else if m == 3 {
-            tracing::info!(
-                cap_mb = SMALL_ONLY_CAP_BYTES >> 20,
-                max_kb = SMALL_ONLY_MAX_BYTES >> 10,
-                "LARP_TEX_MAKE=auto(small-4k): bounded small-texture recycler active"
-            );
+            if sharded {
+                tracing::info!(
+                    cap_mb = recycle_cap_override().unwrap_or(TIER_HIGH_CAP_12G) >> 20,
+                    max_kb = TIER_HIGH_MAX_ITEM >> 10,
+                    "LARP_TEX_MAKE=auto(sharded-dynamic): 64-shard VRAM-gated texture recycler active"
+                );
+            } else {
+                tracing::info!(
+                    cap_mb = SMALL_ONLY_CAP_BYTES >> 20,
+                    max_kb = SMALL_ONLY_MAX_BYTES >> 10,
+                    "LARP_TEX_MAKE=auto(small-4k): bounded small-texture recycler active"
+                );
+            }
         }
         m
     })
@@ -99,9 +142,9 @@ pub(crate) fn ahead_on() -> bool {
 #[inline]
 fn default_recycle_cap_for_target(target: Option<u64>) -> u64 {
     const MID_VRAM_TARGET: u64 = 9 << 30;
-    const HIGH_VRAM_TARGET: u64 = 13 << 30;
+    const HIGH_VRAM_TARGET_CAP: u64 = 13 << 30;
     match target {
-        Some(t) if t >= HIGH_VRAM_TARGET => 256 << 20,
+        Some(t) if t >= HIGH_VRAM_TARGET_CAP => 256 << 20,
         Some(t) if t >= MID_VRAM_TARGET => 128 << 20,
         Some(_) => 64 << 20,
         None => 128 << 20,
@@ -120,12 +163,77 @@ fn recycle_cap_override() -> Option<u64> {
 }
 
 #[inline]
-fn recycle_cap() -> u64 {
+pub(crate) fn recycle_cap() -> u64 {
     if let Some(bytes) = recycle_cap_override() {
         return bytes;
     }
     let target = crate::cardmem::cached_figures().map(|f| f.target());
     default_recycle_cap_for_target(target)
+}
+
+/// Computes dynamic `(cap_bytes, max_item_bytes)` from lock-free VRAM headroom:
+/// - `used_pct >= 95` OR `over_target`: `(0, 0)` (0 MiB parked at/near 12 GiB ceiling!).
+/// - `target >= 13.5 GiB` (16+ GiB GPUs): `max_item = 2 MiB`, `cap = 256 MiB` (or override).
+/// - 12 GiB `< 75%` (not settling): `max_item = 2 MiB`, `cap = 64 MiB` (or override).
+/// - 12 GiB `75–84%` (not settling): `max_item = 512 KiB` (unpins `pools[1]`), `cap = 48 MiB`.
+/// - 12 GiB `85–94%` OR `settling`: `max_item = 128 KiB` (4K pools only), `cap = 32 MiB`.
+#[inline]
+fn dynamic_limits_for(
+    m: u8,
+    target: Option<u64>,
+    used_pct: Option<u32>,
+    over_target: bool,
+    settling: bool,
+    cap_override: Option<u64>,
+) -> (u64, u64) {
+    if m == 0 {
+        return (0, 0);
+    }
+    if over_target || used_pct.is_some_and(|pct| pct >= 95) {
+        return (0, 0);
+    }
+    if target.is_some_and(|t| t >= HIGH_VRAM_TARGET) {
+        let cap = cap_override.unwrap_or(TIER_HIGH_CAP_16G);
+        return (cap, TIER_HIGH_MAX_ITEM.min(cap));
+    }
+    if settling || used_pct.is_some_and(|pct| pct >= 85) {
+        let cap = cap_override.map_or(TIER_TIGHT_CAP_12G, |c| c.min(TIER_TIGHT_CAP_12G));
+        return (cap, TIER_TIGHT_MAX_ITEM.min(cap));
+    }
+    if used_pct.is_some_and(|pct| pct >= 75) {
+        let cap = cap_override.map_or(TIER_MID_CAP_12G, |c| c.min(TIER_MID_CAP_12G));
+        return (cap, TIER_MID_MAX_ITEM.min(cap));
+    }
+    let cap = cap_override.unwrap_or(TIER_HIGH_CAP_12G);
+    (cap, TIER_HIGH_MAX_ITEM.min(cap))
+}
+
+#[inline]
+fn current_limits() -> (u64, u64) {
+    let m = mode();
+    if m == 0 {
+        return (0, 0);
+    }
+    if !sharded_enabled() {
+        return if m == 3 {
+            (recycle_cap_override().unwrap_or(SMALL_ONLY_CAP_BYTES), SMALL_ONLY_MAX_BYTES)
+        } else {
+            let c = recycle_cap();
+            (c, c)
+        };
+    }
+    let figs = crate::cardmem::cached_figures();
+    let target = figs.map(|f| f.target());
+    let over_target = figs.is_some_and(|f| f.used > f.target());
+    let used_pct = crate::cardmem::used_target_percent();
+    dynamic_limits_for(
+        m,
+        target,
+        used_pct,
+        over_target,
+        crate::cardmem::settling(),
+        recycle_cap_override(),
+    )
 }
 
 /// Exact shape key of a host `D3D12_RESOURCE_DESC`.
@@ -152,6 +260,19 @@ fn key(d: &D3D12_RESOURCE_DESC) -> Key {
         samples: d.SampleDesc.Count,
         flags: d.Flags.0,
     }
+}
+
+#[inline]
+fn fast_hash(k: Key) -> u64 {
+    let mut h = k.width.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (u64::from(k.height) << 32) | u64::from(k.dim as u32);
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (u64::from(k.depth) << 48) | (u64::from(k.mips) << 32) | u64::from(k.format as u32);
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= (u64::from(k.samples) << 32) | u64::from(k.flags as u32);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 27)
 }
 
 // ---------------------------------------------------------------- ahead worker
@@ -187,51 +308,146 @@ pub(crate) fn ahead(hosted: &std::sync::Arc<crate::texevents::Hosted>) {
     }
 }
 
-// ---------------------------------------------------------------- recycle park
+// ---------------------------------------------------------------- 64-shard recycle cache
 
-struct Parked {
+const NUM_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct Parked<T = ID3D12Resource> {
     seq: u64,
-    texture: ID3D12Resource,
+    texture: T,
     bytes: u64,
     started: u64,
     state: D3D12_RESOURCE_STATES,
 }
 
-#[derive(Default)]
-struct Park {
-    by: FastMap<Key, VecDeque<Parked>>,
-    order: BTreeMap<u64, Key>,
-    seq: u64,
+struct Shard<T = ID3D12Resource> {
+    by: FastMap<Key, VecDeque<Parked<T>>>,
     bytes: u64,
 }
 
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Park {}
+impl<T> Default for Shard<T> {
+    fn default() -> Self {
+        Self { by: FastMap::default(), bytes: 0 }
+    }
+}
 
-static PARK: Mutex<Option<Park>> = Mutex::new(None);
-static MBZ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-static PARKED_BYTES: AtomicU64 = AtomicU64::new(0);
+impl<T> Shard<T> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.by.is_empty()
+    }
 
-impl Park {
-    fn pop_oldest(&mut self) -> Option<Parked> {
-        let (seq, k) = self.order.pop_first()?;
+    /// Inserts a newly parked entry (monotonically non-decreasing `started`) at the back.
+    fn insert_back(&mut self, k: Key, p: Parked<T>) {
+        self.bytes = self.bytes.saturating_add(p.bytes);
+        self.by.entry(k).or_default().push_back(p);
+    }
+
+    /// Inserts an already GPU-finished (`started == 0`) deferred entry at the front so
+    /// `q.front()` always remains the earliest-ready entry.
+    fn insert_front(&mut self, k: Key, p: Parked<T>) {
+        self.bytes = self.bytes.saturating_add(p.bytes);
+        self.by.entry(k).or_default().push_front(p);
+    }
+
+    /// Pops the front entry for `k` if its submission has already completed (`started <= finished`).
+    fn pop_ready(&mut self, k: Key, finished: u64) -> Option<Parked<T>> {
         let q = self.by.get_mut(&k)?;
-        // Entries are pushed in monotonically increasing `seq` order, so the oldest
-        // entry for `k` is at the front of `q`.
-        let p = if q.front().is_some_and(|f| f.seq == seq) {
-            q.pop_front()?
-        } else {
-            let i = q.iter().position(|p| p.seq == seq)?;
-            q.remove(i)?
-        };
+        if q.front().is_none_or(|f| f.started > finished) {
+            return None;
+        }
+        let p = q.pop_front()?;
         if q.is_empty() {
             self.by.remove(&k);
         }
         self.bytes = self.bytes.saturating_sub(p.bytes);
         Some(p)
     }
+
+    /// Pops the lowest-`seq` entry in this shard (checking front and back of each key's deque,
+    /// since `started == 0` deferred entries are inserted at front and normal parks at back).
+    fn pop_oldest(&mut self) -> Option<Parked<T>> {
+        let mut best: Option<(Key, bool, u64)> = None;
+        for (&k, q) in &self.by {
+            if let Some(f) = q.front()
+                && best.is_none_or(|(_, _, s)| f.seq < s)
+            {
+                best = Some((k, true, f.seq));
+            }
+            if let Some(b) = q.back()
+                && best.is_none_or(|(_, _, s)| b.seq < s)
+            {
+                best = Some((k, false, b.seq));
+            }
+        }
+        let (k, from_front, _) = best?;
+        let q = self.by.get_mut(&k)?;
+        let p = if from_front { q.pop_front()? } else { q.pop_back()? };
+        if q.is_empty() {
+            self.by.remove(&k);
+        }
+        self.bytes = self.bytes.saturating_sub(p.bytes);
+        Some(p)
+    }
+
+    /// Evicts every entry in this shard larger than `max_item`, appending payloads to `evicted`.
+    /// Returns `(freed_bytes, remaining_max_item_bytes)`.
+    fn evict_above(&mut self, max_item: u64, evicted: &mut Vec<T>) -> (u64, u64) {
+        let mut freed = 0u64;
+        let mut remaining_max = 0u64;
+        self.by.retain(|_, q| {
+            let mut i = 0;
+            while i < q.len() {
+                if q[i].bytes > max_item {
+                    if let Some(p) = q.remove(i) {
+                        freed += p.bytes;
+                        evicted.push(p.texture);
+                    }
+                } else {
+                    remaining_max = remaining_max.max(q[i].bytes);
+                    i += 1;
+                }
+            }
+            !q.is_empty()
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        (freed, remaining_max)
+    }
+}
+
+static SHARDS: [CachePadded<Mutex<Option<Shard<ID3D12Resource>>>>; NUM_SHARDS] =
+    [const { CachePadded(Mutex::new(None)) }; NUM_SHARDS];
+/// Bitmask of non-empty shards (bit `s` is set/cleared strictly under `SHARDS[s]`).
+static NONEMPTY_MASK: AtomicU64 = AtomicU64::new(0);
+static PARKED_BYTES: AtomicU64 = AtomicU64::new(0);
+static EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Upper bound on the largest single texture size currently parked (fast-path gate for `trim_for_vram`).
+static MAX_PARKED_ITEM: AtomicU64 = AtomicU64::new(0);
+static MBZ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn shard_idx(k: Key) -> usize {
+    if !sharded_enabled() {
+        return 0;
+    }
+    (fast_hash(k) as usize) & (NUM_SHARDS - 1)
+}
+
+#[inline]
+fn sub_parked_bytes(delta: u64) -> u64 {
+    if delta == 0 {
+        return PARKED_BYTES.load(Relaxed);
+    }
+    let prev = PARKED_BYTES
+        .fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(delta)))
+        .unwrap_or(0);
+    prev.saturating_sub(delta)
 }
 
 #[inline]
@@ -255,7 +471,119 @@ fn valid_park_state(state: D3D12_RESOURCE_STATES) -> bool {
     state == D3D12_RESOURCE_STATE_COPY_DEST || state == rest || state == rest_loaded
 }
 
-/// Parks a dropped mip-handle texture by shape (`None`), or hands it back (`Some`) for normal retirement.
+/// Carries a retired texture through `crate::host::retire_release` until its GPU fence
+/// completes on `larp-reaper`. When dropped, if all external COM references have cleared
+/// (`refs == 1`) and the texture still fits the current dynamic VRAM ceiling, it re-parks
+/// straight into `SHARDS[s]` with `started = 0` (already GPU-finished); otherwise it drops
+/// the `ID3D12Resource` directly on `larp-reaper`.
+pub(crate) struct DeferredPark {
+    kind: u8,
+    key: Key,
+    texture: Option<ID3D12Resource>,
+    bytes: u64,
+    state: D3D12_RESOURCE_STATES,
+}
+
+// Compile-time guarantee that `DeferredPark` satisfies `crate::host::retire_release<T: Send + 'static>`.
+const _: () = {
+    const fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<DeferredPark>();
+};
+
+impl Drop for DeferredPark {
+    fn drop(&mut self) {
+        let Some(texture) = self.texture.take() else { return };
+        if !sharded_enabled() || !recycle_on() || !matches!(self.kind, KIND_MIP | KIND_LOADED | KIND_PLACED) {
+            drop(texture);
+            return;
+        }
+        let (cap, max_item) = current_limits();
+        if self.bytes == 0
+            || self.bytes > max_item
+            || self.bytes > cap
+            || !valid_park_state(self.state)
+            || com_refcount(&texture) != 1
+        {
+            drop(texture);
+            return;
+        }
+        if PARKED_BYTES.load(Relaxed).saturating_add(self.bytes) > cap {
+            drop(texture);
+            return;
+        }
+        let s = shard_idx(self.key);
+        let Ok(mut guard) = SHARDS[s].0.try_lock() else {
+            drop(texture);
+            return;
+        };
+        if PARKED_BYTES.load(Relaxed).saturating_add(self.bytes) > cap {
+            drop(guard);
+            drop(texture);
+            return;
+        }
+        let shard = guard.get_or_insert_with(Shard::default);
+        let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
+        shard.insert_front(
+            self.key,
+            Parked {
+                seq,
+                texture,
+                bytes: self.bytes,
+                started: 0,
+                state: self.state,
+            },
+        );
+        NONEMPTY_MASK.fetch_or(1u64 << s, Release);
+        PARKED_BYTES.fetch_add(self.bytes, Relaxed);
+        MAX_PARKED_ITEM.fetch_max(self.bytes, Relaxed);
+    }
+}
+
+/// Outcome of [`park`]: parked immediately, deferred until post-fence drop on `larp-reaper`,
+/// or returned for normal retirement.
+pub(crate) enum ParkOutcome {
+    Parked,
+    Deferred(DeferredPark),
+    Retire(ID3D12Resource),
+}
+
+/// Sweeps non-empty shards round-robin from `EVICT_CURSOR` using non-blocking `try_lock()`
+/// until `PARKED_BYTES <= cap`. Evicted resources are pushed into `evicted` so COM drops
+/// happen outside all shard locks.
+fn evict_excess_to_cap(cap: u64, evicted: &mut Vec<ID3D12Resource>) {
+    let mask = NONEMPTY_MASK.load(Acquire);
+    if mask == 0 {
+        return;
+    }
+    let start = EVICT_CURSOR.fetch_add(1, Relaxed) & (NUM_SHARDS - 1);
+    for step in 0..NUM_SHARDS {
+        if PARKED_BYTES.load(Relaxed) <= cap {
+            break;
+        }
+        let idx = (start + step) & (NUM_SHARDS - 1);
+        if mask & (1u64 << idx) == 0 {
+            continue;
+        }
+        let Ok(mut guard) = SHARDS[idx].0.try_lock() else { continue };
+        let Some(shard) = guard.as_mut() else { continue };
+        let mut freed = 0u64;
+        while PARKED_BYTES.load(Relaxed).saturating_sub(freed) > cap {
+            let Some(p) = shard.pop_oldest() else { break };
+            freed += p.bytes;
+            evicted.push(p.texture);
+        }
+        if freed > 0 {
+            if shard.is_empty() {
+                NONEMPTY_MASK.fetch_and(!(1u64 << idx), Release);
+            }
+            sub_parked_bytes(freed);
+        }
+    }
+}
+
+/// Parks a dropped mip-handle texture by shape (`ParkOutcome::Parked`), defers it until
+/// external COM refs clear after the GPU fence (`ParkOutcome::Deferred`), or returns it
+/// (`ParkOutcome::Retire`) for normal retirement. Never blocks on shard contention.
 pub(crate) fn park(
     kind: u8,
     desc: &D3D12_RESOURCE_DESC,
@@ -263,55 +591,85 @@ pub(crate) fn park(
     bytes: u64,
     state: D3D12_RESOURCE_STATES,
     queued: u32,
-) -> Option<ID3D12Resource> {
+) -> ParkOutcome {
     let m = mode();
     if m == 0 || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) || queued > 0 {
-        return Some(texture);
+        return ParkOutcome::Retire(texture);
     }
-    let (cap, max_item) = if m == 3 {
-        (recycle_cap_override().unwrap_or(SMALL_ONLY_CAP_BYTES), SMALL_ONLY_MAX_BYTES)
-    } else {
-        let c = recycle_cap();
-        (c, c)
-    };
-    if bytes == 0 || bytes > max_item || bytes > cap {
-        return Some(texture);
-    }
-    // Verify exclusive ownership (`refs == 1`) and valid rest state BEFORE parking:
-    // if a descriptor slot / `HostList` / `RETIRED_RELEASE` still holds an external
-    // COM clone, retire cleanly instead of parking a shared resource.
-    if !valid_park_state(state) || com_refcount(&texture) != 1 {
-        return Some(texture);
+    let (cap, max_item) = current_limits();
+    if bytes == 0 || bytes > max_item || bytes > cap || !valid_park_state(state) {
+        return ParkOutcome::Retire(texture);
     }
     let k = key(desc);
+    // If an external COM ref (`HostList` / `KeptSlots` / `RETIRED_RELEASE`) is still held,
+    // hand off a `DeferredPark` so `larp-reaper` re-parks it once the GPU fence finishes.
+    if com_refcount(&texture) != 1 {
+        if sharded_enabled() {
+            return ParkOutcome::Deferred(DeferredPark {
+                kind,
+                key: k,
+                texture: Some(texture),
+                bytes,
+                state,
+            });
+        }
+        return ParkOutcome::Retire(texture);
+    }
     // Stamp with `submissions().0` (which includes pending `SUBMIT_LANE` runs) so a
     // parked texture can never be reused ahead of an unsubmitted list referencing it.
     let started = crate::host::submissions().0;
+    let sharded = sharded_enabled();
+    let s = shard_idx(k);
     let mut evicted = Vec::new();
-    {
-        let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
-        let park = park.get_or_insert_with(Park::default);
-        park.seq += 1;
-        let seq = park.seq;
-        park.by
-            .entry(k)
-            .or_default()
-            .push_back(Parked { seq, texture, bytes, started, state });
-        park.order.insert(seq, k);
-        park.bytes += bytes;
-        while park.bytes > cap {
-            let Some(p) = park.pop_oldest() else { break };
-            evicted.push(p.texture);
+    let total_after = {
+        let mut guard = if sharded {
+            match SHARDS[s].0.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return ParkOutcome::Retire(texture);
+                }
+            }
+        } else {
+            SHARDS[s].0.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let shard = guard.get_or_insert_with(Shard::default);
+        let seq = NEXT_SEQ.fetch_add(1, Relaxed) + 1;
+        shard.insert_back(k, Parked { seq, texture, bytes, started, state });
+        NONEMPTY_MASK.fetch_or(1u64 << s, Release);
+        let after = PARKED_BYTES.fetch_add(bytes, Relaxed).saturating_add(bytes);
+        MAX_PARKED_ITEM.fetch_max(bytes, Relaxed);
+        let mut cur_total = after;
+        if cur_total > cap {
+            let mut freed_here = 0u64;
+            // Evict older entries from this shard first without immediately evicting
+            // the brand-new texture we just inserted (other shards are swept below).
+            while cur_total.saturating_sub(freed_here) > cap && shard.bytes > bytes {
+                let Some(p) = shard.pop_oldest() else { break };
+                freed_here += p.bytes;
+                evicted.push(p.texture);
+            }
+            if freed_here > 0 {
+                if shard.is_empty() {
+                    NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
+                }
+                cur_total = sub_parked_bytes(freed_here);
+            }
         }
-        PARKED_BYTES.store(park.bytes, Relaxed);
+        cur_total
+    };
+    if total_after > cap && sharded {
+        evict_excess_to_cap(cap, &mut evicted);
     }
     if !evicted.is_empty() {
         crate::host::retire_release(0, evicted);
     }
-    None
+    ParkOutcome::Parked
 }
 
-/// Takes a GPU-finished parked texture matching `desc`, verifying refcount == 1, exact desc, and valid state.
+/// Takes a GPU-finished parked texture matching `desc`, verifying `refs == 1`, valid state,
+/// and (in debug/diagnostics builds) exact `GetDesc()` match. Rejects empty shards with a
+/// single lock-free `NONEMPTY_MASK` load and never blocks on shard lock contention.
 pub(crate) fn take(
     kind: u8,
     desc: &D3D12_RESOURCE_DESC,
@@ -319,51 +677,56 @@ pub(crate) fn take(
     if !recycle_on() || !matches!(kind, KIND_MIP | KIND_LOADED | KIND_PLACED) {
         return None;
     }
-    if PARKED_BYTES.load(Relaxed) == 0 {
+    let k = key(desc);
+    let s = shard_idx(k);
+    if NONEMPTY_MASK.load(Acquire) & (1u64 << s) == 0 {
         MISSES.fetch_add(1, Relaxed);
         return None;
     }
-    let k = key(desc);
     let finished = crate::host::finished();
     let p = {
-        let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(park) = park.as_mut() else {
+        let mut guard = if sharded_enabled() {
+            match SHARDS[s].0.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    MISSES.fetch_add(1, Relaxed);
+                    return None;
+                }
+            }
+        } else {
+            SHARDS[s].0.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let Some(shard) = guard.as_mut() else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
-        let Some(q) = park.by.get_mut(&k) else {
+        let Some(p) = shard.pop_ready(k, finished) else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
-        // `park()` pushes to the back with monotonically non-decreasing `started`,
-        // so `front()` is always the oldest submission; if it is not finished, none are.
-        if q.front().is_none_or(|f| f.started > finished) {
-            MISSES.fetch_add(1, Relaxed);
-            return None;
+        if shard.is_empty() {
+            NONEMPTY_MASK.fetch_and(!(1u64 << s), Release);
         }
-        let Some(p) = q.pop_front() else {
-            MISSES.fetch_add(1, Relaxed);
-            return None;
-        };
-        if q.is_empty() {
-            park.by.remove(&k);
-        }
-        park.order.remove(&p.seq);
-        park.bytes = park.bytes.saturating_sub(p.bytes);
-        PARKED_BYTES.store(park.bytes, Relaxed);
+        sub_parked_bytes(p.bytes);
         p
     };
     let refs = com_refcount(&p.texture);
-    // SAFETY: plain GetDesc query on live resource.
-    let made = unsafe { p.texture.GetDesc() };
     let failed = if refs != 1 {
         Some(0usize)
-    } else if key(&made) != k {
-        Some(1usize)
     } else if !valid_park_state(p.state) {
         Some(2usize)
     } else {
-        None
+        #[cfg(any(debug_assertions, feature = "diagnostics"))]
+        {
+            // SAFETY: plain GetDesc query on live resource.
+            let made = unsafe { p.texture.GetDesc() };
+            if key(&made) != k { Some(1usize) } else { None }
+        }
+        #[cfg(not(any(debug_assertions, feature = "diagnostics")))]
+        {
+            None
+        }
     };
     if let Some(idx) = failed {
         MBZ[idx].fetch_add(1, Relaxed);
@@ -383,25 +746,105 @@ pub(crate) fn take(
     Some((p.texture, p.bytes, p.state))
 }
 
-/// Evicts up to `need` bytes of oldest parked textures under VRAM budget pressure
-/// in a single lock acquisition, returning `(freed_bytes, resources_to_retire)` so the
-/// caller (`crate::mips::Store::trim`) can retire COM handles outside `MIPS.lock()`.
+/// Called once per submission from `mips::submission()`: enforces dynamic VRAM headroom
+/// tiers by evicting parked items `> max_item` and trimming total bytes `<= cap` (flushing
+/// to `0 MiB` at `>= 95%` / over target on 12 GiB). Fast-path atomic loads when nothing
+/// needs trimming; COM handles retire outside all shard locks via `host::retire_release`.
+pub(crate) fn trim_for_vram() {
+    if !recycle_on() {
+        return;
+    }
+    let parked = PARKED_BYTES.load(Relaxed);
+    if parked == 0 {
+        return;
+    }
+    let (cap, max_item) = current_limits();
+    let prev_max = MAX_PARKED_ITEM.load(Relaxed);
+    let need_size_evict = prev_max > max_item;
+    if parked <= cap && !need_size_evict {
+        return;
+    }
+    let mut evicted = Vec::new();
+    if cap == 0 {
+        let (_, resources) = evict_for_budget(u64::MAX);
+        evicted = resources;
+        if PARKED_BYTES.load(Relaxed) == 0 {
+            let _ = MAX_PARKED_ITEM.compare_exchange(prev_max, 0, Relaxed, Relaxed);
+        }
+    } else {
+        if need_size_evict {
+            let mut observed_max = 0u64;
+            let mut skipped_any = false;
+            let mask = NONEMPTY_MASK.load(Acquire);
+            for idx in 0..NUM_SHARDS {
+                if mask & (1u64 << idx) == 0 {
+                    continue;
+                }
+                let Ok(mut guard) = SHARDS[idx].0.try_lock() else {
+                    skipped_any = true;
+                    continue;
+                };
+                let Some(shard) = guard.as_mut() else { continue };
+                let (freed, shard_max) = shard.evict_above(max_item, &mut evicted);
+                observed_max = observed_max.max(shard_max);
+                if freed > 0 {
+                    if shard.is_empty() {
+                        NONEMPTY_MASK.fetch_and(!(1u64 << idx), Release);
+                    }
+                    sub_parked_bytes(freed);
+                }
+            }
+            if !skipped_any {
+                let _ = MAX_PARKED_ITEM.compare_exchange(prev_max, observed_max, Relaxed, Relaxed);
+            }
+        }
+        if PARKED_BYTES.load(Relaxed) > cap {
+            evict_excess_to_cap(cap, &mut evicted);
+        }
+    }
+    if !evicted.is_empty() {
+        crate::host::retire_release(0, evicted);
+    }
+}
+
+/// Evicts up to `need` bytes of oldest parked textures across non-empty shards under VRAM
+/// budget pressure, returning `(freed_bytes, resources_to_retire)` so the caller
+/// (`crate::mips::Store::trim`) can retire COM handles outside `MIPS.lock()`.
 pub(crate) fn evict_for_budget(need: u64) -> (u64, Vec<ID3D12Resource>) {
     if !recycle_on() || need == 0 || PARKED_BYTES.load(Relaxed) == 0 {
         return (0, Vec::new());
     }
+    let mask = NONEMPTY_MASK.load(Acquire);
+    if mask == 0 {
+        return (0, Vec::new());
+    }
     let mut freed = 0u64;
     let mut evicted = Vec::new();
-    let mut park = PARK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(park) = park.as_mut() else {
-        return (0, evicted);
-    };
-    while freed < need {
-        let Some(p) = park.pop_oldest() else { break };
-        freed += p.bytes;
-        evicted.push(p.texture);
+    let start = EVICT_CURSOR.fetch_add(1, Relaxed) & (NUM_SHARDS - 1);
+    for step in 0..NUM_SHARDS {
+        if freed >= need {
+            break;
+        }
+        let idx = (start + step) & (NUM_SHARDS - 1);
+        if mask & (1u64 << idx) == 0 {
+            continue;
+        }
+        let mut guard = SHARDS[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shard) = guard.as_mut() else { continue };
+        let mut shard_freed = 0u64;
+        while freed.saturating_add(shard_freed) < need {
+            let Some(p) = shard.pop_oldest() else { break };
+            shard_freed += p.bytes;
+            evicted.push(p.texture);
+        }
+        if shard_freed > 0 {
+            if shard.is_empty() {
+                NONEMPTY_MASK.fetch_and(!(1u64 << idx), Release);
+            }
+            sub_parked_bytes(shard_freed);
+            freed = freed.saturating_add(shard_freed);
+        }
     }
-    PARKED_BYTES.store(park.bytes, Relaxed);
     (freed, evicted)
 }
 
@@ -413,6 +856,10 @@ pub(crate) fn stats() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_key(width: u64, height: u32, mips: u16, format: i32) -> Key {
+        Key { dim: 3, width, height, depth: 1, mips, format, samples: 1, flags: 0 }
+    }
 
     #[test]
     fn parses_mode_values() {
@@ -442,5 +889,139 @@ mod tests {
         let mut b = a;
         b.MipLevels = 5;
         assert_ne!(key(&a), key(&b));
+    }
+
+    #[test]
+    fn dynamic_vram_tiers_enforce_12gb_ceiling_and_16gb_headroom() {
+        let t12 = Some(10_184u64 << 20);
+        let t16 = Some(14_495_514_624u64); // 13.5 GiB exact
+        // Disabled mode always returns (0, 0).
+        assert_eq!(dynamic_limits_for(0, t16, Some(20), false, false, None), (0, 0));
+
+        // 16+ GiB GPU: 256 MiB cap / 2 MiB max_item while < 95% and under target.
+        assert_eq!(dynamic_limits_for(1, t16, Some(50), false, false, None), (256 << 20, 2 << 20));
+        assert_eq!(dynamic_limits_for(1, t16, Some(88), false, true, None), (256 << 20, 2 << 20));
+        assert_eq!(dynamic_limits_for(1, t16, Some(50), false, false, Some(128 << 20)), (128 << 20, 2 << 20));
+        assert_eq!(dynamic_limits_for(1, t16, Some(95), false, false, None), (0, 0));
+
+        // 12 GiB GPU dynamic headroom tiers:
+        // < 75%: 64 MiB / 2 MiB
+        assert_eq!(dynamic_limits_for(3, t12, Some(60), false, false, None), (64 << 20, 2 << 20));
+        assert_eq!(dynamic_limits_for(3, t12, Some(74), false, false, None), (64 << 20, 2 << 20));
+        // 75..85%: 48 MiB / 512 KiB (unpins pools[1])
+        assert_eq!(dynamic_limits_for(3, t12, Some(75), false, false, None), (48 << 20, 512 << 10));
+        assert_eq!(dynamic_limits_for(3, t12, Some(84), false, false, None), (48 << 20, 512 << 10));
+        // 85..95% OR settling: 32 MiB / 128 KiB (4K pools only)
+        assert_eq!(dynamic_limits_for(3, t12, Some(85), false, false, None), (32 << 20, 128 << 10));
+        assert_eq!(dynamic_limits_for(3, t12, Some(94), false, false, None), (32 << 20, 128 << 10));
+        assert_eq!(dynamic_limits_for(3, t12, Some(50), false, true, None), (32 << 20, 128 << 10));
+        // >= 95% OR over_target: strictly (0, 0) -> 0 MiB parked!
+        assert_eq!(dynamic_limits_for(3, t12, Some(95), false, false, None), (0, 0));
+        assert_eq!(dynamic_limits_for(3, t12, Some(100), false, false, None), (0, 0));
+        assert_eq!(dynamic_limits_for(3, t12, Some(90), true, false, None), (0, 0));
+    }
+
+    #[test]
+    fn fast_hash_distributes_keys_across_64_shards() {
+        let mut seen = 0u64;
+        for w in [64u64, 128, 256, 512, 1024, 2048] {
+            for h in [64u32, 128, 256, 512] {
+                for mips in 1u16..=6 {
+                    for fmt in [71i32, 77, 83, 98] {
+                        let s = (fast_hash(test_key(w, h, mips, fmt)) as usize) & (NUM_SHARDS - 1);
+                        seen |= 1u64 << s;
+                    }
+                }
+            }
+        }
+        assert!(seen.count_ones() >= 56, "expected broad shard spread, got {} / 64", seen.count_ones());
+    }
+
+    #[test]
+    fn shard_deferred_front_insert_nonempty_mask_and_cap_eviction() {
+        let mut shards: [Shard<u32>; NUM_SHARDS] = std::array::from_fn(|_| Shard::default());
+        let mut mask = 0u64;
+        let mut total_bytes = 0u64;
+        let mut seq = 0u64;
+        let state = D3D12_RESOURCE_STATE_COPY_DEST;
+
+        // Park one in-flight item (started=50) then a deferred GPU-finished item (started=0)
+        // under the same key; pop_ready(finished=10) must serve the deferred item first.
+        let k0 = test_key(256, 256, 4, 71);
+        let s0 = (fast_hash(k0) as usize) & (NUM_SHARDS - 1);
+        seq += 1;
+        shards[s0].insert_back(k0, Parked { seq, texture: 100, bytes: 64 << 10, started: 50, state });
+        seq += 1;
+        shards[s0].insert_front(k0, Parked { seq, texture: 200, bytes: 64 << 10, started: 0, state });
+        mask |= 1u64 << s0;
+        total_bytes += 128 << 10;
+
+        let got = shards[s0].pop_ready(k0, 10).expect("deferred started=0 item must be ready");
+        assert_eq!(got.texture, 200);
+        total_bytes -= got.bytes;
+        assert!(shards[s0].pop_ready(k0, 10).is_none(), "started=50 item must wait for fence");
+        assert_ne!(mask & (1u64 << s0), 0);
+
+        let got2 = shards[s0].pop_ready(k0, 50).expect("started=50 item ready once finished >= 50");
+        assert_eq!(got2.texture, 100);
+        total_bytes -= got2.bytes;
+        if shards[s0].is_empty() {
+            mask &= !(1u64 << s0);
+        }
+        assert_eq!(mask, 0);
+        assert_eq!(total_bytes, 0);
+
+        // Populate multiple shards with mixed sizes and test size-tier eviction + cap trimming.
+        for i in 0u32..32 {
+            let k = test_key(64 + u64::from(i) * 16, 128, 3, 77);
+            let s = (fast_hash(k) as usize) & (NUM_SHARDS - 1);
+            let bytes = if i % 2 == 0 { 1 << 20 } else { 64 << 10 };
+            seq += 1;
+            shards[s].insert_back(k, Parked { seq, texture: i, bytes, started: 0, state });
+            mask |= 1u64 << s;
+            total_bytes += bytes;
+        }
+        assert_eq!(total_bytes, 16 * (1 << 20) + 16 * (64 << 10));
+
+        // Tier drop to max_item = 128 KiB must evict all 16 x 1 MiB items and keep all 16 x 64 KiB items.
+        let mut evicted_large = Vec::new();
+        for idx in 0..NUM_SHARDS {
+            if mask & (1u64 << idx) == 0 {
+                continue;
+            }
+            let (freed, rem_max) = shards[idx].evict_above(128 << 10, &mut evicted_large);
+            assert!(rem_max <= 128 << 10);
+            total_bytes -= freed;
+            if shards[idx].is_empty() {
+                mask &= !(1u64 << idx);
+            }
+        }
+        assert_eq!(evicted_large.len(), 16);
+        assert_eq!(total_bytes, 16 * (64 << 10));
+
+        // Round-robin cap eviction down to 256 KiB leaves <= 256 KiB and exact NONEMPTY_MASK.
+        let cap = 256 << 10;
+        let mut evicted_cap = Vec::new();
+        for idx in 0..NUM_SHARDS {
+            if total_bytes <= cap {
+                break;
+            }
+            if mask & (1u64 << idx) == 0 {
+                continue;
+            }
+            while total_bytes > cap {
+                let Some(p) = shards[idx].pop_oldest() else { break };
+                total_bytes -= p.bytes;
+                evicted_cap.push(p.texture);
+            }
+            if shards[idx].is_empty() {
+                mask &= !(1u64 << idx);
+            }
+        }
+        assert!(total_bytes <= cap);
+        assert_eq!(evicted_cap.len(), 12);
+        for (idx, shard) in shards.iter().enumerate() {
+            assert_eq!(!shard.is_empty(), (mask & (1u64 << idx)) != 0);
+        }
     }
 }

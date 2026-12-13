@@ -5,7 +5,7 @@
 pub mod ahead;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -48,10 +48,100 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// Lock-free fixed-slot table of active `Held::Wait` fence addresses so
+/// `submit_worker` can check `waiting_has_fence(addr)` while holding
+/// `SubmitLane::state` without ever acquiring `WAITING` or `Queue::held`.
+struct WaitingFenceTable<const N: usize> {
+    count: AtomicUsize,
+    overflow: AtomicUsize,
+    slots: [AtomicUsize; N],
+}
+
+impl<const N: usize> WaitingFenceTable<N> {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            overflow: AtomicUsize::new(0),
+            slots: [const { AtomicUsize::new(0) }; N],
+        }
+    }
+
+    fn register(&self, addr: usize) -> (Option<usize>, bool) {
+        if addr == 0 {
+            return (None, false);
+        }
+        let mut claimed = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot
+                .compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                claimed = Some(i);
+                break;
+            }
+        }
+        if claimed.is_none() {
+            self.overflow.fetch_add(1, Ordering::Release);
+        }
+        self.count.fetch_add(1, Ordering::Release);
+        (claimed, true)
+    }
+
+    fn unregister(&self, slot: Option<usize>, active: bool) {
+        if !active {
+            return;
+        }
+        if let Some(i) = slot {
+            self.slots[i].store(0, Ordering::Release);
+        } else {
+            self.overflow.fetch_sub(1, Ordering::Release);
+        }
+        self.count.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn contains(&self, addr: usize) -> bool {
+        if addr == 0 || self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if self.overflow.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.slots.iter().any(|slot| slot.load(Ordering::Acquire) == addr)
+    }
+}
+
+static WAITING_FENCES: WaitingFenceTable<32> = WaitingFenceTable::new();
+
+struct WaitingFenceGuard {
+    slot: Option<usize>,
+    active: bool,
+}
+
+impl WaitingFenceGuard {
+    fn register(addr: usize) -> Self {
+        let (slot, active) = WAITING_FENCES.register(addr);
+        Self { slot, active }
+    }
+}
+
+impl Drop for WaitingFenceGuard {
+    fn drop(&mut self) {
+        WAITING_FENCES.unregister(self.slot, self.active);
+    }
+}
+
+/// Lock-free check whether any queue in `WAITING` currently holds a `Held::Wait`
+/// for `addr`. Safe to call while holding `SubmitLane::state`.
+#[inline]
+fn waiting_has_fence(addr: usize) -> bool {
+    WAITING_FENCES.contains(addr)
+}
+
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(crate::fence::FenceRef, u64, #[allow(dead_code)] WaitingFenceGuard),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -88,22 +178,181 @@ fn notify_value_wake() {
 // ExecuteCommandLists, Signal) onto dedicated thread `larp-submit` so the
 // title's render/submit thread returns immediately after `list::detach`.
 
-enum SubmitJob {
+const SUBMIT_COALESCE_MAX_LISTS: usize = 128;
+const SUBMIT_COALESCE_MAX_SIGNALS: usize = 8;
+
+/// Diagnostic counters for submit-lane coalescing merges.
+static COALESCE_DIRECT_MERGES: AtomicU64 = AtomicU64::new(0);
+static COALESCE_CROSS_SIGNAL_MERGES: AtomicU64 = AtomicU64::new(0);
+
+trait SignalFence {
+    fn fence_addr(&self) -> usize;
+}
+
+impl SignalFence for crate::fence::FenceRef {
+    #[inline(always)]
+    fn fence_addr(&self) -> usize {
+        self.addr()
+    }
+}
+
+enum CoalesceJob<L, F> {
     Run {
-        lists: Vec<crate::list::Detached>,
+        lists: Vec<L>,
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
     },
     Signal {
-        fence: crate::fence::FenceRef,
+        fence: F,
         value: u64,
+        queue: Option<usize>,
     },
 }
 
+type SubmitJob = CoalesceJob<crate::list::Detached, crate::fence::FenceRef>;
+
 // SAFETY: `Detached` and `FenceRef` are exclusively owned once detached/retained
 // and only accessed on `larp-submit` in strict FIFO order.
-unsafe impl Send for SubmitJob {}
+unsafe impl Send for CoalesceJob<crate::list::Detached, crate::fence::FenceRef> {}
+
+struct CoalesceResult<F> {
+    deferred_signals: Vec<(F, u64)>,
+    merged_direct: usize,
+    merged_cross: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coalesce_run<L, F: SignalFence>(
+    jobs: &mut VecDeque<CoalesceJob<L, F>>,
+    lists: &mut Vec<L>,
+    order: &mut Vec<usize>,
+    queue: usize,
+    after: &mut [u64; 2],
+    coalesce_across_signals: bool,
+    mut has_gpu_to_cpu_fn: impl FnMut(&[L]) -> bool,
+    mut has_cpu_steps_fn: impl FnMut(&[L]) -> bool,
+    mut is_present_fence_fn: impl FnMut(usize) -> bool,
+    mut has_waiters_fn: impl FnMut(usize) -> bool,
+    mut waiting_has_fence_fn: impl FnMut(usize) -> bool,
+) -> CoalesceResult<F> {
+    let mut deferred_signals = Vec::new();
+    let mut merged_direct = 0usize;
+    let mut merged_cross = 0usize;
+    if jobs.is_empty() {
+        return CoalesceResult {
+            deferred_signals,
+            merged_direct,
+            merged_cross,
+        };
+    }
+    let other = crate::queues::other(queue);
+    let mut has_gpu_to_cpu = has_gpu_to_cpu_fn(lists.as_slice());
+
+    loop {
+        // Look ahead without popping until a mergeable `Run(B)` is confirmed
+        // behind 0 or more verified same-queue `Signal`s.
+        let mut scan = 0usize;
+        let mut found_run = false;
+        while let Some(peek) = jobs.get(scan) {
+            match peek {
+                CoalesceJob::Signal {
+                    fence,
+                    queue: sig_queue,
+                    ..
+                } => {
+                    if !coalesce_across_signals {
+                        break;
+                    }
+                    // GUARD #4: same-queue provenance + deferred signal cap.
+                    if *sig_queue != Some(queue) {
+                        break;
+                    }
+                    if deferred_signals.len() + scan + 1 > SUBMIT_COALESCE_MAX_SIGNALS {
+                        break;
+                    }
+                    let addr = fence.fence_addr();
+                    // GUARD #2: never coalesce past LARP_FRAME_AHEAD present fence.
+                    if is_present_fence_fn(addr) {
+                        break;
+                    }
+                    // GUARD #3: stop if any CPU waiter or waiting queue depends on this fence.
+                    if has_waiters_fn(addr) || waiting_has_fence_fn(addr) {
+                        break;
+                    }
+                    scan += 1;
+                }
+                CoalesceJob::Run {
+                    lists: next_lists,
+                    queue: next_queue,
+                    after: next_after,
+                    ..
+                } => {
+                    // Same host queue + GUARD #4 list cap.
+                    if *next_queue != queue
+                        || lists.len().saturating_add(next_lists.len()) > SUBMIT_COALESCE_MAX_LISTS
+                    {
+                        break;
+                    }
+                    // GUARD #3: when coalescing across a Signal (`scan > 0`), opposite-queue
+                    // `after` must not grow (so merging `B` never stalls `A`'s signal behind
+                    // an unrelated opposite-queue flight). Direct `Run+Run` merges (`scan == 0`)
+                    // retain Phase 16's `after[other].max(na[other])` behavior.
+                    if scan > 0 && next_after[other] > after[other] {
+                        break;
+                    }
+                    // GUARD #1: intra-submission GPU->CPU memory hazard (applies
+                    // to BOTH direct Run+Run and cross-signal Run+Signal+Run).
+                    if has_gpu_to_cpu && has_cpu_steps_fn(next_lists.as_slice()) {
+                        break;
+                    }
+                    found_run = true;
+                    break;
+                }
+            }
+        }
+
+        if !found_run {
+            break;
+        }
+
+        // All 4 guards verified: pop the `scan` intervening signals in exact FIFO
+        // order, then pop and merge the confirmed `Run(B)`.
+        for _ in 0..scan {
+            if let Some(CoalesceJob::Signal { fence, value, .. }) = jobs.pop_front() {
+                deferred_signals.push((fence, value));
+            }
+        }
+        let Some(CoalesceJob::Run {
+            lists: nl,
+            order: no,
+            after: na,
+            ..
+        }) = jobs.pop_front()
+        else {
+            break;
+        };
+        if !has_gpu_to_cpu {
+            has_gpu_to_cpu = has_gpu_to_cpu_fn(nl.as_slice());
+        }
+        let base = lists.len();
+        lists.extend(nl);
+        order.extend(no.into_iter().map(|idx| idx + base));
+        after[0] = after[0].max(na[0]);
+        after[1] = after[1].max(na[1]);
+        if scan == 0 {
+            merged_direct += 1;
+        } else {
+            merged_cross += 1;
+        }
+    }
+
+    CoalesceResult {
+        deferred_signals,
+        merged_direct,
+        merged_cross,
+    }
+}
 
 struct SubmitLaneState {
     jobs: VecDeque<SubmitJob>,
@@ -198,9 +447,8 @@ fn submit_worker(lane: &'static SubmitLane) {
         return;
     };
     /// Default ON (`LARP_SUBMIT_COALESCE=0` disables): coalesce consecutive
-    /// queued `SubmitJob::Run` jobs targeting the same host queue with no
-    /// intervening `SubmitJob::Signal`, reducing WDDM `ExecuteCommandLists` /
-    /// `Signal` crossings and per-submit preparation overhead.
+    /// queued `SubmitJob::Run` jobs targeting the same host queue, reducing
+    /// WDDM `ExecuteCommandLists` / `Signal` crossings and per-submit overhead.
     fn submit_coalesce_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -211,14 +459,31 @@ fn submit_worker(lane: &'static SubmitLane) {
             on
         })
     }
-    const SUBMIT_COALESCE_MAX_LISTS: usize = 128;
+    /// Default ON (`LARP_SUBMIT_COALESCE_ACROSS_SIGNALS=0` reverts to direct
+    /// `Run+Run` coalescing only): also coalesce same-queue `Run+Signal+Run`
+    /// sequences when all 4 fence/memory/waiter/provenance guards hold.
+    fn submit_coalesce_across_signals_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_SUBMIT_COALESCE_ACROSS_SIGNALS")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+            tracing::info!(
+                on,
+                "queues: fence-aware cross-signal submit coalescing (LARP_SUBMIT_COALESCE_ACROSS_SIGNALS)"
+            );
+            on
+        })
+    }
     let coalesce = submit_coalesce_enabled();
+    let coalesce_across_signals = coalesce && submit_coalesce_across_signals_enabled();
     loop {
-        let (job, merged_runs) = {
+        let (job, deferred_signals, merged_runs) = {
             let mut s = lock(&lane.state);
             loop {
                 if let Some(mut job) = s.jobs.pop_front() {
                     s.busy = true;
+                    let mut deferred_signals = Vec::new();
                     let mut merged = 0usize;
                     if coalesce
                         && let SubmitJob::Run {
@@ -228,35 +493,29 @@ fn submit_worker(lane: &'static SubmitLane) {
                             ref mut after,
                         } = job
                     {
-                        while let Some(SubmitJob::Run {
-                            lists: next_lists,
-                            queue: next_queue,
-                            ..
-                        }) = s.jobs.front()
-                        {
-                            if *next_queue != queue
-                                || lists.len().saturating_add(next_lists.len()) > SUBMIT_COALESCE_MAX_LISTS
-                            {
-                                break;
-                            }
-                            let Some(SubmitJob::Run {
-                                lists: nl,
-                                order: no,
-                                after: na,
-                                ..
-                            }) = s.jobs.pop_front()
-                            else {
-                                break;
-                            };
-                            let base = lists.len();
-                            lists.extend(nl);
-                            order.extend(no.into_iter().map(|idx| idx + base));
-                            after[0] = after[0].max(na[0]);
-                            after[1] = after[1].max(na[1]);
-                            merged += 1;
+                        let res = coalesce_run(
+                            &mut s.jobs,
+                            lists,
+                            order,
+                            queue,
+                            after,
+                            coalesce_across_signals,
+                            crate::host::batch_has_gpu_to_cpu_effects,
+                            crate::host::batch_has_cpu_steps,
+                            ahead::is_present_fence,
+                            crate::fence::has_waiters,
+                            waiting_has_fence,
+                        );
+                        if res.merged_direct > 0 {
+                            COALESCE_DIRECT_MERGES.fetch_add(res.merged_direct as u64, Ordering::Relaxed);
                         }
+                        if res.merged_cross > 0 {
+                            COALESCE_CROSS_SIGNAL_MERGES.fetch_add(res.merged_cross as u64, Ordering::Relaxed);
+                        }
+                        merged = res.merged_direct + res.merged_cross;
+                        deferred_signals = res.deferred_signals;
                     }
-                    break (job, merged);
+                    break (job, deferred_signals, merged);
                 }
                 s.busy = false;
                 lane.drained.notify_all();
@@ -267,6 +526,15 @@ fn submit_worker(lane: &'static SubmitLane) {
         match job {
             SubmitJob::Run { lists, order, queue, after } => {
                 host.execute_late(lists, order, queue, after);
+                let deferred_count = deferred_signals.len();
+                for (fence, value) in deferred_signals {
+                    if !crate::host::late_signal(fence.addr(), value) {
+                        if ahead::on() {
+                            ahead::fence_set(fence.addr(), value);
+                        }
+                        crate::fence::set(fence.as_this(), value);
+                    }
+                }
                 let total_runs = 1 + merged_runs;
                 PENDING_SUBMIT_RUNS.fetch_sub(total_runs as u64, Ordering::Release);
                 {
@@ -275,7 +543,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                     if s.jobs.is_empty() {
                         s.busy = false;
                     }
-                    SUBMIT_LANE_INFLIGHT.fetch_sub(total_runs, Ordering::Release);
+                    SUBMIT_LANE_INFLIGHT.fetch_sub(total_runs + deferred_count, Ordering::Release);
                     lane.drained.notify_all();
                 }
                 if WAITING_NONEMPTY.load(Ordering::Acquire) {
@@ -283,7 +551,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                     crate::host::poke_late_helper();
                 }
             }
-            SubmitJob::Signal { fence, value } => {
+            SubmitJob::Signal { fence, value, .. } => {
                 if !crate::host::late_signal(fence.addr(), value) {
                     if ahead::on() {
                         ahead::fence_set(fence.addr(), value);
@@ -337,7 +605,7 @@ pub(crate) fn enqueue_execute_late(
     host.execute_late(lists, order, queue, after);
 }
 
-fn enqueue_signal(fence: This, value: u64) -> bool {
+fn enqueue_signal(fence: This, value: u64, queue: Option<usize>) -> bool {
     if let Some(lane) = submit_lane()
         && !IN_SUBMIT_LANE.with(std::cell::Cell::get)
     {
@@ -347,6 +615,7 @@ fn enqueue_signal(fence: This, value: u64) -> bool {
             s.jobs.push_back(SubmitJob::Signal {
                 fence: crate::fence::FenceRef::retain(fence),
                 value,
+                queue,
             });
             drop(s);
             lane.has_work.notify_one();
@@ -699,7 +968,7 @@ fn drain_held(all: bool) {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(Held::Wait(fence, value))
+                    Some(Held::Wait(fence, value, _))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
@@ -801,7 +1070,8 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !all && enqueue_signal(fence.as_this(), value) {
+                        let host_queue = crate::queues::for_kind(queue_ref.kind);
+                        if !all && enqueue_signal(fence.as_this(), value, Some(host_queue)) {
                             // Ordered behind queued SubmitJob::Runs on `larp-submit`.
                         } else if !crate::host::late_signal(fence.addr(), value) {
                             crate::fence::set(fence.as_this(), value);
@@ -979,7 +1249,7 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
+            Some(Held::Wait(fence, value, _)) => {
                 format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
@@ -1248,7 +1518,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     // Behind queued async submissions on `larp-submit` if any are pending.
-    if enqueue_signal(fence, value) {
+    let host_queue = (!this.is_null()).then(|| crate::queues::for_kind(queue(this).kind));
+    if enqueue_signal(fence, value, host_queue) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -1291,7 +1562,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&q.held);
             let behind = !held.is_empty() || q.running.load(Ordering::Acquire) || now < value;
             if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                let fence_ref = crate::fence::FenceRef::retain(fence);
+                let guard = WaitingFenceGuard::register(fence_ref.addr());
+                held.push_back(Held::Wait(fence_ref, value, guard));
             }
             behind
         };
@@ -1510,6 +1783,16 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
+        }
+        let direct_merges = COALESCE_DIRECT_MERGES.swap(0, Ordering::Relaxed);
+        let cross_signal_merges = COALESCE_CROSS_SIGNAL_MERGES.swap(0, Ordering::Relaxed);
+        if direct_merges > 0 || cross_signal_merges > 0 {
+            tracing::debug!(
+                frame,
+                direct_merges,
+                cross_signal_merges,
+                "queues: submit coalescing merges since the last line"
+            );
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());
@@ -1730,3 +2013,478 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockList {
+        id: usize,
+        gpu_to_cpu: bool,
+        cpu_steps: bool,
+    }
+
+    impl SignalFence for usize {
+        fn fence_addr(&self) -> usize {
+            *self
+        }
+    }
+
+    type MockJob = CoalesceJob<MockList, usize>;
+
+    fn run_job(lists: Vec<MockList>, queue: usize, after: [u64; 2]) -> MockJob {
+        let order = (0..lists.len()).collect();
+        CoalesceJob::Run {
+            lists,
+            order,
+            queue,
+            after,
+        }
+    }
+
+    fn sig_job(fence: usize, value: u64, queue: Option<usize>) -> MockJob {
+        CoalesceJob::Signal { fence, value, queue }
+    }
+
+    fn list(id: usize, gpu_to_cpu: bool, cpu_steps: bool) -> MockList {
+        MockList {
+            id,
+            gpu_to_cpu,
+            cpu_steps,
+        }
+    }
+
+    fn has_g2c(ls: &[MockList]) -> bool {
+        ls.iter().any(|l| l.gpu_to_cpu)
+    }
+
+    fn has_cpu(ls: &[MockList]) -> bool {
+        ls.iter().any(|l| l.cpu_steps)
+    }
+
+    #[test]
+    fn guard1_blocks_gpu_to_cpu_followed_by_cpu_steps_direct_and_cross_signal() {
+        // Direct Run+Run blocked when A writes GPU->CPU and B has CPU steps.
+        let mut jobs = VecDeque::from([run_job(vec![list(2, false, true)], crate::queues::GRAPHICS, [0; 2])]);
+        let mut lists = vec![list(1, true, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_direct, 0);
+        assert_eq!(res.merged_cross, 0);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(jobs.len(), 1);
+
+        // Cross-signal Run+Signal+Run blocked identically, leaving Signal unpopped.
+        let mut jobs = VecDeque::from([
+            sig_job(0x100, 1, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, true)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, true, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 0);
+        assert!(res.deferred_signals.is_empty());
+        assert_eq!(jobs.len(), 2);
+
+        // Transitive accumulation: A (clean) merges B (gpu->cpu), then stops before C (cpu_steps).
+        let mut jobs = VecDeque::from([
+            run_job(vec![list(2, true, false)], crate::queues::GRAPHICS, [0; 2]),
+            sig_job(0x100, 2, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(3, false, true)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_direct, 1);
+        assert_eq!(res.merged_cross, 0);
+        assert_eq!(lists.len(), 2);
+        assert_eq!(jobs.len(), 2);
+
+        // Safe: A (gpu->cpu) + Signal + B (no cpu steps) DOES coalesce.
+        let mut jobs = VecDeque::from([
+            sig_job(0x100, 3, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, true, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 1);
+        assert_eq!(res.deferred_signals, vec![(0x100, 3)]);
+        assert_eq!(lists.len(), 2);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn guard2_blocks_present_fence_without_popping_preceding_signals() {
+        const PRESENT_FENCE: usize = 0x9000;
+        let mut jobs = VecDeque::from([
+            sig_job(0x1000, 1, Some(crate::queues::GRAPHICS)),
+            sig_job(PRESENT_FENCE, 2, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |addr| addr == PRESENT_FENCE,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 0);
+        assert!(res.deferred_signals.is_empty());
+        // Lookahead must NOT pop the earlier safe signal when the later present fence blocks.
+        assert_eq!(jobs.len(), 3);
+    }
+
+    #[test]
+    fn guard3_blocks_waiters_waiting_fences_and_opposite_queue_after_growth() {
+        const WAITED_FENCE: usize = 0xA000;
+        const QUEUE_WAITED_FENCE: usize = 0xB000;
+
+        // CPU waiter blocks coalescing.
+        let mut jobs = VecDeque::from([
+            sig_job(WAITED_FENCE, 5, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |addr| addr == WAITED_FENCE,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 0);
+        assert_eq!(jobs.len(), 2);
+
+        // Live `WaitingFenceGuard` blocks via `waiting_has_fence`, then allows after drop.
+        {
+            let _guard = WaitingFenceGuard::register(QUEUE_WAITED_FENCE);
+            assert!(waiting_has_fence(QUEUE_WAITED_FENCE));
+            let mut jobs = VecDeque::from([
+                sig_job(QUEUE_WAITED_FENCE, 6, Some(crate::queues::GRAPHICS)),
+                run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+            ]);
+            let mut lists = vec![list(1, false, false)];
+            let mut order = vec![0];
+            let mut after = [0; 2];
+            let res = coalesce_run(
+                &mut jobs,
+                &mut lists,
+                &mut order,
+                crate::queues::GRAPHICS,
+                &mut after,
+                true,
+                has_g2c,
+                has_cpu,
+                |_| false,
+                |_| false,
+                waiting_has_fence,
+            );
+            assert_eq!(res.merged_cross, 0);
+            assert_eq!(jobs.len(), 2);
+        }
+        assert!(!waiting_has_fence(QUEUE_WAITED_FENCE));
+
+        // Opposite-queue `after[COMPUTE]` growth blocks merge on GRAPHICS.
+        let mut jobs = VecDeque::from([
+            sig_job(0x2000, 7, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [9, 11]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [5, 10];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 0);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(after, [5, 10]);
+
+        // Same-queue `after[GRAPHICS]` growth with opposite-queue <= current IS allowed.
+        let mut jobs = VecDeque::from([
+            sig_job(0x2000, 7, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [9, 10]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [5, 10];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_cross, 1);
+        assert_eq!(after, [9, 10]);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn guard4_enforces_provenance_fifo_caps_trailing_signals_and_inflight_accounting() {
+        // Wrong queue provenance (COMPUTE or None) blocks GRAPHICS coalescing.
+        for bad_q in [Some(crate::queues::COMPUTE), None] {
+            let mut jobs = VecDeque::from([
+                sig_job(0x3000, 1, bad_q),
+                run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+            ]);
+            let mut lists = vec![list(1, false, false)];
+            let mut order = vec![0];
+            let mut after = [0; 2];
+            let res = coalesce_run(
+                &mut jobs,
+                &mut lists,
+                &mut order,
+                crate::queues::GRAPHICS,
+                &mut after,
+                true,
+                has_g2c,
+                has_cpu,
+                |_| false,
+                |_| false,
+                |_| false,
+            );
+            assert_eq!(res.merged_cross, 0);
+            assert_eq!(jobs.len(), 2);
+        }
+
+        // Exact FIFO signal order, trailing signal NOT popped, exact inflight count.
+        let mut jobs = VecDeque::from([
+            sig_job(0x10, 1, Some(crate::queues::GRAPHICS)),
+            sig_job(0x20, 2, Some(crate::queues::GRAPHICS)),
+            run_job(
+                vec![list(2, false, false), list(3, false, false)],
+                crate::queues::GRAPHICS,
+                [0; 2],
+            ),
+            sig_job(0x10, 3, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(4, false, false)], crate::queues::GRAPHICS, [0; 2]),
+            sig_job(0x30, 4, Some(crate::queues::GRAPHICS)), // trailing signal with no Run behind it
+        ]);
+        let initial_inflight = 1 + jobs.len(); // 1 popped Run(A) + 6 queued jobs = 7
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_direct, 0);
+        assert_eq!(res.merged_cross, 2);
+        assert_eq!(res.deferred_signals, vec![(0x10, 1), (0x20, 2), (0x10, 3)]);
+        assert_eq!(lists.iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(order, vec![0, 1, 2, 3]);
+        assert_eq!(jobs.len(), 1); // trailing Signal(0x30, 4) preserved in queue
+        let total_runs = 1 + res.merged_direct + res.merged_cross;
+        let inflight_decrement = total_runs + res.deferred_signals.len();
+        assert_eq!(inflight_decrement + jobs.len(), initial_inflight);
+
+        // Max deferred signal cap (8): 8 signals + Run merges; 9 signals + Run stops.
+        let mut jobs = VecDeque::new();
+        for v in 1..=SUBMIT_COALESCE_MAX_SIGNALS as u64 {
+            jobs.push_back(sig_job(0x40, v, Some(crate::queues::GRAPHICS)));
+        }
+        jobs.push_back(run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]));
+        jobs.push_back(sig_job(0x40, 99, Some(crate::queues::GRAPHICS)));
+        jobs.push_back(run_job(vec![list(3, false, false)], crate::queues::GRAPHICS, [0; 2]));
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.deferred_signals.len(), SUBMIT_COALESCE_MAX_SIGNALS);
+        assert_eq!(res.merged_cross, 1);
+        assert_eq!(jobs.len(), 2); // 9th signal + Run(3) untouched
+
+        // Max list cap (128): 100 + 28 merges, next + 1 stops.
+        let mut jobs = VecDeque::from([
+            run_job(
+                (0..28).map(|i| list(100 + i, false, false)).collect(),
+                crate::queues::GRAPHICS,
+                [0; 2],
+            ),
+            run_job(vec![list(200, false, false)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists: Vec<_> = (0..100).map(|i| list(i, false, false)).collect();
+        let mut order: Vec<_> = (0..100).collect();
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            true,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_direct, 1);
+        assert_eq!(lists.len(), SUBMIT_COALESCE_MAX_LISTS);
+        assert_eq!(jobs.len(), 1);
+
+        // `coalesce_across_signals = false` allows direct Run+Run but stops at Signal.
+        let mut jobs = VecDeque::from([
+            run_job(vec![list(2, false, false)], crate::queues::GRAPHICS, [0; 2]),
+            sig_job(0x50, 1, Some(crate::queues::GRAPHICS)),
+            run_job(vec![list(3, false, false)], crate::queues::GRAPHICS, [0; 2]),
+        ]);
+        let mut lists = vec![list(1, false, false)];
+        let mut order = vec![0];
+        let mut after = [0; 2];
+        let res = coalesce_run(
+            &mut jobs,
+            &mut lists,
+            &mut order,
+            crate::queues::GRAPHICS,
+            &mut after,
+            false,
+            has_g2c,
+            has_cpu,
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(res.merged_direct, 1);
+        assert_eq!(res.merged_cross, 0);
+        assert!(res.deferred_signals.is_empty());
+        assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
+    fn waiting_fence_table_handles_duplicates_and_overflow() {
+        let table: WaitingFenceTable<2> = WaitingFenceTable::new();
+        assert!(!table.contains(0));
+        assert!(!table.contains(0x1111));
+
+        let (s1, a1) = table.register(0x1111);
+        let (s2, a2) = table.register(0x1111);
+        assert!(table.contains(0x1111));
+        assert!(!table.contains(0x2222));
+
+        // Third entry overflows slot capacity -> conservative `true`.
+        let (s3, a3) = table.register(0x2222);
+        assert!(s3.is_none());
+        assert!(table.contains(0x2222));
+        assert!(table.contains(0x3333));
+
+        table.unregister(s3, a3);
+        assert!(!table.contains(0x3333));
+        assert!(table.contains(0x1111));
+
+        // Dropping one duplicate still keeps 0x1111 registered until the second drops.
+        table.unregister(s1, a1);
+        assert!(table.contains(0x1111));
+        table.unregister(s2, a2);
+        assert!(!table.contains(0x1111));
+        assert_eq!(table.count.load(Ordering::Acquire), 0);
+    }
+}

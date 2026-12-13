@@ -594,10 +594,43 @@ struct Idle(crate::host::HostList, u64);
 // nobody until it is taken out again.
 unsafe impl Send for Idle {}
 
+trait IdleBytes {
+    fn idle_bytes(&self) -> u64;
+}
+
+impl IdleBytes for Idle {
+    #[inline(always)]
+    fn idle_bytes(&self) -> u64 {
+        self.1
+    }
+}
+
+const IDLE_SHARDS: usize = 4;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn thread_shard() -> usize {
+    thread_local! {
+        static SHARD: std::cell::Cell<usize> = std::cell::Cell::new(
+            NEXT_SHARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IDLE_SHARDS,
+        );
+    }
+    SHARD.with(std::cell::Cell::get)
+}
+
 /// Host lists that have run, given back (`crate::host::HostList::release`:
-/// closed, holding no allocator), bucketed by allocator kind (`DIRECT`, `COPY`, `COMPUTE`).
-static IDLE: std::sync::Mutex<[(Vec<Idle>, u64); 3]> =
-    std::sync::Mutex::new([(Vec::new(), 0), (Vec::new(), 0), (Vec::new(), 0)]);
+/// closed, holding no allocator), bucketed by allocator kind (`DIRECT`, `COPY`, `COMPUTE`)
+/// and sharded across [`IDLE_SHARDS`] cacheline-padded pools for parallel land/record access.
+static IDLE: [[CachePadded<std::sync::Mutex<(Vec<Idle>, u64)>>; IDLE_SHARDS]; 3] =
+    [const { [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS] }; 3];
+static IDLE_COUNT: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+static IDLE_BYTES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -625,12 +658,25 @@ struct SpareStates {
 }
 
 impl SpareStates {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn take(&mut self) -> Option<crate::draw::State> {
         let (state, bytes) = self.states.pop()?;
         self.bytes -= bytes;
         Some(state)
     }
 
+    fn take_with_bytes(&mut self) -> Option<(crate::draw::State, usize)> {
+        let (state, bytes) = self.states.pop()?;
+        self.bytes -= bytes;
+        Some((state, bytes))
+    }
+
+    fn push_reserved(&mut self, state: crate::draw::State, bytes: usize) {
+        self.bytes += bytes;
+        self.states.push((state, bytes));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
         if bytes > SPARE_STATE_BYTES_MOST
             || self.states.len() >= IDLE_MOST.0
@@ -644,23 +690,267 @@ impl SpareStates {
     }
 }
 
-static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
-    states: Vec::new(),
-    bytes: 0,
-});
+static SPARE_STATES: [CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS] =
+    [const {
+        CachePadded(std::sync::Mutex::new(SpareStates {
+            states: Vec::new(),
+            bytes: 0,
+        }))
+    }; IDLE_SHARDS];
+static SPARE_STATES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SPARE_STATES_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn try_reserve_u64(
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicU64,
+    add_bytes: u64,
+    max_count: usize,
+    max_bytes: u64,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if add_bytes > max_bytes {
+        return false;
+    }
+    let mut c = count.load(Relaxed);
+    loop {
+        if c >= max_count {
+            return false;
+        }
+        match count.compare_exchange_weak(c, c + 1, AcqRel, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => c = actual,
+        }
+    }
+    if add_bytes > 0 {
+        let mut b = total_bytes.load(Relaxed);
+        loop {
+            let Some(next) = b.checked_add(add_bytes) else {
+                count.fetch_sub(1, AcqRel);
+                return false;
+            };
+            if next > max_bytes {
+                count.fetch_sub(1, AcqRel);
+                return false;
+            }
+            match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => b = actual,
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn try_reserve_usize(
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicUsize,
+    add_bytes: usize,
+    max_single_bytes: usize,
+    max_count: usize,
+    max_bytes: usize,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if add_bytes > max_single_bytes || add_bytes > max_bytes {
+        return false;
+    }
+    let mut c = count.load(Relaxed);
+    loop {
+        if c >= max_count {
+            return false;
+        }
+        match count.compare_exchange_weak(c, c + 1, AcqRel, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => c = actual,
+        }
+    }
+    if add_bytes > 0 {
+        let mut b = total_bytes.load(Relaxed);
+        loop {
+            let Some(next) = b.checked_add(add_bytes) else {
+                count.fetch_sub(1, AcqRel);
+                return false;
+            };
+            if next > max_bytes {
+                count.fetch_sub(1, AcqRel);
+                return false;
+            }
+            match total_bytes.compare_exchange_weak(b, next, AcqRel, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => b = actual,
+            }
+        }
+    }
+    true
+}
+
+fn pop_spare_state_shard(
+    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicUsize,
+    shard: usize,
+) -> Option<crate::draw::State> {
+    let mut spare = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    let (state, bytes) = spare.take_with_bytes()?;
+    if bytes > 0 {
+        total_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+    count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    Some(state)
+}
+
+fn take_spare_state_from(
+    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicUsize,
+    shard: usize,
+) -> Option<crate::draw::State> {
+    if let Some(state) = pop_spare_state_shard(shards, count, total_bytes, shard) {
+        return Some(state);
+    }
+    if count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    for offset in 1..IDLE_SHARDS {
+        let victim = (shard + offset) % IDLE_SHARDS;
+        if let Some(state) = pop_spare_state_shard(shards, count, total_bytes, victim) {
+            return Some(state);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keep_spare_states_into(
+    shards: &[CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicUsize,
+    shard: usize,
+    sized: Vec<(crate::draw::State, usize)>,
+    max_single_bytes: usize,
+    max_count: usize,
+    max_bytes: usize,
+) -> Vec<crate::draw::State> {
+    let mut rejected = Vec::new();
+    if sized.is_empty() {
+        return rejected;
+    }
+    let mut spare = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    for (state, bytes) in sized {
+        if try_reserve_usize(count, total_bytes, bytes, max_single_bytes, max_count, max_bytes) {
+            spare.push_reserved(state, bytes);
+        } else {
+            rejected.push(state);
+        }
+    }
+    rejected
+}
+
+fn pop_idle_shard_from<T: IdleBytes>(
+    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicU64,
+    shard: usize,
+) -> Option<T> {
+    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    let item = slot.0.pop()?;
+    let bytes = item.idle_bytes();
+    slot.1 -= bytes;
+    if bytes > 0 {
+        total_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+    count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    Some(item)
+}
+
+fn take_idle_from<T: IdleBytes>(
+    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicU64,
+    shard: usize,
+) -> Option<T> {
+    if let Some(item) = pop_idle_shard_from(shards, count, total_bytes, shard) {
+        return Some(item);
+    }
+    if count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
+    for offset in 1..IDLE_SHARDS {
+        let victim = (shard + offset) % IDLE_SHARDS;
+        if let Some(item) = pop_idle_shard_from(shards, count, total_bytes, victim) {
+            return Some(item);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_idle_batch_into<T: IdleBytes>(
+    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicU64,
+    shard: usize,
+    items: Vec<T>,
+    max_count: usize,
+    max_bytes: u64,
+    rejected: &mut Vec<T>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    for item in items {
+        let bytes = item.idle_bytes();
+        if try_reserve_u64(count, total_bytes, bytes, max_count, max_bytes) {
+            slot.0.push(item);
+            slot.1 += bytes;
+        } else {
+            rejected.push(item);
+        }
+    }
+}
+
+fn push_idle_one_into<T: IdleBytes>(
+    shards: &[CachePadded<std::sync::Mutex<(Vec<T>, u64)>>; IDLE_SHARDS],
+    count: &std::sync::atomic::AtomicUsize,
+    total_bytes: &std::sync::atomic::AtomicU64,
+    shard: usize,
+    item: T,
+    max_count: usize,
+    max_bytes: u64,
+) -> Result<(), T> {
+    let bytes = item.idle_bytes();
+    let mut slot = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    if try_reserve_u64(count, total_bytes, bytes, max_count, max_bytes) {
+        slot.0.push(item);
+        slot.1 += bytes;
+        Ok(())
+    } else {
+        Err(item)
+    }
+}
+
+/// Takes a cleared draw state from [`SPARE_STATES`], trying this thread's shard
+/// first and round-robin stealing from sibling shards only when the global count
+/// is non-zero.
+fn take_spare_state() -> Option<crate::draw::State> {
+    take_spare_state_from(
+        &SPARE_STATES,
+        &SPARE_STATES_COUNT,
+        &SPARE_STATES_BYTES,
+        thread_shard(),
+    )
+}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default()
+    take_spare_state().unwrap_or_default()
 }
 
-/// Keep only reasonably sized states under a single mutex acquisition, computing
-/// `retained_bytes()` outside `SPARE_STATES` lock. Offload rejected states to
-/// `larp-reaper` so deallocations never stall `larp-lander`.
+/// Keep only reasonably sized states under a single shard mutex acquisition,
+/// computing `retained_bytes()` outside the lock and enforcing global budgets
+/// atomically. Offload rejected states to `larp-reaper` outside all pool locks.
 fn keep_spare_states(states: Vec<crate::draw::State>) {
     let sized: Vec<(crate::draw::State, usize)> = states
         .into_iter()
@@ -669,15 +959,16 @@ fn keep_spare_states(states: Vec<crate::draw::State>) {
             (state, bytes)
         })
         .collect();
-    let mut rejected = Vec::new();
-    {
-        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        for (state, bytes) in sized {
-            if let Err(state) = spare.keep(state, bytes) {
-                rejected.push(state);
-            }
-        }
-    }
+    let rejected = keep_spare_states_into(
+        &SPARE_STATES,
+        &SPARE_STATES_COUNT,
+        &SPARE_STATES_BYTES,
+        thread_shard(),
+        sized,
+        SPARE_STATE_BYTES_MOST,
+        IDLE_MOST.0,
+        SPARE_STATES_BYTES_MOST,
+    );
     if !rejected.is_empty() {
         crate::host::reap_now(0, rejected);
     }
@@ -686,9 +977,28 @@ fn keep_spare_states(states: Vec<crate::draw::State>) {
 /// Keep only a reasonably sized state. Offload rejected state drops to `larp-reaper`.
 fn keep_spare_state(state: crate::draw::State) {
     let bytes = state.retained_bytes();
+    if bytes > SPARE_STATE_BYTES_MOST {
+        crate::host::reap_now(0, state);
+        return;
+    }
     let rejected = {
-        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-        spare.keep(state, bytes).err()
+        let mut spare = SPARE_STATES[thread_shard()]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if try_reserve_usize(
+            &SPARE_STATES_COUNT,
+            &SPARE_STATES_BYTES,
+            bytes,
+            SPARE_STATE_BYTES_MOST,
+            IDLE_MOST.0,
+            SPARE_STATES_BYTES_MOST,
+        ) {
+            spare.push_reserved(state, bytes);
+            None
+        } else {
+            Some(state)
+        }
     };
     if let Some(state) = rejected {
         crate::host::reap_now(0, state);
@@ -697,11 +1007,8 @@ fn keep_spare_state(state: crate::draw::State) {
 
 /// A host list of `kind` that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list(kind: usize) -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = &mut idle[kind];
-    let Idle(list, bytes) = slot.0.pop()?;
-    slot.1 -= bytes;
-    Some(list)
+    take_idle_from(&IDLE[kind], &IDLE_COUNT[kind], &IDLE_BYTES[kind], thread_shard())
+        .map(|Idle(list, _)| list)
 }
 
 /// A host list of `kind` open for recording on one of this thread's allocators (for
@@ -724,30 +1031,89 @@ fn spare_list(kind: usize) -> Option<crate::host::HostList> {
     idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok()))
 }
 
-/// Recycles many landed flights' detached host lists in a single batched pass
-/// (`larp-lander` wakeup): one `DeferredReap`, one `SHADER_HEAPS` read lock,
-/// one `stage::ORDER` lock, one `SPARE_STATES` lock, one `IDLE` return lock,
-/// and one `reap_now` handoff for the entire wakeup instead of per-flight locks.
+/// Recycles many landed flights' detached host lists in place (ZERO `Detached`
+/// copies!) on a `larp-land-*` worker with one local `DeferredReap`, one
+/// `SHADER_HEAPS` read lock, one `stage::ORDER` lock, one sharded `SPARE_STATES`
+/// return lock, one sharded `IDLE` return lock per allocator kind, and one
+/// `reap_now` handoff for rejected/offloaded drops.
 pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
     if batch.is_empty() {
         return;
     }
+    let shard = thread_shard();
     if !crate::perf_flags::opt_list_reuse() {
+        let mut ran_vec: Vec<bool> = Vec::new();
         for (lists, ran) in batch {
-            recycle(lists, &ran);
+            let n_lists = lists.len();
+            let mut ran_bits = 0u64;
+            if n_lists <= 64 {
+                for &idx in &ran {
+                    if idx < 64 {
+                        ran_bits |= 1u64 << idx;
+                    }
+                }
+            } else {
+                ran_vec.clear();
+                ran_vec.resize(n_lists, false);
+                for &idx in &ran {
+                    if let Some(slot) = ran_vec.get_mut(idx) {
+                        *slot = true;
+                    }
+                }
+            }
+            for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+                if let Some(mut state) = _state {
+                    state.clear();
+                    keep_spare_state(state);
+                }
+                drop(_uploads);
+                let was_ran = if n_lists <= 64 {
+                    (ran_bits & (1u64 << i)) != 0
+                } else {
+                    ran_vec.get(i).copied().unwrap_or(false)
+                };
+                if !was_ran {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                    continue;
+                }
+                let kind = host.alloc_kind();
+                if IDLE_COUNT[kind].load(std::sync::atomic::Ordering::Relaxed) >= IDLE_MOST.0 {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    continue;
+                }
+                host.release();
+                let bytes = host.scratch_kept();
+                if push_idle_one_into(
+                    &IDLE[kind],
+                    &IDLE_COUNT[kind],
+                    &IDLE_BYTES[kind],
+                    shard,
+                    Idle(host, bytes),
+                    IDLE_MOST.0,
+                    IDLE_MOST.1,
+                )
+                .is_err()
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
         }
         return;
     }
     let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
     let mut states = Vec::with_capacity(total_lists);
-    let mut to_idle = Vec::with_capacity(total_lists);
+    let mut to_idle: [Vec<Idle>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut dropped_hosts: Vec<Idle> = Vec::new();
     let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
     let mut reap = crate::host::DeferredReap::default();
-    let mut projected: [usize; 3] = {
-        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        [idle[0].0.len(), idle[1].0.len(), idle[2].0.len()]
-    };
+    let mut projected: [usize; 3] = [
+        IDLE_COUNT[0].load(std::sync::atomic::Ordering::Relaxed),
+        IDLE_COUNT[1].load(std::sync::atomic::Ordering::Relaxed),
+        IDLE_COUNT[2].load(std::sync::atomic::Ordering::Relaxed),
+    ];
     let mut ran_vec: Vec<bool> = Vec::new();
     for (lists, ran) in batch {
         let n_lists = lists.len();
@@ -795,7 +1161,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             }
             host.release_owned(&mut reap);
             let bytes = host.scratch_kept();
-            to_idle.push((kind, host, bytes));
+            to_idle[kind].push(Idle(host, bytes));
             projected[kind] += 1;
         }
     }
@@ -803,20 +1169,30 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
     if !states.is_empty() {
         keep_spare_states(states);
     }
-    if !to_idle.is_empty() {
-        // Collect rejected HostLists and offload COM Release outside the `IDLE` lock.
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        for (kind, host, bytes) in to_idle {
-            let slot = &mut idle[kind];
-            if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
-                slot.0.push(Idle(host, bytes));
-                slot.1 += bytes;
-            } else {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                dropped_hosts.push(Idle(host, 0));
+    for (kind, hosts) in to_idle.into_iter().enumerate() {
+        if hosts.is_empty() {
+            continue;
+        }
+        let before = dropped_hosts.len();
+        push_idle_batch_into(
+            &IDLE[kind],
+            &IDLE_COUNT[kind],
+            &IDLE_BYTES[kind],
+            shard,
+            hosts,
+            IDLE_MOST.0,
+            IDLE_MOST.1,
+            &mut dropped_hosts,
+        );
+        #[cfg(feature = "diagnostics")]
+        {
+            let over = dropped_hosts.len() - before;
+            if over > 0 {
+                crate::copystat::add(crate::copystat::C::HostListsOver, over as u64);
             }
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = before;
     }
     if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
         let upload_bytes = reap.upload_bytes();
@@ -830,43 +1206,10 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if crate::perf_flags::opt_list_reuse() {
-        recycle_batch(vec![(lists, ran.to_vec())]);
+    if lists.is_empty() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named
-        // (the state cleared as dropping it did, and kept for another).
-        if let Some(mut state) = _state {
-            state.clear();
-            keep_spare_state(state);
-        }
-        drop(_uploads);
-        if !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
-        }
-        let kind = host.alloc_kind();
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner())[kind].0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = &mut idle[kind];
-        if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
-            slot.0.push(Idle(host, bytes));
-            slot.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-        }
-    }
+    recycle_batch(vec![(lists, ran.to_vec())]);
 }
 
 /// A wait for a memory value recorded into list `this`: the list is cut
@@ -1508,14 +1851,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                 }
                 let kind = old.alloc_kind();
                 let bytes = old.scratch_kept();
-                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-                let slot = &mut idle[kind];
-                if slot.0.len() < IDLE_MOST.0 && slot.1 + bytes <= IDLE_MOST.1 {
-                    slot.0.push(Idle(old, bytes));
-                    slot.1 += bytes;
-                } else {
-                    drop(idle);
-                    crate::host::reap_now(0, Idle(old, 0));
+                if let Err(rejected) = push_idle_one_into(
+                    &IDLE[kind],
+                    &IDLE_COUNT[kind],
+                    &IDLE_BYTES[kind],
+                    thread_shard(),
+                    Idle(old, bytes),
+                    IDLE_MOST.0,
+                    IDLE_MOST.1,
+                ) {
+                    crate::host::reap_now(0, rejected);
                 }
             }
             list.state.borrow_mut().reset(pipeline);
@@ -3789,5 +4134,283 @@ mod spare_state_pool_tests {
         }
         assert_eq!(pool.states.len(), IDLE_MOST.0);
         assert!(pool.keep(crate::draw::State::default(), 0).is_err());
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MockIdle(usize, u64);
+
+    impl IdleBytes for MockIdle {
+        fn idle_bytes(&self) -> u64 {
+            self.1
+        }
+    }
+
+    fn new_spare_shards() -> [CachePadded<std::sync::Mutex<SpareStates>>; IDLE_SHARDS] {
+        [const {
+            CachePadded(std::sync::Mutex::new(SpareStates {
+                states: Vec::new(),
+                bytes: 0,
+            }))
+        }; IDLE_SHARDS]
+    }
+
+    fn new_idle_shards() -> [CachePadded<std::sync::Mutex<(Vec<MockIdle>, u64)>>; IDLE_SHARDS] {
+        [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS]
+    }
+
+    #[test]
+    fn sharded_spare_states_enforces_global_budgets_and_steals() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Acquire};
+        let shards = new_spare_shards();
+        let count = AtomicUsize::new(0);
+        let bytes = AtomicUsize::new(0);
+
+        // Per-state limit rejected across shards.
+        let rejected = keep_spare_states_into(
+            &shards,
+            &count,
+            &bytes,
+            0,
+            vec![(crate::draw::State::default(), 65)],
+            64,
+            10,
+            256,
+        );
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(count.load(Acquire), 0);
+        assert_eq!(bytes.load(Acquire), 0);
+
+        // Fill global byte budget across all 4 shards (4 x 64 = 256).
+        for shard in 0..IDLE_SHARDS {
+            let rejected = keep_spare_states_into(
+                &shards,
+                &count,
+                &bytes,
+                shard,
+                vec![(crate::draw::State::default(), 64)],
+                64,
+                10,
+                256,
+            );
+            assert!(rejected.is_empty());
+        }
+        assert_eq!(count.load(Acquire), IDLE_SHARDS);
+        assert_eq!(bytes.load(Acquire), 256);
+
+        // Additional non-zero byte state is rejected on every shard.
+        let rejected = keep_spare_states_into(
+            &shards,
+            &count,
+            &bytes,
+            2,
+            vec![(crate::draw::State::default(), 1)],
+            64,
+            10,
+            256,
+        );
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(count.load(Acquire), IDLE_SHARDS);
+        assert_eq!(bytes.load(Acquire), 256);
+
+        // Drain all 4 items exclusively from shard 0: proves round-robin stealing.
+        for remaining in (0..IDLE_SHARDS).rev() {
+            assert!(take_spare_state_from(&shards, &count, &bytes, 0).is_some());
+            assert_eq!(count.load(Acquire), remaining);
+        }
+        assert_eq!(bytes.load(Acquire), 0);
+        assert!(take_spare_state_from(&shards, &count, &bytes, 0).is_none());
+
+        // Enforce global count cap across shards.
+        for i in 0..10 {
+            let rejected = keep_spare_states_into(
+                &shards,
+                &count,
+                &bytes,
+                i % IDLE_SHARDS,
+                vec![(crate::draw::State::default(), 0)],
+                64,
+                10,
+                256,
+            );
+            assert!(rejected.is_empty());
+        }
+        let rejected = keep_spare_states_into(
+            &shards,
+            &count,
+            &bytes,
+            1,
+            vec![(crate::draw::State::default(), 0)],
+            64,
+            10,
+            256,
+        );
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(count.load(Acquire), 10);
+    }
+
+    #[test]
+    fn sharded_idle_pool_enforces_global_budgets_and_steals() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire};
+        let shards = new_idle_shards();
+        let count = AtomicUsize::new(0);
+        let bytes = AtomicU64::new(0);
+
+        // Push 2 items into shard 3, 2 items into shard 1 (total 4 items, 80 bytes).
+        let mut rejected = Vec::new();
+        push_idle_batch_into(
+            &shards,
+            &count,
+            &bytes,
+            3,
+            vec![MockIdle(1, 20), MockIdle(2, 20)],
+            5,
+            100,
+            &mut rejected,
+        );
+        push_idle_batch_into(
+            &shards,
+            &count,
+            &bytes,
+            1,
+            vec![MockIdle(3, 20), MockIdle(4, 20)],
+            5,
+            100,
+            &mut rejected,
+        );
+        assert!(rejected.is_empty());
+        assert_eq!(count.load(Acquire), 4);
+        assert_eq!(bytes.load(Acquire), 80);
+
+        // Exceeding byte limit is rejected without mutating count or bytes.
+        assert!(push_idle_one_into(&shards, &count, &bytes, 0, MockIdle(5, 25), 5, 100).is_err());
+        assert_eq!(count.load(Acquire), 4);
+        assert_eq!(bytes.load(Acquire), 80);
+
+        // Fits within both count (5) and bytes (100).
+        assert!(push_idle_one_into(&shards, &count, &bytes, 2, MockIdle(6, 20), 5, 100).is_ok());
+        assert_eq!(count.load(Acquire), 5);
+        assert_eq!(bytes.load(Acquire), 100);
+
+        // Exceeding count limit (5) is rejected even for 0-byte item.
+        assert!(push_idle_one_into(&shards, &count, &bytes, 0, MockIdle(7, 0), 5, 100).is_err());
+        assert_eq!(count.load(Acquire), 5);
+
+        // Shard 0 is empty, so taking from shard 0 steals across shards 1, 2, 3.
+        let mut popped = Vec::new();
+        while let Some(item) = take_idle_from(&shards, &count, &bytes, 0) {
+            popped.push(item.0);
+        }
+        assert_eq!(popped.len(), 5);
+        assert_eq!(count.load(Acquire), 0);
+        assert_eq!(bytes.load(Acquire), 0);
+        assert!(take_idle_from(&shards, &count, &bytes, 0).is_none());
+    }
+
+    #[test]
+    fn sharded_pools_preserve_concurrent_push_pop_invariants() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire};
+
+        const MAX_COUNT: usize = 32;
+        const MAX_BYTES_USIZE: usize = 1024;
+        const MAX_BYTES_U64: u64 = 1024;
+
+        let spare_shards = new_spare_shards();
+        let spare_count = AtomicUsize::new(0);
+        let spare_bytes = AtomicUsize::new(0);
+
+        let idle_shards = new_idle_shards();
+        let idle_count = AtomicUsize::new(0);
+        let idle_bytes = AtomicU64::new(0);
+
+        std::thread::scope(|scope| {
+            for tid in 0..8usize {
+                let spare_shards = &spare_shards;
+                let spare_count = &spare_count;
+                let spare_bytes = &spare_bytes;
+                let idle_shards = &idle_shards;
+                let idle_count = &idle_count;
+                let idle_bytes = &idle_bytes;
+                scope.spawn(move || {
+                    let shard = tid % IDLE_SHARDS;
+                    for iter in 0..400usize {
+                        let sz = ((iter + tid) % 5) * 32;
+                        let _ = keep_spare_states_into(
+                            spare_shards,
+                            spare_count,
+                            spare_bytes,
+                            shard,
+                            vec![
+                                (crate::draw::State::default(), sz),
+                                (crate::draw::State::default(), 16),
+                            ],
+                            256,
+                            MAX_COUNT,
+                            MAX_BYTES_USIZE,
+                        );
+                        assert!(spare_count.load(Acquire) <= MAX_COUNT);
+                        assert!(spare_bytes.load(Acquire) <= MAX_BYTES_USIZE);
+
+                        let _ = take_spare_state_from(
+                            spare_shards,
+                            spare_count,
+                            spare_bytes,
+                            (shard + iter) % IDLE_SHARDS,
+                        );
+                        assert!(spare_count.load(Acquire) <= MAX_COUNT);
+                        assert!(spare_bytes.load(Acquire) <= MAX_BYTES_USIZE);
+
+                        let mut rej = Vec::new();
+                        push_idle_batch_into(
+                            idle_shards,
+                            idle_count,
+                            idle_bytes,
+                            shard,
+                            vec![MockIdle(iter, sz as u64), MockIdle(iter + 1, 16)],
+                            MAX_COUNT,
+                            MAX_BYTES_U64,
+                            &mut rej,
+                        );
+                        assert!(idle_count.load(Acquire) <= MAX_COUNT);
+                        assert!(idle_bytes.load(Acquire) <= MAX_BYTES_U64);
+
+                        let _ = take_idle_from(
+                            idle_shards,
+                            idle_count,
+                            idle_bytes,
+                            (shard + iter) % IDLE_SHARDS,
+                        );
+                        assert!(idle_count.load(Acquire) <= MAX_COUNT);
+                        assert!(idle_bytes.load(Acquire) <= MAX_BYTES_U64);
+                    }
+                });
+            }
+        });
+
+        // Quiescent exactness check: global atomics must match exact shard sums.
+        let (mut sum_sc, mut sum_sb) = (0usize, 0usize);
+        for s in &spare_shards {
+            let g = s.0.lock().unwrap();
+            sum_sc += g.states.len();
+            sum_sb += g.bytes;
+        }
+        assert_eq!(spare_count.load(Acquire), sum_sc);
+        assert_eq!(spare_bytes.load(Acquire), sum_sb);
+
+        let (mut sum_ic, mut sum_ib) = (0usize, 0u64);
+        for s in &idle_shards {
+            let g = s.0.lock().unwrap();
+            sum_ic += g.0.len();
+            sum_ib += g.1;
+        }
+        assert_eq!(idle_count.load(Acquire), sum_ic);
+        assert_eq!(idle_bytes.load(Acquire), sum_ib);
+
+        // Drain everything and verify zero residual.
+        while take_spare_state_from(&spare_shards, &spare_count, &spare_bytes, 0).is_some() {}
+        while take_idle_from(&idle_shards, &idle_count, &idle_bytes, 0).is_some() {}
+        assert_eq!(spare_count.load(Acquire), 0);
+        assert_eq!(spare_bytes.load(Acquire), 0);
+        assert_eq!(idle_count.load(Acquire), 0);
+        assert_eq!(idle_bytes.load(Acquire), 0);
     }
 }
