@@ -70,8 +70,7 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _42[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _619;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _715;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
 
 void comp_main()
 {
@@ -216,13 +215,13 @@ void comp_main()
         {
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
-            _619.TraceRayInline(_31, 5u, 64u, _2ident);
+            _shared_rq.TraceRayInline(_31, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _2ident);
             bool _623;
             do
             {
-                _623 = _619.Proceed();
+                _623 = _shared_rq.Proceed();
             } while (_623);
-            uint _624 = _619.CommittedStatus();
+            uint _624 = _shared_rq.CommittedStatus();
             _626 = _624 == 1u;
         }
         else
@@ -263,13 +262,13 @@ void comp_main()
             {
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.
-                _715.TraceRayInline(_32, 37u, 64u, _3ident);
+                _shared_rq.TraceRayInline(_32, 37u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _3ident);
                 bool _719;
                 do
                 {
-                    _719 = _715.Proceed();
+                    _719 = _shared_rq.Proceed();
                 } while (_719);
-                uint _720 = _715.CommittedStatus();
+                uint _720 = _shared_rq.CommittedStatus();
                 _722 = _720 == 1u;
             }
             else

@@ -92,6 +92,9 @@ struct SPIRV_Cross_Input
 // Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
 // counter (two host waves of 32 per console wave take their first console lane from it).
 groupshared uint _65[2];
+// #1033: the tile's figures of the two host waves (32 lanes each) that run one console wave
+// of 64: each half writes its own, both read the pair (`_204` is the console lane).
+groupshared uint _wave_pair[2][6];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1674,7 +1677,7 @@ void comp_main()
             RayDesc _ray1 = {float3(asfloat(_3107), asfloat(_3103), asfloat(_3099)), 0.0f, float3(asfloat(_2906), asfloat(_2907), asfloat(_2919)), asfloat(_3684)};
             if (_2162 && ray_valid(_ray1))
             {
-                _q1.TraceRayInline(_scene0, 21u, 192u, _ray1);
+                _q1.TraceRayInline(_scene0, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
                 while (_q1.Proceed())
                 {
                 }
@@ -1760,7 +1763,14 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     float _6206 = _6205 * _6195;
-    float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    float _6215_half = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    // The nearest over the console wave of 64, not this host half's (#1033).
+    if (WaveIsFirstLane())
+    {
+        _wave_pair[(_204 >= 32u) ? 1u : 0u][0] = asuint(_6215_half);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float _6215 = min(asfloat(_wave_pair[0][0]), asfloat(_wave_pair[1][0]));
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1785,21 +1795,43 @@ void comp_main()
     float _6294 = clamp(_6293, 0.0f, 1.0f);
     uint _6296 = 1u & _6290;
     float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
+    // #1033: the tile's lanes, first value, sums and "all the same" over the console wave of
+    // 64. Each host wave of 32 gave its own half's (a tile judged by half its pixels: square
+    // blocks in the local lights' shadows); the halves meet through `_wave_pair` here.
     uint4 _6303 = WaveActiveBallot(true);
     uint _6304 = _6303.x;
     bool _6305 = _204 >= 32u;
-    uint _6306 = _6305 ? 0u : _6304;
-    uint _6307 = _6305 ? _6304 : 0u;
-    uint _6309 = firstbitlow(_6307);
     uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & 31u);
-    uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
-    uint _6321 = _6320.x;
-    float _6329 = WaveActiveSum(_6294);
+    float _6329_half = WaveActiveSum(_6294);
     float _6330 = _6294 * _6294;
     float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
     uint _6333 = asuint(_6332);
-    float _6334 = WaveActiveSum(_6332);
+    float _6334_half = WaveActiveSum(_6332);
+    if (_204 == 0u)
+    {
+        _wave_pair[0][1] = _6315;
+    }
+    if (WaveIsFirstLane())
+    {
+        uint h = _6305 ? 1u : 0u;
+        _wave_pair[h][2] = _6304;
+        _wave_pair[h][3] = asuint(_6329_half);
+        _wave_pair[h][4] = asuint(_6334_half);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint _6306 = _wave_pair[0][2];
+    uint _6307 = _wave_pair[1][2];
+    uint _6317 = _wave_pair[0][1];
+    float _6329 = asfloat(_wave_pair[0][3]) + asfloat(_wave_pair[1][3]);
+    float _6334 = asfloat(_wave_pair[0][4]) + asfloat(_wave_pair[1][4]);
+    bool _differs_half = WaveActiveAnyTrue(!(_6317 == _6315));
+    if (WaveIsFirstLane())
+    {
+        _wave_pair[_6305 ? 1u : 0u][5] = _differs_half ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Non-zero when a lane of either half differs from the first (read by its count below).
+    uint _6321 = _wave_pair[0][5] | _wave_pair[1][5];
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, NULL_SLOT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));

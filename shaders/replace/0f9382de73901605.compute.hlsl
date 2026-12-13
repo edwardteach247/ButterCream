@@ -102,6 +102,7 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
     uint4 _63 = asuint(_46_m0[2u]);
     uint _65 = gl_WorkGroupID.x + _63.x;
     _50[1026u] = 0u;
@@ -963,10 +964,9 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
-                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                _shared_rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, rq_ray);
                                 uint rq1_passes = 0u;
-                                while (rq1.Proceed())
+                                while (_shared_rq.Proceed())
                                 {
                                     // The walk's stop (console 0xa24-0xa4c): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v44 is all ones and the walk leaves.
@@ -974,10 +974,10 @@ void comp_main()
                                     if (_1165 <= rq1_passes)
                                     {
                                         _1499 = 4294967295u;
-                                        rq1.Abort();
+                                        _shared_rq.Abort();
                                         break;
                                     }
-                                    if (rq1.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                    if (_shared_rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
                                     {
                                         continue;
                                     }
@@ -989,7 +989,7 @@ void comp_main()
                                     bool _3524 = false;
                                     bool _3527 = false;
                                     bool _3532 = false;
-                                    uint _3523 = asuint(rq1.CandidateTriangleRayT());
+                                    uint _3523 = asuint(_shared_rq.CandidateTriangleRayT());
                                     float _3526 = asfloat(_3523);
                                     _1445 = 1u;
                                     _1447 = 1u;
@@ -1006,7 +1006,7 @@ void comp_main()
                                     bool _3595 = 0u != _1447;
                                     uint _3597 = _3566 ? (52u | _3584) : _1445;
                                     uint _3600 = (_3594 & 255u) << 16u;
-                                    uint _3633 = (rq1.CandidateInstanceContributionToHitGroupIndex());
+                                    uint _3633 = (_shared_rq.CandidateInstanceContributionToHitGroupIndex());
                                     bool _3641 = _3566 && (_3570 && _3595);
                                     uint _3642 = 60u | _3584;
                                     uint _3643 = _3641 ? _3642 : _3571;
@@ -1020,7 +1020,7 @@ void comp_main()
                                     uint _3708 = _3706 + _3696;
                                     uint _3722 = _3641 ? (((_3641 ? uint(_3702 >> 32ull) : _1530) + _3697) + uint(_1904 && (_3488 && (_3524 ? false : (_3527 ? false : (_3532 ? false : (_3566 && (_3570 && (_3595 && (_3708 < _3706)))))))))) : _1530;
                                     uint _3724 = _3641 ? (48u | (_3641 ? _3708 : _3571)) : _3571;
-                                    uint _3760 = (rq1.CandidateGeometryIndex() << 8u);
+                                    uint _3760 = (_shared_rq.CandidateGeometryIndex() << 8u);
                                     uint _3765 = _3641 ? ((_3641 ? asuint(asfloat(_3760)) : _3571) >> 8u) : _3571;
                                     uint _3767 = _3566 ? (_3765 + (_3566 ? (16777215u & (_3566 ? asuint(asfloat(_3633)) : _1445)) : _1445)) : _3722;
                                     uint _3768 = _3767 * 116u;
@@ -1043,7 +1043,7 @@ void comp_main()
                                     bool _3825 = _3566 && (_3797 && (_3802 && (_3808 && ((_3526 < asfloat(_1442)) && _3820))));
                                     uint _3827 = _3825 ? (48u | _3584) : _3807;
                                     uint _3829 = _3825 ? _3523 : (_3811 ? _1442 : _3697);
-                                    uint _3865 = (rq1.CandidateInstanceID());
+                                    uint _3865 = (_shared_rq.CandidateInstanceID());
                                     uint _3868 = _3825 ? asuint(asfloat(_3865)) : _3819;
                                     uint _3871 = _3825 ? (1023u & _3868) : _3817;
                                     uint _3872 = _3811 ? _1486 : _3868;
@@ -1068,7 +1068,7 @@ void comp_main()
                                     uint64_t _4005 = (uint64_t(_3909 ? asuint(asfloat((0u))) : _3584) | (uint64_t(_3909 ? 0u : _3906) << 32ull)) << 8ull;
                                     uint _4011 = _3984 + (_3909 ? uint(_4005) : _3584);
                                     uint _4013 = _3909 ? _4011 : _3584;
-                                    uint _4069 = _3909 ? asuint(asfloat((rq1.CandidatePrimitiveIndex()))) : _3906;
+                                    uint _4069 = _3909 ? asuint(asfloat((_shared_rq.CandidatePrimitiveIndex()))) : _3906;
                                     uint _4075 = _3905 ? ((_3897 & 2147483648u) | _3871) : _4069;
                                     uint _4078 = _3905 ? (2147450880u & (_3905 ? (_4069 << 15u) : _4013)) : _4013;
                                     bool _4095 = _3566 && (_3797 && (_3802 ? false : (_3526 < asfloat(_1468))));
@@ -1086,29 +1086,29 @@ void comp_main()
                                     _1451 = _3798 ? _4147 : _1450;
                                     _1455 = _4155 ? asuint(((_4158 & 2147483647u) == 0u) ? asfloat(_4158) : min(asfloat(_1454), _3526)) : _1454;
                                     _1469 = _4095 ? _3523 : _1468;
-                                    _1471 = _4095 ? (1u + (_4095 ? (1023u & (_4095 ? asuint(asfloat((rq1.CandidateInstanceID()))) : _1468)) : _1468)) : _1470;
+                                    _1471 = _4095 ? (1u + (_4095 ? (1023u & (_4095 ? asuint(asfloat((_shared_rq.CandidateInstanceID()))) : _1468)) : _1468)) : _1470;
                                     _1487 = _3798 ? _4146 : _1486;
                                     _1491 = _3798 ? _4145 : _1490;
                                     // J (console 0x117c): v62 == -1 commits.
                                     if (_4172)
                                     {
-                                        rq1.CommitNonOpaqueTriangleHit();
+                                        _shared_rq.CommitNonOpaqueTriangleHit();
                                     }
                                     _1442 = _1443; _1450 = _1451; _1454 = _1455; _1468 = _1469; _1470 = _1471; _1486 = _1487; _1490 = _1491;
                                 }
                                 _1443 = _1442; _1451 = _1450; _1455 = _1454; _1469 = _1468; _1471 = _1470; _1487 = _1486; _1491 = _1490;
-                                if (rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                if (_shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     _1467 = 1u;
                                     _1475 = 1u;
-                                    _1461 = asuint(rq1.CommittedRayT());
-                                    _1463 = rq1.CommittedTriangleFrontFace() ? 254u : 255u;
-                                    _1465 = asuint(rq1.CommittedTriangleBarycentrics().x);
-                                    _1473 = asuint(rq1.CommittedTriangleBarycentrics().y);
-                                    rq1_contribution = rq1.CommittedInstanceContributionToHitGroupIndex();
-                                    rq1_geometry = rq1.CommittedGeometryIndex();
-                                    rq1_instance_index = rq1.CommittedInstanceIndex();
-                                    rq1_primitive = rq1.CommittedPrimitiveIndex();
+                                    _1461 = asuint(_shared_rq.CommittedRayT());
+                                    _1463 = _shared_rq.CommittedTriangleFrontFace() ? 254u : 255u;
+                                    _1465 = asuint(_shared_rq.CommittedTriangleBarycentrics().x);
+                                    _1473 = asuint(_shared_rq.CommittedTriangleBarycentrics().y);
+                                    rq1_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                    rq1_geometry = _shared_rq.CommittedGeometryIndex();
+                                    rq1_instance_index = _shared_rq.CommittedInstanceIndex();
+                                    rq1_primitive = _shared_rq.CommittedPrimitiveIndex();
                                 }
                             }
                         }
@@ -1869,10 +1869,9 @@ void comp_main()
                         if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                            _shared_rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                             uint rq2_passes = 0u;
-                            while (rq2.Proceed())
+                            while (_shared_rq.Proceed())
                             {
                                 // The walk's stop (console 0x1834-0x1860): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                 // at the cap the flag v46 is all ones and the walk leaves.
@@ -1880,14 +1879,14 @@ void comp_main()
                                 if (_1165 <= rq2_passes)
                                 {
                                     _5042 = 4294967295u;
-                                    rq2.Abort();
+                                    _shared_rq.Abort();
                                     break;
                                 }
-                                if (rq2.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                if (_shared_rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
                                 {
                                     continue;
                                 }
-                                uint _7031 = asuint(rq2.CandidateTriangleRayT());
+                                uint _7031 = asuint(_shared_rq.CandidateTriangleRayT());
                                 bool _5065 = true;
                                 bool _5452 = true;
                                 bool _6995 = true;
@@ -1900,21 +1899,21 @@ void comp_main()
                                 bool _7053 = true;
                                 uint _7058 = 0u;
                                 uint _7070 = _4999 | _7031;
-                                uint _7078 = _7053 ? (_7058 ^ (_7053 ? ((_5065 && (_5452 && (_6995 && (_7032 ? false : (_7035 ? false : (_7041 ? false : (_7053 && rq2.CandidateTriangleFrontFace()))))))) ? (_7053 ? 254u : _5002) : 255u) : _7002)) : _7002;
+                                uint _7078 = _7053 ? (_7058 ^ (_7053 ? ((_5065 && (_5452 && (_6995 && (_7032 ? false : (_7035 ? false : (_7041 ? false : (_7053 && _shared_rq.CandidateTriangleFrontFace()))))))) ? (_7053 ? 254u : _5002) : 255u) : _7002)) : _7002;
                                 bool _7086 = _5065 && (_5452 && (_6995 && (_7032 ? false : (_7035 ? false : (_7041 ? false : (_7053 && (254u == _7078)))))));
                                 _5000 = _7053 ? (_7086 ? (_7053 ? asuint(((_7070 & 2147483647u) == 0u) ? asfloat(_7070) : min(asfloat(_4999), _7034)) : _5002) : _4999) : _4999;
                                 // J (the select after the minimum): a back face commits.
                                 if (!_7086)
                                 {
-                                    rq2.CommitNonOpaqueTriangleHit();
+                                    _shared_rq.CommitNonOpaqueTriangleHit();
                                 }
                                 _4999 = _5000;
                             }
                             _5000 = _4999;
-                            if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                            if (_shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                             {
                                 _5006 = 1u;
-                                _4998 = asuint(rq2.CommittedRayT());
+                                _4998 = asuint(_shared_rq.CommittedRayT());
                             }
                         }
                     }
@@ -2264,10 +2263,9 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                _shared_rq.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                                 uint rq3_passes = 0u;
-                                while (rq3.Proceed())
+                                while (_shared_rq.Proceed())
                                 {
                                     // The walk's stop (console 0x2184-0x21b0): the count + 1, then s_cmp_le_u32 cap (+0x78), count;
                                     // at the cap the flag v48 is all ones and the walk leaves.
@@ -2275,14 +2273,14 @@ void comp_main()
                                     if (_1165 <= rq3_passes)
                                     {
                                         _7532 = 4294967295u;
-                                        rq3.Abort();
+                                        _shared_rq.Abort();
                                         break;
                                     }
-                                    if (rq3.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                    if (_shared_rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
                                     {
                                         continue;
                                     }
-                                    uint _9521 = asuint(rq3.CandidateTriangleRayT());
+                                    uint _9521 = asuint(_shared_rq.CandidateTriangleRayT());
                                     bool _7555 = true;
                                     bool _7942 = true;
                                     bool _9485 = true;
@@ -2295,21 +2293,21 @@ void comp_main()
                                     bool _9543 = true;
                                     uint _9548 = 0u;
                                     uint _9560 = _7489 | _9521;
-                                    uint _9568 = _9543 ? (_9548 ^ (_9543 ? ((_7555 && (_7942 && (_9485 && (_9522 ? false : (_9525 ? false : (_9531 ? false : (_9543 && rq3.CandidateTriangleFrontFace()))))))) ? (_9543 ? 254u : _7492) : 255u) : _9492)) : _9492;
+                                    uint _9568 = _9543 ? (_9548 ^ (_9543 ? ((_7555 && (_7942 && (_9485 && (_9522 ? false : (_9525 ? false : (_9531 ? false : (_9543 && _shared_rq.CandidateTriangleFrontFace()))))))) ? (_9543 ? 254u : _7492) : 255u) : _9492)) : _9492;
                                     bool _9576 = _7555 && (_7942 && (_9485 && (_9522 ? false : (_9525 ? false : (_9531 ? false : (_9543 && (254u == _9568)))))));
                                     _7490 = _9543 ? (_9576 ? (_9543 ? asuint(((_9560 & 2147483647u) == 0u) ? asfloat(_9560) : min(asfloat(_7489), _9524)) : _7492) : _7489) : _7489;
                                     // J (the select after the minimum): a back face commits.
                                     if (!_9576)
                                     {
-                                        rq3.CommitNonOpaqueTriangleHit();
+                                        _shared_rq.CommitNonOpaqueTriangleHit();
                                     }
                                     _7489 = _7490;
                                 }
                                 _7490 = _7489;
-                                if (rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                if (_shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     _7496 = 1u;
-                                    _7488 = asuint(rq3.CommittedRayT());
+                                    _7488 = asuint(_shared_rq.CommittedRayT());
                                 }
                             }
                         }
