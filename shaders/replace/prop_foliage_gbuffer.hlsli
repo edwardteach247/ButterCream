@@ -21,7 +21,8 @@
 // - Skips grazing-angle derivative/cross/normalize/pow completely when `grazingExp == 0`.
 // - Hoists voxel volume descriptor handle + `maxDist` out of the volume loop and vectorizes the
 //   84-byte volume struct from 20 scalar loads into 4x Load4 + Load3 + Load.
-// - Skips ~48% of the 27 voxel taps (`d2 >= 2.25f` when `falloffExp > 0`, where weight == 0 exactly).
+// - Walks the 27-tap voxel loop in (oz, oy, ox) unit-stride X order with 32-bit bitfield word
+//   sharing (`cachedWordOff`/`cachedWord`), slice Z/YZ radius pruning, and hoisted falloff mode.
 // - Eliminates all 67 v_mul_legacy_f32 5-inst sequences and 3 bogus WaveReadLaneFirst calls.
 
 cbuffer UserData : register(b0, space0)
@@ -337,104 +338,84 @@ PSOutput main(PSInput inp)
                         float occSum = 0.0f;
                         float wSum = 0.0f;
 
+                        // Walk (oz, oy, ox) along unit-stride X so adjacent taps in the same
+                        // 32-bit bitfield word share one Load, and hoist falloff mode outside.
+                        #define FOLIAGE_VOXEL_PASS(PRUNE_RAD, CALC_W)                                              \
+                            for (int oz = -1; oz <= 1; ++oz)                                                       \
+                            {                                                                                      \
+                                int cz = baseCell.z + oz;                                                          \
+                                float dz = fracOff.z + float(cz);                                                  \
+                                float dz2 = dz * dz;                                                               \
+                                if ((PRUNE_RAD) && dz2 >= 2.25f) continue;                                         \
+                                bool inZ = (uint(cz) < foundDims.z);                                               \
+                                uint zRow = inZ ? (uint(cz) * foundDims.y) : 0u;                                   \
+                                for (int oy = -1; oy <= 1; ++oy)                                                   \
+                                {                                                                                  \
+                                    int cy = baseCell.y + oy;                                                      \
+                                    float dy = fracOff.y + float(cy);                                              \
+                                    float dyz2 = mad(dy, dy, dz2);                                                 \
+                                    if ((PRUNE_RAD) && dyz2 >= 2.25f) continue;                                    \
+                                    bool inYZ = inZ && (uint(cy) < foundDims.y);                                   \
+                                    uint yzRow = inYZ ? (zRow + uint(cy)) * foundDims.x : 0u;                      \
+                                    uint cachedWordOff = 0xffffffffu;                                              \
+                                    uint cachedWord = 0u;                                                          \
+                                    for (int ox = -1; ox <= 1; ++ox)                                               \
+                                    {                                                                              \
+                                        int cx = baseCell.x + ox;                                                  \
+                                        float dx = fracOff.x + float(cx);                                          \
+                                        float d2 = mad(dx, dx, dyz2);                                              \
+                                        if ((PRUNE_RAD) && d2 >= 2.25f) continue;                                  \
+                                        float w = (CALC_W);                                                        \
+                                        if (inYZ && (uint(cx) < foundDims.x))                                      \
+                                        {                                                                          \
+                                            uint bitIdx = yzRow + uint(cx);                                        \
+                                            uint wordOff = (bitIdx >> 5u) << 2u;                                   \
+                                            if (wordOff != cachedWordOff)                                          \
+                                            {                                                                      \
+                                                cachedWord = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));  \
+                                                cachedWordOff = wordOff;                                           \
+                                            }                                                                      \
+                                            if ((cachedWord & (1u << (bitIdx & 31u))) != 0u)                       \
+                                            {                                                                      \
+                                                occSum += w;                                                       \
+                                            }                                                                      \
+                                        }                                                                          \
+                                        wSum += w;                                                                 \
+                                    }                                                                              \
+                                }                                                                                  \
+                            }
+
                         [branch]
                         if (falloffExp > 0.0f)
                         {
-                            for (int ox = -1; ox <= 1; ++ox)
+                            [branch]
+                            if (falloffExp == 1.0f)
                             {
-                                int cx = baseCell.x + ox;
-                                bool inX = (uint(cx) < foundDims.x);
-                                float dx = fracOff.x + float(cx);
-                                float dx2 = dx * dx;
-
-                                for (int oy = -1; oy <= 1; ++oy)
-                                {
-                                    int cy = baseCell.y + oy;
-                                    bool inXY = inX && (uint(cy) < foundDims.y);
-                                    float dy = fracOff.y + float(cy);
-                                    float dxy2 = mad(dy, dy, dx2);
-                                    if (dxy2 >= 2.25f) continue;
-
-                                    for (int oz = -1; oz <= 1; ++oz)
-                                    {
-                                        int cz = baseCell.z + oz;
-                                        float dz = fracOff.z + float(cz);
-                                        float d2 = mad(dz, dz, dxy2);
-                                        if (d2 >= 2.25f) continue;
-
-                                        float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
-                                        float w;
-                                        [branch]
-                                        if (falloffExp == 1.0f)
-                                        {
-                                            w = t;
-                                        }
-                                        else if (falloffExp == 2.0f)
-                                        {
-                                            w = t * t;
-                                        }
-                                        else
-                                        {
-                                            w = exp2(falloffExp * log2(t));
-                                        }
-
-                                        if (inXY && (uint(cz) < foundDims.z))
-                                        {
-                                            uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                            uint wordOff = (bitIdx >> 5u) << 2u;
-                                            uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                            if ((bits & (1u << (bitIdx & 31u))) != 0u)
-                                            {
-                                                occSum += w;
-                                            }
-                                        }
-                                        wSum += w;
-                                    }
-                                }
+                                FOLIAGE_VOXEL_PASS(true, saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS))
+                            }
+                            else if (falloffExp == 2.0f)
+                            {
+                                FOLIAGE_VOXEL_PASS(true, saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS) * saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS))
+                            }
+                            else
+                            {
+                                FOLIAGE_VOXEL_PASS(true, exp2(falloffExp * log2(saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS))))
                             }
                         }
                         else
                         {
-                            for (int ox = -1; ox <= 1; ++ox)
+                            [branch]
+                            if (falloffExp == 0.0f)
                             {
-                                int cx = baseCell.x + ox;
-                                bool inX = (uint(cx) < foundDims.x);
-                                float dx = fracOff.x + float(cx);
-                                float dx2 = dx * dx;
-
-                                for (int oy = -1; oy <= 1; ++oy)
-                                {
-                                    int cy = baseCell.y + oy;
-                                    bool inXY = inX && (uint(cy) < foundDims.y);
-                                    float dy = fracOff.y + float(cy);
-                                    float dxy2 = mad(dy, dy, dx2);
-
-                                    for (int oz = -1; oz <= 1; ++oz)
-                                    {
-                                        int cz = baseCell.z + oz;
-                                        float w = 1.0f;
-                                        if (falloffExp != 0.0f)
-                                        {
-                                            float dz = fracOff.z + float(cz);
-                                            float t = saturate((sqrt(mad(dz, dz, dxy2)) - 1.5f) * NEG_TWO_THIRDS);
-                                            w = exp2(falloffExp * log2(t));
-                                        }
-
-                                        if (inXY && (uint(cz) < foundDims.z))
-                                        {
-                                            uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                            uint wordOff = (bitIdx >> 5u) << 2u;
-                                            uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                            if ((bits & (1u << (bitIdx & 31u))) != 0u)
-                                            {
-                                                occSum += w;
-                                            }
-                                        }
-                                        wSum += w;
-                                    }
-                                }
+                                FOLIAGE_VOXEL_PASS(false, 1.0f)
+                            }
+                            else
+                            {
+                                FOLIAGE_VOXEL_PASS(false, exp2(falloffExp * log2(saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS))))
                             }
                         }
+
+                        #undef FOLIAGE_VOXEL_PASS
 
                         voxOcc = mad(-occSum, rcp(wSum), 1.0f);
                     }

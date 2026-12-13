@@ -86,9 +86,7 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _50[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1226;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1240;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1353;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -400,7 +398,9 @@ void comp_main()
                 uint _1135 = min(_1134, NULL_SLOT);
                 uint _1144 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1134, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 float _1145 = 0.00999999977648258209228515625f * _883;
-                float _1148 = (_883 == 0.0f) ? 0.0f : _1145;
+                // As #3586 does in the translator: a negative or -0 t min (h from the pixel's
+                // record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the t min <= t max check below still skips it.
+                float _1148 = (_1145 > 0.0f || isnan(_1145)) ? _1145 : 0.0f;
                 float _1149 = float(_117.x);
                 uint _1150 = 272u + _1144;
                 uint _1159 = 276u + _1144;
@@ -420,13 +420,13 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                        _1353.TraceRayInline(_40, 21u, 64u, _6ident);
+                        _shared_rq.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _6ident);
                         bool _1356;
                         do
                         {
-                            _1356 = _1353.Proceed();
+                            _1356 = _shared_rq.Proceed();
                         } while (_1356);
-                        uint _1357 = _1353.CommittedStatus();
+                        uint _1357 = _shared_rq.CommittedStatus();
                         _1359 = _1357 == 1u;
                     }
                     else
@@ -469,13 +469,13 @@ void comp_main()
                     {
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
-                        _1226.TraceRayInline(_39, 5u, 128u, _7ident);
+                        _shared_rq.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, _7ident);
                         bool _1231;
                         do
                         {
-                            _1231 = _1226.Proceed();
+                            _1231 = _shared_rq.Proceed();
                         } while (_1231);
-                        uint _1232 = _1226.CommittedStatus();
+                        uint _1232 = _shared_rq.CommittedStatus();
                         _1234 = _1232 == 1u;
                     }
                     else
@@ -517,13 +517,13 @@ void comp_main()
                             {
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                                _1240.TraceRayInline(_40, 21u, 64u, _8ident);
+                                _shared_rq.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _8ident);
                                 bool _1244;
                                 do
                                 {
-                                    _1244 = _1240.Proceed();
+                                    _1244 = _shared_rq.Proceed();
                                 } while (_1244);
-                                uint _1245 = _1240.CommittedStatus();
+                                uint _1245 = _shared_rq.CommittedStatus();
                                 _1247 = _1245 == 1u;
                             }
                             else

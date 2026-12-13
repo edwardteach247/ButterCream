@@ -97,6 +97,7 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
     uint4 _73 = asuint(_52_m0[1u]);
     uint _78 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _84 = (_78 & 4294967264u) + WaveGetLaneIndex();
@@ -506,14 +507,13 @@ void comp_main()
                         float rq1_t = 0.0f;
                         if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                             RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
-                            rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
-                            while (rq1.Proceed())
+                            _shared_rq.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0x10u, rq1_ray);
+                            while (_shared_rq.Proceed())
                             {
                             }
-                            rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                            rq1_t = rq1.CommittedRayT();
+                            rq1_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                            rq1_t = _shared_rq.CommittedRayT();
                         }
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
@@ -665,40 +665,41 @@ void comp_main()
                             float3 rq2_origin = float3(_4042, _4041, _4039);
                             float3 rq2_direction = float3(_691, _671, _674);
                             bool rq2_hit = false;
-                            if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                            // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
+                            float _3962c = (_3962 > 0.0f || isnan(_3962)) ? _3962 : 0.0f;
+                            if ((_3962c < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-                                RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
-                                rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
-                                while (rq2.Proceed())
+                                RayDesc rq2_ray = { rq2_origin, _3962c, rq2_direction, _4058 };
+                                _shared_rq.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
+                                while (_shared_rq.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
                                     // !(0xFFFF > count) (0x24FC); this loop counts its candidates and stops at the same test.
                                     rq2_count += 1u;
                                     if (!(65535u > rq2_count))
                                     {
-                                        rq2.Abort();
+                                        _shared_rq.Abort();
                                         break;
                                     }
-                                    if (rq2.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                    if (_shared_rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
                                     {
                                         continue;
                                     }
                                     // The candidate's t (v54), and the triangle test's conditions, which hold for
                                     // every candidate the query gives: t min <= t (_6524), t < t max (_6525), not
                                     // culled (_6527).
-                                    float _6521 = rq2.CandidateTriangleRayT();
+                                    float _6521 = _shared_rq.CandidateTriangleRayT();
                                     bool _6524 = true;
                                     bool _6525 = true;
                                     bool _6527 = true;
                                     // instance +52 (console 0x2214): the candidate's contribution to the hit group index
                                     // (the instance flags << 24 above it, which the & 16383 below clears).
-                                    uint _6582 = rq2.CandidateInstanceContributionToHitGroupIndex();
+                                    uint _6582 = _shared_rq.CandidateInstanceContributionToHitGroupIndex();
                                     // triangle +48 >> 8 (console 0x224C-0x2288, the triangle's address from instance +60): the
                                     // candidate's geometry index. The console reads it where the candidate's instance and
                                     // triangle pointers are not 0, which a candidate's are.
-                                    uint _6685 = rq2.CandidateGeometryIndex();
+                                    uint _6685 = _shared_rq.CandidateGeometryIndex();
                                     uint _6686 = _6685 + (16383u & asuint(asfloat(_6582)));
                                     uint _6687 = _6686 * 116u;
                                     uint _6695 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
@@ -723,7 +724,7 @@ void comp_main()
                                         float _6735 = mad(_691, _6521, _4042);
                                         // instance +48 (console 0x230C): the candidate's InstanceID (the mask << 24 above it;
                                         // the body reads bits 0-22).
-                                        uint _6770 = rq2.CandidateInstanceID();
+                                        uint _6770 = _shared_rq.CandidateInstanceID();
                                         float _6777 = mad(_671, _6521, _4041);
                                         uint _6778 = ((_6770 >> 10u) & 8191u) * 68u;
                                         uint _6786 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -741,15 +742,15 @@ void comp_main()
                                     bool _7002 = _6524 && (_6525 && (_6527 && (4294967295u == _6998)));
                                     if (_7002)
                                     {
-                                        rq2.CommitNonOpaqueTriangleHit();
-                                        rq2.Abort();
+                                        _shared_rq.CommitNonOpaqueTriangleHit();
+                                        _shared_rq.Abort();
                                     }
                                 }
-                                if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                if (_shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     rq2_hit = true;
-                                    rq2_contribution = rq2.CommittedInstanceContributionToHitGroupIndex();
-                                    rq2_geometry = rq2.CommittedGeometryIndex();
+                                    rq2_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                    rq2_geometry = _shared_rq.CommittedGeometryIndex();
                                 }
                             }
                             _7213 = rq2_hit ? 1u : 0u;
@@ -881,39 +882,40 @@ void comp_main()
                                     float3 rq3_direction = float3(_691, _671, _674);
                                     bool rq3_hit = false;
                                     float rq3_t = 0.0f;
-                                    if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
+                                    // As #3586 does in the translator: a negative t min (from the record) is undefined in TraceRayInline; clamp it to +0. NaN is kept, so the checks still skip it.
+                                    float _4045c = (_4045 > 0.0f || isnan(_4045)) ? _4045 : 0.0f;
+                                    if ((_4045c < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-                                        RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
-                                        rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
-                                        while (rq3.Proceed())
+                                        RayDesc rq3_ray = { rq3_origin, _4045c, rq3_direction, _7492 };
+                                        _shared_rq.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq3_ray);
+                                        while (_shared_rq.Proceed())
                                         {
                                             // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
                                             // !(0xFFFF > count) (0x35F4); this loop counts its candidates and stops at the same test.
                                             rq3_count += 1u;
                                             if (!(65535u > rq3_count))
                                             {
-                                                rq3.Abort();
+                                                _shared_rq.Abort();
                                                 break;
                                             }
-                                            if (rq3.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+                                            if (_shared_rq.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
                                             {
                                                 continue;
                                             }
                                             // The candidate's t (v53), and the triangle test's conditions, which hold for
                                             // every candidate the query gives (_10000, _10001, _10003).
-                                            float _9997 = rq3.CandidateTriangleRayT();
+                                            float _9997 = _shared_rq.CandidateTriangleRayT();
                                             bool _10000 = true;
                                             bool _10001 = true;
                                             bool _10003 = true;
                                             // instance +52 (console 0x3314): the candidate's contribution to the hit group index
                                             // (the instance flags << 24 above it, which the & 16383 below clears).
-                                            uint _10057 = rq3.CandidateInstanceContributionToHitGroupIndex();
+                                            uint _10057 = _shared_rq.CandidateInstanceContributionToHitGroupIndex();
                                             // triangle +48 >> 8 (console 0x334C-0x3388, the triangle's address from instance +60): the
                                             // candidate's geometry index. The console reads it where the candidate's instance and
                                             // triangle pointers are not 0, which a candidate's are.
-                                            uint _10159 = rq3.CandidateGeometryIndex();
+                                            uint _10159 = _shared_rq.CandidateGeometryIndex();
                                             uint _10160 = _10159 + (16383u & asuint(asfloat(_10057)));
                                             uint _10161 = _10160 * 116u;
                                             uint _10168 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
@@ -938,7 +940,7 @@ void comp_main()
                                                 float _10207 = mad(_691, _9997, _4042);
                                                 // instance +48 (console 0x340C): the candidate's InstanceID (the mask << 24 above it;
                                                 // the body reads bits 0-22).
-                                                uint _10242 = rq3.CandidateInstanceID();
+                                                uint _10242 = _shared_rq.CandidateInstanceID();
                                                 float _10247 = mad(_671, _9997, _4041);
                                                 uint _10248 = ((_10242 >> 10u) & 8191u) * 68u;
                                                 uint _10256 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -956,12 +958,12 @@ void comp_main()
                                             bool _10461 = _10000 && (_10001 && (_10003 && (4294967295u == _10457)));
                                             if (_10461)
                                             {
-                                                rq3.CommitNonOpaqueTriangleHit();
-                                                rq3.Abort();
+                                                _shared_rq.CommitNonOpaqueTriangleHit();
+                                                _shared_rq.Abort();
                                             }
                                         }
-                                        rq3_hit = rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        rq3_t = rq3.CommittedRayT();
+                                        rq3_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        rq3_t = _shared_rq.CommittedRayT();
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;

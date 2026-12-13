@@ -106,10 +106,40 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    heap_size: Option<u32>,
+    ieee_strict: bool,
+    enable_16bit: bool,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    // `-Gis` (IEEE strictness) prevents dxc `-O3` from attaching LLVM `fast`
+    // flags that break NaN guards (`isnan` / `!(a < b)`) and float precision.
+    // Skipped for shaders using `min16*` types because DXIL validation forbids
+    // `-Gis` alongside min-precision types (`15-larpception 3b956ca`).
+    // `-enable-16bit-types` enables native SM 6.2+ `float16_t`/`uint16_t` (`#5475`).
+    command.args([
+        "-nologo",
+        "-T",
+        profile,
+        "-E",
+        "main",
+        "-HV",
+        "2021",
+        "-O3",
+        "-Qstrip_reflect",
+        "-Qstrip_debug",
+    ]);
+    if ieee_strict {
+        command.arg("-Gis");
+    }
+    if enable_16bit {
+        command.arg("-enable-16bit-types");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -125,6 +155,16 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn needs_ieee_strict(profile: &str, source: &str) -> bool {
+    if matches!(profile, "ms_6_6" | "vs_6_6") {
+        return true;
+    }
+    source.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("");
+        code.contains("isnan(") || code.contains("precise ") || code.contains("mul_legacy")
+    })
 }
 
 fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
@@ -210,14 +250,14 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
+    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
     newest_include(&shaders, &mut include);
     let primary_dxc = dxc();
     let compiler_6_10 = dxc_6_10(&primary_dxc);
     let mut compiler: Option<PathBuf> = Some(primary_dxc);
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool)> = Vec::new();
     let mut expected_root: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut expected_wide: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut expected_6_10: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -248,6 +288,9 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_min16 = source.contains("min16");
+        let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+        let enable_16bit = !uses_min16;
         let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
         let file_name = format!("{name}.dxil");
         for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
@@ -270,6 +313,8 @@ fn replacements() {
                 profile,
                 uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
                 false,
+                ieee_strict,
+                enable_16bit,
             ));
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
@@ -295,6 +340,8 @@ fn replacements() {
                         "cs_6_10",
                         uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
                         true,
+                        ieee_strict,
+                        enable_16bit,
                     ));
                 }
             } else if !warned_no_6_10 {
@@ -319,6 +366,10 @@ fn replacements() {
                 continue;
             };
             let from = modified(path);
+            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_min16 = source.contains("min16");
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
             let out_name = format!("{base}.hdr.dxil");
             for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
@@ -341,6 +392,8 @@ fn replacements() {
                     profile,
                     uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
                     false,
+                    ieee_strict,
+                    enable_16bit,
                 ));
             }
         }
@@ -377,13 +430,13 @@ fn replacements() {
                 let errs = &errs;
                 s.spawn(move || loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((from, to, profile, heap_size, use_6_10)) = jobs.get(i) else { break };
+                    let Some((from, to, profile, heap_size, use_6_10, ieee_strict, enable_16bit)) = jobs.get(i) else { break };
                     let tool = if *use_6_10 {
                         compiler_6_10.as_deref().unwrap_or(dxc_path.as_path())
                     } else {
                         dxc_path.as_path()
                     };
-                    if let Err(e) = compile(tool, from, to, profile, *heap_size) {
+                    if let Err(e) = compile(tool, from, to, profile, *heap_size, *ieee_strict, *enable_16bit) {
                         errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
                     }
                 });
