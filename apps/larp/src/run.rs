@@ -41,7 +41,9 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    larp_hle::modules::d3d12x::set_dred_mark_folder(shaders_dir.with_file_name("pipelines"));
+    larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -225,6 +227,13 @@ pub fn run(
         None
     };
     larp_loader::report_crashes();
+    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
+        if larp_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled (LARP_PARACHUTE_GUARD=1)");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
@@ -266,6 +275,9 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
+    crate::hooks::global_cbuf_upload(&hash, image.base());
+    crate::hooks::fw_pool_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::interior_pool_aabb(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -280,6 +292,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::ultra_reflection_ranges(&hash, image.base());
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());

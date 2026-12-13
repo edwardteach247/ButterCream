@@ -211,6 +211,7 @@ struct ItemBlock {
 
 #[derive(Default)]
 struct Kepts {
+    water: HashMap<usize, Vec<Vec<u8>>>,
     by_resource: HashMap<usize, Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
@@ -265,11 +266,12 @@ const ITEMS: usize = FIRST_COPIES + 5;
 const ITEM_COPIES: usize = FIRST_COPIES + 6;
 const ITEM_NOT_COPIED: usize = FIRST_COPIES + 7;
 const ITEMS_FREED: usize = FIRST_COPIES + 8;
+const WATER_FALLBACKS: usize = FIRST_COPIES + 9;
 /// The check's reads (diagnostics): judged (once a frame per buffer), by
 /// case; before any copy had run; with a copy sent two frames ago or more
 /// not yet run; at an address of no buffer.
 #[cfg(feature = "diagnostics")]
-const READS_BY: usize = FIRST_COPIES + 9; // + Case
+const READS_BY: usize = WATER_FALLBACKS + 1; // + Case
 #[cfg(feature = "diagnostics")]
 const READ_BEFORE_ANY: usize = READS_BY + CASES; // + Case
 #[cfg(feature = "diagnostics")]
@@ -279,7 +281,7 @@ const READ_NO_BUFFER: usize = READ_LATE + CASES;
 #[cfg(feature = "diagnostics")]
 const N: usize = READ_NO_BUFFER + 1;
 #[cfg(not(feature = "diagnostics"))]
-const N: usize = FIRST_COPIES + 9;
+const N: usize = WATER_FALLBACKS + 1;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -305,6 +307,44 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
         add(REFUSED, 1);
     }
     made
+}
+
+/// Only set A/B water targets may degrade to flat zeroed CPU water on readback
+/// OOM (`16-darlinglucia 238fdfa`). Keeps the CPU allocation alive until
+/// resource destruction, outside GPU copy and retirement lists.
+pub fn water_target(resource: usize, width: u32, height: u32) -> usize {
+    let why = match texture_buffer(resource, Case::WaterTarget) {
+        Ok(address) => return address,
+        Err(why) => why,
+    };
+    let this = resource as crate::object::This;
+    let layout = crate::resource::is_resource(this)
+        .then(|| crate::resource::texture_memory(this))
+        .flatten()
+        .and_then(|(_, desc)| crate::resource::texture_layout(&desc));
+    let row = layout.as_ref().and_then(|texture| {
+        let plane = &texture.planes.first()?.layout;
+        Some((plane.mips.first()?.pitch, plane.desc.element_bytes))
+    });
+    let (pitch, bytes) = water_size(width, height, row);
+    once!(why, width, height, pitch, bytes, "water target readback unavailable, using flat water");
+    add(WATER_FALLBACKS, 1);
+    let mut state = kept_mut();
+    let block = state.water.entry(resource).or_default();
+    if let Some(existing) = block.iter_mut().find(|v| v.len() >= bytes) {
+        return existing.as_mut_ptr() as usize;
+    }
+    let mut zeros = vec![0u8; bytes];
+    let address = zeros.as_mut_ptr() as usize;
+    block.push(zeros);
+    address
+}
+
+fn water_size(width: u32, height: u32, row: Option<(u32, u32)>) -> (usize, usize) {
+    let (stride, element) = row.unwrap_or((width, 16));
+    let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize;
+    let pitch = (width.max(stride).max(1) as usize * element.max(1) as usize).next_multiple_of(align);
+    (pitch, pitch * height.max(1) as usize)
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
@@ -454,6 +494,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
+    if EVER[WATER_FALLBACKS].load(Relaxed) != 0 && kept().water.contains_key(&resource) {
+        kept_mut().water.remove(&resource);
+    }
     if !kept().by_resource.contains_key(&resource) {
         return;
     }
@@ -754,7 +797,7 @@ pub(super) fn report(frames: f64) {
          region maps {}, query targets {}, water set targets {}, item blocks {}, read-Mapped textures {}; released {} \
          ({:.2} MB); asked again {}, refused {}; asked by region views {}, the query step {}, water targets {}, read \
          Maps {}; premises: rows at another pitch than the console's {} (of read-Mapped textures {}), more than one \
-         subresource {} (of read-Mapped textures {}), an item's pitch the host cannot write {}",
+         subresource {} (of read-Mapped textures {}), an item's pitch the host cannot write {}, flat water fallbacks {}",
         now_bytes as f64 / 1e6,
         by_case[0],
         by_case[1],
@@ -781,6 +824,7 @@ pub(super) fn report(frames: f64) {
         sum(MORE_PARTS),
         ever[MORE_PARTS + Case::ReadMap as usize],
         ever[ITEM_PITCH],
+        ever[WATER_FALLBACKS],
     );
     let ran = d[RAN];
     tracing::debug!(
@@ -837,4 +881,17 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::water_size;
+
+    #[test]
+    fn flat_water_covers_console_pitch_and_full_last_row() {
+        assert_eq!(water_size(128, 64, Some((128, 2))), (256, 16384));
+        assert_eq!(water_size(129, 3, Some((192, 4))), (768, 2304));
+        assert_eq!(water_size(65, 2, Some((65, 4))), (512, 1024));
+        assert_eq!(water_size(17, 4, None), (512, 2048));
+    }
 }

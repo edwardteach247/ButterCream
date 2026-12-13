@@ -35,6 +35,119 @@ pub(crate) mod presentq;
 pub(crate) mod sendprep;
 pub(crate) use neutral::make_neutral_texture;
 
+/// Reads a D3D12 fence's completed value, returning `0` when the device is removed
+/// (`u64::MAX` sentinel, `08-victory-xmem 7b2adf2`) so callers never treat device loss
+/// as fence completion.
+#[inline]
+pub(crate) fn fence_completed_value(fence: &ID3D12Fence) -> u64 {
+    // SAFETY: plain query on a live fence.
+    let v = unsafe { fence.GetCompletedValue() };
+    if v == u64::MAX { 0 } else { v }
+}
+
+/// Whether `fence` has genuinely reached `target` (never true on `u64::MAX` device loss).
+#[inline]
+pub(crate) fn fence_reached(fence: &ID3D12Fence, target: u64) -> bool {
+    fence_completed_value(fence) >= target
+}
+
+/// Whether the host adapter is an Intel GPU (`VendorId == 0x8086`), native Windows or Wine.
+#[inline]
+pub(crate) fn is_intel_vendor() -> bool {
+    crate::vendor::vendor() == crate::vendor::INTEL
+}
+
+/// Whether the host is an Intel GPU on native Windows D3D12 (`VendorId == 0x8086` and `!on_wine()`),
+/// targeting Intel's Windows driver and compiler (`igc-default64.dll`).
+#[inline]
+pub(crate) fn is_intel_windows() -> bool {
+    crate::vendor::vendor() == crate::vendor::INTEL && !on_wine()
+}
+
+/// AMD RDNA 2 device IDs (RX 6000): Navi 21/22/23 (`0x73xx`) and Navi 24 (`0x7420..=0x7422`, `0x743F`).
+pub(crate) fn is_rdna2_device(id: u32) -> bool {
+    id & 0xFF00 == 0x7300 || matches!(id, 0x7420..=0x7422 | 0x743F)
+}
+
+/// AMD RDNA 4 device IDs (RX 9000): Navi 44/48 (`0x75xx`).
+pub(crate) fn is_rdna4_device(id: u32) -> bool {
+    id & 0xFF00 == 0x7500
+}
+
+fn parse_env_override(val: Option<&str>, default: bool) -> bool {
+    match val.map(str::trim) {
+        Some("1" | "on" | "true" | "TRUE" | "yes") => true,
+        Some("0" | "off" | "false" | "FALSE" | "no") => false,
+        _ => default,
+    }
+}
+
+/// Whether overlapping COPY-queue runs may be separated with an Enhanced Barrier
+/// (`D3D12_BARRIER_TYPE_GLOBAL` COPY->COPY) inside one command list instead of
+/// separate `ExecuteCommandLists` submissions (`LARP_COPY_ENHANCED_BARRIER`).
+/// Default OFF on AMD (avoids RDNA driver COPY-queue hangs), ON on NVIDIA/Intel.
+fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("LARP_COPY_ENHANCED_BARRIER").ok();
+        let on = parse_env_override(env.as_deref(), !is_amd);
+        if env.is_some() || !on {
+            tracing::info!(
+                on,
+                is_amd,
+                "COPY-queue enhanced barriers (LARP_COPY_ENHANCED_BARRIER)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether new sparse tile mappings (`tiles_send(false, ...)`) wait behind in-flight
+/// COPY-queue uploads (`LARP_TILES_AFTER_COPIES`). Default ON on AMD, OFF on NVIDIA/Intel.
+fn tiles_after_copies_enabled(is_amd: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("LARP_TILES_AFTER_COPIES").ok();
+        let on = parse_env_override(env.as_deref(), is_amd);
+        if env.is_some() || on {
+            tracing::info!(
+                on,
+                is_amd,
+                "new tile mappings behind copies (LARP_TILES_AFTER_COPIES)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
+/// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD RDNA 3/4).
+/// Default ON on AMD, OFF on NVIDIA/Intel (`LARP_PIECES_COPY_ORDERED` /
+/// `LARP_PIECES_COPY_UNORDERED=1`).
+fn pieces_copy_ordered_enabled(is_amd: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let unordered = std::env::var("LARP_PIECES_COPY_UNORDERED")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "TRUE" | "yes"));
+        let env = std::env::var("LARP_PIECES_COPY_ORDERED").ok();
+        let on = if env.is_some() {
+            parse_env_override(env.as_deref(), is_amd)
+        } else if unordered {
+            false
+        } else {
+            is_amd
+        };
+        if env.is_some() || unordered || on {
+            tracing::info!(
+                on,
+                is_amd,
+                "pieces/upload copies ordered behind host queues (LARP_PIECES_COPY_ORDERED)"
+            );
+        }
+        on
+    })
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -171,6 +284,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU);
+    /// `None` if both architecture queries failed and no `LARP_UMA` override was set (`#6282`).
+    uma: Option<bool>,
     /// 1x1 mid-grey stand-in texture for plain 2D SRVs waiting on an upload
     /// (`host/neutral.rs`, prevents green YCoCg/normal loading flashes).
     neutral: OnceLock<ID3D12Resource>,
@@ -214,8 +330,8 @@ pub(crate) fn copy_completed_at_least(target: u64) -> bool {
         return true;
     }
     let Some(host) = host() else { return false };
-    // SAFETY: plain query on a live fence.
-    unsafe { host.copy_fence.GetCompletedValue() >= target }
+    // SAFETY: plain query on a live fence (guards against `u64::MAX` device-removed sentinel).
+    fence_reached(&host.copy_fence, target)
 }
 
 /// `LARP_PRELUDE_PASSTHROUGH` (default ON, `=0` disables): when a single
@@ -606,6 +722,7 @@ enum CopyJob {
         wait_tiles_fence: u64,
         ahead_waits: [u64; 2],
         reader_waits: [u64; 2],
+        order_waits: Option<([ID3D12Fence; 2], [u64; 2])>,
         up: Vec<crate::shadow::OwnedSend>,
         heap: Option<HeapCopyPayload>,
         pieces: Vec<CopyUp>,
@@ -676,8 +793,7 @@ fn reap_completed_copy_retirements() {
     let mut payloads: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
     let mut total_bytes = 0usize;
     if check_copy {
-        // SAFETY: plain fence query on live copy fence.
-        let done = unsafe { host.copy_fence.GetCompletedValue() };
+        let done = fence_completed_value(&host.copy_fence);
         let mut q = COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
         while q.front().is_some_and(|e| e.fence_val <= done) {
             if let Some(e) = q.pop_front() {
@@ -689,8 +805,7 @@ fn reap_completed_copy_retirements() {
         COPY_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
     }
     if check_stream {
-        // SAFETY: plain fence query on live stream copy fence.
-        let done = unsafe { host.stream_copy_fence.GetCompletedValue() };
+        let done = fence_completed_value(&host.stream_copy_fence);
         let mut q = STREAM_COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
         while q.front().is_some_and(|e| e.fence_val <= done) {
             if let Some(e) = q.pop_front() {
@@ -702,8 +817,7 @@ fn reap_completed_copy_retirements() {
         STREAM_COPY_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
     }
     if check_rt_tiles {
-        // SAFETY: plain fence query on live RT tiles fence.
-        let done = unsafe { host.rt_tiles_fence.GetCompletedValue() };
+        let done = fence_completed_value(&host.rt_tiles_fence);
         let mut q = RT_TILES_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
         while q.front().is_some_and(|e| e.fence_val <= done) {
             if let Some(e) = q.pop_front() {
@@ -764,6 +878,7 @@ fn copy_submit_worker() {
     let Some(host) = host() else {
         return;
     };
+    let copy_enhanced_barrier = copy_enhanced_barrier_enabled(host.is_amd());
     const PREWARM_CLOSED_COPY_LISTS: usize = 16;
     let mut closed_pool: Vec<CopyCmd> = {
         let existing = std::mem::take(&mut *READY_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -933,7 +1048,7 @@ fn copy_submit_worker() {
             }
         };
         let mut first_list: Option<(crate::allocators::Lease, CopyCmd)> = None;
-        if opt && runs.len() > 1 {
+        if opt && copy_enhanced_barrier && runs.len() > 1 {
             let (lease, cmd) = ready_slot.take().unwrap_or_else(|| open_copy_cmd(closed_pool));
             if let Some(list7) = cmd.list7.as_ref() {
                 let global = D3D12_GLOBAL_BARRIER {
@@ -1133,6 +1248,7 @@ fn copy_submit_worker() {
                 wait_tiles_fence,
                 ahead_waits,
                 reader_waits,
+                order_waits,
                 up,
                 heap,
                 pieces,
@@ -1144,11 +1260,23 @@ fn copy_submit_worker() {
                 } else {
                     &host.copy_queue
                 };
+                if let Some((fences, values)) = order_waits {
+                    for (fence, value) in fences.iter().zip(values) {
+                        // SAFETY: dedicated pieces-order fence signalled on host queue before enqueue.
+                        if value != 0
+                            && let Err(e) = unsafe { target_queue.Wait(fence, value) }
+                        {
+                            fail(format_args!(
+                                "the copy queue could not be told to wait for a host queue ({e})"
+                            ));
+                        }
+                    }
+                }
                 if !use_stream {
                     for (fence, value) in host.fences.iter().zip(reader_waits) {
                         // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                         if value != 0
-                            && unsafe { fence.GetCompletedValue() } < value
+                            && fence_completed_value(fence) < value
                             && let Err(e) = unsafe { host.copy_queue.Wait(fence, value) }
                         {
                             fail(format_args!(
@@ -1160,7 +1288,7 @@ fn copy_submit_worker() {
                 for (q, target) in ahead_waits.into_iter().enumerate() {
                     // SAFETY: our copy queue and host queue's fence at an already-signalled Frame N-1 value.
                     if target != 0
-                        && unsafe { host.fences[q].GetCompletedValue() } < target
+                        && fence_completed_value(&host.fences[q]) < target
                         && let Err(e) = unsafe { target_queue.Wait(&host.fences[q], target) }
                     {
                         fail(format_args!("copy queue could not wait for host queue ({e})"));
@@ -3039,7 +3167,8 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let reached = |fence: &ID3D12Fence, value: u64| {
         // SAFETY: a plain query; the fence and this thread's event.
         unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+            let cur = fence.GetCompletedValue();
+            if cur != u64::MAX && cur < value && fence.SetEventOnCompletion(value, event).is_ok() {
                 WaitForSingleObject(event, INFINITE);
             }
         }
@@ -3057,8 +3186,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             }
         };
         reached(&clock.fences[queue], before);
-        // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
+        if fence_reached(&clock.host[other], value) {
             continue;
         }
         {
@@ -3504,6 +3632,19 @@ pub(crate) fn host_is_ready() -> bool {
     host_init().is_some()
 }
 
+/// The host GPU if already initialized, without triggering D3D12 device
+/// creation (`02-larpcity #6123`).
+#[inline(always)]
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    let p = HOST_PTR.load(Ordering::Acquire);
+    if p > 1 {
+        // SAFETY: `HOST_PTR` is published with `Release` only after `HOST`
+        // holds `Some(Host)` for `'static`.
+        return Some(unsafe { &*(p as *const Host) });
+    }
+    None
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 #[inline(always)]
@@ -3783,7 +3924,39 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!(error = %e, "host device: neutral stand-in texture not made");
             }
         }
-        tracing::info!("host device: D3D12 device made");
+        let uma: Option<bool> = {
+            let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let detected = if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch1).cast(),
+                    size_of_val(&arch1) as u32,
+                )
+                .is_ok()
+            {
+                Some(arch1.UMA.as_bool())
+            } else {
+                let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+                if device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
+                    .is_ok()
+                {
+                    Some(arch.UMA.as_bool())
+                } else {
+                    None
+                }
+            };
+            match std::env::var("LARP_UMA").ok().as_deref().map(str::trim) {
+                Some("1" | "on" | "true" | "TRUE" | "yes") => Some(true),
+                Some("0" | "off" | "false" | "FALSE" | "no") => Some(false),
+                _ => detected,
+            }
+        };
+        tracing::info!(uma = uma.unwrap_or(false), "host device: D3D12 device made");
         Ok(Host {
             dynamic_depth_bias,
             device,
@@ -3829,6 +4002,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            uma,
             neutral,
             neutral_init: Mutex::new(()),
         })
@@ -3876,10 +4050,82 @@ fn device_traits(device: &ID3D12Device) -> Option<(bool, bool)> {
     ))
 }
 
-/// The card the host runs on: `LARP_D3D12_ADAPTER` names one by index or
-/// substring; when unset, uses the system default unless it lacks SM 6.6 or
-/// is integrated (e.g. Intel iGPU on a hybrid laptop), in which case it
-/// selects the first discrete SM 6.6 card in DXGI high-performance order.
+/// Adapter chosen for the host D3D12 device (shared with `slfg` & `hdr` so
+/// multi-GPU setups never drift to `EnumAdapters1(0)`; `P0-Z18`, AMRIATO).
+static CHOSEN_ADAPTER: OnceLock<(String, windows::Win32::Foundation::LUID)> = OnceLock::new();
+
+fn adapter_env_var() -> String {
+    std::env::var("LARP_D3D12_ADAPTER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LARP_ADAPTER").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default()
+}
+
+/// Returns the `(name, LUID)` of the selected host adapter, resolving
+/// `LARP_D3D12_ADAPTER` / `LARP_ADAPTER` (or the highest-VRAM discrete adapter)
+/// even before `host_device()` has finished initializing (e.g. during Streamline init).
+pub(crate) fn chosen_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    if let Some(c) = CHOSEN_ADAPTER.get() {
+        return Some(c.clone());
+    }
+    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let name_of = |d: &DXGI_ADAPTER_DESC1| {
+        String::from_utf16_lossy(&d.Description)
+            .trim_end_matches('\0')
+            .to_owned()
+    };
+    // SAFETY: plain DXGI factory & adapter queries.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let asked = adapter_env_var();
+    let asked = asked.trim();
+    if !asked.is_empty() {
+        for index in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let name = name_of(&desc);
+            if !software(&desc) && adapter_named(asked, index, &name) {
+                return Some((name, desc.AdapterLuid));
+            }
+        }
+    }
+    let mut best: Option<(usize, String, windows::Win32::Foundation::LUID)> = None;
+    for index in 0.. {
+        let Ok(adapter) = (unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                index,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            )
+        }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if software(&desc) {
+            continue;
+        }
+        let vram = desc.DedicatedVideoMemory;
+        if best.as_ref().is_none_or(|(b, _, _)| vram > *b) {
+            best = Some((vram, name_of(&desc), desc.AdapterLuid));
+        }
+    }
+    best.map(|(_, name, luid)| (name, luid))
+}
+
+fn record_chosen_adapter(name: String, luid: windows::Win32::Foundation::LUID) {
+    let _ = CHOSEN_ADAPTER.set((name, luid));
+}
+
+/// The card the host runs on: `LARP_D3D12_ADAPTER` (or alias `LARP_ADAPTER`)
+/// names one by index or substring; when unset, uses the system default unless
+/// it lacks SM 6.6 or is integrated (e.g. Intel iGPU on a hybrid laptop), in
+/// which case it selects the discrete SM 6.6 card with the most dedicated VRAM
+/// in DXGI high-performance order.
 fn host_device() -> windows::core::Result<ID3D12Device> {
     let make = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
         let mut device: Option<ID3D12Device> = None;
@@ -3900,7 +4146,7 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
     };
     // SAFETY: plain factory creation.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
-    let asked = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
+    let asked = adapter_env_var();
     let asked = asked.trim();
     if !asked.is_empty()
         && let Some(factory) = &factory
@@ -3914,18 +4160,21 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };
-            if !software(&desc) && adapter_named(asked, index, &name_of(&desc)) {
+            let name = name_of(&desc);
+            if !software(&desc) && adapter_named(asked, index, &name) {
                 tracing::info!(
                     index,
-                    adapter = %name_of(&desc),
-                    "host card: chosen by LARP_D3D12_ADAPTER"
+                    adapter = %name,
+                    "host card: chosen by LARP_D3D12_ADAPTER / LARP_ADAPTER"
                 );
-                return make(Some(&adapter));
+                let device = make(Some(&adapter))?;
+                record_chosen_adapter(name, desc.AdapterLuid);
+                return Ok(device);
             }
         }
         tracing::warn!(
             asked,
-            "host card: LARP_D3D12_ADAPTER names no card; the default one is used"
+            "host card: LARP_D3D12_ADAPTER / LARP_ADAPTER names no card; the default one is used"
         );
     }
     let default = make(None)?;
@@ -3945,13 +4194,17 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
         .unwrap_or_default()
     };
     let Some((capable, integrated)) = device_traits(&default) else {
+        record_chosen_adapter(named(taken), taken);
         return Ok(default);
     };
     if capable && !integrated {
-        tracing::info!(adapter = %named(taken), "host card: the default one");
+        let name = named(taken);
+        tracing::info!(adapter = %name, "host card: the default one");
+        record_chosen_adapter(name, taken);
         return Ok(default);
     }
     if let Some(factory) = &factory {
+        let mut best: Option<(usize, String, windows::Win32::Foundation::LUID, ID3D12Device)> = None;
         for index in 0.. {
             // SAFETY: plain adapter queries.
             let listed = unsafe {
@@ -3974,23 +4227,32 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
                 continue;
             };
             if device_traits(&device).is_some_and(|(capable, integrated)| capable && !integrated) {
-                tracing::info!(
-                    adapter = %name_of(&desc),
-                    default = %named(taken),
-                    default_capable = capable,
-                    default_integrated = integrated,
-                    "host card: a discrete card with shader model 6.6 in place of the default one (LARP_D3D12_ADAPTER names another)"
-                );
-                return Ok(device);
+                let vram = desc.DedicatedVideoMemory;
+                if best.as_ref().is_none_or(|(b, _, _, _)| vram > *b) {
+                    best = Some((vram, name_of(&desc), desc.AdapterLuid, device));
+                }
             }
         }
+        if let Some((_, name, luid, device)) = best {
+            tracing::info!(
+                adapter = %name,
+                default = %named(taken),
+                default_capable = capable,
+                default_integrated = integrated,
+                "host card: a discrete card with shader model 6.6 in place of the default one (LARP_D3D12_ADAPTER / LARP_ADAPTER names another)"
+            );
+            record_chosen_adapter(name, luid);
+            return Ok(device);
+        }
     }
+    let name = named(taken);
     tracing::info!(
-        adapter = %named(taken),
+        adapter = %name,
         capable,
         integrated,
         "host card: the default one; no discrete card with shader model 6.6 found"
     );
+    record_chosen_adapter(name, taken);
     Ok(default)
 }
 
@@ -5445,14 +5707,15 @@ static DRED_ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 fn dred_on_init() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
-        let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
-        let marked = mark.as_ref().is_some_and(|m| m.exists());
-        let on = dred_wanted(std::env::var("LARP_D3D12_DRED").ok().as_deref(), marked);
-        if on && marked && std::env::var_os("LARP_D3D12_DRED").is_none() {
-            let _ = mark.as_ref().map(std::fs::remove_file);
+        let env = std::env::var("LARP_D3D12_DRED").ok();
+        let folder = DRED_FOLDER.get().map(std::path::PathBuf::as_path);
+        let (on, start) = dred_start(env.as_deref(), folder);
+        if let Some(n) = start {
             tracing::warn!(
-                "device-removed data: on for this start, as the last run's device was removed without it \
-                 (LARP_D3D12_DRED=0 keeps it off)"
+                start = n,
+                of = DRED_MARK_STARTS,
+                "device-removed data: on for this start ({n}/{DRED_MARK_STARTS}), as an earlier run's device was \
+                 removed without it (LARP_D3D12_DRED=0 keeps it off)"
             );
         }
         on
@@ -5470,8 +5733,45 @@ pub(crate) fn dred_on() -> bool {
     }
 }
 
-/// The file whose presence turns device-removed data on for the next start ([`dred_on`]).
+/// The file whose presence turns device-removed data on for the next starts ([`dred_on`]).
+/// Holds how many starts it has already turned data on for (0..=[`DRED_MARK_STARTS`]).
 const DRED_MARK: &str = "dred-next-start";
+const DRED_MARK_STARTS: u32 = 5;
+
+/// Folder holding [`DRED_MARK`], set only by gameplay runs (`apps/larp/src/run.rs`) so
+/// `larp precompile` never consumes or writes the mark (`05-larp-dilih`).
+static DRED_FOLDER: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn dred_mark_folder(dir: std::path::PathBuf) {
+    let _ = DRED_FOLDER.set(dir);
+}
+
+fn dred_start(env: Option<&str>, folder: Option<&std::path::Path>) -> (bool, Option<u32>) {
+    let mark = folder.map(|d| d.join(DRED_MARK));
+    let marked = mark.as_ref().is_some_and(|m| m.exists());
+    let on = dred_wanted(env, marked);
+    if !(on && marked && env.is_none()) {
+        return (on, None);
+    }
+    let Some(m) = &mark else { return (on, None) };
+    let before = std::fs::read_to_string(m)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let n = before.saturating_add(1).min(DRED_MARK_STARTS);
+    if n >= DRED_MARK_STARTS {
+        let _ = std::fs::remove_file(m);
+    } else {
+        let _ = std::fs::write(m, n.to_string());
+    }
+    (on, Some(n))
+}
+
+fn dred_captured(folder: Option<&std::path::Path>) {
+    if let Some(folder) = folder {
+        let _ = std::fs::remove_file(folder.join(DRED_MARK));
+    }
+}
 
 /// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
 fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
@@ -5482,18 +5782,18 @@ fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
     }
 }
 
-/// The device was removed with device-removed data off: on for the next start ([`dred_on`]),
+/// The device was removed with device-removed data off: on for the next starts ([`dred_on`]),
 /// unless `LARP_D3D12_DRED=0` keeps it off. What the report says of it.
 fn dred_next_start() -> &'static str {
     if std::env::var("LARP_D3D12_DRED").as_deref() == Ok("0") {
         return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED=0)";
     }
-    match crate::pipeline::cache_dir().map(|d| {
+    match DRED_FOLDER.get().map(|d| {
         let _ = std::fs::create_dir_all(d);
-        std::fs::write(d.join(DRED_MARK), b"")
+        std::fs::write(d.join(DRED_MARK), b"0")
     }) {
         Some(Ok(())) => {
-            "; no breadcrumbs (device-removed data was off: the next start turns it on once; LARP_D3D12_DRED=1 always)"
+            "; no breadcrumbs (device-removed data was off: the next 5 starts turn it on; LARP_D3D12_DRED=1 always)"
         }
         _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
     }
@@ -6365,7 +6665,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, crate::resource::ReadBackLayout)>,
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
@@ -8132,6 +8432,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 pub(crate) const WHY_SYNC: usize = 2;
+const WHY_POOL: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -9253,10 +9554,9 @@ pub(crate) fn ahead_strict(fence: usize, value: u64) -> Option<bool> {
 
 /// `LARP_FRAME_AHEAD`: host queue fence values completed by the GPU.
 pub(crate) fn ahead_completed() -> [u64; 2] {
-    match host() {
-        // SAFETY: plain fence queries.
-        Some(host) => host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() }),
-        None => [u64::MAX; 2],
+    match host_if_initialized() {
+        Some(host) => host.fences.each_ref().map(fence_completed_value),
+        None => [0; 2],
     }
 }
 
@@ -9329,7 +9629,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle; an early CPU
+    // fence wait must never trigger D3D12 device creation (`#6123`).
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -9691,7 +9993,24 @@ fn relay_worker() {
                     continue;
                 }
                 // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let raw_completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                if raw_completed.contains(&u64::MAX)
+                    && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+                {
+                    let flights = flights_of(&line);
+                    let runs: Vec<&HostList> = flights
+                        .iter()
+                        .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+                        .collect();
+                    fail(format_args!(
+                        "host GPU device removed while {} flights ({} lists) were in flight{}{}",
+                        flights.len(),
+                        runs.len(),
+                        host.removal_data(&runs),
+                        last_notes(&runs)
+                    ));
+                }
+                let completed = raw_completed.map(|v| if v == u64::MAX { 0 } else { v });
                 // Short-circuit scan directly over `line.line` (O(landed) instead of
                 // cloning all 50-300+ in-flight entries on every wakeup).
                 let mut n = line.line.len();
@@ -9814,7 +10133,7 @@ fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
+         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -9829,6 +10148,7 @@ fn late_line(frames: f64) {
         s[WHY_RUN],
         s[WHY_MOST],
         s[WHY_FENCE],
+        s[WHY_POOL],
         s[13],
         s[14],
     );
@@ -9852,7 +10172,8 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
+             view slots of a replaced alias pool {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
@@ -9860,6 +10181,7 @@ fn late_line(frames: f64) {
             w[WHY_RUN],
             w[WHY_MOST],
             w[WHY_FENCE],
+            w[WHY_POOL],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -10144,7 +10466,7 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &backs {
+    for (buffer, at, layout) in &backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -10152,9 +10474,7 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
+                layout.copy_rows(from, *at as *mut u8);
                 buffer.Unmap(0, None);
             }
         }
@@ -10786,12 +11106,18 @@ impl Host {
                         } else {
                             0
                         };
+                        let order_waits = if !up.is_empty() || !pieces_overwrite.is_empty() {
+                            self.signal_pieces_order()
+                        } else {
+                            None
+                        };
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: false,
                             signal_val: copy_fence_val,
                             wait_tiles_fence,
                             ahead_waits,
                             reader_waits: [0; 2],
+                            order_waits,
                             up,
                             heap,
                             pieces: pieces_overwrite,
@@ -10809,12 +11135,14 @@ impl Host {
                         let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                         let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         crate::pieces::sent(&pieces_fresh);
+                        let order_waits = self.signal_pieces_order();
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: true,
                             signal_val: stream_val,
                             wait_tiles_fence,
                             ahead_waits: [0; 2],
                             reader_waits: [0; 2],
+                            order_waits,
                             up: Vec::new(),
                             heap: None,
                             pieces: pieces_fresh,
@@ -10853,12 +11181,18 @@ impl Host {
                     if !pieces_all.is_empty() {
                         crate::pieces::sent(&pieces_all);
                     }
+                    let order_waits = if !up.is_empty() || !pieces_all.is_empty() {
+                        self.signal_pieces_order()
+                    } else {
+                        None
+                    };
                     enqueue_copy_job(CopyJob::Batch {
                         use_stream: false,
                         signal_val: copy_fence_val,
                         wait_tiles_fence,
                         ahead_waits,
                         reader_waits: [0; 2],
+                        order_waits,
                         up,
                         heap,
                         pieces: pieces_all,
@@ -11227,12 +11561,18 @@ impl Host {
                                 crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                             }
                         }
+                        let order_waits = if !up.is_empty() {
+                            self.signal_pieces_order()
+                        } else {
+                            None
+                        };
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: false,
                             signal_val: copy_fence_val,
                             wait_tiles_fence: 0,
                             ahead_waits,
                             reader_waits: [0; 2],
+                            order_waits,
                             up,
                             heap,
                             pieces: Vec::new(),
@@ -11250,12 +11590,14 @@ impl Host {
                         let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
                         let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         crate::pieces::sent(&pieces);
+                        let order_waits = self.signal_pieces_order();
                         enqueue_copy_job(CopyJob::Batch {
                             use_stream: true,
                             signal_val: stream_val,
                             wait_tiles_fence,
                             ahead_waits,
                             reader_waits: [0; 2],
+                            order_waits,
                             up: Vec::new(),
                             heap: None,
                             pieces,
@@ -11290,12 +11632,18 @@ impl Host {
                     if !pieces.is_empty() {
                         crate::pieces::sent(&pieces);
                     }
+                    let order_waits = if !up.is_empty() || !pieces.is_empty() {
+                        self.signal_pieces_order()
+                    } else {
+                        None
+                    };
                     enqueue_copy_job(CopyJob::Batch {
                         use_stream: false,
                         signal_val: copy_fence_val,
                         wait_tiles_fence,
                         ahead_waits,
                         reader_waits: [0; 2],
+                        order_waits,
                         up,
                         heap,
                         pieces,
@@ -11806,6 +12154,7 @@ impl Host {
                     wait_tiles_fence: 0,
                     ahead_waits,
                     reader_waits,
+                    order_waits: None,
                     up: Vec::new(),
                     heap: None,
                     pieces: Vec::new(),
@@ -11817,7 +12166,7 @@ impl Host {
             for (fence, value) in self.fences.iter().zip(upload.readers) {
                 // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                 if value != 0
-                    && unsafe { fence.GetCompletedValue() } < value
+                    && fence_completed_value(fence) < value
                     && let Err(e) = unsafe { self.copy_queue.Wait(fence, value) }
                 {
                     fail(format_args!(
@@ -11974,8 +12323,9 @@ impl Host {
             if target == 0 {
                 return;
             }
-            // SAFETY: plain fence query.
-            if unsafe { fence.GetCompletedValue() } >= target {
+            // SAFETY: plain fence query; break out on `u64::MAX` device loss rather than hanging.
+            let cur = unsafe { fence.GetCompletedValue() };
+            if cur == u64::MAX || cur >= target {
                 return;
             }
             // SAFETY: temporary Win32 event waited synchronously for this drain.
@@ -12012,6 +12362,12 @@ impl Host {
                     len: c.len,
                 })
                 .collect();
+            let has_non_heap = copies.iter().any(|c| !matches!(c.class, CopyClass::Heap));
+            let order_waits = if has_non_heap {
+                self.signal_pieces_order()
+            } else {
+                None
+            };
             let ahead_waits = self.compute_copy_ahead_barrier(use_stream, needs_ahead_barrier);
             let signal_val = if use_stream {
                 self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1
@@ -12024,6 +12380,7 @@ impl Host {
                 wait_tiles_fence: 0,
                 ahead_waits,
                 reader_waits: [0; 2],
+                order_waits,
                 up: Vec::new(),
                 heap: None,
                 pieces: owned,
@@ -12033,6 +12390,9 @@ impl Host {
             return;
         }
         let target_queue = if use_stream { &self.stream_copy_queue } else { &self.copy_queue };
+        if copies.iter().any(|c| !matches!(c.class, CopyClass::Heap)) {
+            self.copies_behind_queues_on(target_queue);
+        }
         let unsignalled = if use_stream { &STREAM_COPIES_UNSIGNALLED } else { &COPIES_UNSIGNALLED };
         // `LARP_FRAME_AHEAD=1`: after an early frame-end release whose card work may
         // still be reading buffers, put a GPU-side wait on the copy queue before DMA.
@@ -12196,7 +12556,7 @@ impl Host {
             }
         };
         let mut first_list: Option<CopySmall> = None;
-        if opt && runs.len() > 1 {
+        if opt && copy_enhanced_barrier_enabled(self.is_amd()) && runs.len() > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -12362,8 +12722,7 @@ impl Host {
                 if need_copy {
                     self.copy_waited[queue].store(value, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: a plain query.
-                    if unsafe { self.copy_fence.GetCompletedValue() } < value {
+                    if fence_completed_value(&self.copy_fence) < value {
                         // SAFETY: our queue and the copy queue's fence.
                         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
                             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
@@ -12375,8 +12734,7 @@ impl Host {
                 if need_stream {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: a plain query.
-                    if unsafe { self.stream_copy_fence.GetCompletedValue() } < s_val {
+                    if fence_completed_value(&self.stream_copy_fence) < s_val {
                         // SAFETY: our queue and the stream copy queue's fence.
                         if let Err(e) = unsafe { self.queues[queue].Wait(&self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
@@ -12392,8 +12750,7 @@ impl Host {
             if value > self.copy_waited[queue].load(Ordering::Relaxed) {
                 self.copy_waited[queue].store(value, Ordering::Relaxed);
                 COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                // SAFETY: a plain query.
-                if unsafe { self.copy_fence.GetCompletedValue() } < value {
+                if fence_completed_value(&self.copy_fence) < value {
                     // SAFETY: our queue and the copy queue's fence, at a value whose
                     // signal is on the copy queue.
                     if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
@@ -12409,8 +12766,7 @@ impl Host {
                 if s_val > self.stream_copy_waited[queue].load(Ordering::Relaxed) {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: a plain query.
-                    if unsafe { self.stream_copy_fence.GetCompletedValue() } < s_val {
+                    if fence_completed_value(&self.stream_copy_fence) < s_val {
                         if let Err(e) = unsafe { self.queues[queue].Wait(&self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
@@ -12495,8 +12851,7 @@ impl Host {
             return;
         }
         self.upload_waited[queue].store(target, Ordering::Relaxed);
-        // SAFETY: plain fence query on our upload fence.
-        if unsafe { self.upload_fence.GetCompletedValue() } >= target {
+        if fence_reached(&self.upload_fence, target) {
             return;
         }
         // SAFETY: our queue and upload fence at an already-signalled value.
@@ -12512,8 +12867,9 @@ impl Host {
         if target == 0 {
             return;
         }
-        // SAFETY: plain fence query on our upload fence.
-        if unsafe { self.upload_fence.GetCompletedValue() } >= target {
+        // SAFETY: plain fence query; break out on `u64::MAX` device loss rather than hanging.
+        let cur = unsafe { self.upload_fence.GetCompletedValue() };
+        if cur == u64::MAX || cur >= target {
             return;
         }
         // SAFETY: temporary Win32 event waited synchronously for this drain.
@@ -12552,12 +12908,14 @@ impl Host {
                 let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                 let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
                 let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+                let order_waits = self.signal_pieces_order();
                 enqueue_copy_job(CopyJob::Batch {
                     use_stream: true,
                     signal_val: stream_val,
                     wait_tiles_fence,
                     ahead_waits,
                     reader_waits: [0; 2],
+                    order_waits,
                     up: Vec::new(),
                     heap: None,
                     pieces: copies,
@@ -12568,12 +12926,14 @@ impl Host {
                 let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
                 let ahead_waits = self.compute_copy_ahead_barrier(false, true);
                 let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+                let order_waits = self.signal_pieces_order();
                 enqueue_copy_job(CopyJob::Batch {
                     use_stream: false,
                     signal_val: copy_val,
                     wait_tiles_fence,
                     ahead_waits,
                     reader_waits: [0; 2],
+                    order_waits,
                     up: Vec::new(),
                     heap: None,
                     pieces: copies,
@@ -15454,8 +15814,7 @@ impl Host {
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] || fence_reached(&self.fences[crate::queues::other(queue)], value) {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -15746,9 +16105,10 @@ impl Host {
     /// splits only when the GPU has actually drained).
     #[inline]
     pub(crate) fn graphics_gpu_idle(&self) -> bool {
-        // SAFETY: plain fence query on our live graphics fence.
-        let completed = unsafe { self.fences[crate::queues::GRAPHICS].GetCompletedValue() };
-        completed >= self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)
+        fence_reached(
+            &self.fences[crate::queues::GRAPHICS],
+            self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+        )
     }
 
     /// The flights of host queue `of` the card may still be running whose
@@ -15763,8 +16123,7 @@ impl Host {
         if latest <= floor {
             return false;
         }
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = fence_completed_value(&self.fences[of]);
         latest > floor.max(done)
     }
 
@@ -15788,8 +16147,7 @@ impl Host {
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = fence_completed_value(&self.fences[of]);
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -15921,6 +16279,9 @@ impl Host {
             // overlaps with active DMA into the same reserved buffer.
             self.behind_copies(crate::queues::GRAPHICS);
         } else {
+            if tiles_after_copies_enabled(self.is_amd()) {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
             self.sends_made.store(true, Ordering::Relaxed);
         }
         // Order behind any queued RT new-tile maps on `copy_queue` so `UpdateTileMappings`
@@ -16003,8 +16364,7 @@ impl Host {
         let value = self.tiles_sent.load(Ordering::Acquire);
         if value > self.stream_tiles_waited.load(Ordering::Relaxed) {
             self.stream_tiles_waited.store(value, Ordering::Relaxed);
-            // SAFETY: plain query + Wait on our own fence signalled on GRAPHICS.
-            if unsafe { self.tiles_fence.GetCompletedValue() } < value
+            if fence_completed_value(&self.tiles_fence) < value
                 && let Err(e) = unsafe { self.stream_copy_queue.Wait(&self.tiles_fence, value) }
             {
                 fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
@@ -16042,8 +16402,7 @@ impl Host {
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return false;
         }
-        // SAFETY: a plain query.
-        unsafe { self.tiles_fence.GetCompletedValue() < value }
+        fence_completed_value(&self.tiles_fence) < value
     }
 
     fn copies_behind_tiles(&self) {
@@ -16052,8 +16411,7 @@ impl Host {
             return;
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        if fence_reached(&self.tiles_fence, value) {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -16162,8 +16520,7 @@ impl Host {
             }
         };
         let Some((fence, value)) = mark else { return };
-        // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        if fence_reached(&fence, value) {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -16423,6 +16780,22 @@ impl Host {
         self.wait_upload_idle();
     }
 
+    /// Has the heaps of the alias pool's layouts the title replaced let go
+    /// (`crate::poolheap::replaced_due`, `02-larpcity #6070`): view slots that
+    /// still show a resource placed there are remade from their records after
+    /// settling flights (only if such a slot exists).
+    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
+        let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+        let slots = crate::descriptor::slots_placed_in(&heaps);
+        let let_go = if slots.is_empty() {
+            vec![0; heaps.len()]
+        } else {
+            self.settle(submitted, WHY_POOL);
+            crate::descriptor::remake_placed_in(&slots, &heaps)
+        };
+        crate::poolheap::replaced_looked(now, &heaps, &let_go);
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -16522,6 +16895,7 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
         let begin_hitch = crate::hitch::enabled();
         let t_begin0 = begin_hitch.then(std::time::Instant::now);
         let behind = late && flying();
@@ -17107,8 +17481,7 @@ impl Host {
             && queue == crate::queues::GRAPHICS
             && {
                 let sig = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-                // SAFETY: plain fence query.
-                sig > 0 && unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() } < sig
+                sig > 0 && fence_completed_value(&self.fences[crate::queues::COMPUTE]) < sig
             };
         let need_touch = late
             && (!skip_idle_touch_enabled()
@@ -17255,10 +17628,9 @@ impl Host {
                     continue;
                 }
                 let d = l.deferred();
-                for &(_, at, [row, rows, pitch]) in &d.backs {
-                    if row > 0 && rows > 0 {
-                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                        backs.push((at, at.saturating_add(span)));
+                for &(_, at, layout) in &d.backs {
+                    if layout.title_bytes > 0 {
+                        backs.push((at, at.saturating_add(layout.title_bytes)));
                     }
                 }
             }
@@ -17507,6 +17879,18 @@ impl Host {
         None
     }
 
+    /// Device-removed report matching against all flights still in the line (`#566`).
+    #[cfg(feature = "diagnostics")]
+    fn removal_data_in_line(&self) -> String {
+        let line = line();
+        let flights = flights_of(&line);
+        let runs: Vec<&HostList> = flights
+            .iter()
+            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+            .collect();
+        self.removal_data(&runs)
+    }
+
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
@@ -17631,6 +18015,7 @@ impl Host {
                 plain = p.pNext;
             }
         }
+        dred_captured(DRED_FOLDER.get().map(std::path::PathBuf::as_path));
         text
     }
 
@@ -19978,8 +20363,8 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, layout: crate::resource::ReadBackLayout) {
+        self.deferred().backs.push((buffer, dst as usize, layout));
         self.has_raw_backs.store(true, Ordering::Relaxed);
     }
 
@@ -21509,7 +21894,10 @@ fn wait_long(event: HANDLE, what: &str) {
         if let Some(host) = host()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+            fail(format_args!(
+                "host GPU device removed while {what} waited for the card{}",
+                host.removal_data_in_line()
+            ));
         }
     }
 }
@@ -23638,6 +24026,12 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The resolved host memory architecture (`Some(true)` UMA/APU, `Some(false)` discrete,
+    /// `None` unknown) (`#6282`).
+    pub(crate) fn uma_classification(&self) -> Option<bool> {
+        self.uma
+    }
+
     /// PCI vendor ID of the host GPU adapter (e.g. `0x10de` NVIDIA, `0x1002` AMD, `0x8086` Intel).
     pub(crate) fn adapter_vendor(&self) -> Option<u32> {
         self.adapter
@@ -23689,12 +24083,96 @@ impl Host {
         })
     }
 
+    /// Signals dedicated per-host-queue fences when [`pieces_copy_ordered_enabled`]
+    /// is active (default ON on AMD for D3D12 error 1047 / RDNA 3/4, OFF on NVIDIA/Intel
+    /// so async copy overlap stays untouched).
+    fn signal_pieces_order(&self) -> Option<([ID3D12Fence; 2], [u64; 2])> {
+        if !pieces_copy_ordered_enabled(self.is_amd()) {
+            return None;
+        }
+        static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
+        fn cpu_wait() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = std::env::var("LARP_PIECES_COPY_CPU_WAIT")
+                    .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "TRUE" | "yes"));
+                if on {
+                    tracing::info!(
+                        "LARP_PIECES_COPY_CPU_WAIT: CPU waits for host queues before each upload"
+                    );
+                }
+                on
+            })
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            // SAFETY: our device.
+            let make = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+            match make().and_then(|a| make().map(|b| [a, b])) {
+                Ok(f) => *state = Some((f, [0; 2])),
+                Err(e) => {
+                    tracing::warn!("pieces uploads: no fence to order behind host queues ({e})");
+                    return None;
+                }
+            }
+        }
+        let (fences, values) = state.as_mut()?;
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            values[queue] += 1;
+            let (fence, value) = (&fences[queue], values[queue]);
+            // SAFETY: our queues and dedicated fence signalled before any copy-queue Wait.
+            unsafe {
+                if let Err(e) = self.queues[queue].Signal(fence, value) {
+                    fail(format_args!("a host queue could not signal the pieces' fence ({e})"));
+                }
+            }
+            if cpu_wait() {
+                // SAFETY: our fence; null event waits synchronously on this thread.
+                unsafe {
+                    let cur = fence.GetCompletedValue();
+                    if cur != u64::MAX && cur < value {
+                        let _ = fence.SetEventOnCompletion(value, HANDLE::default());
+                    }
+                }
+            }
+        }
+        Some(([fences[0].clone(), fences[1].clone()], *values))
+    }
+
+    fn copies_behind_queues_on(&self, target_queue: &ID3D12CommandQueue) {
+        let Some((fences, values)) = self.signal_pieces_order() else {
+            return;
+        };
+        for (fence, value) in fences.iter().zip(values) {
+            // SAFETY: our copy queue and fence signalled right above on the host queue.
+            if let Err(e) = unsafe { target_queue.Wait(fence, value) } {
+                fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
+            }
+        }
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+    }
+
+    /// Whether the host GPU adapter is an AMD RX 6000 (RDNA 2) GPU.
+    pub(crate) fn is_amd_rdna2(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna2_device(d.DeviceId))
+    }
+
+    /// Whether the host GPU adapter is an AMD RX 9000 (RDNA 4) GPU.
+    pub(crate) fn is_amd_rdna4(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == crate::vendor::AMD && is_rdna4_device(d.DeviceId))
     }
 
     /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
@@ -24018,17 +24496,18 @@ impl Host {
     }
 
     /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to take
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to take
     /// zeros from (`crate::shadow::OwnedSend::tail`, `#5119`): a committed
-    /// buffer as the system made it, which nothing writes.
+    /// buffer as the system made it, which nothing writes. A failed allocation
+    /// under VRAM pressure is retried on a later frame (`#6367`).
     pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
-        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-        ZEROS
-            .get_or_init(|| {
-                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
-                name(&zeros, || "zeros for copies' tails".to_owned());
-                Some(zeros)
-            })
-            .as_ref()
+        static ZEROS: OnceLock<ID3D12Resource> = OnceLock::new();
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::shadow::kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+            let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+            name(&zeros, || "zeros for copies' tails".to_owned());
+            Some(zeros)
+        })
     }
 
     /// A buffer in system memory the CPU maps and shaders read and write,
@@ -24593,7 +25072,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -25805,5 +26286,47 @@ mod pending_write_tests {
         drain_prefix(&mut line, 2);
         assert_eq!(line.pending_write_count, 0);
         assert!(line.pending_by_addr.as_ref().is_none_or(|m| m.is_empty()));
+    }
+
+    #[test]
+    fn rdna2_and_rdna4_device_ids_and_env_overrides() {
+        assert!(is_rdna2_device(0x73BF)); // RX 6900 XT (Navi 21)
+        assert!(is_rdna2_device(0x73DF)); // RX 6700 XT (Navi 22)
+        assert!(is_rdna2_device(0x73FF)); // RX 6600 (Navi 23)
+        assert!(is_rdna2_device(0x743F)); // RX 6500 XT (Navi 24)
+        assert!(!is_rdna2_device(0x744C)); // RX 7900 XTX (RDNA 3)
+        assert!(!is_rdna2_device(0x7550)); // RX 9070 XT (RDNA 4)
+
+        assert!(is_rdna4_device(0x7550));
+        assert!(is_rdna4_device(0x7590));
+        assert!(!is_rdna4_device(0x744C));
+        assert!(!is_rdna4_device(0x73BF));
+
+        assert!(parse_env_override(Some("1"), false));
+        assert!(!parse_env_override(Some("0"), true));
+        assert!(parse_env_override(None, true));
+        assert!(!parse_env_override(None, false));
+    }
+
+    #[test]
+    fn enhanced_barrier_bounds_commands_in_flight() {
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const BARRIER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        let history = [
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+        ];
+        let markers = [(0, "first".to_owned()), (3, "second".to_owned()), (6, "third".to_owned())];
+        let text = in_flight(&history, &markers, 5);
+        assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
+        assert!(text.contains("command 4 (op 5): second"), "{text}");
+        assert!(!text.contains("first") && !text.contains("third"), "{text}");
     }
 }

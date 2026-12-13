@@ -179,10 +179,9 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
                 Step::Host(_) => {}
             }
         }
-        for &(_, at, [row, rows, pitch]) in &d.backs {
-            if row > 0 && rows > 0 {
-                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
+        for &(_, at, layout) in &d.backs {
+            if layout.title_bytes > 0 {
+                s.writes.push((0, at, at.saturating_add(layout.title_bytes)));
             }
         }
     }

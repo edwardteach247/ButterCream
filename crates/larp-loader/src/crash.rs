@@ -47,6 +47,9 @@ fn zrox_mode() -> &'static str {
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -510,6 +513,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { skip_title_assert(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // Opt-in parachute mission null-receiver guard (`LARP_PARACHUTE_GUARD=1`, `01-vodka`).
+    // SAFETY: the system passes valid exception pointers.
+    if unsafe { crate::parachute_guard::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     let (code, at, data) = unsafe {
         let record = &*(*info).ExceptionRecord;
@@ -566,6 +574,23 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { dump(info) };
+}
+
+/// Writes a memory dump next to the crash log (`LARP_CRASH_DUMP`, see
+/// [`crate::crash_dump`]) and logs where it landed (`#6188`).
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn dump(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from the caller.
+    let line = match unsafe { crate::crash_dump::write(info) } {
+        Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
+        Err(why) => format!("larp: no memory dump: {why}"),
+    };
+    eprintln!("{line}");
+    append_to_log(&line);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

@@ -1342,6 +1342,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            pause: base + p.pause,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -1446,7 +1447,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            larp_hle::modules::d3d12x::render_phases_hooked();
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -2610,7 +2614,290 @@ extern "system" fn rain_height_range_read() -> usize {
 /// map build's two reads of the phase's height range in the image at
 /// `base`, if it is a build we have them for: the build then turns a
 /// frame's depth into heights with the range that depth was drawn with,
-/// not with what the next tick has made of it (`larp_hle::rainrange`).
+/// GI Ultra's row of the title's ray-tracing quality table (build 1.0.2.1:
+/// four rows of 0x100 bytes from title+0x6B4D760, Ultra the last) holds
+/// five ranges of four floats at +0x60..+0xB0, each `[1, 1, 1, 1]` as shipped.
+/// Reflections divide by `end - start = 0`, producing NaNs at Ultra (`13-larp-rt`
+/// `bb6e5732`, credit `sov87/larp-rt-ultra`). Patch each range to `[1, 2, 1, 1]`.
+const ULTRA_RANGES: usize = 0x06b4_dac0;
+const ULTRA_RANGE_FLOATS: usize = 5 * 4;
+
+fn ultra_range_bytes() -> ([u8; ULTRA_RANGE_FLOATS * 4], [u8; ULTRA_RANGE_FLOATS * 4]) {
+    let (mut old, mut new) = ([0u8; ULTRA_RANGE_FLOATS * 4], [0u8; ULTRA_RANGE_FLOATS * 4]);
+    for (i, (o, n)) in old.chunks_exact_mut(4).zip(new.chunks_exact_mut(4)).enumerate() {
+        let end: f32 = if i % 4 == 1 { 2.0 } else { 1.0 };
+        o.copy_from_slice(&1.0f32.to_le_bytes());
+        n.copy_from_slice(&end.to_le_bytes());
+    }
+    (old, new)
+}
+
+pub fn ultra_reflection_ranges(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: none for this build (GI Ultra reflection ranges)");
+        return;
+    }
+    let (old, new) = ultra_range_bytes();
+    // SAFETY: exact retail build image mapped at `base`; bytes verified against `old`
+    // before writing; no title code runs yet.
+    match unsafe { larp_loader::patch(base + ULTRA_RANGES, &old, &new) } {
+        Ok(()) => tracing::info!(
+            "hook: GI Ultra's five reflection ranges at title+{:#x} made [1, 2, 1, 1] from [1, 1, 1, 1]",
+            ULTRA_RANGES
+        ),
+        Err(e) => tracing::warn!(
+            "hook: GI Ultra's reflection ranges at title+{:#x} not patched: {e}",
+            ULTRA_RANGES
+        ),
+    }
+}
+
+#[cfg(test)]
+mod ultra_range_tests {
+    #[test]
+    fn each_range_keeps_its_start_and_ends_past_it() {
+        let (old, new) = super::ultra_range_bytes();
+        let floats = |b: &[u8]| {
+            b.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<f32>>()
+        };
+        assert_eq!(floats(&old), vec![1.0f32; 20]);
+        let new = floats(&new);
+        assert_eq!(new.len(), 20);
+        for range in new.chunks_exact(4) {
+            assert_eq!(range, &[1.0f32, 2.0, 1.0, 1.0][..]);
+        }
+        assert_eq!(super::ULTRA_RANGES, 0x06b4_d760 + 3 * 0x100 + 0x60);
+    }
+}
+
+/// Retail 1.0.2.1 crash guards (`P0-Z13`, `08-victory-xmem` `a6138ef`/`bbe47f9`/`a60b8e8`):
+/// 1. `global_cbuf_upload` (`0x4E3_10F0`): skip early `table != 0 && buf == 0` uploads before
+///    ring buffer pool 1 (`0x77A_E318`/`0x77A_E348`) finishes initializing (prevents boot `int3`).
+/// 2. `interior_pool_aabb` (`0x50E_7329`): guard null `+0x188` interior bounds pointer in `fwPool`
+///    scan by returning a 16-byte-aligned inverted AABB (`min > max`) so `vcmpleps` skips the slot.
+/// 3. `fw_pool_guard` (`0x524_7960`): re-entrant `CRITICAL_SECTION` serializing the 8-worker
+///    `fwPool` archetype load phase (`LARP_NO_FWPOOL_GUARD=1` rollback).
+const GLOBAL_CBUF_UPLOAD_RVA: usize = 0x4E3_10F0;
+const GLOBAL_CBUF_UPLOAD_ENTRY: [u8; 10] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x70];
+const GLOBAL_CBUF_RING1_BASE_RVA: usize = 0x77A_E318;
+const GLOBAL_CBUF_RING1_STATE_RVA: usize = 0x77A_E348;
+
+static GLOBAL_CBUF_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_CBUF_RING1: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_CBUF_RING1_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GLOBAL_CBUF_RING1_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn should_skip_global_cbuf_upload(table: u64, buf: u64, ring1_base: u64, ring1_state: u64) -> bool {
+    table != 0 && buf == 0 && (ring1_base == 0 || ring1_state == 0)
+}
+
+extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) -> u64 {
+    // SAFETY: relocated original `global_cbuf_upload` (`0x144e310f0`).
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_CBUF_UPLOAD.load(Ordering::Acquire)) };
+    if table == 0 || buf != 0 || GLOBAL_CBUF_RING1_READY.load(Ordering::Acquire) {
+        return original(ctx, table, buf);
+    }
+    let base_addr = GLOBAL_CBUF_RING1[0].load(Ordering::Relaxed);
+    let state_addr = GLOBAL_CBUF_RING1[1].load(Ordering::Relaxed);
+    // SAFETY: verified retail 1.0.2.1 8-byte-aligned globals in mapped image.
+    let ring1_base = unsafe { (base_addr as *const u64).read_volatile() };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let ring1_state = unsafe { (state_addr as *const u64).read_volatile() };
+    if should_skip_global_cbuf_upload(table, buf, ring1_base, ring1_state) {
+        let skipped = GLOBAL_CBUF_RING1_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped == 1 || skipped.is_power_of_two() {
+            tracing::info!(
+                skipped,
+                ring1_base = format_args!("{ring1_base:#x}"),
+                ring1_state = format_args!("{ring1_state:#x}"),
+                "hook: skipped early global constant buffer upload before ring pool 1 init"
+            );
+        }
+        return 0;
+    }
+    GLOBAL_CBUF_RING1_READY.store(true, Ordering::Release);
+    original(ctx, table, buf)
+}
+
+pub fn global_cbuf_upload(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    GLOBAL_CBUF_RING1[0].store(base + GLOBAL_CBUF_RING1_BASE_RVA, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1[1].store(base + GLOBAL_CBUF_RING1_STATE_RVA, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1_READY.store(false, Ordering::Relaxed);
+    // SAFETY: verified retail build image mapped at `base`; prologue verified before patching.
+    match unsafe {
+        larp_loader::detour(
+            base + GLOBAL_CBUF_UPLOAD_RVA,
+            &GLOBAL_CBUF_UPLOAD_ENTRY,
+            &[],
+            global_cbuf_upload_guarded as *const () as usize,
+            &GLOBAL_CBUF_UPLOAD,
+        )
+    } {
+        Ok(()) => tracing::debug!(
+            rva = format_args!("{GLOBAL_CBUF_UPLOAD_RVA:#x}"),
+            "hook: global_cbuf_upload ring1 init guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{GLOBAL_CBUF_UPLOAD_RVA:#x}"),
+            error = %e,
+            "hook: global_cbuf_upload guard not placed"
+        ),
+    }
+}
+
+const INTERIOR_AABB_OFFSET: usize = 0x70;
+const INTERIOR_CALL_RVA: usize = 0x50E_7329;
+const INTERIOR_CALL_BYTES: [u8; 5] = [0xE8, 0xE2, 0x02, 0x00, 0x00];
+const INTERIOR_CTX_RVA: usize = 0x50E_7321;
+const INTERIOR_CTX_BYTES: [u8; 41] = [
+    0x4A, 0x8B, 0x8C, 0x2B, 0x88, 0x01, 0x00, 0x00, 0xE8, 0xE2, 0x02, 0x00, 0x00, 0xC5, 0xF8,
+    0x28, 0x08, 0xC5, 0xF8, 0x28, 0x50, 0x10, 0xC5, 0xF0, 0xC2, 0xC2, 0x02, 0xC5, 0xF8, 0x50,
+    0xC0, 0xF6, 0xD0, 0xA8, 0x07, 0x0F, 0x85, 0x9C, 0x00, 0x00, 0x00,
+];
+const INTERIOR_CALLEE_RVA: usize = 0x50E_7610;
+const INTERIOR_CALLEE_BYTES: [u8; 5] = [0x48, 0x8D, 0x41, 0x70, 0xC3];
+
+#[repr(C, align(16))]
+struct EmptyAabb {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+static EMPTY_AABB: EmptyAabb = EmptyAabb {
+    min: [1.0, 1.0, 1.0, 0.0],
+    max: [-1.0, -1.0, -1.0, 0.0],
+};
+
+static INTERIOR_AABB_NULL_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn interior_aabb_null_fallback() -> usize {
+    let skipped = INTERIOR_AABB_NULL_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped == 1 || skipped.is_power_of_two() {
+        tracing::info!(
+            skipped,
+            "hook: skipped null interior bounds pointer during pool scan (title+0x50e7329)"
+        );
+    }
+    (&raw const EMPTY_AABB) as usize
+}
+
+extern "system" fn interior_aabb_guarded(obj: usize) -> usize {
+    if obj != 0 {
+        return obj + INTERIOR_AABB_OFFSET;
+    }
+    interior_aabb_null_fallback()
+}
+
+pub fn interior_pool_aabb(blake3_hex: &str, base: usize, image_size: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    if INTERIOR_CTX_RVA + INTERIOR_CTX_BYTES.len() > image_size
+        || INTERIOR_CALLEE_RVA + INTERIOR_CALLEE_BYTES.len() > image_size
+    {
+        return;
+    }
+    // SAFETY: bounds verified above on mapped retail image.
+    let ctx_ok = unsafe {
+        std::slice::from_raw_parts((base + INTERIOR_CTX_RVA) as *const u8, INTERIOR_CTX_BYTES.len())
+            == INTERIOR_CTX_BYTES
+    };
+    let callee_ok = unsafe {
+        std::slice::from_raw_parts((base + INTERIOR_CALLEE_RVA) as *const u8, INTERIOR_CALLEE_BYTES.len())
+            == INTERIOR_CALLEE_BYTES
+    };
+    if !ctx_ok || !callee_ok {
+        tracing::warn!("hook: interior pool AABB context/callee mismatch; skipped");
+        return;
+    }
+    // SAFETY: verified direct call site on retail 1.0.2.1 before title threads run.
+    match unsafe {
+        larp_loader::call_site(
+            base + INTERIOR_CALL_RVA,
+            &INTERIOR_CALL_BYTES,
+            interior_aabb_guarded as *const () as usize,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{INTERIOR_CALL_RVA:#x}"),
+            "hook: interior pool null-bounds AABB guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            site = format_args!("{INTERIOR_CALL_RVA:#x}"),
+            error = %e,
+            "hook: interior pool null-bounds AABB guard not placed"
+        ),
+    }
+}
+
+pub fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    use larp_loader::fwpool::{FWPOOL_PROLOGUE, FWPOOL_RVA, InstallResult, NO_FWPOOL_GUARD_ENV};
+    // SAFETY: verified retail build hash, mapped image of `image_size` bytes, no title threads yet.
+    match unsafe { larp_loader::fwpool::install(base, image_size, FWPOOL_RVA, &FWPOOL_PROLOGUE, &[]) } {
+        InstallResult::DisabledByEnv => tracing::info!(
+            "hook: fwPool race guard at title+{FWPOOL_RVA:#x} disabled by {NO_FWPOOL_GUARD_ENV}"
+        ),
+        InstallResult::OutOfBounds => tracing::warn!(
+            rva = format_args!("{FWPOOL_RVA:#x}"),
+            image_size = format_args!("{image_size:#x}"),
+            "hook: fwPool race guard not placed: RVA outside image"
+        ),
+        InstallResult::PrologueMismatch => tracing::warn!(
+            rva = format_args!("{FWPOOL_RVA:#x}"),
+            "hook: fwPool race guard not placed: 16-byte prologue mismatch"
+        ),
+        InstallResult::Placed => tracing::info!(
+            site = format_args!("{FWPOOL_RVA:#x}"),
+            "hook: fwPool 8-worker re-entrant CRITICAL_SECTION race guard placed"
+        ),
+        InstallResult::DetourFailed(e) => tracing::warn!(
+            rva = format_args!("{FWPOOL_RVA:#x}"),
+            error = %e,
+            "hook: fwPool race guard detour failed"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod retail_crash_guard_tests {
+    use super::*;
+
+    #[test]
+    fn global_cbuf_upload_skips_only_uninitialized_ring1_table_uploads() {
+        assert!(!should_skip_global_cbuf_upload(0, 0, 0, 0));
+        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0x15d6_00000, 0, 0));
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0));
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0x0120_0000u64 << 32));
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0));
+        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0x0120_0000u64 << 32));
+    }
+
+    #[test]
+    fn interior_aabb_guarded_returns_inverted_aabb_on_null() {
+        assert_eq!(interior_aabb_guarded(0x1000), 0x1070);
+        let ptr = interior_aabb_guarded(0);
+        assert_eq!(ptr % 16, 0);
+        let aabb = unsafe { &*(ptr as *const EmptyAabb) };
+        for i in 0..3 {
+            assert!(aabb.min[i] > aabb.max[i]);
+        }
+        let call_off = INTERIOR_CALL_RVA - INTERIOR_CTX_RVA;
+        assert_eq!(&INTERIOR_CTX_BYTES[call_off..call_off + 5], &INTERIOR_CALL_BYTES);
+    }
+}
+
 /// Call before the title runs.
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";

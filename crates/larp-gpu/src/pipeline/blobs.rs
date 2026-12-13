@@ -323,6 +323,31 @@ fn adopt_legacy(root: &Path, entries: &Path) -> bool {
 /// 818 compute pipelines of one run were refused the blobs an earlier run
 /// of another interface key had written under their names, and compiled
 /// for 5 s each at the load.
+/// Builds a byte slice from a raw blob pointer and length: empty when `ptr` is null, `len` is
+/// 0, or `len` exceeds `isize::MAX` (more than a Rust slice may hold).
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// `blob`'s bytes while borrowed: empty when its pointer is null or its size is 0 or exceeds
+/// `isize::MAX`. Callers treat empty as no blob (`#3518`).
+///
+/// # Safety
+/// `blob` must be a live `ID3DBlob` whose non-empty buffer stays readable while borrowed.
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield `&[]`.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+}
+
 fn vkd3d_host() -> Option<&'static str> {
     static HOST: OnceLock<Option<String>> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -336,8 +361,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -717,33 +741,52 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
+#[repr(C)]
 #[derive(Default)]
-struct SehFault {
-    code: u32,
-    access_kind: u32,
-    address: u64,
-    access_address: u64,
+struct CompilerFault {
+    instruction: usize,
+    module_base: usize,
+    read_address: usize,
 }
 
 unsafe extern "C" {
-    fn larp_seh_call(
-        f: unsafe extern "C" fn(*mut std::ffi::c_void),
-        ctx: *mut std::ffi::c_void,
-        fault: *mut SehFault,
-    ) -> i32;
+    fn larp_guard_compute(
+        device: *mut std::ffi::c_void,
+        desc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+        fault: *mut CompilerFault,
+    ) -> windows::core::HRESULT;
+    fn larp_guard_graphics(
+        device: *mut std::ffi::c_void,
+        desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+        fault: *mut CompilerFault,
+    ) -> windows::core::HRESULT;
+    fn larp_guard_stream(
+        device: *mut std::ffi::c_void,
+        desc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        iid: *const windows::core::GUID,
+        out: *mut *mut std::ffi::c_void,
+        fault: *mut CompilerFault,
+    ) -> windows::core::HRESULT;
 }
 
-/// Whether the host's `Create*PipelineState` runs under an SEH guard
-/// (`LARP_COMPILER_GUARD`: on or off; on AMD and Intel Arc cards by default):
-/// a fault of the driver's shader compiler while a pipeline is made (seen as
-/// `amdxc64` / `igd12dxva64` access violations) skips that pipeline, logged,
-/// instead of ending the game.
+/// Whether the host's `Create*PipelineState` runs under our direct-C SEH guard
+/// (`LARP_COMPILER_GUARD`: default ON on native Windows AMD and Intel Arc GPUs,
+/// never unwinding across Rust frames, `01-vodka ad61e45` / `05-larp-dilih`).
 fn compiler_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
-        Some("1" | "on" | "true") => true,
-        Some("0" | "off" | "false") => false,
-        _ => crate::host::host().is_some_and(|h| h.is_amd() || h.is_intel()),
+    *ON.get_or_init(|| {
+        if crate::host::on_wine() {
+            return false;
+        }
+        match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true") => true,
+            Some("0" | "off" | "false") => false,
+            _ => crate::host::host().is_some_and(|h| h.is_amd() || h.is_intel()),
+        }
     })
 }
 
@@ -776,46 +819,78 @@ fn module_offset(address: usize) -> String {
     )
 }
 
-/// `create` under the compiler guard ([`compiler_guard`]); a caught fault is
-/// an error for the caller, as a refused pipeline is.
-fn guarded<F>(mode: &str, create: F) -> windows::core::Result<ID3D12PipelineState>
-where
-    F: FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-{
+unsafe fn finish_guarded(
+    hr: windows::core::HRESULT,
+    out: *mut std::ffi::c_void,
+    fault: &CompilerFault,
+    mode: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if fault.module_base != 0 {
+        tracing::error!(
+            mode,
+            shaders = %label_now(),
+            at = %module_offset(fault.instruction),
+            read = %format_args!("{:#x}", fault.read_address),
+            "host pipeline: driver shader compiler fault caught by LARP_COMPILER_GUARD (0xc0000005)"
+        );
+    }
+    hr.ok()?;
+    // SAFETY: successful COM creation returned a live ID3D12PipelineState.
+    unsafe { <ID3D12PipelineState as windows::core::Type<ID3D12PipelineState>>::from_abi(out) }
+}
+
+/// Direct C-SEH-guarded `CreateComputePipelineState` (zero Rust frames inside `__try`).
+pub(crate) unsafe fn create_compute_pso(
+    device: &ID3D12Device,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    mode: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
     if !compiler_guard() {
-        return create();
+        // SAFETY: caller upholds D3D12 preconditions.
+        return unsafe { device.CreateComputePipelineState(desc) };
     }
-    struct Ctx<F> {
-        func: Option<F>,
-        result: Option<windows::core::Result<ID3D12PipelineState>>,
+    use windows::core::Interface;
+    let mut fault = CompilerFault::default();
+    let mut out = std::ptr::null_mut();
+    // SAFETY: C shim invokes ID3D12Device_CreateComputePipelineState directly inside __try.
+    let hr = unsafe { larp_guard_compute(device.as_raw(), desc, &ID3D12PipelineState::IID, &mut out, &mut fault) };
+    unsafe { finish_guarded(hr, out, &fault, mode) }
+}
+
+/// Direct C-SEH-guarded `CreateGraphicsPipelineState` (zero Rust frames inside `__try`).
+pub(crate) unsafe fn create_graphics_pso(
+    device: &ID3D12Device,
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    mode: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !compiler_guard() {
+        // SAFETY: caller upholds D3D12 preconditions.
+        return unsafe { device.CreateGraphicsPipelineState(desc) };
     }
-    unsafe extern "C" fn trampoline<F: FnOnce() -> windows::core::Result<ID3D12PipelineState>>(
-        raw: *mut std::ffi::c_void,
-    ) {
-        // SAFETY: `raw` is the `Ctx<F>` on `guarded`'s stack, live for the call.
-        let ctx = unsafe { &mut *raw.cast::<Ctx<F>>() };
-        if let Some(func) = ctx.func.take() {
-            ctx.result = Some(func());
-        }
+    use windows::core::Interface;
+    let mut fault = CompilerFault::default();
+    let mut out = std::ptr::null_mut();
+    // SAFETY: C shim invokes ID3D12Device_CreateGraphicsPipelineState directly inside __try.
+    let hr = unsafe { larp_guard_graphics(device.as_raw(), desc, &ID3D12PipelineState::IID, &mut out, &mut fault) };
+    unsafe { finish_guarded(hr, out, &fault, mode) }
+}
+
+/// Direct C-SEH-guarded `ID3D12Device2::CreatePipelineState` (zero Rust frames inside `__try`).
+pub(crate) unsafe fn create_stream_pso(
+    device: &ID3D12Device2,
+    desc: &D3D12_PIPELINE_STATE_STREAM_DESC,
+    mode: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !compiler_guard() {
+        // SAFETY: caller upholds D3D12 preconditions.
+        return unsafe { device.CreatePipelineState(desc) };
     }
-    let mut ctx = Ctx { func: Some(create), result: None };
-    let mut fault = SehFault::default();
-    // SAFETY: the trampoline runs inside the guard's frame, with `ctx` alive.
-    let ok = unsafe { larp_seh_call(trampoline::<F>, (&raw mut ctx).cast(), &raw mut fault) };
-    if ok != 0 {
-        return ctx
-            .result
-            .unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
-    }
-    tracing::error!(
-        mode,
-        shaders = %label_now(),
-        exception = %format_args!("{:#010x}", fault.code),
-        at = %module_offset(fault.address as usize),
-        access = %format_args!("{:#x}", fault.access_address),
-        "host pipeline: the driver's shader compiler faulted; the pipeline is skipped (LARP_COMPILER_GUARD)"
-    );
-    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    use windows::core::Interface;
+    let mut fault = CompilerFault::default();
+    let mut out = std::ptr::null_mut();
+    // SAFETY: C shim invokes ID3D12Device2_CreatePipelineState directly inside __try.
+    let hr = unsafe { larp_guard_stream(device.as_raw(), desc, &ID3D12PipelineState::IID, &mut out, &mut fault) };
+    unsafe { finish_guarded(hr, out, &fault, mode) }
 }
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -832,7 +907,7 @@ pub(crate) fn pipeline(
         cache.then(store).flatten(),
         name,
         kind,
-        |blob| guarded(if blob.is_some() { "load" } else { "make" }, || create(blob)),
+        create,
         cached_blob,
     )
 }
@@ -969,13 +1044,8 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+    // SAFETY: the blob's own bytes, alive until it is released.
+    Ok(Arc::from(unsafe { blob_bytes(&blob) }))
 }
 
 /// What the writer is given.

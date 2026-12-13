@@ -229,9 +229,69 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether hardware ray tracing is enabled (`LARP_HW_RT` override, or default
+/// OFF on AMD RX 6000 / RDNA 2 cards where RT reliably loses device in 12-55 s,
+/// `09-darner 8e1206e1`).
+fn hw_rt_enabled_for(asked: Option<bool>, rdna2: bool) -> bool {
+    asked.unwrap_or(!rdna2)
+}
+
+fn parse_hw_rt_env() -> Option<bool> {
+    std::env::var("LARP_HW_RT").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" | "hardware" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Whether empty-TLAS fallback is enabled when RT is off (`14-minixs ccf6498`:
+/// default OFF on native Windows AMD to avoid 0x887A0006 hangs, ON elsewhere).
+#[allow(dead_code)]
+pub(crate) fn empty_tlas_fallback_enabled_for(asked: Option<bool>, is_amd: bool, on_wine: bool) -> bool {
+    asked.unwrap_or(!(is_amd && !on_wine))
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_empty_tlas_fallback_env() -> Option<bool> {
+    std::env::var("LARP_EMPTY_TLAS_FALLBACK").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Whether builds wait for position copies via an extra UAV barrier
+/// (`02-larpcity #6204`: discrete NVIDIA under Wine/vkd3d-proton only).
+fn barrier_after_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::host::on_wine() && host().is_some_and(|h| h.is_discrete_nvidia());
+        if on {
+            tracing::info!("host ray tracing: builds wait for position copies (NVIDIA under Wine, #6204)");
+        }
+        on
+    })
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
+    let asked_hw_rt = parse_hw_rt_env();
+    let rdna2 = host.is_amd_rdna2();
+    if !hw_rt_enabled_for(asked_hw_rt, rdna2) {
+        if asked_hw_rt.is_none() && rdna2 {
+            tracing::info!(
+                "host ray tracing: off by default on AMD RX 6000 (RDNA 2) to prevent device loss; LARP_HW_RT=1 overrides"
+            );
+        } else {
+            tracing::info!("host ray tracing: off (LARP_HW_RT=0)");
+        }
+        return None;
+    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
@@ -2571,7 +2631,7 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -2595,9 +2655,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2726,10 +2786,9 @@ pub(super) fn is_top_shown_built(dest: u64) -> bool {
         .is_some_and(|s| s.built.contains_key(&dest))
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`:
+/// deferred through `l`'s submission so `Shown` updates (`holds`/`span` replacements included)
+/// never retire BLAS/TLAS backing spans early at record time before GPU submission (`14-minixs`).
 fn shown_built(
     l: &HostList,
     dest: u64,
@@ -2738,28 +2797,6 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
-        }
-    }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
@@ -2777,18 +2814,45 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        // Never resurrect a destroyed or replaced TLAS after `ended()` removed it from `MAP`.
+        let live = map_read()
+            .as_ref()
+            .and_then(|m| m.get(&self.dest))
+            .is_some_and(|st| st.top && st.gpu == shown.gpu);
+        if !live {
+            crate::host::retire(shown);
+            return;
+        }
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
+            let holds_new = shown.holds.clone();
+            let span_new = shown.span.clone();
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
-            s.by_handle
-                .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
-                .collect()
+            // Refresh same-GPU `by_handle` entries in place (updating holds/span safely
+            // after submission completion) and collect any entries needing a descriptor remake.
+            let mut to_remake = Vec::new();
+            for (&h, (title, now)) in &mut s.by_handle {
+                if *title != self.dest {
+                    continue;
+                }
+                if let Some(n) = now.as_mut()
+                    && n.gpu == gpu
+                {
+                    if let Some(old) = std::mem::replace(&mut n.holds, holds_new.clone()) {
+                        crate::host::retire(old);
+                    }
+                    if let Some(old) = std::mem::replace(&mut n.span, span_new.clone()) {
+                        crate::host::retire(old);
+                    }
+                } else {
+                    to_remake.push(h);
+                }
+            }
+            to_remake
         };
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
@@ -3043,6 +3107,9 @@ struct Job {
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
+    /// Available destination bytes in `block` (non-sparse block room or standing size,
+    /// `18-larpcity-neo b80b21f` guard when an incompatible update falls back to full build).
+    block_room: u64,
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
@@ -3158,11 +3225,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             } else {
                 None
             };
-            let (block, span, need) = match standing {
-                Some((size, resource, span, true)) => (resource, span, size),
+            let (block, span, need, block_room) = match standing {
+                Some((size, resource, span, true)) => (resource, span, size, size),
                 Some((size, _, _, false)) => {
-                    let Some((block, span)) = placed(dest, size, "an update") else { continue };
-                    (block, span, size)
+                    let Some((block, span, range)) = placed(dest, size, "an update") else { continue };
+                    (block, span, size, range)
                 }
                 None => {
                     let need = job.info.ResultDataMaxSizeInBytes;
@@ -3171,12 +3238,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     } else {
                         "a build"
                     };
-                    let Some((block, span)) = placed(dest, need, what) else { continue };
-                    (block, span, need)
+                    let Some((block, span, range)) = placed(dest, need, what) else { continue };
+                    (block, span, need, range)
                 }
             };
             let Some(scratch) = title_scratch(dest, scratches[i], &sorted_scratches, &mut last_scratch) else { continue };
             job.block = Some(block);
+            job.block_room = block_room;
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -3449,7 +3517,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let mut block_span = Some((block, span));
@@ -3675,6 +3743,7 @@ fn job_from_header(dest: u64, w: [u32; 6]) -> Option<Job> {
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
+        block_room: 0,
         span: None,
         scratch: None,
         posts: Vec::new(),
@@ -5074,18 +5143,30 @@ fn record_jobs(
             // Single `m.get(&job.dest)` lookup for all standing-structure queries
             // (replaces 6 redundant BTree traversals per BLAS update).
             let existing = if updating || !job.top { m.get(&job.dest) } else { None };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { existing.map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
-                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
+            // Check destination range capacity for BOTH sparse spans and non-sparse blocks
+            // (`18-larpcity-neo b80b21f`): an incompatible update degrades to a full build,
+            // which can exceed a compacted standing structure's room.
+            let room = match (&job.span, &lease) {
+                (Some((_, spanned)), _) => *spanned,
+                (None, Some(l)) => l.len,
+                (None, None) => job.block_room,
+            };
+            let full = info.ResultDataMaxSizeInBytes;
+            let needed = if updating { existing.map_or(full, |s| s.size) } else { full };
+            if needed > room {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        at = format_args!("{:#x}", job.dest),
+                        writes = needed,
+                        room,
+                        updating,
+                        "host ray tracing: build exceeds destination range, refused"
+                    );
                 }
+                C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                gone(m, job.dest);
+                continue;
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             let scratch_pos = match job.scratch {
@@ -5348,6 +5429,11 @@ fn record_jobs(
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
+        if barrier_after_copies() {
+            // SAFETY: open list; discrete NVIDIA under Wine requires position copies
+            // to finish before BuildRaytracingAccelerationStructure (`#6204`).
+            unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        }
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds

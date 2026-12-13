@@ -426,6 +426,10 @@ pub(crate) struct Pending {
     /// dropped, `#1642`). Prevents same-frame repeats from escalating to a
     /// full wait while preserving strictly-later-frame `#335` protection.
     dropped_frame: AtomicU64,
+    /// A budgeted wait timed out with this pipeline still unmade: subsequent
+    /// draws skip re-waiting until workers finish it (`LARP_PIPELINE_REWAIT=1`
+    /// restores repeated waiting, `21-foxhound ef0b06b`).
+    timed_out: AtomicBool,
     /// Timestamp of the first draw ask when this pipeline was not yet made,
     /// used to cap warm-gameplay async waits so no draw can wait indefinitely.
     first_asked: OnceLock<Instant>,
@@ -533,6 +537,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            timed_out: AtomicBool::new(false),
             first_asked: OnceLock::new(),
             base: None,
             out_of_memory: AtomicU32::new(0),
@@ -569,6 +574,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            timed_out: AtomicBool::new(false),
             first_asked: OnceLock::new(),
             base: Some(base.clone()),
             out_of_memory: AtomicU32::new(0),
@@ -1640,8 +1646,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     let left = {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame != frame {
+        if spent.frame == u64::MAX || frame > spent.frame {
             (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
+        } else if frame < spent.frame {
+            return;
         }
         let now = Instant::now();
         let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
@@ -2507,6 +2515,19 @@ fn wake_workers_after_hold() {
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 const HOLD_EMPTY_FAST: Duration = Duration::from_millis(1200);
 
+/// Whether `frame_render_phases_create` was hooked, and whether it has returned
+/// (`09-darner 8741ec24`: defers `g_frame_reset_request` until render phases exist).
+static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn render_phases_hooked() {
+    PHASES_HOOKED.store(true, Ordering::Release);
+}
+
+pub(crate) fn render_phases_ready() -> bool {
+    !PHASES_HOOKED.load(Ordering::Acquire) || PHASES_DONE.load(Ordering::Acquire)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2524,6 +2545,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    PHASES_DONE.store(true, Ordering::Release);
     if !waits() {
         return;
     }
@@ -2915,6 +2937,7 @@ fn progress() {
             if finished_now != last.0 {
                 last = (finished_now, Instant::now());
             } else if HOLD.load(Ordering::Relaxed)
+                && LISTED_QUEUED.load(Ordering::Relaxed)
                 && (1..=STUCK_LEFT).contains(&waiting)
                 && last.1.elapsed() >= STUCK_AFTER
             {
@@ -3223,8 +3246,11 @@ fn run_with_frame_budget(
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
+        if spent.0 == u64::MAX || frame > spent.0 {
             *spent = (frame, Duration::ZERO);
+        } else if frame < spent.0 {
+            // An older frame's thread must never wipe a newer frame's wait budget (`05-larp-dilih` / `14-minixs`).
+            return;
         }
         let left = budget.saturating_sub(spent.1);
         spent.1 += left;
@@ -3253,8 +3279,18 @@ fn run_with_frame_budget(
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+/// `LARP_PIPELINE_REWAIT=1`: wait again on later frames for a non-lasting
+/// pipeline whose budgeted wait already timed out (`21-foxhound ef0b06b`).
+fn rewait_timed_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_REWAIT").is_some_and(|v| v == "1"))
+}
+
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
+    if !p.lasting() && !rewait_timed_out() && p.timed_out.load(Ordering::Acquire) {
+        return;
+    }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -3264,19 +3300,30 @@ fn wait(p: &Pending, frame: u64) {
         if !p.computes() && claim(p) {
             make_here(p);
         } else {
+            bump(p);
             until_made(p, left);
         }
     });
+    if p.made.get().is_none() && !p.lasting() {
+        p.timed_out.store(true, Ordering::Release);
+    }
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
+    if !p.lasting() && !rewait_timed_out() && p.timed_out.load(Ordering::Acquire) {
+        return;
+    }
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        bump(p);
         until_made(p, left);
     });
+    if p.made.get().is_none() && !p.lasting() {
+        p.timed_out.store(true, Ordering::Release);
+    }
 }
 
 /// Where a pipeline stands with the makers.
@@ -3472,19 +3519,34 @@ fn next_urgent_blob() -> Arc<Pending> {
     }
 }
 
+/// Maximum default warmup/in-play workers on native Windows AMD RDNA 4
+/// (`0x1002:0x75xx`, `12-funk-larp f13bc22` `W6A-2`) to avoid `amdxc64.dll`
+/// parallel compiler crashes/hangs unless `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` is set.
+const WIN_AMD_RDNA4_BUSY_CAP: usize = 4;
+
+fn is_windows_amd_rdna4() -> bool {
+    static IS_WIN_RDNA4: OnceLock<bool> = OnceLock::new();
+    *IS_WIN_RDNA4.get_or_init(|| {
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+    })
+}
+
 /// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24 (capped at 2..=6 on AMD to avoid amdxc64 compiler
-/// crashes), overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS`.
+/// processors, 2 to 24 (capped at 2..=6 on AMD, or 4 on native Windows RDNA 4),
+/// overridable via `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS`.
 fn worker_count() -> usize {
     let logical = crate::cpus::usable();
     let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
+    let windows_amd_rdna4 = is_windows_amd_rdna4();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
     let ram_cap = memory_cap(ram_gib);
-    let default_workers = if vendor == Some(0x1002) {
+    let default_workers = if windows_amd_rdna4 {
+        (logical / 2).clamp(2, WIN_AMD_RDNA4_BUSY_CAP).min(ram_cap)
+    } else if vendor == Some(0x1002) {
         (logical / 2).clamp(2, 6).min(ram_cap)
     } else {
         (logical * 3 / 4).clamp(2, 24).min(ram_cap)
@@ -3497,18 +3559,26 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
         None => default_workers,
     };
-    tracing::info!(workers, ram_gib, ram_cap, vendor, "host pipeline workers: started");
+    tracing::info!(workers, ram_gib, ram_cap, vendor, windows_amd_rdna4, "host pipeline workers: started");
     workers
 }
 
-/// The pipeline workers' stack size, if not the default (2 MiB).
+/// The pipeline workers' stack size (`8 MiB` default on native Windows per
+/// `01-vodka #905` to avoid `nvgpucomp64`/`amdxc64` stack overflows; `64 MiB` on Wine).
 fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(if crate::host::on_wine() { 64 << 20 } else { 8 << 20 }),
     }
+}
+
+/// Defers E-core / overflow-core pipeline worker offload until startup/menu
+/// bulk compilation finishes (`12-funk-larp f13bc22` `W6A-3`).
+#[inline]
+fn should_offload_worker_now(holding: bool, boot_prio: bool, priority_only: bool) -> bool {
+    !holding && !boot_prio && !priority_only
 }
 
 static IN_PLAY_WORKERS: AtomicUsize = AtomicUsize::new(2);
@@ -3528,7 +3598,13 @@ fn workers() -> bool {
             .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
             .is_some();
         let ram_cap = memory_cap(crate::host::total_physical_ram().map(|b| b >> 30));
-        let startup_cap = if explicit_workers { 30 } else { ram_cap.max(in_play) };
+        let startup_cap = if explicit_workers {
+            30
+        } else if is_windows_amd_rdna4() {
+            WIN_AMD_RDNA4_BUSY_CAP.max(in_play)
+        } else {
+            ram_cap.max(in_play)
+        };
         let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, startup_cap);
         let urgent_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
@@ -3596,6 +3672,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
         }
         let mut boot_prio = true;
         let mut parked = false;
+        let mut offloaded = false;
         loop {
             let holding = holding_input()
                 || AT_PHASES.load(Ordering::Relaxed)
@@ -3627,7 +3704,10 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             }
             let asked = Instant::now();
             let (p, requested) = next(slot, priority_only);
-            crate::host::bulk_thread("pipelines");
+            if !offloaded && should_offload_worker_now(holding, boot_prio, priority_only) {
+                crate::host::bulk_thread("pipelines");
+                offloaded = true;
+            }
             if requested && !boot_prio {
                 // SAFETY: a plain call on our own thread.
                 unsafe {

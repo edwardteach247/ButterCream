@@ -1128,7 +1128,28 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DrainForce {
+    /// Only drain queues whose waits are met.
+    None,
+    /// Allow only this presenting queue address past unmet waits (`#6286`).
+    Queue(usize),
+    /// Allow every waiting queue past unmet waits (used only on `SuspendX`).
+    All,
+}
+
+impl DrainForce {
+    #[inline]
+    fn forces(self, q: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::Queue(presenting) => presenting == q,
+            Self::All => true,
+        }
+    }
+}
+
+fn drain_held(forcing: DrainForce) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -1137,6 +1158,7 @@ fn drain_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            let force = forcing.forces(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -1146,12 +1168,12 @@ fn drain_held(all: bool) {
                 let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value, _))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
+                        if !force && crate::fence::value(fence.as_this()) < *value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait, _)) => match value_met(wait) {
-                        None if !all => {
+                        None if !force => {
                             at_value = true;
                             break;
                         }
@@ -1173,7 +1195,7 @@ fn drain_held(all: bool) {
                         }
                         // Passed at a present without being met: what the
                         // queue stood at.
-                        if all && met.is_none() {
+                        if force && met.is_none() {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -1197,7 +1219,7 @@ fn drain_held(all: bool) {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held submission of {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {force})",
                                 order.len()
                             )
                         });
@@ -1207,7 +1229,7 @@ fn drain_held(all: bool) {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
                             let kind = queue_ref.kind;
-                            if all {
+                            if force {
                                 drain_submit_lane();
                                 host.execute_late(lists, order, crate::queues::for_kind(kind), after);
                             } else {
@@ -1231,7 +1253,7 @@ fn drain_held(all: bool) {
                                 crate::list::recycle(lists, &order);
                             }
                         }
-                        if all {
+                        if force {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1248,7 +1270,7 @@ fn drain_held(all: bool) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         let host_queue = crate::queues::for_kind(queue_ref.kind);
-                        if !all && enqueue_signal(fence.as_this(), value, Some(host_queue)) {
+                        if !force && enqueue_signal(fence.as_this(), value, Some(host_queue)) {
                             // Ordered behind queued SubmitJob::Runs on `larp-submit`.
                         } else if !crate::host::late_signal(fence.addr(), value) {
                             crate::fence::set(fence.as_this(), value);
@@ -1299,7 +1321,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(if all { DrainForce::All } else { DrainForce::None });
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -1347,7 +1369,7 @@ fn has_held_value_waits() -> bool {
 /// briefly waits via spin/yield + condvar (zero Windows `sleep()` timer overshoot!)
 /// for any CPU-gate `Held::Value` wait (`LARP_PRESENT_WAIT_MS`, default 1 ms),
 /// and only forces remaining waits after the grace window expires.
-fn release_held_at_present(late: bool) {
+fn release_held_at_present(presenting: This, late: bool) {
     drain_submit_lane();
     if !WAITING_NONEMPTY.load(Ordering::Acquire) {
         return;
@@ -1358,7 +1380,7 @@ fn release_held_at_present(late: bool) {
         {
             let _guard = releasing(Releaser::Present);
             RECHECK.store(false, Ordering::SeqCst);
-            drain_held(false);
+            drain_held(DrainForce::None);
         }
         drain_submit_lane();
         if WAITING_NONEMPTY.load(Ordering::Acquire) && has_held_value_waits() {
@@ -1385,7 +1407,7 @@ fn release_held_at_present(late: bool) {
                 {
                     let _guard = releasing(Releaser::Present);
                     RECHECK.store(false, Ordering::SeqCst);
-                    drain_held(false);
+                    drain_held(DrainForce::None);
                 }
                 drain_submit_lane();
                 if !WAITING_NONEMPTY.load(Ordering::Acquire) || !has_held_value_waits() {
@@ -1400,9 +1422,11 @@ fn release_held_at_present(late: bool) {
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        drain_held(DrainForce::None);
     }
-    drain_held(true);
+    // Scope the PresentX wait override strictly to the presenting queue (#6286)
+    // so unrelated queues never signal consumers before their producers publish.
+    drain_held(DrainForce::Queue(presenting as usize));
     drop(guard);
     drain_submit_lane();
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
@@ -1914,7 +1938,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1950,7 +1974,7 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    release_held_at_present(this, crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

@@ -159,6 +159,32 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// The card's room under the target at the last look packed with the look count
+/// in one `AtomicU64` (`02-larpcity #2203`): high 32 bits = look count, low 32
+/// bits = room in 64 KiB units (`NO_FIGURES` when unknown).
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// Lock-free last-look `(look_count, room_under_target)` for callers holding
+/// title locks (`crate::pager` streaming-pause loan, `02-larpcity #2203`).
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
 /// Lock-free shadow of the most recent [`Figures`] snapshot from [`look`],
 /// updated whenever DXGI is queried so hot callers (e.g. `mips::Store::trim`
 /// under `MIPS.lock()`, `texheap::make::recycle_cap`) never acquire `LOOK`
@@ -221,6 +247,7 @@ fn look() -> (Option<Figures>, u64) {
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -370,12 +397,14 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         .is_ok()
 }
 
-/// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures`, or auto below [`SHARE_UNDER`]).
+/// Alias-pool sharing mode (`LARP_ALIAS_SHARE=0|1|textures|buffers`, or auto below [`SHARE_UNDER`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AliasMode {
     Off,
     All,
     Textures,
+    /// Shares only buffers while keeping all textures private (`03-gimzzy f1a69e6`).
+    Buffers,
 }
 
 pub(crate) fn alias_mode() -> AliasMode {
@@ -383,6 +412,7 @@ pub(crate) fn alias_mode() -> AliasMode {
         match std::env::var("LARP_ALIAS_SHARE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Ok("1" | "on" | "all") => Some(AliasMode::All),
             Ok("textures") => Some(AliasMode::Textures),
+            Ok("buffers") => Some(AliasMode::Buffers),
             Ok("0" | "off") => Some(AliasMode::Off),
             _ => None,
         }
@@ -396,14 +426,19 @@ pub(crate) fn alias_mode() -> AliasMode {
     })
 }
 
-/// Whether the host copies of the title's alias pool share memory (textures, or all).
+/// Whether the host copies of the title's alias pool share memory (textures, buffers, or all).
 pub(crate) fn share_pool() -> bool {
     alias_mode() != AliasMode::Off
 }
 
-/// Whether alias-pool buffers also share memory (false under `LARP_ALIAS_SHARE=textures`).
+/// Whether alias-pool buffers share memory (false under `LARP_ALIAS_SHARE=textures` or `0`).
 pub(crate) fn share_buffers() -> bool {
-    alias_mode() == AliasMode::All
+    matches!(alias_mode(), AliasMode::All | AliasMode::Buffers)
+}
+
+/// Whether alias-pool textures share memory (false under `LARP_ALIAS_SHARE=buffers` or `0`).
+pub(crate) fn share_textures() -> bool {
+    matches!(alias_mode(), AliasMode::All | AliasMode::Textures)
 }
 
 fn pack_copies_for(is_amd: bool, budget: Option<u64>, env_override: Option<&str>) -> bool {
@@ -644,7 +679,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, budget_triggers_low_vram, budget_triggers_share, placeable_cap};
+    use std::sync::atomic::AtomicU64;
+    use super::{
+        Figures, NO_FIGURES, ROOM_UNIT, budget_triggers_low_vram, budget_triggers_share,
+        placeable_cap, publish_room, read_room,
+    };
 
     #[test]
     fn low_vram_placeable_cap_reserves_half_budget() {
@@ -704,5 +743,19 @@ mod tests {
         assert!(matches!(p, SpikePhase::Hold { .. }));
         p.step(5 << 30, budget, 5_000 + SPIKE_SETTLE_MS + SPIKE_HOLD_MS + 1);
         assert!(matches!(p, SpikePhase::Calm { .. }));
+    }
+
+    #[test]
+    fn room_look_packs_count_and_room_atomically() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 << 20));
+        assert_eq!(read_room(&word), (1, Some(300 << 20)));
+        publish_room(&word, Some((1 << 20) + 1));
+        assert_eq!(read_room(&word), (2, Some(1 << 20)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
     }
 }

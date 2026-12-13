@@ -47,7 +47,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -103,7 +104,12 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
 /// and counts the 16-pixel tiles they hold rounding up.
+/// The title's render grid: 16-pixel tiles.
 const GRID: i32 = 16;
+
+/// Maximum 16-pixel tiles per axis the title's tiled lighting can address
+/// (`y << 8 | x` without masking `x`: >4096 px wraps to left edge, `02-larpcity #6127`).
+const MAX_TILES: i32 = 256;
 
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
@@ -285,15 +291,19 @@ fn taken() -> u64 {
     }
 }
 
+fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_ready: bool) -> bool {
+    phases_ready && request != 0 && taken != NOT_TAKEN && taken != asked
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. Deferred until render phases are built (`09-darner 8741ec24`).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -404,10 +414,33 @@ fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: each side scaled by `taken()`, clamped within [`MAX_TILES`]
+/// (4096 px) so tiled lighting never wraps (`02-larpcity #6127`).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches (said once)"
+            );
+        }
+    }
+    size
+}
+
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(8.min((output / GRID).max(1))) * GRID
@@ -795,6 +828,31 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// The DLSS model folder configured via `LARP_DLSS_PATH` (or auto-discovered
+/// beside `larp.exe` / `LARP_STREAMLINE_DIR`), if any.
+pub(crate) fn model_folder() -> Option<String> {
+    std::env::var("LARP_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            let mut candidates = Vec::new();
+            if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
+                candidates.push(std::path::PathBuf::from(dir));
+            }
+            if let Some(exe_dir) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            {
+                candidates.push(exe_dir.join("streamline"));
+                candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
+            }
+            candidates
+                .into_iter()
+                .find(|d| d.join("nvngx_dlss.dll").is_file())
+                .map(|d| d.to_string_lossy().into_owned())
+        })
+}
+
 /// Opt-in policy for forwarding the title's FidelityFX reactive mask (`0xD8`) to
 /// NGX `DLSS.Input.Bias.Current.Color.Mask` (`LARP_DLSS_REACTIVE_MASK=off|on|cnn`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -875,23 +933,7 @@ pub fn prepare() -> Result<String, String> {
     };
     // The model's folder, searched after the program's own (plus Streamline's
     // folder if present, where `nvngx_dlssg.dll` often lives).
-    let model = std::env::var("LARP_DLSS_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .or_else(|| {
-            let mut candidates = Vec::new();
-            if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
-                candidates.push(std::path::PathBuf::from(dir));
-            }
-            if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
-                candidates.push(exe_dir.join("streamline"));
-                candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
-            }
-            candidates
-                .into_iter()
-                .find(|d| d.join("nvngx_dlss.dll").is_file())
-                .map(|d| d.to_string_lossy().into_owned())
-        });
+    let model = model_folder();
     let streamline_dir = crate::slfg::dir()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|p| model.as_deref() != Some(p.as_str()));
@@ -1230,6 +1272,54 @@ impl Drop for Feature {
     }
 }
 
+/// What a context waits for before making a replacement DLSS feature (`09-darner`
+/// `323933de` + `9bf84ebe`): drops the old feature first and debounces rapid
+/// menu mode changes so 8 GB cards never hold 3+ NGX features at once.
+#[derive(Default)]
+struct Remake {
+    old: Option<Weak<Feature>>,
+    survivor: Option<Weak<Feature>>,
+    asked: Option<(([u32; 2], [u32; 2], bool, bool), Instant)>,
+    gave_up: Option<Instant>,
+    said: Option<Instant>,
+}
+
+fn remake_settle() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("LARP_DLSS_REMAKE_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1000)
+    });
+    Duration::from_millis(ms)
+}
+
+const REMAKE_MAX_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemakeStep {
+    Make,
+    Settling,
+    Releasing,
+}
+
+fn remake_step(
+    stable: Duration,
+    settle: Duration,
+    old_alive: bool,
+    survivor_alive: bool,
+    waited: Duration,
+) -> RemakeStep {
+    if stable < settle {
+        RemakeStep::Settling
+    } else if old_alive && (survivor_alive || waited < REMAKE_MAX_WAIT) {
+        RemakeStep::Releasing
+    } else {
+        RemakeStep::Make
+    }
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1240,6 +1330,8 @@ struct Context {
     /// and output size, auto exposure, ray reconstruction): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>,
+    /// Free-before-create + menu debounce state (`09-darner 323933de`/`9bf84ebe`).
+    remake: Mutex<Remake>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS/XeSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS (`crate::xess`); none for DLSS/FSR.
@@ -1383,6 +1475,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         refused: Mutex::new(None),
+        remake: Mutex::new(Remake::default()),
         fsr,
         xess,
         rr: upscaler == DLSS_RR,
@@ -1878,7 +1971,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
         let mut reused = false;
-        let (feature, old) = {
+        let mut settling = false;
+        let (feature, old, keep_old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             let fits = slot
                 .as_ref()
@@ -1904,9 +1998,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 at.map(|i| spares.remove(i))
             };
             if fits {
-                (slot.clone(), None)
+                (slot.clone(), None, true)
             } else if let Some(feature) = kept {
                 reused = true;
+                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                remake.old = None;
+                remake.asked = None;
+                remake.gave_up = None;
                 tracing::info!(
                     render = format_args!("{}x{}", feature.render[0], feature.render[1]),
                     output = format_args!("{}x{}", feature.output[0], feature.output[1]),
@@ -1914,9 +2012,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: reused context-kept feature (LARP_DLSS_KEEP)"
                 );
                 let old = slot.replace(feature.clone());
-                (Some(feature), old)
+                (Some(feature), old, true)
             } else if let Some(feature) = spare {
                 reused = true;
+                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                remake.old = None;
+                remake.asked = None;
+                remake.gave_up = None;
                 tracing::info!(
                     render = format_args!("{}x{}", feature.render[0], feature.render[1]),
                     output = format_args!("{}x{}", feature.output[0], feature.output[1]),
@@ -1925,36 +2027,104 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: reused feature from previous context (LARP_DLSS_REUSE)"
                 );
                 let old = slot.replace(feature.clone());
-                (Some(feature), old)
+                (Some(feature), old, true)
             } else if *refused == Some(asked) {
-                (None, slot.take())
+                (None, slot.take(), false)
             } else {
-                made_here = true;
+                let now = Instant::now();
+                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                // Drop stale cached spares/kept pools before measuring live refcounts.
                 let spares = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
                 drop(spares);
                 let kept_old = std::mem::take(&mut *ctx.kept.lock().unwrap_or_else(|e| e.into_inner()));
                 drop(kept_old);
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
+                // Free the current slot's feature BEFORE making a replacement (`09-darner 323933de`).
+                let dropped_old = slot.take();
+                if let Some(ref f) = dropped_old {
+                    remake.old = Some(Arc::downgrade(f));
+                    remake.gave_up = Some(now);
+                }
+                let replacing = remake.old.is_some();
+                let step = if replacing {
+                    let since = match remake.asked {
+                        Some((prev, t)) if prev == asked => t,
+                        _ => {
+                            remake.asked = Some((asked, now));
+                            now
+                        }
+                    };
+                    // `dropped_old` still holds 1 strong ref inside this scope; >1 means lists hold it too.
+                    let alive = match &dropped_old {
+                        Some(f) => Arc::strong_count(f) > 1,
+                        None => remake.old.as_ref().is_some_and(|w| w.strong_count() > 0),
+                    };
+                    let waited = remake.gave_up.map_or(Duration::ZERO, |t| now - t);
+                    let survivor_alive = remake.survivor.as_ref().is_some_and(|w| w.strong_count() > 0);
+                    if !survivor_alive {
+                        remake.survivor = None;
+                    }
+                    let step = remake_step(now - since, remake_settle(), alive, survivor_alive, waited);
+                    if step == RemakeStep::Make && alive {
+                        remake.survivor = remake.old.clone();
+                        tracing::info!(
+                            waited_ms = waited.as_millis() as u64,
+                            "DLSS: old feature outlived settle wait; creating replacement and watching survivor (max 2 live)"
+                        );
+                    }
+                    step
+                } else {
+                    RemakeStep::Make
                 };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                if step != RemakeStep::Make {
+                    settling = true;
+                    if remake.said.is_none_or(|t| now - t >= Duration::from_secs(5)) {
+                        remake.said = Some(now);
+                        tracing::info!(
+                            held_back = (step == RemakeStep::Releasing && remake.survivor.is_some()),
+                            render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                            upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+                            waiting_for = if step == RemakeStep::Settling {
+                                "mode change to settle"
+                            } else {
+                                "old feature release"
+                            },
+                            "DLSS: deferring feature replacement (LARP_DLSS_REMAKE_SETTLE_MS)"
+                        );
+                    }
+                    (None, dropped_old, false)
+                } else {
+                    drop(dropped_old);
+                    remake.old = None;
+                    remake.asked = None;
+                    remake.gave_up = None;
+                    drop(remake);
+                    made_here = true;
+                    let made = {
+                        let _held = lock();
+                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
+                    };
+                    *refused = made.is_none().then_some(asked);
+                    let feature = made.map(Arc::new);
+                    *slot = feature.clone();
+                    (feature, None, false)
+                }
             }
         };
-        // Keep replaced feature in per-context pool (VRAM-gated) or drop outside the lock.
+        // Keep replaced feature in per-context pool (VRAM-gated) on reuse, or drop outside the lock.
         if let Some(old) = old {
-            let gone = crate::rrhold::put(
-                &mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()),
-                old,
-                crate::rrhold::keep_cap(),
-            );
-            drop(gone);
+            if keep_old {
+                let gone = crate::rrhold::put(
+                    &mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()),
+                    old,
+                    crate::rrhold::keep_cap(),
+                );
+                drop(gone);
+            } else {
+                drop(old);
+            }
         }
         let Some(feature) = feature else {
-            if rr {
+            if rr && !settling {
                 rr_broke("its feature could not be made");
             }
             // Bilinear fallback (`darner`): keep the 3D scene moving instead of freezing
@@ -2361,5 +2531,22 @@ mod crop_tests {
         assert!(taken_fits(&f, 0x10, [1712, 960], [2560, 1440], false, true));
         assert!(!taken_fits(&f, 0x10, [1280, 720], [2560, 1440], false, true));
         assert!(!taken_fits(&f, 0x10, [1920, 1080], [2560, 1440], false, true));
+    }
+
+    #[test]
+    fn render_size_clamps_within_256_lighting_tiles() {
+        use super::{GRID, MAX_TILES, lit_scale, scaled_size};
+        let rendered = |w, h, s| scaled_size(w, h, lit_scale(w, h, s));
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        assert_eq!(rendered(3840, 2160, 1.0), (3840, 2160));
+        assert_eq!(rendered(5120, 1440, f64::from(0.77f32)), (3936, 1104));
+        for (w, h) in [(5120, 1440), (5120, 2160), (7680, 2160), (2160, 5120)] {
+            for s in [1.0, 0.95, 0.77, 0.5] {
+                let (rw, rh) = rendered(w, h, s);
+                assert!((rw - 1) / GRID < MAX_TILES && (rh - 1) / GRID < MAX_TILES);
+            }
+        }
     }
 }

@@ -29,6 +29,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         tracing::warn!(
             "LARP_D3D12_BACKGROUND: the device has no ID3D12Device6; background work left as it is"
         );
+        crate::bgidle::start(true);
         return;
     };
     // SAFETY: a plain device setting; no event or out value.
@@ -40,8 +41,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
             None,
         )
     };
+    let still_runs = set.is_err();
     tracing::info!(
         ok = set.is_ok(),
         "the runtime's background shader work is switched off, off by default (LARP_D3D12_BACKGROUND=1 turns it back on)"
     );
+    crate::bgidle::start(still_runs);
 }

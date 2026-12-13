@@ -493,9 +493,74 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// A thread is replacing a `clwb` / `clzero` / `monitorx` / `mwaitx` instruction.
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
+/// Odd epoch while an atomic instruction patch is being written (`08-victory-xmem 16fbb96`),
+/// plus the published replacements so concurrent `#UD` faults resume cleanly after a race.
+#[cfg(windows)]
+static PATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static PATCHED_SITES: std::sync::Mutex<Vec<(u64, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lock-free seqlock snapshot of `n <= WINDOW` readable bytes at `rip` (`16fbb96`).
+/// Avoids decoding a torn instruction while another thread writes an atomic patch.
+///
+/// # Safety
+/// `n <= WINDOW` readable bytes exist at `rip`.
+#[cfg(windows)]
+#[inline]
+unsafe fn code_snapshot(rip: u64, n: usize) -> [u8; WINDOW] {
+    use std::sync::atomic::Ordering::Acquire;
+    let mut snapshot = [0u8; WINDOW];
+    if n >= 16 {
+        let before = PATCH_EPOCH.load(Acquire);
+        if before & 1 == 0 {
+            let bits: std::arch::x86_64::__m128i;
+            // SAFETY: unaligned 16-byte load within checked readable window.
+            unsafe {
+                std::arch::asm!(
+                    "movdqu {bits}, xmmword ptr [{rip}]",
+                    bits = lateout(xmm_reg) bits,
+                    rip = in(reg) rip as usize,
+                    options(nostack, preserves_flags),
+                );
+            }
+            // SAFETY: `__m128i` is 16 bytes; copy tail bytes (`16..n`) while
+            // still inside the seqlock read window.
+            let first16: [u8; 16] = unsafe { std::mem::transmute(bits) };
+            snapshot[..16].copy_from_slice(&first16);
+            if n > 16 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (rip as *const u8).add(16),
+                        snapshot.as_mut_ptr().add(16),
+                        n - 16,
+                    );
+                }
+            }
+            if PATCH_EPOCH.load(Acquire) == before {
+                return snapshot;
+            }
+        }
+    }
+    let _sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: caller guarantees `n <= WINDOW` readable bytes at `rip`.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, snapshot.as_mut_ptr(), n) };
+    snapshot
+}
+
+#[cfg(windows)]
+fn was_patched(at: u64, code: &[u8]) -> bool {
+    if !matches!(code.first(), Some(0xeb | 0xe9))
+        && !code.starts_with(&[0x0f, 0x1f, 0x00])
+        && !code.starts_with(&[0xf3, 0x90, 0x90])
+    {
+        return false;
+    }
+    let sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    sites.iter().any(|(site, bytes)| *site == at && code.starts_with(bytes))
+}
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
@@ -508,21 +573,23 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
-    let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
-    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    let mut bytes = unsafe { code_snapshot(rip, room) };
+    let mut valid_len = room;
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
         // which Windows said is readable.
-        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
+        bytes = unsafe { code_snapshot(rip, WINDOW) };
+        valid_len = WINDOW;
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else {
-        // An `insertq` this thread faulted on became a native SSE2 thunk call meanwhile: run it.
-        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+        // Another thread may have patched this site to a jump/NOP/SSE2 thunk while we faulted (`16fbb96`).
+        let slice = bytes.get(..valid_len).unwrap_or(&[]);
+        return if insertq_thunk::resumes(rip) || was_patched(rip, slice) { -1 } else { 0 };
     };
     let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
     // SAFETY: forwarded from the caller.
@@ -847,12 +914,17 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     // given its protection back; the store is atomic, so a thread running
     // the code sees the old instruction or the jump.
     let replaced = unsafe {
+        let mut sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
+            PATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.try_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+            sites.retain(|(site, _)| *site != at);
+            sites.push((at, vec![0xeb, displacement as u8]));
             VirtualProtect(word as *const _, 8, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
+            PATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         writable
     };
@@ -1064,9 +1136,11 @@ unsafe fn patch<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
     let mut old = 0;
     // SAFETY: aligned 16 bytes in one mapped code page, patched atomically with cmpxchg16b.
     let done = unsafe {
+        let mut sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
         if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             false
         } else {
+            PATCH_EPOCH.fetch_add(1, SeqCst);
             let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
             let done = loop {
                 let bytes = &now.to_le_bytes()[here.clone()];
@@ -1078,12 +1152,15 @@ unsafe fn patch<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
                 };
                 let there = std::arch::x86_64::cmpxchg16b(word, now, next, SeqCst, SeqCst);
                 if there == now {
+                    sites.retain(|(site, _)| *site != at);
+                    sites.push((at, new.to_vec()));
                     break true;
                 }
                 now = there;
             };
             VirtualProtect(word.cast(), 16, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+            PATCH_EPOCH.fetch_add(1, SeqCst);
             done
         }
     };

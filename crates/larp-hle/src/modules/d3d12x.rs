@@ -41,7 +41,13 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use larp_gpu::pipeline::{precompile, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+/// Sets the folder for persistent 5-run `dred-next-start` markers (called only
+/// by gameplay runs in `apps/larp/src/run.rs`, never by `precompile`).
+pub fn set_dred_mark_folder(dir: std::path::PathBuf) {
+    larp_gpu::dred_mark_folder(dir);
+}
+
+pub use larp_gpu::pipeline::{precompile, render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

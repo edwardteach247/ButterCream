@@ -21,11 +21,32 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { ::larp_core::out::stdout(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stdout(format_args!($($arg)*)) };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { ::larp_core::out::stderr(format_args!("")) };
+    ($($arg:tt)*) => { ::larp_core::out::stderr(format_args!($($arg)*)) };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::larp_core::out::stderr_text(format_args!($($arg)*)) };
+}
+
 mod console_insn;
 mod crash;
+mod crash_dump;
 pub mod detail;
 mod detour;
+pub mod fwpool;
 mod hooks;
+mod parachute_guard;
 pub mod prepare;
 pub mod ps5_rumble;
 pub mod rt_bvh_heap;
@@ -47,6 +68,7 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     set_zrox_mode,
 };
+pub use parachute_guard::enable_parachute_guard;
 pub use after::{after_routine_panics, after_unpaired, call_after};
 #[cfg(windows)]
 pub use console_insn::patches_start;

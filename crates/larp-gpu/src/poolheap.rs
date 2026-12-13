@@ -110,11 +110,39 @@ struct Layout {
     twin_places: HashMap<usize, (u64, D3D12_RESOURCE_DESC)>,
 }
 
+/// A layout the title replaced: it placed the pool again, or freed the
+/// reservation. Nothing is placed in its heaps any more (`02-larpcity #6070`).
+struct Replaced {
+    placement: u64,
+    /// Held here so that a resource placed in one is known by it
+    /// ([`heap_of`]): no other heap has its address meanwhile.
+    heaps: Vec<ID3D12Heap>,
+    /// The view slots that let go of a resource in them, the looks made
+    /// for such slots, and when the next is due (`crate::host::now_ms`).
+    slots: usize,
+    looks: u64,
+    due: u64,
+}
+
+/// A replaced layout's end here ([`State::ended`], [`State::looked`]).
+struct Ended {
+    layout: Replaced,
+    /// How many resources are still placed in its heaps.
+    left: usize,
+}
+
+/// The looks made for the slots of a replaced layout, the second this long
+/// after the first and each later one that much longer after the one before:
+/// the last is 45 seconds after the first.
+const LOOKS: u64 = 10;
+const LOOK_AGAIN_MS: u64 = 1000;
+
 #[derive(Default)]
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
     layouts: Vec<Layout>,
+    replaced: Vec<Replaced>,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -122,7 +150,65 @@ struct State {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
 
+impl State {
+    /// The layouts of placements before `placement`, and of reservations
+    /// not in `live`, are replaced.
+    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
+        for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
+            let mut heaps = l.heaps;
+            if let Some(twin_heap) = l.twin_heap {
+                heaps.push(twin_heap);
+            }
+            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
+        }
+    }
+
+    /// Takes the replaced layouts with nothing placed in their heaps
+    /// (`left`: how many resources are).
+    fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
+        self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+    }
+
+    /// The slots of replaced layouts were looked for at time `now`, and
+    /// `slots` of them let go of resources in a layout's heaps (`None`: that
+    /// layout was not looked for). Takes the ones with nothing placed in
+    /// their heaps now, and those looked for [`LOOKS`] times.
+    fn looked(
+        &mut self,
+        now: u64,
+        slots: impl Fn(&Replaced) -> Option<usize>,
+        left: impl Fn(&Replaced) -> usize,
+    ) -> Vec<Ended> {
+        for r in &mut self.replaced {
+            if let Some(slots) = slots(r) {
+                r.slots += slots;
+                r.looks += 1;
+                r.due = now + LOOK_AGAIN_MS * r.looks;
+            }
+        }
+        let mut ended = self.ended(&left);
+        ended.extend(
+            self.replaced
+                .extract_if(.., |r| r.looks >= LOOKS)
+                .map(|layout| Ended { left: left(&layout), layout }),
+        );
+        ended
+    }
+
+    /// Tells [`replaced_due`] what there is to look at.
+    fn publish(&self) {
+        OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
+        DUE.store(self.replaced.iter().map(|r| r.due).min().unwrap_or(u64::MAX), Relaxed);
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// The earliest placement a layout stands for, and when the next look for
+/// the slots of a replaced one is due (`u64::MAX`: none): what
+/// [`replaced_due`] goes by without the lock.
+static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
+static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -180,6 +266,9 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    if !crate::cardmem::share_textures() {
+        return None;
+    }
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -205,7 +294,7 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
 /// alias pool, pool sharing is off, or twin placement was not laid out.
 pub(crate) fn twin(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_textures() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -226,12 +315,109 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]).
+#[allow(dead_code)]
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// The address of the heap `resource` was made to hold ([`hold`]), if any:
+/// to compare with heaps held meanwhile ([`replaced_due`]).
+pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size = size_of_val(&raw) as u32;
+    // SAFETY: a plain query on a live object, into a place of the size given
+    // for the one pointer `hold` keeps there.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the host took a reference for the caller with the pointer it
+    // gave; it ends here.
+    drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+    Some(raw as usize)
+}
+
+/// The heaps, by address, of the layouts the title has replaced whose slots
+/// are to be looked for at time `now` ([`Replaced`]); `None`, at the cost of
+/// three atomic loads, while there are none.
+pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
+    let placement = crate::regions::pool_placements();
+    if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
+        return None;
+    }
+    let (ended, heaps) = {
+        let mut g = state();
+        let s = g.as_mut()?;
+        s.replace(placement, &crate::regions::pool_ranges());
+        let ended = s.ended(left);
+        s.publish();
+        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+    };
+    ended.into_iter().for_each(Ended::say);
+    (!heaps.is_empty()).then_some(heaps)
+}
+
+/// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
+/// were looked for, and as many as `slots` has for each let go of them.
+pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
+    let of = |r: &Replaced| {
+        let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
+        heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
+    };
+    let ended = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let ended = s.looked(now, of, left);
+        s.publish();
+        ended
+    };
+    ended.into_iter().for_each(Ended::say);
+}
+
+fn raw(heap: &ID3D12Heap) -> usize {
+    windows::core::Interface::as_raw(heap) as usize
+}
+
+/// How many resources are placed in the heaps of `layout`: each holds its
+/// heap once ([`hold`]), beside the reference the layout has.
+fn left(layout: &Replaced) -> usize {
+    layout.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
+}
+
+impl Ended {
+    fn say(self) {
+        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
+        // SAFETY: plain queries of live heaps.
+        let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
+        drop(heaps);
+        tracing::info!(
+            "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
+             showed there in {looks} look(s), {} resources are still placed in it: {}",
+            bytes >> 20,
+            self.left,
+            if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
+        );
+    }
+}
+
+/// Whether a size query of private data ([`pooled`]) found some.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -269,17 +455,20 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn ensure_layout(s: &mut State, range: (usize, usize), placement: u64) -> Option<&Layout> {
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // The layouts of placements before this one, and of reservations the
+        // title freed, are replaced: a submission has their heaps let go.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        s.replace(placement, &live);
+        s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
         match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
+            Ok(layout) => {
+                s.layouts.push(layout);
+                s.publish();
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -356,10 +545,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let one_heap = crate::hostcaps::of(&host.device).heap_tier >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let share_buffers = crate::cardmem::share_buffers();
+    let share_textures = crate::cardmem::share_textures();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         if !share_buffers && m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
+        if !share_textures && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -436,6 +629,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                         return true;
                     }
                     if !shares[i][j] {
+                        return false;
+                    }
+                    // PR #443 (01-vodka f66e98a, rison1337): keep partially overlapping
+                    // shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV strictly disjoint
+                    // so incompatible opaque D3D12 layouts never leave blue water fringes.
+                    if incompatible_float_alias((&one.desc, one.bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
                         return false;
                     }
                     if !limit_overlap {
@@ -1081,9 +1280,74 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (`01-vodka` `f66e98a` / PR `#443`, rison1337).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{allowed_overlap, page_entries_alias, shared_depth};
+    use std::collections::HashMap;
+    use super::{
+        Layout, State, allowed_overlap, held, incompatible_float_alias, page_entries_alias,
+        shared_depth,
+    };
+
+    #[test]
+    fn shoreline_partial_float_alias_is_disallowed() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8_UNORM,
+        };
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let other = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&other, part), part));
+    }
 
     #[test]
     fn partial_page_sharing_caps_host_overlap_proportionally() {
@@ -1127,5 +1391,41 @@ mod tests {
             assert_eq!(w[0].1 % KIB_64, 0);
             assert!(w[0].1 + w[0].2 <= w[1].1);
         }
+    }
+
+    #[test]
+    fn held_found_by_either_answer_with_a_size() {
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+    }
+
+    #[test]
+    fn replaced_layouts_track_and_expire_cleanly() {
+        const POOL: (usize, usize) = (0x1000_0000, 0x2000_0000);
+        let mk = |placement| Layout {
+            range: POOL,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            twin_heap: None,
+            twin_places: HashMap::new(),
+        };
+        let mut s = State { layouts: vec![mk(1), mk(2)], ..Default::default() };
+        s.replace(3, &[POOL]);
+        assert!(s.layouts.is_empty());
+        assert_eq!(s.replaced.len(), 2);
+        let ended = s.ended(|r| if r.placement == 1 { 3 } else { 0 });
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].layout.placement, 2);
+        assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
+        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].left, ended[0].layout.slots, ended[0].layout.looks), (0, 3, 2));
+        assert!(s.replaced.is_empty());
     }
 }

@@ -800,6 +800,43 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+/// Layout for landing a boxed or full texture readback into title memory
+/// while preserving unwritten rows, slices, and title padding (`08-victory-xmem 00d72dd`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ReadBackLayout {
+    pub(crate) row: usize,
+    pub(crate) rows: usize,
+    pub(crate) depth: usize,
+    pub(crate) title_bytes: usize,
+    host_pitch: usize,
+    title_pitch: usize,
+    title_slice_pitch: usize,
+}
+
+impl ReadBackLayout {
+    /// Copies written rows out of a mapped host readback buffer into `title`.
+    ///
+    /// # Safety
+    /// `source` holds the host footprint and `title` holds at least `title_bytes`
+    /// writable bytes; the two ranges do not overlap.
+    pub(crate) unsafe fn copy_rows(&self, source: *const u8, title: *mut u8) {
+        for slice in 0..self.depth {
+            let host_slice = slice * self.host_pitch * self.rows;
+            let title_slice = slice * self.title_slice_pitch;
+            for row in 0..self.rows {
+                // SAFETY: both pitches and covered extents were checked at record time.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(host_slice + row * self.host_pitch),
+                        title.add(title_slice + row * self.title_pitch),
+                        self.row,
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
@@ -809,21 +846,57 @@ impl PlacedFootprint {
         Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
     }
 
-    /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them (multiples of 256
-    /// bytes), then the bytes that buffer needs, the bytes of a row, the
-    /// rows, and the title's own pitch.
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
-        let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+    /// For a read back through a host buffer: sizes the host footprint to the
+    /// copied `source_box` (when formats share block geometry) while keeping the
+    /// title's row and slice pitches in [`ReadBackLayout`] (`08-victory-xmem 00d72dd`).
+    pub(crate) fn host_rows(
+        &self,
+        source_box: Option<(u32, [u32; 3])>,
+    ) -> Option<(PlacedFootprint, u64, ReadBackLayout)> {
+        let (block_bytes, block) = element(self.format)?;
+        let [width, height, depth] = source_box
+            .filter(|&(format, _)| element(format) == Some((block_bytes, block)))
+            .map_or([self.width, self.height, self.depth], |(_, extent)| extent);
+        if [width, height, depth].contains(&0)
+            || width > self.width
+            || height > self.height
+            || depth > self.depth
+        {
+            return None;
+        }
+        let row = usize::try_from(u64::from(width).div_ceil(block) * block_bytes).ok()?;
+        let rows = usize::try_from(u64::from(height).div_ceil(block)).ok()?;
+        let title_rows = usize::try_from(u64::from(self.height).div_ceil(block)).ok()?;
+        let title_pitch = self.row_pitch as usize;
+        if title_pitch < row {
+            return None;
+        }
+        let slices = depth as usize;
+        let host_pitch = row.checked_next_multiple_of(256)?;
+        let size = host_pitch.checked_mul(rows)?.checked_mul(slices)?;
+        let title_slice_pitch = title_pitch.checked_mul(title_rows)?;
+        let title_bytes = title_slice_pitch
+            .checked_mul(slices - 1)?
+            .checked_add(title_pitch.checked_mul(rows - 1)?)?
+            .checked_add(row)?;
         let host = PlacedFootprint {
             offset: 0,
-            row_pitch: u32::try_from(pitch).ok()?,
+            width,
+            height,
+            depth,
+            row_pitch: u32::try_from(host_pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        let layout = ReadBackLayout {
+            row,
+            rows,
+            depth: slices,
+            title_bytes,
+            host_pitch,
+            title_pitch,
+            title_slice_pitch,
+        };
+        Some((host, size as u64, layout))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -1745,6 +1818,21 @@ pub(crate) fn cast_at(
     }
 }
 
+    /// Whether `texture` is the host copy of the title texture the host writes
+    /// at `address`. Makes none, and never blocks (`02-larpcity #6070`).
+    pub(crate) fn written_is(
+        address: u64,
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) -> bool {
+        let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
+        let Some(&at) = targets.get(&address) else { return false };
+        resource(at as This)
+            .host
+            .made
+            .get()
+            .is_some_and(|(copy, _)| copy.texture == *texture)
+    }
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
@@ -2277,6 +2365,13 @@ impl HostTexture {
     #[inline]
     pub(crate) fn aliased_depth(&self) -> bool {
         self.aliased && (self.flags & 2) != 0
+    }
+
+    /// Whether this host texture is placed in the shared alias-pool heap
+    /// (`crate::poolheap`), where its memory may be shared with other members.
+    #[inline]
+    pub(crate) fn aliased(&self) -> bool {
+        self.aliased
     }
 
     /// Whether this host texture is a render target placed in the shared

@@ -160,11 +160,21 @@ pub(crate) fn reflex_ready() -> bool {
     REFLEX_READY.load(Acquire)
 }
 
-/// The back buffers of a swap chain Streamline owns.
+/// Whether DLSS-G reports VSync support on this adapter (`DlssgState::is_vsync_support_available`).
+static VSYNC_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether Streamline DLSS-G reports VSync support on this adapter.
+#[allow(dead_code)]
+pub(crate) fn vsync_supported() -> bool {
+    VSYNC_SUPPORTED.load(Relaxed)
+}
+
+/// The back buffers of a swap chain Streamline owns (default `2` to preserve
+/// RTX 50 hardware flip metering, `15-larpception dc70259`).
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(4)
+        std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n)).unwrap_or(2)
     })
 }
 
@@ -391,6 +401,9 @@ fn requirements(sl: &Sl, feature: u32) -> String {
 }
 
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    if let Some(chosen) = crate::host::chosen_adapter() {
+        return Some(chosen);
+    }
     // SAFETY: plain factory and adapter queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -1017,8 +1030,16 @@ fn switch(
                 "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); accepting reported state"
             );
         }
+        if dlssg_result_ok(code) {
+            VSYNC_SUPPORTED.store(s.is_vsync_support_available != 0, Relaxed);
+        }
         state.most = if dlssg_result_ok(code) { s.num_frames_to_generate_max.max(1) } else { 1 };
-        tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        tracing::info!(
+            most = state.most,
+            vsync_supported = s.is_vsync_support_available != 0,
+            code,
+            "Streamline: DLSS Frame Generation: most frames generated to each on this card"
+        );
     }
     let max_gen = if crate::mfg_unlock::unlocked_now() || crate::mfg_unlocker::loaded() {
         state.most.max(5)

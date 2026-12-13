@@ -1726,6 +1726,46 @@ pub(crate) enum Reader {
 #[cfg(feature = "diagnostics")]
 const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex headers", "packed indices", "maps"];
 
+/// Identity of a live piece recorded for deferred rectangle vertex reads (`#6285`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PieceRead {
+    base: u64,
+    id: u64,
+}
+
+impl PieceRead {
+    /// Holds the `STATE` read lock from verifying piece identity and system bounds
+    /// through the CPU vertex copy so concurrent `pieces::released()` (which takes
+    /// `STATE.write()`) cannot free or reuse the backing pages mid-read.
+    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
+        let g = STATE.read().unwrap_or_else(|e| e.into_inner());
+        let p = g.as_ref()?.pieces.get(&self.base)?;
+        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
+            return None;
+        }
+        let result = copy();
+        drop(g);
+        result
+    }
+}
+
+/// Like [`readable`], also recording the piece identity in the same lookup (`#6285`).
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
+    if !holds(at, len) {
+        return (at, None);
+    }
+    let g = STATE.read().unwrap_or_else(|e| e.into_inner());
+    let Some((&base, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+        add(READ_NO_PIECE, 1);
+        return (at, None);
+    };
+    add(READS + reader as usize, 1);
+    if p.written {
+        add(READS_WRITTEN + reader as usize, 1);
+    }
+    (p.system as u64 + (at - base), Some(PieceRead { base, id: p.id }))
+}
+
 /// Where the layer reads `[at, at + len)` (an address it was given): a
 /// piece's system copy for a piece's address (counted by reader, and apart
 /// where a program was declared to write the piece: its bytes on the card
