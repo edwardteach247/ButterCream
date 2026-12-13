@@ -117,6 +117,26 @@ impl Guard {
         }
     }
 
+    #[inline]
+    pub(super) fn is_protected_live(&mut self, name: Key, now_fn: impl FnOnce() -> u64) -> bool {
+        let Some(&last) = self.protected.get(&name) else { return false };
+        let now = now_fn();
+        if now.saturating_sub(last) > PROTECT_MS {
+            self.protected.remove(&name);
+            if self.protected.is_empty() {
+                self.oldest_protected = u64::MAX;
+            }
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(super) fn has_expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.oldest_protected) > PROTECT_MS
+    }
+
+    #[allow(dead_code)]
     pub(super) fn pass_over(&mut self, name: Key, bytes: u64, now: u64) -> bool {
         let Some(&last) = self.protected.get(&name) else { return false };
         if now.saturating_sub(last) > PROTECT_MS {

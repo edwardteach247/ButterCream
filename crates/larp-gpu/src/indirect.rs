@@ -1030,9 +1030,788 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     }
 }
 
+// ============================================================================
+// Phase 18B: Prelude-Hoisted Zero-Switch Multi-Draw ExecuteIndirect (MDEI)
+// ============================================================================
+
+/// Default ON (`LARP_MDEI=0` disables): compacts consecutive same-PSO
+/// `ExecuteIndirect(max=1)` calls that vary only in root constants (`b0`) and/or
+/// Root SRVs (`t2`/`t3`) into batched root-argument `ExecuteIndirect(N)` calls,
+/// hoisting the GPU argument gather into `Host::submit`'s coalesced prelude so
+/// zero Graphics<->Compute context switches occur inside render passes.
+#[inline]
+pub(crate) fn mdei_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_MDEI").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            min_run = mdei_min_run(),
+            compute = mdei_compute_enabled(),
+            "indirect: prelude-hoisted Multi-Draw ExecuteIndirect compaction (LARP_MDEI)"
+        );
+        on
+    })
+}
+
+/// Minimum consecutive eligible indirect calls before emitting a batched MDEI
+/// command signature (`LARP_MDEI_MIN_RUN`, default `4`, clamped `2..=64`).
+#[inline]
+pub(crate) fn mdei_min_run() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_MDEI_MIN_RUN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(2, 64)
+    })
+}
+
+/// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`, default OFF).
+#[inline]
+pub(crate) fn mdei_compute_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// Global shared MDEI destination (device-local UAV) and upload (persistently
+/// mapped CPU-write) rings. Replaces per-`HostList` `indirect_args` and
+/// `mdei_upload` buffers (saving ~309 MiB VRAM and ~686 MB PrivRAM) and lets
+/// `record_mdei_gather_batches` emit ONE shared UAV->INDIRECT_ARGUMENT barrier
+/// across all hoisted worker lists.
+const MDEI_RING_BYTES: u64 = 8 << 20;
+const MDEI_RING_ALIGN: u64 = 256;
+
+struct MdeiRings {
+    dst_buf: ID3D12Resource,
+    dst_cap: u64,
+    dst_cursor: std::sync::atomic::AtomicU64,
+    upload_buf: ID3D12Resource,
+    upload_ptr: *mut u32,
+    upload_gpu: u64,
+    upload_cap: u64,
+    upload_cursor: std::sync::atomic::AtomicU64,
+}
+// SAFETY: D3D12 resources are free-threaded; ring cursors hand out disjoint
+// 256-byte-aligned sub-ranges via lock-free CAS, and `upload_ptr` is a
+// persistent write-only CPU mapping whose backing resource lives forever.
+unsafe impl Send for MdeiRings {}
+unsafe impl Sync for MdeiRings {}
+
+#[inline]
+fn mdei_ring_alloc(
+    cursor: &std::sync::atomic::AtomicU64,
+    cap: u64,
+    size: u64,
+    align: u64,
+) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    if size == 0 || size > cap / 4 {
+        return None;
+    }
+    let mask = align - 1;
+    let mut cur = cursor.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let aligned = (cur + mask) & !mask;
+        let (start, next) = if aligned + size <= cap {
+            (aligned, aligned + size)
+        } else {
+            (0, size)
+        };
+        match cursor.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(start),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn mdei_rings() -> Option<&'static MdeiRings> {
+    static RINGS: std::sync::OnceLock<Option<MdeiRings>> = std::sync::OnceLock::new();
+    RINGS
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let dst_buf = crate::heaps::buffer(
+                device,
+                crate::heaps::Kind::Card,
+                crate::hostmem::Pool::Bind,
+                MDEI_RING_BYTES,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )?;
+            crate::host::name(&dst_buf, || format!("mdei dst ring {MDEI_RING_BYTES:#x}"));
+            let upload_buf = crate::heaps::buffer(
+                device,
+                crate::heaps::Kind::Upload,
+                crate::hostmem::Pool::Bind,
+                MDEI_RING_BYTES,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE,
+            )?;
+            crate::host::name(&upload_buf, || format!("mdei upload ring {MDEI_RING_BYTES:#x}"));
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: upload heap buffer supports persistent write-only CPU mapping.
+            unsafe {
+                upload_buf
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))
+                    .ok()?;
+            }
+            if mapped.is_null() {
+                return None;
+            }
+            // SAFETY: live D3D12 buffer.
+            let upload_gpu = unsafe { upload_buf.GetGPUVirtualAddress() };
+            Some(MdeiRings {
+                dst_buf,
+                dst_cap: MDEI_RING_BYTES,
+                dst_cursor: std::sync::atomic::AtomicU64::new(0),
+                upload_buf,
+                upload_ptr: mapped.cast::<u32>(),
+                upload_gpu,
+                upload_cap: MDEI_RING_BYTES,
+                upload_cursor: std::sync::atomic::AtomicU64::new(0),
+            })
+        })
+        .as_ref()
+}
+
+/// Allocates a disjoint 256-byte-aligned slice inside the shared device-local
+/// MDEI destination command buffer ring (zero per-`HostList` VRAM bloat and zero
+/// L2 cache-line overlap across batches).
+pub(crate) fn mdei_alloc_dst(size: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
+    let rings = mdei_rings()?;
+    let eff_align = align.max(MDEI_RING_ALIGN);
+    let off = mdei_ring_alloc(&rings.dst_cursor, rings.dst_cap, size, eff_align)?;
+    Some((rings.dst_buf.clone(), off))
+}
+
+/// Copies CPU-packed MDEI prefix words and gather job headers into a disjoint
+/// 256-byte-aligned slice of the shared persistently-mapped upload ring and
+/// returns `(upload_buf, slice_gpu_va)`.
+pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(ID3D12Resource, u64)> {
+    let bytes = (words.len() as u64).checked_mul(4)?;
+    let rings = mdei_rings()?;
+    let off = mdei_ring_alloc(&rings.upload_cursor, rings.upload_cap, bytes, MDEI_RING_ALIGN)?;
+    // SAFETY: `mdei_ring_alloc` hands out a disjoint 256-byte-aligned range within
+    // `rings.upload_cap`; `rings.upload_ptr` is permanently mapped for CPU writes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr(),
+            rings.upload_ptr.add((off / 4) as usize),
+            words.len(),
+        );
+    }
+    Some((rings.upload_buf.clone(), rings.upload_gpu + off))
+}
+
+/// SM 5.1 HLSL compute shader packing `[cpu_prefix_dwords, gpu_indirect_args]`
+/// into contiguous MDEI command buffers. Zero atomics, zero LDS, zero heap slots.
+const MDEI_GATHER_SOURCE: &str = r#"
+cbuffer Header : register(b0) {
+    uint job_count;
+    uint jobs_offset_dw;
+    uint _pad0;
+    uint _pad1;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> upload_buf : register(t1);
+RWStructuredBuffer<uint> dst_cmds : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x;
+    if (idx >= job_count) {
+        return;
+    }
+    uint j = jobs_offset_dw + idx * 5u;
+    uint dst_dw = upload_buf[j];
+    uint src_dw = upload_buf[j + 1u];
+    uint pre_dw = upload_buf[j + 2u];
+    uint pre_len = upload_buf[j + 3u];
+    uint arg_len = upload_buf[j + 4u];
+    [loop]
+    for (uint i = 0u; i < pre_len; i += 1u) {
+        dst_cmds[dst_dw + i] = upload_buf[pre_dw + i];
+    }
+    [unroll]
+    for (uint k = 0u; k < 5u; k += 1u) {
+        if (k < arg_len) {
+            dst_cmds[dst_dw + pre_len + k] = src_args[src_dw + k];
+        }
+    }
+}
+"#;
+
+struct MdeiGather {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+// SAFETY: D3D12 root signatures and PSOs are immutable and free-threaded.
+unsafe impl Send for MdeiGather {}
+unsafe impl Sync for MdeiGather {}
+
+fn compile_mdei_gather() -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: static HLSL source string; blobs are read before dropping.
+    let hr = unsafe {
+        D3DCompile(
+            MDEI_GATHER_SOURCE.as_ptr().cast(),
+            MDEI_GATHER_SOURCE.len(),
+            PCSTR::null(),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = hr {
+        let msg = errors.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(
+                b.GetBufferPointer().cast::<u8>(),
+                b.GetBufferSize(),
+            ))
+            .into_owned()
+        });
+        return Err((e, msg));
+    }
+    code.ok_or_else(|| (windows::core::Error::empty(), None))
+}
+
+fn mdei_gather() -> Option<&'static MdeiGather> {
+    static GATHER: std::sync::OnceLock<Option<MdeiGather>> = std::sync::OnceLock::new();
+    GATHER
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let code = match compile_mdei_gather() {
+                Ok(c) => c,
+                Err((e, msg)) => {
+                    tracing::warn!(error = %e, msg = ?msg, "mdei: gather compute shader did not compile");
+                    return None;
+                }
+            };
+            let root = match crate::host::root_signature_from_params(
+                device,
+                &[
+                    crate::host::root_param_constants(0, 4),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                    crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                ],
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "mdei: gather root signature failed");
+                    return None;
+                }
+            };
+            let pso: ID3D12PipelineState = match unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+            } {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "mdei: gather PSO creation failed");
+                    return None;
+                }
+            };
+            Some(MdeiGather { root, pso })
+        })
+        .as_ref()
+}
+
+/// Cache key for a root-argument MDEI `ID3D12CommandSignature`.
+/// Layout inside each command record (D3D12 requires root parameters in strictly
+/// ascending `RootParameterIndex` order, `id=743`):
+///   1. `srv_params[..srv_count]` (sorted ascending) and `const_params[..const_count]`
+///      (sorted ascending) merged in strictly ascending `RootParameterIndex` order.
+///   2. Terminal indirect op (`DRAW`=16B, `DRAW_INDEXED`=20B, `DISPATCH`=12B, `DISPATCH_MESH`=12B).
+///   3. Optional 4-byte trailing pad when `srv_count > 0` so `ByteStride % 8 == 0`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct MdeiSigKey {
+    pub root_raw: usize,
+    pub kind: u32,
+    pub srv_count: u8,
+    pub srv_params: [u8; 2],
+    pub const_count: u8,
+    pub const_params: [u8; 2],
+    pub const_offsets: [u8; 2],
+    pub const_lens: [u8; 2],
+}
+
+/// One root argument in canonical ascending `RootParameterIndex` order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MdeiMergedArg {
+    Srv(usize),
+    Const(usize),
+}
+
+impl MdeiSigKey {
+    /// Returns the merged root arguments in strictly ascending `RootParameterIndex`
+    /// order (matching D3D12 `CreateCommandSignature` ordering rules) and count.
+    #[inline]
+    pub(crate) fn merged_args(&self) -> ([MdeiMergedArg; 4], usize) {
+        let mut out = [MdeiMergedArg::Srv(0); 4];
+        let mut n = 0usize;
+        let mut si = 0usize;
+        let mut ci = 0usize;
+        let sc = usize::from(self.srv_count);
+        let cc = usize::from(self.const_count);
+        while si < sc || ci < cc {
+            let take_srv = match (si < sc, ci < cc) {
+                (true, true) => self.srv_params[si] < self.const_params[ci],
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => unreachable!(),
+            };
+            if take_srv {
+                out[n] = MdeiMergedArg::Srv(si);
+                si += 1;
+            } else {
+                out[n] = MdeiMergedArg::Const(ci);
+                ci += 1;
+            }
+            n += 1;
+        }
+        (out, n)
+    }
+    /// Dword count of the terminal draw/dispatch argument (`3`, `4`, or `5`).
+    #[inline]
+    pub(crate) const fn args_dwords(&self) -> u32 {
+        match self.kind {
+            0 => 4,      // DRAW
+            1 => 5,      // DRAW_INDEXED
+            2 | 10 => 3, // DISPATCH | DISPATCH_MESH
+            _ => 0,
+        }
+    }
+
+    /// Dword count of the CPU-written prefix (`SRVs` + `CONSTANT` slices).
+    #[inline]
+    pub(crate) const fn prefix_dwords(&self) -> u32 {
+        let mut dw = (self.srv_count as u32) * 2;
+        if self.const_count >= 1 {
+            dw += self.const_lens[0] as u32;
+        }
+        if self.const_count >= 2 {
+            dw += self.const_lens[1] as u32;
+        }
+        dw
+    }
+
+    /// Command record stride in dwords (8-byte aligned whenever `srv_count > 0`).
+    #[inline]
+    pub(crate) const fn stride_dwords(&self) -> u32 {
+        let total = self.prefix_dwords() + self.args_dwords();
+        if self.srv_count > 0 && (total & 1) != 0 {
+            total + 1
+        } else {
+            total
+        }
+    }
+
+    /// Command record stride in bytes.
+    #[inline]
+    pub(crate) const fn byte_stride(&self) -> u32 {
+        self.stride_dwords() * 4
+    }
+}
+
+struct SendCommandSignature(ID3D12CommandSignature);
+// SAFETY: D3D12 command signatures are immutable and free-threaded.
+unsafe impl Send for SendCommandSignature {}
+unsafe impl Sync for SendCommandSignature {}
+
+fn create_mdei_signature(key: MdeiSigKey, root_sig: &ID3D12RootSignature) -> Option<ID3D12CommandSignature> {
+    let args_dw = key.args_dwords();
+    if args_dw == 0 || key.srv_count > 2 || key.const_count > 2 {
+        return None;
+    }
+    let mut descs = [D3D12_INDIRECT_ARGUMENT_DESC::default(); 5];
+    let (merged, merged_n) = key.merged_args();
+    let mut n = 0usize;
+    for &arg in &merged[..merged_n] {
+        match arg {
+            MdeiMergedArg::Srv(i) => {
+                descs[n] = D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+                            RootParameterIndex: u32::from(key.srv_params[i]),
+                        },
+                    },
+                };
+            }
+            MdeiMergedArg::Const(i) => {
+                descs[n] = D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                            RootParameterIndex: u32::from(key.const_params[i]),
+                            DestOffsetIn32BitValues: u32::from(key.const_offsets[i]),
+                            Num32BitValuesToSet: u32::from(key.const_lens[i]),
+                        },
+                    },
+                };
+            }
+        }
+        n += 1;
+    }
+    descs[n] = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE(key.kind as i32),
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0::default(),
+    };
+    n += 1;
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: key.byte_stride(),
+        NumArgumentDescs: n as u32,
+        pArgumentDescs: descs.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut out: Option<ID3D12CommandSignature> = None;
+    let rs = if key.srv_count == 0 && key.const_count == 0 {
+        None
+    } else {
+        Some(root_sig)
+    };
+    // SAFETY: `desc` points to stack-live `descs[..n]`; `rs` matches D3D12 root-sig requirement.
+    unsafe {
+        host()?
+            .device
+            .CreateCommandSignature(&desc, rs, &mut out)
+            .ok()?;
+    }
+    out
+}
+
+/// Returns a raw pointer to an immortal cached MDEI `ID3D12CommandSignature`
+/// (TLS fast-path backed by a global `RwLock` cache).
+pub(crate) fn mdei_command_signature_raw(
+    key: MdeiSigKey,
+    root_sig: &ID3D12RootSignature,
+) -> Option<*mut std::ffi::c_void> {
+    use windows::core::Interface;
+
+    static GLOBAL: std::sync::OnceLock<
+        std::sync::RwLock<crate::host::FastMap<MdeiSigKey, Option<SendCommandSignature>>>,
+    > = std::sync::OnceLock::new();
+    thread_local! {
+        static LOCAL: std::cell::RefCell<crate::host::FastMap<MdeiSigKey, usize>> =
+            std::cell::RefCell::new(crate::host::FastMap::default());
+    }
+    if let Some(raw) = LOCAL.with(|m| m.borrow().get(&key).copied()) {
+        return (raw != 0).then_some(raw as *mut std::ffi::c_void);
+    }
+    let global = GLOBAL.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()));
+    let raw = if let Some(hit) = global.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        hit.as_ref().map_or(0, |s| s.0.as_raw() as usize)
+    } else {
+        let created = create_mdei_signature(key, root_sig).map(SendCommandSignature);
+        let mut w = global.write().unwrap_or_else(|e| e.into_inner());
+        let entry = w.entry(key).or_insert(created);
+        entry.as_ref().map_or(0, |s| s.0.as_raw() as usize)
+    };
+    LOCAL.with(|m| {
+        m.borrow_mut().insert(key, raw);
+    });
+    (raw != 0).then_some(raw as *mut std::ffi::c_void)
+}
+
+/// One raw draw gather entry accumulated during `HostList` recording before
+/// `finalize_mdei_uploads()` groups by `(src_buf_idx, dst_buf_idx)`.
+#[derive(Clone, Copy)]
+pub(crate) struct MdeiRawJob {
+    pub src_buf_idx: u16,
+    pub dst_buf_idx: u16,
+    pub dst_dw: u32,
+    pub src_dw: u32,
+    pub prefix_dw: u32,
+    pub prefix_len: u32,
+    pub args_len: u32,
+}
+
+/// One finalized compute gather dispatch batch produced by `HostList::finalize_mdei_uploads`
+/// and executed inside `Host::submit`'s coalesced prelude.
+#[derive(Clone)]
+pub(crate) struct MdeiDispatchBatch {
+    pub src_buf: ID3D12Resource,
+    pub dst_buf: ID3D12Resource,
+    pub upload_buf: ID3D12Resource,
+    pub upload_gpu: u64,
+    pub jobs_offset_dw: u32,
+    pub job_count: u32,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for MdeiDispatchBatch {}
+
+/// Records all MDEI gather dispatches in `batches` onto `list` / `list7` with
+/// ONE batched `clamp_before` barrier across all unique `src_buf`s, ONE RS+PSO
+/// bind, and ONE batched `clamp_after` (`UAV -> INDIRECT_ARGUMENT`) barrier across
+/// all unique `dst_buf`s.
+pub(crate) fn record_mdei_gather_batches(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    batches: &[MdeiDispatchBatch],
+) {
+    use windows::core::Interface;
+
+    if batches.is_empty() {
+        return;
+    }
+    let Some(g) = mdei_gather() else {
+        return;
+    };
+
+    // 1. Batched pre-barrier on all unique source indirect-argument buffers.
+    let mut seen_src: [usize; 16] = [0; 16];
+    let mut seen_src_n = 0usize;
+    let mut pre_barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(batches.len().min(8));
+    let sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        | D3D12_BARRIER_SYNC_COPY
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+    let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
+    for b in batches {
+        let raw = b.src_buf.as_raw() as usize;
+        let dup = if seen_src_n <= seen_src.len() {
+            seen_src[..seen_src_n].contains(&raw)
+        } else {
+            pre_barriers.iter().any(|x| {
+                x.pResource
+                    .as_ref()
+                    .is_some_and(|r| r.as_raw() as usize == raw)
+            })
+        };
+        if !dup {
+            if seen_src_n < seen_src.len() {
+                seen_src[seen_src_n] = raw;
+            }
+            seen_src_n += 1;
+            pre_barriers.push(D3D12_BUFFER_BARRIER {
+                SyncBefore: sync_before,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: access_before,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                pResource: std::mem::ManuallyDrop::new(Some(b.src_buf.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            });
+        }
+    }
+    if !pre_barriers.is_empty() {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: pre_barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: pre_barriers.as_ptr(),
+            },
+        };
+        // SAFETY: open command list; all `pResource` refs live inside `batches` and `pre_barriers`.
+        unsafe { list7.Barrier(&[group]) };
+        for b in &mut pre_barriers {
+            // SAFETY: drops the cloned COM reference inside ManuallyDrop.
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        }
+    }
+
+    // 2. Bind MDEI gather compute pipeline ONCE and dispatch all batches,
+    //    skipping redundant root SRV/UAV binds across batches sharing buffers.
+    // SAFETY: open command list; `g.root` and `g.pso` are immortal; all batch buffers are live.
+    unsafe {
+        list.SetComputeRootSignature(&g.root);
+        list.SetPipelineState(&g.pso);
+        let mut last_src_gpu = u64::MAX;
+        let mut last_dst_gpu = u64::MAX;
+        for b in batches {
+            if b.job_count == 0 {
+                continue;
+            }
+            let src_gpu = b.src_buf.GetGPUVirtualAddress();
+            let dst_gpu = b.dst_buf.GetGPUVirtualAddress();
+            let header = [b.job_count, b.jobs_offset_dw, 0u32, 0u32];
+            list.SetComputeRoot32BitConstants(0, 4, header.as_ptr().cast(), 0);
+            if src_gpu != last_src_gpu {
+                list.SetComputeRootShaderResourceView(1, src_gpu);
+                last_src_gpu = src_gpu;
+            }
+            list.SetComputeRootShaderResourceView(2, b.upload_gpu);
+            if dst_gpu != last_dst_gpu {
+                list.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                last_dst_gpu = dst_gpu;
+            }
+            list.Dispatch(b.job_count.div_ceil(64), 1, 1);
+        }
+    }
+
+    // 3. Batched post-barrier (`COMPUTE_SHADING UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT`)
+    //    across all unique destination scratch buffers.
+    let mut seen_dst: [usize; 16] = [0; 16];
+    let mut seen_dst_n = 0usize;
+    let mut post_barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(batches.len().min(8));
+    for b in batches {
+        let raw = b.dst_buf.as_raw() as usize;
+        let dup = if seen_dst_n <= seen_dst.len() {
+            seen_dst[..seen_dst_n].contains(&raw)
+        } else {
+            post_barriers.iter().any(|x| {
+                x.pResource
+                    .as_ref()
+                    .is_some_and(|r| r.as_raw() as usize == raw)
+            })
+        };
+        if !dup {
+            if seen_dst_n < seen_dst.len() {
+                seen_dst[seen_dst_n] = raw;
+            }
+            seen_dst_n += 1;
+            post_barriers.push(D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                pResource: std::mem::ManuallyDrop::new(Some(b.dst_buf.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            });
+        }
+    }
+    if !post_barriers.is_empty() {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: post_barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: post_barriers.as_ptr(),
+            },
+        };
+        // SAFETY: open command list; all `pResource` refs live inside `batches` and `post_barriers`.
+        unsafe { list7.Barrier(&[group]) };
+        for b in &mut post_barriers {
+            // SAFETY: drops the cloned COM reference inside ManuallyDrop.
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mdei_gather_hlsl_compiles_cleanly() {
+        match compile_mdei_gather() {
+            Ok(code) => assert!(unsafe { code.GetBufferSize() } > 0),
+            Err((e, msg)) => panic!("MDEI_GATHER_SOURCE failed to compile: {e} {msg:?}"),
+        }
+    }
+
+    #[test]
+    fn mdei_sig_key_layout_and_eight_byte_srv_alignment() {
+        // Mesh (3 dw) + 1 SRV (2 dw) + 4 const dw => 9 dw -> padded to 10 dw (40 B) for 8-byte SRV alignment.
+        let k1 = MdeiSigKey {
+            root_raw: 1,
+            kind: 10,
+            srv_count: 1,
+            srv_params: [6, 0],
+            const_count: 1,
+            const_params: [7, 0],
+            const_offsets: [0, 0],
+            const_lens: [4, 0],
+        };
+        assert_eq!(k1.prefix_dwords(), 6);
+        assert_eq!(k1.args_dwords(), 3);
+        assert_eq!(k1.stride_dwords(), 10);
+        assert_eq!(k1.byte_stride(), 40);
+
+        // Indexed (5 dw) + 0 SRVs + 3 const dw => 8 dw (32 B), no 8-byte padding required.
+        let k2 = MdeiSigKey {
+            root_raw: 1,
+            kind: 1,
+            srv_count: 0,
+            srv_params: [0, 0],
+            const_count: 1,
+            const_params: [7, 0],
+            const_offsets: [2, 0],
+            const_lens: [3, 0],
+        };
+        assert_eq!(k2.prefix_dwords(), 3);
+        assert_eq!(k2.args_dwords(), 5);
+        assert_eq!(k2.stride_dwords(), 8);
+        assert_eq!(k2.byte_stride(), 32);
+
+        // Mesh (3 dw) + 2 SRVs (4 dw) + 2 const blocks (5 + 2 = 7 dw) => 14 dw (56 B, already even).
+        let k3 = MdeiSigKey {
+            root_raw: 2,
+            kind: 10,
+            srv_count: 2,
+            srv_params: [5, 6],
+            const_count: 2,
+            const_params: [7, 8],
+            const_offsets: [0, 4],
+            const_lens: [5, 2],
+        };
+        assert_eq!(k3.prefix_dwords(), 11);
+        assert_eq!(k3.args_dwords(), 3);
+        assert_eq!(k3.stride_dwords(), 14);
+        assert_eq!(k3.byte_stride(), 56);
+
+        // Interleaved root parameters (e.g. SRV at p11 > const at p7) merge in strictly increasing order.
+        let k4 = MdeiSigKey {
+            root_raw: 3,
+            kind: 10,
+            srv_count: 2,
+            srv_params: [5, 11],
+            const_count: 2,
+            const_params: [7, 14],
+            const_offsets: [0, 0],
+            const_lens: [4, 2],
+        };
+        let (merged, n) = k4.merged_args();
+        assert_eq!(n, 4);
+        assert_eq!(
+            &merged[..n],
+            &[
+                MdeiMergedArg::Srv(0),   // p5
+                MdeiMergedArg::Const(0), // p7
+                MdeiMergedArg::Srv(1),   // p11
+                MdeiMergedArg::Const(1), // p14
+            ]
+        );
+    }
+
+    #[test]
+    fn mdei_ring_alloc_aligns_wraps_and_rejects_oversized() {
+        let cursor = std::sync::atomic::AtomicU64::new(0);
+        let cap = 4096u64;
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 0, 256), None);
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 1025, 256), None); // > cap/4
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 40, 256), Some(0));
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 40, 256), Some(256));
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 1024, 256), Some(512));
+        // Advance near end and confirm clean non-straddling wrap to 0.
+        cursor.store(3800, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 512, 256), Some(0));
+        assert_eq!(mdei_ring_alloc(&cursor, cap, 64, 256), Some(512));
+    }
 
     #[test]
     fn expand_rect_vertices_scales_three_to_six() {

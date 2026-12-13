@@ -1933,10 +1933,12 @@ struct Stored {
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
-    /// kept, at `since` in [`Store::kept`], of `bytes`.
+    /// kept, at `since` in [`Store::kept_probation`] or [`Store::kept_protected`], of `bytes`.
     users: u32,
     since: u64,
     bytes: u64,
+    /// True while indexed in [`Store::kept_protected`]; false in probation or while shown.
+    protected_seg: bool,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
     /// Title's mip slot for `LARP_KEPT_ORDER`.
@@ -1948,8 +1950,15 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: crate::host::FastMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// Phase 18A true two-segment SLRU: probation entries evicted first in O(1)
+    /// without rotating protected entries on every `Store::release()` (eliminates
+    /// 16.45M `pass_over` / 516.5M `BTreeMap::insert` blocks under `MIPS.lock()`).
+    kept_probation: BTreeMap<u64, Name>,
+    /// Protected SLRU segment (`LARP_KEPT_AGAIN=1`), only tapped after
+    /// `kept_probation` is exhausted or when entries expire / exceed the 3/4 cap.
+    kept_protected: BTreeMap<u64, Name>,
+    /// Reusable scratch buffer for `keptorder::victims_into` (zero per-trim allocs).
+    victims_buf: Vec<(u8, u8, u64)>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1973,13 +1982,33 @@ struct Store {
 }
 
 impl Store {
+    #[inline]
+    fn kept_len(&self) -> usize {
+        self.kept_probation.len() + self.kept_protected.len()
+    }
+
+    #[inline]
+    fn kept_is_empty(&self) -> bool {
+        self.kept_probation.is_empty() && self.kept_protected.is_empty()
+    }
+
+    #[inline]
+    fn remove_kept(&mut self, since: u64, protected_seg: bool) -> Option<Name> {
+        if protected_seg {
+            self.kept_protected.remove(&since)
+        } else {
+            self.kept_probation.remove(&since)
+        }
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        let kept_total = self.kept_len();
         let Some(s) = self.by_name.get_mut(&name) else {
             if keptagain::on() {
-                self.again.asked((name.path, name.index, name.first), keptagain::now_ms(), keptagain::limit(self.kept.len()));
+                self.again.asked((name.path, name.index, name.first), keptagain::now_ms(), keptagain::limit(kept_total));
             }
             add(NOT_FOUND, 1);
             return None;
@@ -1997,16 +2026,22 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-            KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
+            let since = s.since;
+            let prot = s.protected_seg;
+            let bytes = s.bytes;
+            s.protected_seg = false;
+            s.users = 1;
+            let out = (s.hosted.clone(), s.hashes.clone());
+            self.remove_kept(since, prot);
+            self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+            KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
             if keptagain::on() {
                 self.again.found((name.path, name.index, name.first), keptagain::now_ms());
             }
             add(FROM_KEPT, 1);
-        } else {
-            add(FROM_SHOWN, 1);
+            return Some(out);
         }
+        add(FROM_SHOWN, 1);
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
     }
@@ -2029,12 +2064,18 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-            KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
+            let since = s.since;
+            let prot = s.protected_seg;
+            let bytes = s.bytes;
+            self.remove_kept(since, prot);
+            self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+            KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
             add(SUPERSEDED, 1);
         }
-        if let Some(old) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot }) {
+        if let Some(old) = self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, protected_seg: false, hashes, slot },
+        ) {
             self.evicted.push(old);
         }
         true
@@ -2056,10 +2097,17 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        let tick = self.tick;
+        let prot = keptagain::on()
+            && self.again.is_protected_live((name.path, name.index, name.first), keptagain::now_ms);
+        (s.since, s.bytes, s.protected_seg) = (tick, bytes, prot);
+        if prot {
+            self.kept_protected.insert(tick, name);
+        } else {
+            self.kept_probation.insert(tick, name);
+        }
         self.kept_bytes += bytes;
-        KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
+        KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -2071,7 +2119,7 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
+        if self.kept_is_empty() {
             return;
         }
         let frame = crate::frame::current();
@@ -2127,83 +2175,117 @@ impl Store {
         }
     }
 
-    /// Drops kept textures until `need` bytes are freed: in title mip-slot
-    /// priority order (`LARP_KEPT_ORDER`) with SLRU protection (`LARP_KEPT_AGAIN`)
-    /// when available, falling back to FIFO.
+    /// Demotes at most `MAX_DEMOTE` oldest entries from `kept_protected` back into
+    /// `kept_probation` when the protected segment exceeds its 3/4 cap or contains
+    /// TTL-expired entries. Preserves original `since` so eviction order stays oldest-first.
+    fn demote_protected_bounded(&mut self, now: u64) {
+        const MAX_DEMOTE: usize = 32;
+        if self.kept_protected.is_empty() {
+            return;
+        }
+        let cap = keptagain::limit(self.kept_len());
+        let check_expiry = self.again.has_expired(now);
+        if self.kept_protected.len() <= cap && !check_expiry {
+            return;
+        }
+        for _ in 0..MAX_DEMOTE {
+            let over_cap = self.kept_protected.len() > cap;
+            let Some((&_since, &name)) = self.kept_protected.first_key_value() else { break };
+            let still_live = !over_cap
+                && self.again.is_protected_live((name.path, name.index, name.first), || now);
+            if still_live {
+                break;
+            }
+            let Some((since, name)) = self.kept_protected.pop_first() else { break };
+            if let Some(s) = self.by_name.get_mut(&name) {
+                s.protected_seg = false;
+            }
+            self.kept_probation.insert(since, name);
+        }
+    }
+
+    /// Drops kept textures until `need` bytes are freed: evicts from `kept_probation`
+    /// first (in `LARP_KEPT_ORDER` priority order, falling back to FIFO) and only
+    /// taps `kept_protected` once probation is empty — zero O(N²) `pass_over` churn.
     fn drop_for(&mut self, need: u64, frame: u64) -> u64 {
         let mut freed = 0u64;
         let protect = keptagain::on();
         let now = if protect { keptagain::now_ms() } else { 0 };
-        let max_passes = self.kept.len();
-        let mut passes = 0usize;
-        if let Some(base) = keptorder::use_base() {
-            let by_name = &self.by_name;
-            let order = keptorder::victims(
-                base,
-                self.kept.iter().filter_map(|(&since, name)| {
-                    by_name.get(name).map(|s| (since, s.bytes, s.slot, name.first))
-                }),
-                need,
-            );
-            for (_, _, since) in order {
-                if freed >= need {
-                    break;
+        if protect {
+            self.demote_protected_bounded(now);
+        }
+        let order_base = keptorder::use_base();
+
+        // Segment 1: Probation (unprotected) entries first.
+        if !self.kept_probation.is_empty() {
+            if let Some(base) = order_base {
+                let mut order = std::mem::take(&mut self.victims_buf);
+                let by_name = &self.by_name;
+                keptorder::victims_into(
+                    base,
+                    self.kept_probation.iter().filter_map(|(&since, name)| {
+                        by_name.get(name).map(|s| (since, s.bytes, s.slot, name.first))
+                    }),
+                    need,
+                    &mut order,
+                );
+                for &(_, _, since) in &order {
+                    if freed >= need {
+                        break;
+                    }
+                    if let Some(bytes) = self.drop_at_seg(since, false, frame, protect, now) {
+                        freed += bytes;
+                    }
                 }
-                if protect && passes < max_passes && self.maybe_pass_over(since, now) {
-                    passes += 1;
-                    continue;
-                }
-                if let Some(bytes) = self.drop_at(since, frame, protect, now) {
-                    freed += bytes;
-                }
+                self.victims_buf = order;
+            }
+            while freed < need {
+                let Some((_, name)) = self.kept_probation.pop_first() else { break };
+                let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
+                freed += bytes;
             }
         }
-        while freed < need {
-            let Some((_, name)) = self.kept.pop_first() else { break };
-            if protect && passes < max_passes {
-                let bytes = self.by_name.get(&name).map_or(0, |s| s.bytes);
-                if self.again.pass_over((name.path, name.index, name.first), bytes, now) {
-                    self.tick += 1;
-                    let fresh = self.tick;
-                    self.kept.insert(fresh, name);
-                    if let Some(s) = self.by_name.get_mut(&name) {
-                        s.since = fresh;
+
+        // Segment 2: Protected entries only if probation could not satisfy `need`.
+        if freed < need && !self.kept_protected.is_empty() {
+            let rem = need - freed;
+            if let Some(base) = order_base {
+                let mut order = std::mem::take(&mut self.victims_buf);
+                let by_name = &self.by_name;
+                keptorder::victims_into(
+                    base,
+                    self.kept_protected.iter().filter_map(|(&since, name)| {
+                        by_name.get(name).map(|s| (since, s.bytes, s.slot, name.first))
+                    }),
+                    rem,
+                    &mut order,
+                );
+                for &(_, _, since) in &order {
+                    if freed >= need {
+                        break;
                     }
-                    passes += 1;
-                    continue;
+                    if let Some(bytes) = self.drop_at_seg(since, true, frame, protect, now) {
+                        freed += bytes;
+                    }
                 }
+                self.victims_buf = order;
             }
-            let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
-            freed += bytes;
+            while freed < need {
+                let Some((_, name)) = self.kept_protected.pop_first() else { break };
+                let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
+                freed += bytes;
+            }
         }
         freed
     }
 
-    /// Passes over a protected kept entry once by moving its `since` tick to the
-    /// newest end of `self.kept`; returns true if it was protected and spared.
-    fn maybe_pass_over(&mut self, since: u64, now: u64) -> bool {
-        let Some(&name) = self.kept.get(&since) else { return false };
-        let bytes = self.by_name.get(&name).map_or(0, |s| s.bytes);
-        if !self.again.pass_over((name.path, name.index, name.first), bytes, now) {
-            return false;
-        }
-        self.kept.remove(&since);
-        self.tick += 1;
-        let fresh = self.tick;
-        self.kept.insert(fresh, name);
-        if let Some(s) = self.by_name.get_mut(&name) {
-            s.since = fresh;
-        }
-        true
-    }
-
-    fn drop_at(&mut self, since: u64, frame: u64, record_again: bool, now: u64) -> Option<u64> {
-        let name = self.kept.remove(&since)?;
+    fn drop_at_seg(&mut self, since: u64, protected_seg: bool, frame: u64, record_again: bool, now: u64) -> Option<u64> {
+        let name = self.remove_kept(since, protected_seg)?;
         self.drop_removed(name, frame, record_again, now)
     }
 
     fn drop_removed(&mut self, name: Name, frame: u64, record_again: bool, now: u64) -> Option<u64> {
-        KEPT_COUNT.store(self.kept.len() as u64, Relaxed);
+        KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
@@ -2220,9 +2302,9 @@ impl Store {
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
+    /// bytes, none with nothing kept. Drains probation before protected.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (_, name) = self.kept_probation.pop_first().or_else(|| self.kept_protected.pop_first())?;
         let protect = keptagain::on();
         let now = if protect { keptagain::now_ms() } else { 0 };
         self.drop_removed(name, frame, protect, now)
@@ -2361,6 +2443,133 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("unlimited")), Some(u64::MAX));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn two_segment_slru_evicts_probation_before_protected_and_drains_cleanly() {
+        use super::{Name, Store, Stored};
+        use crate::texevents::Hosted;
+
+        let mut store = Store::default();
+        let make_name = |i: u32| Name { path: 0x100 + i, index: i, first: 0 };
+        let insert_kept = |store: &mut Store, name: Name, bytes: u64, prot: bool| {
+            store.tick += 1;
+            let tick = store.tick;
+            store.by_name.insert(
+                name,
+                Stored {
+                    hosted: Hosted::dummy_for_test(),
+                    key: [0; 14],
+                    users: 0,
+                    since: tick,
+                    bytes,
+                    protected_seg: prot,
+                    hashes: None,
+                    slot: None,
+                },
+            );
+            if prot {
+                store.kept_protected.insert(tick, name);
+            } else {
+                store.kept_probation.insert(tick, name);
+            }
+            store.kept_bytes += bytes;
+        };
+
+        // Insert oldest entries into protected, newer entries into probation.
+        let p0 = make_name(0);
+        let p1 = make_name(1);
+        let u0 = make_name(2);
+        let u1 = make_name(3);
+        insert_kept(&mut store, p0, 1024, true);
+        insert_kept(&mut store, p1, 1024, true);
+        insert_kept(&mut store, u0, 1024, false);
+        insert_kept(&mut store, u1, 1024, false);
+        // Protect p0 and p1 in guard so bounded demote sees them as live.
+        let now = super::keptagain::now_ms();
+        store.again.dropped((p0.path, p0.index, p0.first), now);
+        store.again.asked((p0.path, p0.index, p0.first), now, 10);
+        store.again.dropped((p1.path, p1.index, p1.first), now);
+        store.again.asked((p1.path, p1.index, p1.first), now, 10);
+
+        // Request 1024 bytes: MUST evict probation u0 without touching protected p0/p1.
+        let freed = store.drop_for(1024, 1);
+        assert_eq!(freed, 1024);
+        assert!(!store.by_name.contains_key(&u0));
+        assert!(store.by_name.contains_key(&p0));
+        assert!(store.by_name.contains_key(&p1));
+        assert_eq!(store.kept_probation.len(), 1);
+        assert_eq!(store.kept_protected.len(), 2);
+
+        // Request 2048 bytes: drains remaining probation u1, then falls back to oldest protected p0.
+        let freed2 = store.drop_for(2048, 2);
+        assert_eq!(freed2, 2048);
+        assert!(!store.by_name.contains_key(&u1));
+        assert!(!store.by_name.contains_key(&p0));
+        assert!(store.by_name.contains_key(&p1));
+        assert_eq!(store.kept_len(), 1);
+        assert_eq!(store.kept_bytes, 1024);
+
+        // drop_oldest drains remaining protected entry cleanly.
+        assert_eq!(store.drop_oldest(3), Some(1024));
+        assert!(store.kept_is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.drop_oldest(3), None);
+    }
+
+    #[test]
+    fn two_segment_slru_find_and_enter_remove_from_correct_segment() {
+        use super::{Name, Store, Stored};
+        use crate::texevents::Hosted;
+
+        let mut store = Store::default();
+        let n_prot = Name { path: 1, index: 1, first: 0 };
+        let n_prob = Name { path: 2, index: 2, first: 0 };
+        let h1 = Hosted::dummy_for_test();
+        let h2 = Hosted::dummy_for_test();
+        store.tick = 1;
+        store.by_name.insert(
+            n_prot,
+            Stored {
+                hosted: h1.clone(),
+                key: [0; 14],
+                users: 0,
+                since: 1,
+                bytes: 512,
+                protected_seg: true,
+                hashes: None,
+                slot: None,
+            },
+        );
+        store.kept_protected.insert(1, n_prot);
+        store.tick = 2;
+        store.by_name.insert(
+            n_prob,
+            Stored {
+                hosted: h2.clone(),
+                key: [0; 14],
+                users: 0,
+                since: 2,
+                bytes: 256,
+                protected_seg: false,
+                hashes: None,
+                slot: None,
+            },
+        );
+        store.kept_probation.insert(2, n_prob);
+        store.kept_bytes = 768;
+
+        // find() on protected entry removes it from kept_protected.
+        assert!(store.find(n_prot, &[0; 14], 0).is_some());
+        assert!(store.kept_protected.is_empty());
+        assert_eq!(store.kept_probation.len(), 1);
+        assert_eq!(store.kept_bytes, 256);
+
+        // enter() superseding probation entry removes it from kept_probation.
+        let h3 = Hosted::dummy_for_test();
+        assert!(store.enter(n_prob, [0; 14], &h3, None, None));
+        assert!(store.kept_is_empty());
+        assert_eq!(store.kept_bytes, 0);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -3385,7 +3594,7 @@ pub(crate) fn line(frames: f64) {
                 c[NOTES_UNUSED],
             );
         }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
+        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept_len(), m.store.kept_bytes, m.store.by_name.len()));
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {

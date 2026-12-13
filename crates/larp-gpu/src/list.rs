@@ -290,7 +290,7 @@ pub fn direct_list_hooks() -> DirectListHooks {
 /// Use this for GPU execution calls (draw, dispatch, execute_indirect);
 /// pure state setters use [`with_state_only`] / [`with_state_no_cut`].
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(mut list) = ensure_host(this) else { return };
+    let Some(mut list) = ensure_host_for_state(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -305,7 +305,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
             if !rt_trace_cut(this) {
                 crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
             }
-            let Some(after) = ensure_host(this) else { return };
+            let Some(after) = ensure_host_for_state(this) else { return };
             list = after;
             guard = state.borrow_mut();
         } else {
@@ -325,7 +325,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// `&mut State` but never execute a draw/dispatch (no RT trace cut check).
 #[inline]
 pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = ensure_host(this) else { return };
+    let Some(list) = ensure_host_for_state(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -407,7 +407,20 @@ fn ours(this: This) -> bool {
     table == LIST_FUNCTIONS.0.as_ptr().cast() || table == NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
 }
 
+/// Flushes any pending MDEI indirect-draw run buffered in `list.state` onto
+/// `list.host` before any non-indirect GPU command, list split, or close.
+#[inline(always)]
+fn flush_pending_mdei(list: &List) {
+    if let Some(host) = list.host.as_ref() {
+        let mut state = list.state.borrow_mut();
+        if state.has_pending_mdei() {
+            state.flush_mdei(host);
+        }
+    }
+}
+
 fn split_here(list: &mut List) -> bool {
+    flush_pending_mdei(list);
     let Some(current) = ensure_host_mut(list) else {
         return false;
     };
@@ -512,11 +525,8 @@ fn ensure_host_mut(list: &mut List) -> Option<&crate::host::HostList> {
     list.host.as_ref()
 }
 
-/// Returns the host list behind `this`, lazily materializing an open `HostList`
-/// on first recording use so pre-allocated title lists that are immediately
-/// closed and never reset consume zero D3D12 command lists or private RAM.
 #[inline]
-fn ensure_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
+fn ensure_host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -526,6 +536,17 @@ fn ensure_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
         materialize_host_mut(list);
     }
     list.host.as_ref()
+}
+
+/// Returns the host list behind `this`, lazily materializing an open `HostList`
+/// on first recording use so pre-allocated title lists that are immediately
+/// closed and never reset consume zero D3D12 command lists or private RAM.
+#[inline]
+fn ensure_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = ensure_host_for_state(this)?;
+    // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
+    flush_pending_mdei(unsafe { &*this.cast::<List>() });
+    Some(host)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -565,6 +586,8 @@ pub(crate) fn with_recording<R>(
     }
     let host = list.host.as_ref()?;
     let mut state = list.state.borrow_mut();
+    state.flush_mdei(host);
+    host.note_prior_indirect_hazard();
     Some(f(host, &mut state))
 }
 
@@ -1243,6 +1266,7 @@ fn cut(this: This, wait: ValueWait) {
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     waited_at(&wait, list.kind);
+    flush_pending_mdei(list);
     // A wait before any GPU command in this part (lazy host open or deferred
     // `end_at_write`) needs no host list: attach directly to `list.gate`.
     let Some(current) = list.host.as_ref() else {
@@ -1361,6 +1385,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    flush_pending_mdei(list);
     // Join consecutive bottom-of-pipe writes onto the preceding `ends_at_write`
     // part without materializing an empty intermediate HostList.
     if list.gate.is_empty()
@@ -1805,6 +1830,10 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        flush_pending_mdei(unsafe { &*this.cast::<List>() });
+    }
     if let Some(host) = host_list(this) {
         host.close_title();
     }
@@ -2028,6 +2057,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = ensure_host(this)
         && !barriers.is_null()
     {
+        list.note_barrier_after_write();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         thread_local! {
@@ -2277,6 +2307,7 @@ extern "system" fn copy_buffer_region(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.bump_indirect_epoch();
+        list.note_prior_indirect_hazard();
         if !crate::rt::size_copied(list, to as usize, from as usize, len)
             && !copy_owned(list, to as u64, from as u64, len)
         {
@@ -2332,6 +2363,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::buffer_bytes(src),
     ) {
         list.bump_indirect_epoch();
+        list.note_prior_indirect_hazard();
         if !copy_owned(list, to as u64, from as u64, a.min(b)) {
             list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
         }
@@ -2375,6 +2407,7 @@ extern "system" fn copy_texture_region(
         return;
     };
     let Some(to) = crate::resource::host_resource(dst.resource) else {
+        list.note_prior_indirect_hazard();
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
         // title's buffer (`HostList::defer_read_back`).
@@ -2920,6 +2953,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         list.bump_indirect_epoch();
+        list.note_prior_indirect_hazard();
         if !copy_owned(list, dst, src, len) {
             let len = len as usize;
             list.defer(move || {
@@ -3117,6 +3151,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = ensure_host(this) {
+        list.note_barrier_after_write();
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -3858,6 +3893,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = ensure_host(this)
     {
+        list.note_barrier_after_write();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
