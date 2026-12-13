@@ -27,6 +27,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -65,10 +66,27 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+/// Fast lock-free pointer cache for `by_offset`:
+/// `UNINIT_PTR` (1) = uninitialized, `null` = unsupported, non-null = `&'static ByOffset`.
+const UNINIT_PTR: usize = 1;
+static BY_OFFSET_FAST: AtomicPtr<ByOffset> = AtomicPtr::new(UNINIT_PTR as *mut ByOffset);
+
 /// Asked of the host device once, and said.
+#[inline(always)]
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
+    let ptr = BY_OFFSET_FAST.load(Ordering::Acquire);
+    if ptr as usize != UNINIT_PTR {
+        // SAFETY: once published, `ptr` is either null or points to `&'static ByOffset` inside `BY_OFFSET`.
+        return unsafe { ptr.as_ref() };
+    }
+    by_offset_init(device)
+}
+
+#[cold]
+#[inline(never)]
+fn by_offset_init(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
-    BY_OFFSET
+    let res = BY_OFFSET
         .get_or_init(|| {
             if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
                 tracing::info!(
@@ -82,6 +100,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             // SAFETY: writes `options` of the given size.
             let asked =
                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+            let ser_actually_reorders = asked.is_ok() && options[0] != 0 && !crate::hostcaps::pretend_pascal();
             let supported = asked.is_ok() && options[1] != 0 && !crate::hostcaps::pretend_pascal();
             let mut raw: *mut c_void = std::ptr::null_mut();
             // SAFETY: a live device; `raw` takes a reference of its own.
@@ -95,6 +114,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 device15 = device15.is_some(),
                 asked = ?asked.as_ref().err(),
                 supported,
+                ser_actually_reorders,
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
             );
@@ -108,7 +128,10 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
             let create = unsafe { *(*device.as_raw().cast::<*const TryCreate>()).add(index) };
             Some(ByOffset { device, create })
         })
-        .as_ref()
+        .as_ref();
+    let published = res.map_or(std::ptr::null_mut(), |r| (r as *const ByOffset).cast_mut());
+    BY_OFFSET_FAST.store(published, Ordering::Release);
+    res
 }
 
 /// Whether `ID3D12Device15::TryCreateShaderResourceView` with
