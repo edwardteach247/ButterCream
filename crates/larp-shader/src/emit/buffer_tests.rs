@@ -282,6 +282,8 @@ mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            user_data_reg: l.user_data_reg,
+            packed_t252: l.packed_t252,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();

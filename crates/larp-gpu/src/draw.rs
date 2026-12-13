@@ -1986,10 +1986,12 @@ struct Built {
     chunk: usize,
     offset: u64,
     /// Cached materialized copy of `words` with `bytes[0..64]` entries marked in
-    /// `slot_mask` replaced by single-slot SRVs for `every_slot`/`slot_bits` binds.
+    /// `slot_mask` replaced by single-slot SRVs for `every_slot`/`slot_bits` binds
+    /// and/or packed shift bits `28..30` stripped when `slot_stripped` is true.
     slot_chunk: usize,
     slot_offset: u64,
     slot_mask: u64,
+    slot_stripped: bool,
     slot_words: Vec<u32>,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
@@ -2004,6 +2006,57 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// Phase 20B: true iff any non-heap word in `words[..word_len]` carries a packed
+    /// `(shift >> 2)` or `TABLE_STRUCTURE` tag in bits `28..30` (`LARP_PACKED_T252=1`).
+    /// Unpacked HLSL replacement shaders (`!t.host.packed_t252`) strip bits `28..30`
+    /// only when this flag is true, keeping 97%+ of tables on the zero-copy fast path.
+    has_packed_shift: bool,
+}
+
+const PACKED_SHIFT_BITS: u32 =
+    (3 << larp_shader::emit::TABLE_SHIFT_SHIFT) | larp_shader::emit::TABLE_STRUCTURE;
+
+#[inline(always)]
+fn packed_t252_fast() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    let on = larp_shader::emit::packed_t252_enabled();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline(always)]
+fn pack_table_word(host: &crate::descriptor::host::HostHeap, word: u32, pack_t252: bool) -> u32 {
+    if !pack_t252 || (word as i32) < 0 {
+        return word;
+    }
+    let sh = host.shift_of(word);
+    if sh == 0 {
+        return word;
+    }
+    if sh == larp_shader::emit::SHIFT_STRUCTURE {
+        word | larp_shader::emit::TABLE_STRUCTURE
+    } else {
+        word | (((sh >> 2) & 3) << larp_shader::emit::TABLE_SHIFT_SHIFT)
+    }
+}
+
+#[inline(always)]
+fn unpack_table_slot(word: u32) -> u32 {
+    if word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+        word
+    } else {
+        word & larp_shader::emit::TABLE_SLOT_MASK
+    }
+}
+
+#[inline(always)]
+fn word_has_packed_shift(word: u32) -> bool {
+    (word & larp_shader::emit::CONSTANTS_IN_HEAP) == 0 && (word & PACKED_SHIFT_BITS) != 0
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2403,6 +2456,7 @@ impl Built {
         reuse_built_vec(&mut self.records);
         reuse_built_vec(&mut self.found);
         reuse_built_vec(&mut self.slot_words);
+        self.has_packed_shift = false;
     }
 
     /// Releases only oversized outlier capacities without clearing active
@@ -10815,6 +10869,7 @@ impl State {
                 _ => 0,
             };
             let needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
+            let strip_packed = !t.host.packed_t252;
             // Fast path: table already stands under `now` and owes no work for `reads`.
             // Keeps the single `&Built` lookup live for the common un-twinned/un-viewed path,
             // avoiding `lent` swap, `stand()`, and a redundant second `built_ref` lookup.
@@ -10838,10 +10893,11 @@ impl State {
                 {
                     let owed = b.owed;
                     let len = b.word_len;
+                    let needs_strip = strip_packed && b.has_packed_shift;
                     let no_byte_slots = !needs_slot_views
                         || b.bytes.is_empty()
                         || bytes_disjoint_from_slot_views(b, table_plan, reads);
-                    let simple = no_byte_slots && table_plan.half_dwords.is_empty();
+                    let simple = !needs_strip && no_byte_slots && table_plan.half_dwords.is_empty();
                     let placed_if_simple = if simple && reach as usize <= len {
                         Some(Placed {
                             slot,
@@ -10850,10 +10906,26 @@ impl State {
                             chunk: b.chunk,
                             offset: b.offset,
                         })
+                    } else if needs_strip
+                        && no_byte_slots
+                        && b.slot_chunk != 0
+                        && b.slot_mask == 0
+                        && b.slot_stripped
+                        && table_plan.half_dwords.is_empty()
+                        && reach as usize <= len
+                    {
+                        Some(Placed {
+                            slot,
+                            source: Source::SlotTable(at),
+                            len,
+                            chunk: b.slot_chunk,
+                            offset: b.slot_offset,
+                        })
                     } else if needs_slot_views
                         && !no_byte_slots
                         && b.bytes.len() <= 64
                         && b.slot_chunk != 0
+                        && b.slot_stripped == needs_strip
                         && table_plan.half_dwords.is_empty()
                         && reach as usize <= len
                     {
@@ -10875,7 +10947,7 @@ impl State {
                                 need_mask |= 1u64 << bi;
                             }
                         }
-                        if need_mask == 0 {
+                        if need_mask == 0 && !needs_strip {
                             Some(Placed {
                                 slot,
                                 source: Source::Table(at),
@@ -10940,6 +11012,7 @@ impl State {
                 };
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, stand_reads, stand_stores, &mut built, stage_ctx_cache);
                 let stood_placed = if stood.is_some()
+                    && !(strip_packed && built.has_packed_shift)
                     && (!needs_slot_views
                         || built.bytes.is_empty()
                         || bytes_disjoint_from_slot_views(&built, table_plan, reads))
@@ -11028,7 +11101,9 @@ impl State {
                     }
                 }
             }
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let needs_strip = strip_packed && built.has_packed_shift;
+            let pack_t252 = packed_t252_fast();
+            if !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 let c = built.chunk;
                 if first_chunk == 0 {
                     first_chunk = c;
@@ -11037,10 +11112,10 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: c, offset: built.offset });
             } else if twins.is_empty()
-                && !viewed.is_empty()
                 && reach as usize <= len
-                && bytes_len <= 64
+                && (viewed.is_empty() || bytes_len <= 64)
                 && built.slot_chunk != 0
+                && built.slot_stripped == needs_strip
                 && viewed_mask == built.slot_mask
             {
                 let c = built.slot_chunk;
@@ -11063,6 +11138,13 @@ impl State {
                 let start = words.len();
                 words.extend_from_slice(built.word_slice());
                 words.resize(start + len.max(reach as usize), host.title_null());
+                if needs_strip {
+                    for w in &mut words[start..start + len] {
+                        if (*w as i32) >= 0 {
+                            *w &= larp_shader::emit::TABLE_SLOT_MASK;
+                        }
+                    }
+                }
                 // Each twin made readable as the kind the layout names its
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
@@ -11085,7 +11167,7 @@ impl State {
                         };
                         let word = self.twin_entry(list, host, heap_key, view, twin, kind, stores)?;
                         if let Some(w) = words.get_mut(start + *k as usize) {
-                            *w = word;
+                            *w = if strip_packed { word } else { pack_table_word(host, word, pack_t252) };
                         }
                     }
                 }
@@ -11095,10 +11177,10 @@ impl State {
                 for &(k, kind, raw) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, raw, stores)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
-                        *w = word;
+                        *w = if strip_packed { word } else { pack_table_word(host, word, pack_t252) };
                     }
                 }
-                if twins.is_empty() && !viewed.is_empty() && reach as usize <= len && bytes_len <= 64 {
+                if twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
                     let (chunk, offset) = self.put(list, heap_key, host, &words[start..start + len])?;
                     let b = self.built_existing_mut(compute, at);
                     b.slot_words.clear();
@@ -11106,6 +11188,7 @@ impl State {
                     b.slot_chunk = chunk;
                     b.slot_offset = offset;
                     b.slot_mask = viewed_mask;
+                    b.slot_stripped = needs_strip;
                     words.truncate(start);
                     if first_chunk == 0 {
                         first_chunk = chunk;
@@ -11212,7 +11295,7 @@ impl State {
                     Source::SlotTable(table) => &self.built_ref(compute, table).slot_words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |slot| host.cpu(unpack_table_slot(slot)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = if target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
@@ -11283,6 +11366,7 @@ impl State {
         use crate::tablefill::{self, N};
         let mut touched_counts = false;
         let list_id = list.id();
+        let pack_t252 = packed_t252_fast();
         let stands = built.made
             && built.part == self.part
             && built.list == list_id
@@ -11409,7 +11493,7 @@ impl State {
                     }
                     let own = Own::of(old);
                     let kept = (same_record && own != Own::Place)
-                        .then(|| (own, built.words[k as usize]));
+                        .then(|| (own, unpack_table_slot(built.words[k as usize])));
                     let parsed = if in_range.is_some() {
                         crate::descriptor::parse_raw_record(record)
                     } else {
@@ -11520,11 +11604,16 @@ impl State {
                     } else {
                         lasts_mask |= entry.lasts.mask_bit();
                     }
-                    changed |= entry.word != built.words[k as usize];
-                    built.words[k as usize] = entry.word;
+                    let packed = pack_table_word(host, entry.word, pack_t252);
+                    changed |= packed != built.words[k as usize];
+                    built.words[k as usize] = packed;
                     built.records[i] = record;
                     built.entries[i] = walked(old, &entry, is_bytes);
                 }
+                built.has_packed_shift = pack_t252
+                    && built.entries.iter().any(|&e| {
+                        word_has_packed_shift(built.words[(e & tablefill::INDEX) as usize])
+                    });
                 if bytes_dirty {
                     built.clear_bytes();
                     for idx in 0..built.entries.len() {
@@ -11600,6 +11689,7 @@ impl State {
                 }
                 built.owed = 0;
                 let mut lasts_mask = 0u8;
+                let mut has_packed_shift = false;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
                 let all_in_heap = count <= in_heap;
@@ -11710,11 +11800,14 @@ impl State {
                     } else {
                         lasts_mask |= entry.lasts.mask_bit();
                     }
-                    built.words[k as usize] = entry.word;
+                    let packed = pack_table_word(host, entry.word, pack_t252);
+                    has_packed_shift |= word_has_packed_shift(packed);
+                    built.words[k as usize] = packed;
                     built.at[k as usize] = i as u16 + 1;
                     built.records.push(record);
                     built.entries[i] = walked(e, &entry, is_bytes);
                 }
+                built.has_packed_shift = has_packed_shift;
                 built.lasts_mask = lasts_mask;
                 if built.owed == 0 {
                     built.owing_lo = 0;
@@ -11756,6 +11849,7 @@ impl State {
             let mut owing_hi = 0usize;
             let mut changed = false;
             let mut new_domains = 0u8;
+            let mut has_packed_shift = false;
             for (i, e) in built.entries.iter_mut().enumerate() {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
@@ -11774,7 +11868,7 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    own => Some((own, unpack_table_slot(*word))),
                 };
                 // Both transient (immutable after fill) and standing persistent tables
                 // (`built.writes == writes`) already cached their 32-byte records in `built.records`.
@@ -11805,8 +11899,10 @@ impl State {
                     return None;
                 };
                 new_domains |= entry.domain;
-                changed |= entry.word != *word;
-                *word = entry.word;
+                let packed = pack_table_word(host, entry.word, pack_t252);
+                has_packed_shift |= word_has_packed_shift(packed);
+                changed |= packed != *word;
+                *word = packed;
                 let next_e = walked(*e, &entry, false);
                 *e = next_e;
                 if next_e & OWED != 0 {
@@ -11825,6 +11921,7 @@ impl State {
                     lasts_mask |= Lasts::mask_bit_of(next_e);
                 }
             }
+            built.has_packed_shift = has_packed_shift;
             built.stage_domains = new_domains;
             built.lasts_mask = lasts_mask;
             if built.owed == 0 {
@@ -12021,7 +12118,7 @@ impl State {
             let stage_ctx = crate::descriptor::stage::StageLookupCtx::capture(crate::descriptor::stage::moved_domains());
             self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, true, None, None, stage_ctx, None)
                 .filter(|e| e.own == Own::of(old))
-                .map(|e| e.word)
+                .map(|e| pack_table_word(host, e.word, packed_t252_fast()))
         };
         tablefill::add(N::CarryCompared, 1);
         if found == Some(word) {
@@ -12082,6 +12179,7 @@ impl State {
         // `built.writes == writes`): a staging slot already named by this live list shows the exact
         // same view (and `is_texture`) until `self.live.end()`, so a ready hit in `self.seen`
         // skips record decoding and `TABLE`/`PLACED_TABLE` lookup completely.
+        let word = unpack_table_slot(word);
         let numbered = stage_ctx.numbered(word);
         #[cfg(not(feature = "diagnostics"))]
         let mut pre_named = false;

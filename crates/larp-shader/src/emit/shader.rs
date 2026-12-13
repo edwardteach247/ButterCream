@@ -12,8 +12,13 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Where the shader reads its user data: `b0` in this space.
+/// Where the shader reads its user data: `b0` in this space (or `b1` for
+/// Pixel Shaders under unified `GlobalGfx`, [`PS_USER_DATA_REG`]).
 pub const USER_DATA_SPACE: u32 = 0;
+/// Pixel Shader user-data CBV register (`b1, space0`) under unified `GlobalGfx`
+/// (`LARP_GLOBAL_GFX_RS=1`), disjoint from VS/MS `b0, space0` so NVIDIA drivers
+/// never alias MS and PS constant banks (LarpCity #2811).
+pub const PS_USER_DATA_REG: u32 = 1;
 /// Where immediate samplers are bound: `s<n>` in this space.
 pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
@@ -23,21 +28,27 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// bound (`s0..s26, space2`) for unified global root signatures (`LARP_GLOBAL_ROOT_SIG=1`).
 pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
 
-/// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
-/// reads buffers through descriptors it picks from the view heap at an
-/// index it computes (SM 6.6 dynamic resources): a raw buffer of
-/// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
-/// element of the buffer view at heap slot `i` (0: none or not a buffer).
-/// The console's descriptor holds that stride and its hardware multiplies
-/// the element index by it; the program's code does not say it, and the
-/// used-resource list only names what tables hold. A shader that has this
-/// root SRV also tells the host that the buffer views of the whole heap
-/// must be ready when it runs, not only those its tables name.
+/// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] (fused `SLOT_META`):
+/// a raw buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps per view heap
+/// slot:
+/// - bits `0..26` ([`VIEW_STRIDE_BITS`]): bytes per element of the buffer view
+///   (0: none or not a buffer; console strides fit in 14 bits);
+/// - bits `27..28` ([`VIEW_SHIFT_MASK`]): `(raw_view_shift >> 2)` in `0..3`
+///   (`0, 4, 8, or 12` bytes by which a raw view begins before the console view);
+/// - bit `29` ([`VIEW_STRUCTURE`]): slot holds a host ray-tracing structure;
+/// - bit `30` ([`VIEW_SIGNED`]): signed (`SINT`) typed integer buffer view;
+/// - bit `31` ([`VIEW_INTEGER`]): typed integer buffer view (`UINT`/`SINT`).
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-/// Low bits of each [`SLOT_STRIDES`] dword holding the element stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Low bits of each [`SLOT_STRIDES`] dword holding the element stride (up to 128 MiB).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 27) - 1;
+/// Bit position of the 2-bit `(shift >> 2)` field inside [`SLOT_STRIDES`] (`SLOT_META`).
+pub const VIEW_SHIFT_SHIFT: u32 = 27;
+/// Mask of the 2-bit `(shift >> 2)` field inside [`SLOT_STRIDES`] (`SLOT_META`).
+pub const VIEW_SHIFT_MASK: u32 = 3 << VIEW_SHIFT_SHIFT;
+/// Bit of [`SLOT_STRIDES`] (`SLOT_META`) marking a host ray-tracing structure slot.
+pub const VIEW_STRUCTURE: u32 = 1 << 29;
 /// High bit of a [`SLOT_STRIDES`] dword: typed integer buffer view (`UINT`/`SINT`).
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) integer buffer format.
@@ -92,6 +103,19 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
+/// Pixel Shader's table-list SRV (`t247, space1`) under unified `GlobalGfx`
+/// (`LARP_GLOBAL_GFX_RS=1`), disjoint from primary stage `t252` and RTAS
+/// `t248..t251` so one `GlobalGfx` root signature serves both VS+PS and MS+PS.
+pub const SLOT_TABLES_PS: u8 = 247;
+
+/// Low 28 bits of a [`SLOT_TABLES`] / [`SLOT_TABLES_PS`] word: heap slot
+/// (when bit 31 is clear) or 16-byte heap offset (when bit 31 is set).
+pub const TABLE_SLOT_MASK: u32 = (1 << 28) - 1;
+/// Bit position of the 2-bit `(raw_view_shift >> 2)` packed into non-heap
+/// [`SLOT_TABLES`] words (`LARP_PACKED_T252=1`), eliminating dependent `t253` loads.
+pub const TABLE_SHIFT_SHIFT: u32 = 28;
+/// Bit 30 of a non-heap [`SLOT_TABLES`] word: marks a host ray-tracing structure slot.
+pub const TABLE_STRUCTURE: u32 = 1 << 30;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
@@ -606,24 +630,48 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// The user-data CBV register in [`USER_DATA_SPACE`] (`b1` for Pixel Shaders
+    /// under unified `GlobalGfx`, `b0` for all other stages).
+    #[inline]
+    pub fn user_data_reg(&self) -> u32 {
+        if self.pixel && super::global_gfx_rs_enabled() {
+            PS_USER_DATA_REG
+        } else {
+            0
+        }
+    }
+
+    /// The table-list root SRV register in [`ROOT_CBV_SPACE`] (`t247` for Pixel
+    /// Shaders under unified `GlobalGfx`, `t252` for all other stages).
+    #[inline]
+    pub fn tables_slot(&self) -> u8 {
+        if self.pixel && super::global_gfx_rs_enabled() {
+            SLOT_TABLES_PS
+        } else {
+            SLOT_TABLES
+        }
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
+        let reg = self.user_data_reg();
+        let r = self.m.i32(reg);
         let bind = [
-            self.m.i32(0),
-            self.m.i32(0),
+            r,
+            r,
             self.m.i32(USER_DATA_SPACE),
             self.m.i8(2), // CBV
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let block = self.entry;
-        let (i, f) = (self.m.i32(0), self.m.bool(false));
+        let f = self.m.bool(false);
         let h = self.op(
             block,
             "createHandleFromBinding",
             Attr::ReadNone,
             self.t.handle,
             217,
-            &[bind, i, f],
+            &[bind, r, f],
         );
         // The size is known in `finish`, which fixes this placeholder.
         self.annotate(block, h, 13, u32::MAX)
@@ -974,6 +1022,7 @@ impl Shader {
             let mut cbvs = None;
             let mut cbv_list = Vec::new();
             if self.user_data > 0 {
+                let ud_reg = self.user_data_reg();
                 let arr = self.m.array(self.user_data.next_multiple_of(4), self.t.i32);
                 let ty = self.m.named_struct("UserData", vec![arr]);
                 let p = self.m.ptr(ty);
@@ -983,7 +1032,7 @@ impl Shader {
                     Some(self.m.md_value(u)),
                     Some(empty),
                     Some(i32c(&mut self, USER_DATA_SPACE)),
-                    Some(i32c(&mut self, 0)),
+                    Some(i32c(&mut self, ud_reg)),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, ud_size)),
                     None,
@@ -992,7 +1041,7 @@ impl Shader {
                 bindings.push(Binding {
                     kind: 2,
                     space: USER_DATA_SPACE,
-                    register: 0,
+                    register: ud_reg,
                     dxil_kind: 13,
                 });
             }

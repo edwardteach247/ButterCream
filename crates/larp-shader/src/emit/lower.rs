@@ -339,6 +339,11 @@ pub(crate) struct Lowered {
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
+    /// Register index of the user-data CBV (`0` for `b0, space0`; `PS_USER_DATA_REG` for PS under `GlobalGfx`).
+    pub user_data_reg: u8,
+    /// True when the emitted shader expects packed `(shift >> 2)` in `SLOT_TABLES` / `SLOT_TABLES_PS`
+    /// bits 28..29 and fused shift bits in `SLOT_STRIDES` (`LARP_PACKED_T252=1`).
+    pub packed_t252: bool,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
@@ -1445,6 +1450,18 @@ struct Lower<'a> {
     /// so consecutive independent reductions share one `group_sync` barrier pair.
     pending_active: Vec<PendingActive>,
     pending_active_block: usize,
+    pending_active_ir: usize,
+    /// Per IR block: true iff the block lies on any CFG cycle (SCC size > 1 or self-loop),
+    /// computed via exact Tarjan SCC so single-use ping-pong LDS banks are sound even on
+    /// irreducible CFGs (`LARP_PINGPONG_EXCHANGE`).
+    in_loop: Vec<bool>,
+    /// Pre-reserved single-use non-loop ping-pong exchange banks past bank 0:
+    /// `(next_bank, end_bank, bank_stride_dwords)`. Bank `k` (`1 <= k < end_bank`) sits at
+    /// `pair + k * bank_stride_dwords` and needs only ONE `group_sync` (no trailing sync).
+    exchange_pp: (u32, u32, u32),
+    /// Pre-reserved single-use non-loop ping-pong `gone_site` banks past bank 0:
+    /// `(next_bank, end_bank, bank_stride_dwords)`.
+    gone_pp: (u32, u32, u32),
     /// True whenever a console wave64 compute program is lowered onto host waves of 32
     /// (whether or not `halves` allocates a `wave_base()` LDS counter).
     wave_split: bool,
@@ -3161,15 +3178,110 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+/// Exact CFG cycle membership via Tarjan's strongly connected components: `in_loop[b]` is
+/// true iff block `b` belongs to an SCC of size > 1 or has a self-edge `b -> b`. Sound for
+/// arbitrary (including irreducible) CFGs; guarantees any `!in_loop[b]` block executes at
+/// most once per shader invocation.
+fn compute_in_loop_blocks(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut in_loop = vec![false; n];
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack = Vec::new();
+    let mut next_idx = 0usize;
+
+    let succs = |b: usize| -> [Option<usize>; 2] {
+        match p.blocks[b].exit {
+            Exit::Jump(t) => [Some(t), None],
+            Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+            Exit::End | Exit::Indirect => [None, None],
+        }
+    };
+
+    // Iterative Tarjan SCC so deep CFGs never risk stack overflow.
+    struct Frame {
+        v: usize,
+        edge: usize,
+    }
+    let mut call_stack: Vec<Frame> = Vec::new();
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        index[start] = next_idx;
+        low[start] = next_idx;
+        next_idx += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        call_stack.push(Frame { v: start, edge: 0 });
+        while let Some(top) = call_stack.last_mut() {
+            let v = top.v;
+            let s = succs(v);
+            if top.edge < 2 {
+                let e = top.edge;
+                top.edge += 1;
+                let Some(w) = s[e] else { continue };
+                if w >= n {
+                    continue;
+                }
+                if w == v {
+                    in_loop[v] = true;
+                }
+                if index[w] == usize::MAX {
+                    index[w] = next_idx;
+                    low[w] = next_idx;
+                    next_idx += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push(Frame { v: w, edge: 0 });
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(parent) = call_stack.last() {
+                    low[parent.v] = low[parent.v].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if comp.len() > 1 {
+                        for w in comp {
+                            in_loop[w] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    in_loop
+}
+
 /// Static CFG phase analysis proving a console wave64 compute program needs only its own
 /// `s_barrier`s under `LOCAL_WAVES` (`OceanDrive` `8fcedac`, hardened with per-op `CommAtomic(u8)`
-/// bitmask so mixing distinct commutative atomics without a barrier stays conservative).
-pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, group: u32) -> bool {
+/// bitmask and Phase 20C proven-injective lane-private `WriteOnly(u64)` stride partitioning).
+pub(super) fn auto_own_barriers(
+    p: &Program,
+    st: &Structured,
+    lds_dwords: u32,
+    threads: [u32; 3],
+) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Phase {
         Clean,
         ReadOnly,
         CommAtomic(u8),
+        /// Every LDS access in this phase is a `ds_write*` whose byte address is statically
+        /// proven injective in `(tid_x, tid_y)` with the exact same stride/partition key, so
+        /// distinct threads in the threadgroup never touch overlapping LDS bytes.
+        WriteOnly(u64),
         Dirty,
     }
     impl Phase {
@@ -3178,10 +3290,12 @@ pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, g
                 (Self::Clean, x) | (x, Self::Clean) => x,
                 (Self::ReadOnly, Self::ReadOnly) => Self::ReadOnly,
                 (Self::CommAtomic(a), Self::CommAtomic(b)) if a == b => Self::CommAtomic(a),
+                (Self::WriteOnly(a), Self::WriteOnly(b)) if a == b => Self::WriteOnly(a),
                 _ => Self::Dirty,
             }
         }
     }
+    let group = threads.iter().product::<u32>();
     if lds_dwords == 0 || group <= 32 {
         return false;
     }
@@ -3210,6 +3324,235 @@ pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, g
     if has_rtn_add && wave_local_with(p, st, true).is_err() {
         return false;
     }
+
+    // Build Value -> &Inst map for lane-private `ds_write*` address proofs (1D or 2D groups).
+    let tid_x = (threads[2] == 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
+        .flatten();
+    let tid_y = (threads[2] == 1 && threads[1] > 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(1)).map(|i| i.1))
+        .flatten();
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    if tid_x.is_some() {
+        for blk in p.blocks.iter().take(n) {
+            for inst in &blk.insts {
+                for &(reg, val) in &inst.writes {
+                    if matches!(reg, Reg::V(_)) {
+                        defs.insert(val, inst);
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct LinearTid {
+        sx: u32,
+        sy: u32,
+        off: u32,
+    }
+    fn eval_tid_expr(
+        v: Value,
+        tid_x: Value,
+        tid_y: Option<Value>,
+        threads: [u32; 3],
+        defs: &HashMap<Value, &Inst>,
+        depth: u32,
+    ) -> Option<LinearTid> {
+        if v == tid_x {
+            return Some(LinearTid { sx: 1, sy: 0, off: 0 });
+        }
+        if tid_y == Some(v) {
+            return Some(LinearTid { sx: 0, sy: 1, off: 0 });
+        }
+        if depth == 0 {
+            return None;
+        }
+        let inst = *defs.get(&v)?;
+        let Fields::Valu(val) = &inst.fields else {
+            return None;
+        };
+        if val.dpp.is_some() || val.sdwa.is_some() || val.clamp || val.omod != 0 {
+            return None;
+        }
+        let eval_op = |op: &Operand| -> Option<LinearTid> {
+            match *op {
+                Operand::Const(c) => crate::resource::inline(c).map(|off| LinearTid { sx: 0, sy: 0, off }),
+                Operand::Literal(off) => Some(LinearTid { sx: 0, sy: 0, off }),
+                Operand::Vector { reg, .. } => {
+                    let src = inst.read(Reg::V(reg))?;
+                    eval_tid_expr(src, tid_x, tid_y, threads, defs, depth - 1)
+                }
+                _ => None,
+            }
+        };
+        let add_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+            Some(LinearTid {
+                sx: a.sx.checked_add(b.sx)?,
+                sy: a.sy.checked_add(b.sy)?,
+                off: a.off.checked_add(b.off)?,
+            })
+        };
+        let scale_lin = |a: LinearTid, k: u32| -> Option<LinearTid> {
+            Some(LinearTid {
+                sx: a.sx.checked_mul(k)?,
+                sy: a.sy.checked_mul(k)?,
+                off: a.off.checked_mul(k)?,
+            })
+        };
+        let or_disjoint = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+            // Sound OR == ADD when one side is constant `k` strictly below the alignment of the
+            // other, OR when `a = tid_x * s` and `b = tid_y * sy` with `threads[0] * s <= sy`
+            // and `sy` is a power-of-two alignment.
+            let is_const = |x: LinearTid| x.sx == 0 && x.sy == 0;
+            let (var, cst) = if is_const(b) {
+                (a, b.off)
+            } else if is_const(a) {
+                (b, a.off)
+            } else {
+                // Check non-overlapping bitfields `tid_x << s0 | tid_y << s1`.
+                if a.sy == 0 && b.sx == 0 && a.off == 0 && b.off == 0 && b.sy.is_power_of_two() {
+                    let max_a = threads[0].checked_mul(a.sx)?;
+                    if max_a <= b.sy {
+                        return add_lin(a, b);
+                    }
+                }
+                if b.sy == 0 && a.sx == 0 && a.off == 0 && b.off == 0 && a.sy.is_power_of_two() {
+                    let max_b = threads[0].checked_mul(b.sx)?;
+                    if max_b <= a.sy {
+                        return add_lin(a, b);
+                    }
+                }
+                return None;
+            };
+            if cst == 0 {
+                return Some(var);
+            }
+            let align = cst.checked_add(1)?.next_power_of_two();
+            if var.sx % align == 0 && var.sy % align == 0 && var.off % align == 0 {
+                add_lin(var, LinearTid { sx: 0, sy: 0, off: cst })
+            } else {
+                None
+            }
+        };
+        match (inst.name(), &val.src[..]) {
+            ("v_mov_b32", [a]) => eval_op(a),
+            ("v_add_nc_u32" | "v_add_u32", [a, b]) => add_lin(eval_op(a)?, eval_op(b)?),
+            ("v_lshlrev_b32", [sh, a]) => {
+                let s = eval_op(sh)?;
+                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                    return None;
+                }
+                scale_lin(eval_op(a)?, 1u32 << s.off)
+            }
+            ("v_mul_lo_u32" | "v_mul_u32_u24", [a, b]) => {
+                let (la, lb) = (eval_op(a)?, eval_op(b)?);
+                if la.sx == 0 && la.sy == 0 {
+                    scale_lin(lb, la.off)
+                } else if lb.sx == 0 && lb.sy == 0 {
+                    scale_lin(la, lb.off)
+                } else {
+                    None
+                }
+            }
+            ("v_lshl_add_u32", [a, sh, b]) => {
+                let s = eval_op(sh)?;
+                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                    return None;
+                }
+                add_lin(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
+            }
+            ("v_lshl_or_b32", [a, sh, b]) => {
+                let s = eval_op(sh)?;
+                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                    return None;
+                }
+                or_disjoint(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
+            }
+            ("v_mad_u32_u24", [a, b, c]) => {
+                let (la, lb, lc) = (eval_op(a)?, eval_op(b)?, eval_op(c)?);
+                let prod = if la.sx == 0 && la.sy == 0 {
+                    scale_lin(lb, la.off)?
+                } else if lb.sx == 0 && lb.sy == 0 {
+                    scale_lin(la, lb.off)?
+                } else {
+                    return None;
+                };
+                add_lin(prod, lc)
+            }
+            ("v_or_b32", [a, b]) => or_disjoint(eval_op(a)?, eval_op(b)?),
+            _ => None,
+        }
+    }
+
+    let lane_private_write_key = |inst: &Inst| -> Option<u64> {
+        let tx = tid_x?;
+        let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+            return None;
+        };
+        if *gds {
+            return None;
+        }
+        let Operand::Vector { reg, .. } = (*addr)? else {
+            return None;
+        };
+        let addr_val = inst.read(Reg::V(reg))?;
+        let lin = eval_tid_expr(addr_val, tx, tid_y, threads, &defs, 10)?;
+        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+        let spans: [(u32, u32); 2] = match inst.name() {
+            "ds_write_b8" => [(single_off, 1), (0, 0)],
+            "ds_write_b16" => [(single_off, 2), (0, 0)],
+            "ds_write_b32" => [(single_off, 4), (0, 0)],
+            "ds_write_b64" => [(single_off, 8), (0, 0)],
+            "ds_write_b96" => [(single_off, 12), (0, 0)],
+            "ds_write_b128" => [(single_off, 16), (0, 0)],
+            "ds_write2_b32" => [(u32::from(*offset0) * 4, 4), (u32::from(*offset1) * 4, 4)],
+            "ds_write2_b64" => [(u32::from(*offset0) * 8, 8), (u32::from(*offset1) * 8, 8)],
+            _ => return None,
+        };
+        // Prove strict disjointness across all `(tid_x, tid_y)` in the threadgroup within 32 KiB
+        // LDS (no 16-bit address wrap), keyed by `(sx, sy)` so every write in the same phase
+        // shares one universal partition of `[0, 32768)`.
+        let (block_bytes, slot_width, max_tid_off) = if threads[1] == 1 {
+            if lin.sy != 0 || lin.sx == 0 {
+                return None;
+            }
+            let bb = threads[0].checked_mul(lin.sx)?;
+            let mt = (threads[0] - 1).checked_mul(lin.sx)?;
+            (bb, lin.sx, mt)
+        } else {
+            let (w, h) = (threads[0], threads[1]);
+            if lin.sx > 0 && lin.sy >= w.checked_mul(lin.sx)? {
+                let bb = h.checked_mul(lin.sy)?;
+                let mt = (h - 1).checked_mul(lin.sy)?.checked_add((w - 1).checked_mul(lin.sx)?)?;
+                (bb, lin.sx, mt)
+            } else if lin.sy > 0 && lin.sx >= h.checked_mul(lin.sy)? {
+                let bb = w.checked_mul(lin.sx)?;
+                let mt = (w - 1).checked_mul(lin.sx)?.checked_add((h - 1).checked_mul(lin.sy)?)?;
+                (bb, lin.sy, mt)
+            } else {
+                return None;
+            }
+        };
+        if block_bytes == 0 || block_bytes > 32_768 {
+            return None;
+        }
+        for (extra, width) in spans {
+            if width == 0 {
+                continue;
+            }
+            let total_off = lin.off.checked_add(extra)?;
+            let end_byte = total_off.checked_add(max_tid_off)?.checked_add(width)?;
+            if end_byte > 32_768 {
+                return None;
+            }
+            if (total_off % block_bytes).checked_add(width)? > slot_width {
+                return None;
+            }
+        }
+        Some((u64::from(lin.sx) << 32) | u64::from(lin.sy))
+    };
+
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
             LaneExit::Jump(t) => vec![t],
@@ -3234,7 +3577,10 @@ pub(super) fn auto_own_barriers(p: &Program, st: &Structured, lds_dwords: u32, g
                 LdsUse::Write if has_rtn_add && inst.name() == "ds_add_rtn_u32" => {
                     state.join(Phase::CommAtomic(1u8 << 0))
                 }
-                LdsUse::Write => return None,
+                LdsUse::Write => {
+                    let key = lane_private_write_key(inst)?;
+                    state.join(Phase::WriteOnly(key))
+                }
             };
             if state == Phase::Dirty {
                 return None;
@@ -3286,8 +3632,7 @@ pub(super) fn own_barriers_lds(
         return None;
     }
     let lds_dwords = cs.lds_bytes().max(super::by_hash::lds_bytes(&native.code).unwrap_or(0)) / 4;
-    let group = cs.threads.iter().product::<u32>();
-    auto_own_barriers(p, st, lds_dwords, group).then_some(lds_dwords)
+    auto_own_barriers(p, st, lds_dwords, cs.threads).then_some(lds_dwords)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4068,6 +4413,55 @@ pub fn global_root_sig_enabled() -> bool {
     on && !FORCE_SPACE0_SAMPLERS.with(|c| c.get())
 }
 
+/// Phase 20A: unified `GlobalGfx` root signature (`LARP_GLOBAL_GFX_RS`, default ON when
+/// `LARP_GLOBAL_ROOT_SIG` is on; `0`/`off`/`false` disables). Routes translated PS user data
+/// to `b1, space0` and PS table lists to `t247, space1` so VS+PS and MS+PS share ONE single
+/// 58-dword graphics root signature and NVIDIA PS no longer needs `USER_ZERO`.
+pub fn global_gfx_rs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_GLOBAL_GFX_RS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    });
+    on && global_root_sig_enabled()
+}
+
+/// Phase 20B: pack `(shift >> 2)` into unused bits 28..29 of `t252`/`t247` (`SLOT_TABLES`)
+/// words and fuse raw view shift into `t255` (`SLOT_STRIDES`, bits 27..28), eliminating `t253`
+/// (`SLOT_SHIFTS`) loads across all translated shaders (`LARP_PACKED_T252`, default ON).
+pub fn packed_t252_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PACKED_T252")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Phase 20C: dedicated single-use non-loop LDS banks for wave64-on-wave32 `exchange_halves`
+/// and `gone_site` (`LARP_PINGPONG_EXCHANGE`, default ON), eliminating 50% of `group_sync`
+/// barriers outside loops.
+pub fn pingpong_exchange_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PINGPONG_EXCHANGE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+/// Phase 20D: native SM 6.2 `dx.op.rawBufferStore.i16` for `buffer_store_short` on statically
+/// proven even byte offsets (`LARP_RAW_STORE_I16`, default ON).
+pub fn raw_store_i16_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RAW_STORE_I16")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 /// Phase 11A: native Wave32 compute retargeting (`LARP_WAVE32_NATIVE`, default ON;
 /// `0`/`off`/`false` disables). Eliminates `wave_base()` LDS barriers on 1D/flattened groups,
 /// auto-promotes proven-exact `wave_local` shaders before `without_early_outs`, fuses
@@ -4100,9 +4494,14 @@ fn user_zero_mode() -> UserZeroMode {
     static MODE: std::sync::OnceLock<UserZeroMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_USER_ZERO").ok().as_deref().map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("all") || v == "1" => UserZeroMode::AllGfx,
+        Some(v) if v.eq_ignore_ascii_case("ps") => UserZeroMode::PsOnly,
         Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => {
             UserZeroMode::Off
         }
+        // Phase 20A: under unified `GlobalGfx`, PS user data sits at `b1, space0` (disjoint
+        // from VS/MS `b0, space0`), removing the NVIDIA #2811 register-0 collision without
+        // needing `USER_ZERO` dynamic constant-buffer indirection.
+        _ if super::global_gfx_rs_enabled() => UserZeroMode::Off,
         _ => UserZeroMode::PsOnly,
     })
 }
@@ -4666,6 +5065,7 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_lanes: u32 = 1;
+        let mut exchange_pp: (u32, u32, u32) = (1, 1, 0);
         let mut wave_split = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
@@ -4673,6 +5073,13 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut gone_pp: (u32, u32, u32) = (1, 1, 0);
+        let in_loop = if matches!(x.native.io, StageIo::Cs(_)) && super::pingpong_exchange_enabled()
+        {
+            compute_in_loop_blocks(p)
+        } else {
+            vec![true; p.blocks.len()]
+        };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes().max(super::by_hash::lds_bytes(&x.native.code).unwrap_or(0)) / 4;
@@ -4859,7 +5266,19 @@ impl<'a> Lower<'a> {
                                         want_lanes /= 2;
                                     }
                                     exchange_lanes = want_lanes;
-                                    s.lds_dwords += 2 * exchange_lanes * waves;
+                                    let bank_stride = 2 * exchange_lanes * waves;
+                                    s.lds_dwords += bank_stride;
+                                    // Phase 20C: reserve up to 16 single-use non-loop ping-pong
+                                    // banks (capped at <= 256 extra dwords = 1 KiB so shared-mem
+                                    // occupancy never steps down) to eliminate trailing barriers.
+                                    if super::pingpong_exchange_enabled() && bank_stride > 0 {
+                                        let room = 8192u32.saturating_sub(s.lds_dwords).min(256);
+                                        let extra_banks = (room / bank_stride).min(16);
+                                        if extra_banks > 0 {
+                                            s.lds_dwords += extra_banks * bank_stride;
+                                            exchange_pp = (1, 1 + extra_banks, bank_stride);
+                                        }
+                                    }
                                 }
                                 // Generalized `v_readlane_b32` LDS batching (`G4`, OceanDrive):
                                 // give each lane read of the densest block its own dword per
@@ -4906,9 +5325,23 @@ impl<'a> Lower<'a> {
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
+            let left_now = if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() };
+            if group > 32 && !left_now.is_empty() {
+                let bank_stride = group.div_ceil(32);
                 gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(32);
+                s.lds_dwords += bank_stride;
+                if super::pingpong_exchange_enabled() && bank_stride > 0 {
+                    let non_loop_ask = left_now
+                        .iter()
+                        .filter(|l| ask.contains(&l.block) && !in_loop[l.block])
+                        .count() as u32;
+                    let room = 8192u32.saturating_sub(s.lds_dwords).min(256);
+                    let extra_banks = non_loop_ask.min(room / bank_stride).min(16);
+                    if extra_banks > 0 {
+                        s.lds_dwords += extra_banks * bank_stride;
+                        gone_pp = (1, 1 + extra_banks, bank_stride);
+                    }
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -5095,6 +5528,10 @@ impl<'a> Lower<'a> {
             exchange_lanes,
             pending_active: Vec::new(),
             pending_active_block: 0,
+            pending_active_ir: 0,
+            in_loop,
+            exchange_pp,
+            gone_pp,
             wave_split,
             halves,
             wave_base: None,
@@ -5507,6 +5944,7 @@ impl<'a> Lower<'a> {
         let rb = if float { self.as_int(r) } else { r };
         if self.pending_active.is_empty() {
             self.pending_active_block = c;
+            self.pending_active_ir = self.cur_ir;
         }
         self.pending_active.push(PendingActive { dst, op, float, rb });
         if self.pending_active.len() >= self.exchange_lanes as usize {
@@ -5515,8 +5953,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Emits ONE batched `group_sync` pair for all queued `Shape::Active` reductions and
-    /// populates their combined values in `self.vals`.
+    /// Emits ONE batched `group_sync` (or barrier pair when in a loop / out of single-use banks)
+    /// for all queued `Shape::Active` reductions and populates their combined values in `self.vals`.
     fn flush_active_exchanges(&mut self) {
         use super::wave::Op;
         if self.pending_active.is_empty() {
@@ -5524,11 +5962,12 @@ impl<'a> Lower<'a> {
         }
         let batch = std::mem::take(&mut self.pending_active);
         let at = self.pending_active_block;
+        let ir_b = self.pending_active_ir;
         let pairs: Vec<(V, V)> = if batch.len() == 1 {
             vec![self.exchange_halves(at, batch[0].rb)]
         } else {
             let slot = self.exchange.as_ref().expect("exchange active").0;
-            let pair = self.exchange_pair(slot);
+            let (pair, single_use) = self.exchange_bank_pair(at, slot, Some(ir_b));
             let cl = self.console_lane();
             let five = self.s.m.i32(5);
             let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -5559,7 +5998,9 @@ impl<'a> Lower<'a> {
                 let p1 = self.s.m.element(at, lds, hi_idx);
                 out.push((self.s.m.load(at, p0), self.s.m.load(at, p1)));
             }
-            self.group_sync(at);
+            if !single_use {
+                self.group_sync(at);
+            }
             out
         };
         let saved_cur = self.cur;
@@ -6121,6 +6562,8 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let global_samplers_mask = self.s.global_samplers;
         let wave_size = self.s.wave_size;
+        let user_data_reg = self.s.user_data_reg() as u8;
+        let packed_t252 = super::packed_t252_enabled();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -6139,6 +6582,8 @@ impl<'a> Lower<'a> {
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             user_data,
+            user_data_reg,
+            packed_t252,
             samplers: self.samplers,
             mesh_class: self.mesh_class,
             mesh_shape,
@@ -8316,6 +8761,33 @@ impl<'a> Lower<'a> {
             .unwrap_or(self.cur_ir)
     }
 
+    /// Resolves `(pair_base, single_use)` for an exchange at DXIL block `at`: when `at` belongs
+    /// to a non-loop IR block (`!in_loop[ir_b]`) and a pre-reserved single-use bank remains,
+    /// pops that unique bank so the caller can omit the trailing `group_sync` (`-50%` barriers).
+    fn exchange_bank_pair(&mut self, at: usize, slot: u32, known_ir: Option<usize>) -> (V, bool) {
+        let pair0 = self.exchange_pair(slot);
+        let ir_b = known_ir.or_else(|| {
+            if at == self.cur {
+                Some(self.cur_ir)
+            } else {
+                (0..self.tail.len())
+                    .find(|&b| self.tail[b] == Some(at) || self.block[b] == Some(at))
+            }
+        });
+        let (next, end, stride) = self.exchange_pp;
+        if let Some(b) = ir_b
+            && !self.in_loop.get(b).copied().unwrap_or(true)
+            && next < end
+            && stride > 0
+        {
+            self.exchange_pp.0 = next + 1;
+            let off = self.s.m.i32(next * stride);
+            let pair = self.s.m.bin(at, Bin::Add, pair0, off);
+            return (pair, true);
+        }
+        (pair0, false)
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
@@ -8337,7 +8809,7 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let (pair, single_use) = self.exchange_bank_pair(at, slot, None);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8352,14 +8824,15 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // the slots are written again only after every thread read them (omitted on single-use banks)
+        if !single_use {
+            self.group_sync(at);
+        }
         (lo, hi)
     }
 
     /// Fused two-dword exchange (`exchange_lanes >= 2`): exchanges `(a, b)` simultaneously in
-    /// one pair of `group_sync` barriers instead of two (halving barriers on guarded
-    /// `v_readfirstlane_b32`).
+    /// one `group_sync` (non-loop single-use bank) or barrier pair instead of two.
     fn exchange_halves2(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
         if self.exchange_lanes < 2 {
             let ra = self.exchange_halves(at, a);
@@ -8373,7 +8846,7 @@ impl<'a> Lower<'a> {
         if small || self.local {
             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
         }
-        let pair = self.exchange_pair(slot);
+        let (pair, single_use) = self.exchange_bank_pair(at, slot, None);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8399,7 +8872,9 @@ impl<'a> Lower<'a> {
         let hi_a = self.s.m.load(at, p1);
         let lo_b = self.s.m.load(at, p2);
         let hi_b = self.s.m.load(at, p3);
-        self.group_sync(at);
+        if !single_use {
+            self.group_sync(at);
+        }
         ((lo_a, hi_a), (lo_b, hi_b))
     }
 
@@ -8650,7 +9125,7 @@ impl<'a> Lower<'a> {
             // or the region's meetings are on every way through it ([`Self::settle_left`]).
             // Else every host wave of the group answers together.
             let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
-            let own = match self.gone_own {
+            let own0 = match self.gone_own {
                 Some(v) => v,
                 None => {
                     // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
@@ -8664,6 +9139,18 @@ impl<'a> Lower<'a> {
                     v
                 }
             };
+            let (bank_slot, own, single_use) = {
+                let (next, end, stride) = self.gone_pp;
+                if !self.in_loop.get(site).copied().unwrap_or(true) && next < end && stride > 0 {
+                    self.gone_pp.0 = next + 1;
+                    let off_u32 = next * stride;
+                    let off = self.s.m.i32(off_u32);
+                    let own_b = self.s.m.bin(at, Bin::Add, own0, off);
+                    (slot + off_u32, own_b, true)
+                } else {
+                    (slot, own0, false)
+                }
+            };
             let i32t = self.s.t.i32;
             let lds = self.s.lds();
             let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
@@ -8673,7 +9160,7 @@ impl<'a> Lower<'a> {
             let mut all = self.s.m.i32(0);
             if console {
                 // (the console wave's host waves are 2c and 2c + 1)
-                let base = self.s.m.i32(slot);
+                let base = self.s.m.i32(bank_slot);
                 let wave = self.s.m.bin(at, Bin::Sub, own, base);
                 let one = self.s.m.i32(1);
                 let other = self.s.m.bin(at, Bin::Xor, wave, one);
@@ -8685,14 +9172,16 @@ impl<'a> Lower<'a> {
                 }
             } else {
                 for w in 0..group.div_ceil(32) {
-                    let k = self.s.m.i32(slot + w);
+                    let k = self.s.m.i32(bank_slot + w);
                     let ptr = self.s.m.element(at, lds, k);
                     let x = self.s.m.load(at, ptr);
                     all = self.s.m.bin(at, Bin::Or, all, x);
                 }
             }
-            // the dwords are written again only after every thread read them
-            self.group_sync(at);
+            // the dwords are written again only after every thread read them (omitted on single-use banks)
+            if !single_use {
+                self.group_sync(at);
+            }
             let z = self.s.m.i32(0);
             some = self.s.m.cmp(at, pred::NE, all, z);
         }
@@ -12223,6 +12712,10 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            if super::packed_t252_enabled() && self.through_tables(src, false) {
+                let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+                return self.s.m.bin(self.cur, Bin::And, index, mask);
+            }
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
@@ -12298,7 +12791,13 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let raw_slot = if super::packed_t252_enabled() {
+            let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, entry, mask)
+        } else {
+            entry
+        };
+        let slot = self.s.m.select(c, in_heap, heap_view, raw_slot);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -12409,7 +12908,9 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
+        // `table_constants` guarantees `at` is 16-byte aligned and `row << 4` is 16-byte
+        // aligned, letting NVIDIA emit 128-bit `ULDG.E.128` vector uniform loads.
+        let align = self.s.m.i32(16);
         self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -12666,18 +13167,35 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
+        let c = self.cur;
         let (in_heap, _, offset) = self.in_heap(index);
-        // Clamp `in_heap` lanes to cache line 0 of `t_shifts` so constant-in-heap
-        // handles never pull divergent `t_shifts` cache lines (`G4`, OceanDrive)
-        // without splitting the basic block (which would invalidate block-local CSE).
+        if super::packed_t252_enabled() && self.through_tables(src, true) {
+            // Phase 20B: `(shift >> 2)` is packed directly in bits 28..29 of the table word,
+            // so `(index >> 26) & 12` recovers `{0, 4, 8, 12}` in 2 ALU ops with ZERO dependent
+            // `t253` / `t255` global load!
+            let k26 = self.s.m.i32(super::shader::TABLE_SHIFT_SHIFT - 2);
+            let k12 = self.s.m.i32(12);
+            let s = self.s.m.bin(c, Bin::LShr, index, k26);
+            let shift = self.s.m.bin(c, Bin::And, s, k12);
+            return self.s.m.select(c, in_heap, offset, shift);
+        }
+        // Clamp `in_heap` lanes to cache line 0 so constant-in-heap handles never pull
+        // divergent cache lines (`G4`, OceanDrive) without splitting the basic block.
+        let clean_idx = if super::packed_t252_enabled() {
+            let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, index, mask)
+        } else {
+            index
+        };
         let zero = self.s.m.i32(0);
-        let clamped_idx = self.s.m.select(self.cur, in_heap, zero, index);
+        let clamped_idx = self.s.m.select(c, in_heap, zero, clean_idx);
         let shift = self.shift_at(clamped_idx);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        self.s.m.select(c, in_heap, offset, shift)
     }
 
-    /// The dword of the host's table of view shifts at heap slot `index`
-    /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
+    /// The view shift (0, 4, 8, or 12 bytes) at heap slot `index`, in the current block:
+    /// under `LARP_PACKED_T252=1`, extracted from fused `SLOT_STRIDES` (`t255`, bits 27..28,
+    /// CSE'd with `slot_word`), eliminating the separate `t253` root SRV completely.
     fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
         // Inside the table whatever the index: a root view has no bounds of
@@ -12687,7 +13205,15 @@ impl<'a> Lower<'a> {
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        self.host_table_dword(super::shader::SLOT_SHIFTS, byte)
+        if super::packed_t252_enabled() {
+            let word = self.host_table_dword(super::shader::SLOT_STRIDES, byte);
+            let k25 = self.s.m.i32(super::shader::VIEW_SHIFT_SHIFT - 2);
+            let k12 = self.s.m.i32(12);
+            let s = self.s.m.bin(c, Bin::LShr, word, k25);
+            self.s.m.bin(c, Bin::And, s, k12)
+        } else {
+            self.host_table_dword(super::shader::SLOT_SHIFTS, byte)
+        }
     }
 
     /// Read the host's integer metadata directly in its integer type.
@@ -12888,7 +13414,8 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(k_val >> 3);
                 self.s.m.bin(c, Bin::Add, base_byte, off)
             };
-            return Ok(self.host_table_dword(super::shader::SLOT_TABLES, byte));
+            let tables_slot = self.s.tables_slot();
+            return Ok(self.host_table_dword(tables_slot, byte));
         }
         let k = self.s.m.i32(k_val);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
@@ -12918,7 +13445,8 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
-                self.host_table_dword(super::shader::SLOT_TABLES, byte)
+                let tables_slot = self.s.tables_slot();
+                self.host_table_dword(tables_slot, byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
@@ -17371,6 +17899,33 @@ impl<'a> Lower<'a> {
             }
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
+            // Phase 20D: native SM 6.2 `dx.op.rawBufferStore.i16` when the byte offset is
+            // statically proven even (`byte & 1 == 0`) — eliminates 4 `atomicBinOp.i32` RMWs
+            // and the straddle branch on aligned `buffer_store_short`.
+            if bits == 16
+                && super::raw_store_i16_enabled()
+                && host_native_16bit()
+                && self.s.m.is_known_even(byte, 8)
+            {
+                let i16t = self.s.m.int(16);
+                let v16 = self.s.m.cast(c, Cast::Trunc, v, i16t);
+                let u16v = self.s.m.undef(i16t);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(2);
+                let void = self.s.t.void;
+                self.s.flags |= flags::NATIVE_16BIT;
+                let at = self.begin_guarded(guard);
+                self.s.op(
+                    self.cur,
+                    "rawBufferStore.i16",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[h, byte, iu, v16, u16v, u16v, u16v, mask, align],
+                );
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let v = self.s.m.bin(c, Bin::And, v, ones);
             let all = self.s.m.i32(u32::MAX);
             let clear = self.s.m.bin(c, Bin::Shl, ones, shift);
@@ -19729,5 +20284,124 @@ mod user_zero_tests {
         assert!(!fenced.contains(&(0, 0)), "entry barrier before write must be pruned");
         assert!(fenced.contains(&(1, 0)), "loop barrier reachable from backedge store must be fenced");
         assert!(fenced.contains(&(2, 0)), "post-loop barrier before load must be fenced");
+    }
+
+    #[test]
+    fn compute_in_loop_blocks_detects_natural_self_and_irreducible_cycles() {
+        use super::compute_in_loop_blocks;
+        // 0 -> 1 -> 2 (diamond/acyclic)
+        // 2 -> 3 <-> 4 (irreducible 2-entry loop, entered from 2 into 3 and from 1 into 4)
+        // 4 -> 5 (self-loop) -> 6 (exit)
+        let mk = |exit: Exit| Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit };
+        let p = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![],
+            blocks: vec![
+                mk(Exit::Jump(1)),
+                mk(Exit::Branch { taken: 2, not_taken: 4 }),
+                mk(Exit::Jump(3)),
+                mk(Exit::Jump(4)),
+                mk(Exit::Branch { taken: 3, not_taken: 5 }),
+                mk(Exit::Branch { taken: 5, not_taken: 6 }),
+                mk(Exit::End),
+            ],
+        };
+        let in_loop = compute_in_loop_blocks(&p);
+        assert_eq!(in_loop, vec![false, false, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn auto_own_barriers_accepts_lane_private_write_then_barrier_then_read() {
+        use super::auto_own_barriers;
+        use crate::ir::{Reg, Value};
+        // v_lshlrev_b32 v1, 2, v0  (tid * 4): VOP2 op 0x1a -> 0x3402_0082
+        let mut shl = mk_inst(&[0x3402_0082]);
+        assert_eq!(shl.name(), "v_lshlrev_b32");
+        let tid = Value(0);
+        let addr = Value(1);
+        let data = Value(2);
+        shl.reads = vec![(Reg::V(0), tid)];
+        shl.writes = vec![(Reg::V(1), addr)];
+        // ds_write_b32 v1, v2 offset:0 (addr=v1, data0=v2)
+        let mut wr0 = mk_inst(&[0xD834_0000, 0x0000_0201]);
+        assert_eq!(wr0.name(), "ds_write_b32");
+        wr0.reads = vec![(Reg::V(1), addr), (Reg::V(2), data)];
+        // ds_write_b32 v1, v2 offset:256 (disjoint second array for 64 threads * 4 bytes)
+        let mut wr256 = mk_inst(&[0xD834_0100, 0x0000_0201]);
+        assert_eq!(wr256.name(), "ds_write_b32");
+        wr256.reads = vec![(Reg::V(1), addr), (Reg::V(2), data)];
+        // ds_write_b32 v1, v2 offset:4 (OVERLAPS tid+1's slot at stride 4 -> MUST reject!)
+        let mut wr4 = mk_inst(&[0xD834_0004, 0x0000_0201]);
+        assert_eq!(wr4.name(), "ds_write_b32");
+        wr4.reads = vec![(Reg::V(1), addr), (Reg::V(2), data)];
+        let rd = mk_inst(&[0xD8D8_0000, 0x0000_0001]);
+        assert!(rd.name().starts_with("ds_read"));
+
+        let p_ok = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![(Reg::V(0), tid)],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![shl.clone(), wr0.clone(), wr256, mk_barrier(), rd.clone()],
+                exit: Exit::End,
+            }],
+        };
+        let st_ok = crate::structure::structure(&p_ok).expect("structure p_ok");
+        assert!(
+            auto_own_barriers(&p_ok, &st_ok, 256, [64, 1, 1]),
+            "lane-private tid*4 writes across disjoint [0,256) and [256,512) + s_barrier + read must pass"
+        );
+
+        let p_overlap = Program {
+            wave64: true,
+            vgprs: 4,
+            inputs: vec![(Reg::V(0), tid)],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![shl, wr0, wr4, mk_barrier(), rd],
+                exit: Exit::End,
+            }],
+        };
+        let st_overlap = crate::structure::structure(&p_overlap).expect("structure p_overlap");
+        assert!(
+            !auto_own_barriers(&p_overlap, &st_overlap, 256, [64, 1, 1]),
+            "overlapping tid*4 + 4 write at stride 4 must be conservatively rejected"
+        );
+    }
+
+    #[test]
+    fn module_is_known_even_proves_alignment_and_rejects_odd() {
+        use crate::emit::bitcode::{Bin, Module};
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let g = m.global("x", i32t, 3);
+        let dyn_x = m.load(b, g);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c2 = m.i32(2);
+        let c3 = m.i32(3);
+        let cm2 = m.i32(!1u32);
+        let shl1 = m.bin(b, Bin::Shl, dyn_x, c1);
+        let mul2 = m.bin(b, Bin::Mul, dyn_x, c2);
+        let and_even = m.bin(b, Bin::And, dyn_x, cm2);
+        let add_even = m.bin(b, Bin::Add, shl1, c2);
+        let add_odd = m.bin(b, Bin::Add, shl1, c1);
+        assert!(m.is_known_even(c0, 8));
+        assert!(m.is_known_even(c2, 8));
+        assert!(!m.is_known_even(c1, 8));
+        assert!(!m.is_known_even(c3, 8));
+        assert!(!m.is_known_even(dyn_x, 8));
+        assert!(m.is_known_even(shl1, 8));
+        assert!(m.is_known_even(mul2, 8));
+        assert!(m.is_known_even(and_even, 8));
+        assert!(m.is_known_even(add_even, 8));
+        assert!(!m.is_known_even(add_odd, 8));
     }
 }

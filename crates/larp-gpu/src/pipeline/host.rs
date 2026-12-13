@@ -847,7 +847,7 @@ fn compute_slot_and_named(every_slot: bool, slot_bits: &[u64], named_bits: &[u64
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, SLOT_TABLES_PS, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -929,7 +929,7 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: host.root_srvs.contains(&SLOT_TABLES) || host.root_srvs.contains(&SLOT_TABLES_PS),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -1352,7 +1352,8 @@ impl HostPipeline {
                 let wanted = stages
                     .iter()
                     .map(|&(shader, visibility, quad)| {
-                        Some((translation(shader, quad, fallback)?.host.user_data_dwords(), visibility))
+                        let h = &translation(shader, quad, fallback)?.host;
+                        Some((h.user_data_dwords(), u32::from(h.user_data_reg), visibility))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 hoist_user_data(&mut params, &mut param_keys, &wanted)
@@ -1371,7 +1372,7 @@ impl HostPipeline {
                 let dwords = t.user_data_dwords();
                 if dwords > 0 && user_data.is_none() {
                     user_data = Some((params.len() as u32, dwords));
-                    push_user_data(&mut params, &mut param_keys, dwords, visibility);
+                    push_user_data(&mut params, &mut param_keys, dwords, u32::from(t.user_data_reg), visibility);
                 }
                 for (slots, kind, out) in [
                     (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut root_cbvs),
@@ -1385,7 +1386,9 @@ impl HostPipeline {
                                 || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                                 || crate::rt::is_positions_slot(slot))
                         } else {
-                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                && (slot == larp_shader::emit::SLOT_TABLES
+                                    || slot == larp_shader::emit::SLOT_TABLES_PS)
                         };
                         if tabled {
                             let range_flags = if uav {
@@ -1585,7 +1588,7 @@ impl HostPipeline {
                     let mut strides_param = None;
                     let mut shifts_param = None;
                     root_srvs.retain(|&(slot, param)| match slot {
-                        larp_shader::emit::SLOT_TABLES => {
+                        larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
                             tables_param = Some(param);
                             false
                         }
@@ -2552,6 +2555,7 @@ fn try_global_root_signature<'a>(
     const VS_MAX_UD: u32 = 24;
     const PS_MAX_UD: u32 = 24;
     const CS_MAX_UD: u32 = 24;
+    let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
     let mut bindings = Vec::with_capacity(stages.len());
     for &(shader, visibility, quad) in stages {
@@ -2565,7 +2569,7 @@ fn try_global_root_signature<'a>(
         }
         let dwords = t.user_data_dwords();
         if compute {
-            if dwords > CS_MAX_UD {
+            if dwords > CS_MAX_UD || (dwords > 0 && t.user_data_reg != 0) {
                 return None;
             }
             let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
@@ -2598,6 +2602,38 @@ fn try_global_root_signature<'a>(
             }
             let user_data = (dwords > 0).then_some((14, dwords));
             bindings.push((user_data, None, Vec::new(), root_srvs, root_uavs));
+        } else if use_global_gfx {
+            if !t.root_uavs.is_empty() {
+                return None;
+            }
+            let is_primary = if mesh {
+                visibility == D3D12_SHADER_VISIBILITY_MESH
+            } else {
+                visibility == D3D12_SHADER_VISIBILITY_VERTEX
+            };
+            let is_pixel = visibility == D3D12_SHADER_VISIBILITY_PIXEL;
+            if !is_primary && !is_pixel {
+                return None;
+            }
+            let expected_reg = if is_pixel { larp_shader::emit::PS_USER_DATA_REG } else { 0 };
+            if dwords > VS_MAX_UD || (dwords > 0 && u32::from(t.user_data_reg) != expected_reg) {
+                return None;
+            }
+            let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
+            for &slot in &t.root_srvs {
+                let param = match slot {
+                    larp_shader::emit::SLOT_STRIDES => 0,
+                    larp_shader::emit::SLOT_MEMORY => 1,
+                    larp_shader::emit::SLOT_TABLES if is_primary => 2,
+                    larp_shader::emit::SLOT_TABLES_PS if is_pixel => 3,
+                    2 if is_primary => 4,
+                    3 if is_primary => 5,
+                    _ => return None,
+                };
+                root_srvs.push((slot, param));
+            }
+            let user_data = (dwords > 0).then_some((if is_primary { 6 } else { 7 }, dwords));
+            bindings.push((user_data, None, Vec::new(), root_srvs, Vec::new()));
         } else {
             if !t.root_uavs.is_empty() {
                 return None;
@@ -2618,7 +2654,7 @@ fn try_global_root_signature<'a>(
             } else {
                 VS_MAX_UD
             };
-            if dwords > max_ud {
+            if dwords > max_ud || (dwords > 0 && t.user_data_reg != 0) {
                 return None;
             }
             let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
@@ -2712,14 +2748,12 @@ fn try_global_root_signature<'a>(
         let srv = D3D12_ROOT_PARAMETER_TYPE_SRV;
         let uav = D3D12_ROOT_PARAMETER_TYPE_UAV;
 
-        // Shared system SRVs at fixed params 0..2 across all 3 global root signatures.
-        push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
-        push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
-        push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_MEMORY, vol, all);
-
         let rs_flags = match kind {
-            // 0 = GlobalCompute (51 dwords <= 64)
+            // 0 = GlobalCompute (51 dwords <= 64, keeps `t253` for HLSL compute replacements)
             0 => {
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_MEMORY, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, larp_shader::emit::SLOT_FAULTS, vol, all);
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, all);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, all);
@@ -2731,20 +2765,51 @@ fn try_global_root_signature<'a>(
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES + 1, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, larp_shader::emit::sites::SLOT_RT_COUNTS, vol, all);
-                push_user_data(&mut params, &mut param_keys, CS_MAX_UD, all);
+                push_user_data(&mut params, &mut param_keys, CS_MAX_UD, 0, all);
                 D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
             }
-            // 1 = GlobalMesh (56 dwords <= 64)
+            // 3 = GlobalGfx (Phase 20A unified VS+PS and MS+PS, 58 dwords <= 64, drops `t253`)
+            3 => {
+                let pvis = D3D12_SHADER_VISIBILITY_PIXEL;
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_MEMORY, vol, all);
+                push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, all);
+                push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES_PS, pvis);
+                push_desc(&mut params, &mut param_keys, srv, 2, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, 3, vol, all);
+                push_user_data(&mut params, &mut param_keys, VS_MAX_UD, 0, all);
+                push_user_data(
+                    &mut params,
+                    &mut param_keys,
+                    PS_MAX_UD,
+                    u32::from(larp_shader::emit::PS_USER_DATA_REG),
+                    pvis,
+                );
+                let mut f = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                    | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                    | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                    | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+                if host.mesh_shaders() {
+                    f |= D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+                }
+                f
+            }
+            // 1 = GlobalMesh (legacy LARP_GLOBAL_GFX_RS=0 fallback, 56 dwords <= 64)
             1 => {
                 let mvis = D3D12_SHADER_VISIBILITY_MESH;
                 let pvis = D3D12_SHADER_VISIBILITY_PIXEL;
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_MEMORY, vol, all);
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, mvis);
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, pvis);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, mvis);
                 push_desc(&mut params, &mut param_keys, srv, 3, vol, mvis);
-                push_user_data(&mut params, &mut param_keys, MESH_MAX_UD, mvis);
-                push_user_data(&mut params, &mut param_keys, PS_MAX_UD, pvis);
+                push_user_data(&mut params, &mut param_keys, MESH_MAX_UD, 0, mvis);
+                push_user_data(&mut params, &mut param_keys, PS_MAX_UD, 0, pvis);
                 D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
@@ -2753,16 +2818,19 @@ fn try_global_root_signature<'a>(
                     | D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
                     | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS
             }
-            // 2 = GlobalVs (60 dwords <= 64)
+            // 2 = GlobalVs (legacy LARP_GLOBAL_GFX_RS=0 fallback, 60 dwords <= 64)
             _ => {
                 let vvis = D3D12_SHADER_VISIBILITY_VERTEX;
                 let pvis = D3D12_SHADER_VISIBILITY_PIXEL;
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
+                push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_MEMORY, vol, all);
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, vvis);
                 push_table(&mut params, &mut ranges, &mut param_keys, larp_shader::emit::SLOT_TABLES, pvis);
                 push_desc(&mut params, &mut param_keys, srv, 2, vol, vvis);
                 push_desc(&mut params, &mut param_keys, srv, 3, vol, vvis);
-                push_user_data(&mut params, &mut param_keys, VS_MAX_UD, vvis);
-                push_user_data(&mut params, &mut param_keys, PS_MAX_UD, pvis);
+                push_user_data(&mut params, &mut param_keys, VS_MAX_UD, 0, vvis);
+                push_user_data(&mut params, &mut param_keys, PS_MAX_UD, 0, pvis);
                 let mut f = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
@@ -2785,7 +2853,12 @@ fn try_global_root_signature<'a>(
         let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };
         match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
             Ok(pair) => {
-                let name = match kind { 0 => "GlobalCompute", 1 => "GlobalMesh", _ => "GlobalVs" };
+                let name = match kind {
+                    0 => "GlobalCompute",
+                    1 => "GlobalMesh",
+                    3 => "GlobalGfx",
+                    _ => "GlobalVs",
+                };
                 tracing::info!(
                     kind = name,
                     total_dwords = total_dw,
@@ -2805,14 +2878,16 @@ fn try_global_root_signature<'a>(
     static GLOBAL_COMPUTE: OnceLock<Option<CachedRootSignature>> = OnceLock::new();
     static GLOBAL_MESH: OnceLock<Option<CachedRootSignature>> = OnceLock::new();
     static GLOBAL_VS: OnceLock<Option<CachedRootSignature>> = OnceLock::new();
-    let slot = if compute {
-        &GLOBAL_COMPUTE
+    static GLOBAL_GFX: OnceLock<Option<CachedRootSignature>> = OnceLock::new();
+    let (slot, kind) = if compute {
+        (&GLOBAL_COMPUTE, 0u8)
+    } else if use_global_gfx {
+        (&GLOBAL_GFX, 3u8)
     } else if mesh {
-        &GLOBAL_MESH
+        (&GLOBAL_MESH, 1u8)
     } else {
-        &GLOBAL_VS
+        (&GLOBAL_VS, 2u8)
     };
-    let kind = if compute { 0 } else if mesh { 1 } else { 2 };
     let cached = slot
         .get_or_init(|| {
             let made = make_global(kind).map(|(r, b)| CachedRootSignature(r, b));
@@ -2826,10 +2901,11 @@ fn try_global_root_signature<'a>(
     Some((cached.0.clone(), cached.1.clone(), bindings, super::samplers::canonical_places()))
 }
 
-/// Fast lock-free check whether `raw` is one of the 3 `'static` global root
-/// signatures (`GLOBAL_COMPUTE`, `GLOBAL_MESH`, `GLOBAL_VS`). Those live for
-/// the process lifetime so `HostList::keep(&p.root)` can be skipped safely.
-static GLOBAL_ROOT_RAWS: [std::sync::atomic::AtomicUsize; 3] = [
+/// Fast lock-free check whether `raw` is one of the `'static` global root
+/// signatures (`GLOBAL_COMPUTE`, `GLOBAL_MESH`, `GLOBAL_VS`, `GLOBAL_GFX`). Those
+/// live for the process lifetime so `HostList::keep(&p.root)` can be skipped safely.
+static GLOBAL_ROOT_RAWS: [std::sync::atomic::AtomicUsize; 4] = [
+    std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
@@ -2841,17 +2917,19 @@ pub(crate) fn is_global_root_raw(raw: usize) -> bool {
     raw != 0
         && (GLOBAL_ROOT_RAWS[0].load(std::sync::atomic::Ordering::Relaxed) == raw
             || GLOBAL_ROOT_RAWS[1].load(std::sync::atomic::Ordering::Relaxed) == raw
-            || GLOBAL_ROOT_RAWS[2].load(std::sync::atomic::Ordering::Relaxed) == raw)
+            || GLOBAL_ROOT_RAWS[2].load(std::sync::atomic::Ordering::Relaxed) == raw
+            || GLOBAL_ROOT_RAWS[3].load(std::sync::atomic::Ordering::Relaxed) == raw)
 }
 
 fn push_user_data(
     params: &mut Vec<D3D12_ROOT_PARAMETER1>,
     param_keys: &mut Vec<RootParamKey>,
     dwords: u32,
+    shader_register: u32,
     visibility: D3D12_SHADER_VISIBILITY,
 ) {
     param_keys.push(RootParamKey::Constants {
-        shader_register: 0,
+        shader_register,
         register_space: USER_DATA_SPACE,
         num_values: dwords,
         visibility: visibility.0,
@@ -2860,7 +2938,7 @@ fn push_user_data(
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
             Constants: D3D12_ROOT_CONSTANTS {
-                ShaderRegister: 0,
+                ShaderRegister: shader_register,
                 RegisterSpace: USER_DATA_SPACE,
                 Num32BitValues: dwords,
             },
@@ -2872,14 +2950,14 @@ fn push_user_data(
 fn hoist_user_data(
     params: &mut Vec<D3D12_ROOT_PARAMETER1>,
     param_keys: &mut Vec<RootParamKey>,
-    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+    stages: &[(u32, u32, D3D12_SHADER_VISIBILITY)],
 ) -> Vec<Option<(u32, u32)>> {
     stages
         .iter()
-        .map(|&(dwords, visibility)| {
+        .map(|&(dwords, shader_register, visibility)| {
             (dwords > 0).then(|| {
                 let at = params.len() as u32;
-                push_user_data(params, param_keys, dwords, visibility);
+                push_user_data(params, param_keys, dwords, shader_register, visibility);
                 (at, dwords)
             })
         })
@@ -3168,9 +3246,9 @@ mod graphics_state_tests {
             &mut params,
             &mut keys,
             &[
-                (4, D3D12_SHADER_VISIBILITY_MESH),
-                (0, D3D12_SHADER_VISIBILITY_VERTEX),
-                (6, D3D12_SHADER_VISIBILITY_PIXEL),
+                (4, 0, D3D12_SHADER_VISIBILITY_MESH),
+                (0, 0, D3D12_SHADER_VISIBILITY_VERTEX),
+                (6, larp_shader::emit::PS_USER_DATA_REG, D3D12_SHADER_VISIBILITY_PIXEL),
             ],
         );
         assert_eq!(slots, vec![Some((0, 4)), None, Some((1, 6))]);
@@ -3190,7 +3268,7 @@ mod graphics_state_tests {
         assert_eq!(
             keys[1],
             RootParamKey::Constants {
-                shader_register: 0,
+                shader_register: larp_shader::emit::PS_USER_DATA_REG,
                 register_space: USER_DATA_SPACE,
                 num_values: 6,
                 visibility: D3D12_SHADER_VISIBILITY_PIXEL.0,
