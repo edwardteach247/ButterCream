@@ -431,6 +431,19 @@ pub(crate) fn execute_present_list(
     Ok(copy_val)
 }
 
+/// Orders the active present queue (or main graphics queue when `!present_live()`)
+/// behind `fence` reaching `value` (`GELLHORN_FG_BESIDE`).
+pub(crate) fn wait_present_fence(host: &Host, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    if present_live()
+        && let Some(s) = side(host)
+        && let Some(pq) = &s.present_queue
+    {
+        // SAFETY: live present queue and caller's fence.
+        return unsafe { pq.Wait(fence, value) };
+    }
+    host.wait_graphics_fence(fence, value)
+}
+
 /// Immediately before `IDXGISwapChain::Present`: verify the back-buffer copy list was
 /// submitted (when `present_live()`, `execute_present_list` already ordered `present_queue`
 /// behind `GRAPHICS` and ran the back-buffer copy directly on `present_queue`).

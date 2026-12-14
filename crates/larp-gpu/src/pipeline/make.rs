@@ -2274,11 +2274,121 @@ fn finish_warm_hold() {
     preload_cache_end();
     HOLD.store(false, Ordering::Release);
     wake_workers_after_hold();
-    if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel)
-        && let Some(cb) = WARM_HOLD_ENDED_CB.get()
-    {
-        cb();
+    if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel) {
+        if let Some(cb) = WARM_HOLD_ENDED_CB.get() {
+            cb();
+        }
+        start_post_warm_prebind();
     }
+}
+
+/// Auto post-warmup PSO prebind (`LARP_PSO_PREBIND`: `auto` default, `all`/`full`,
+/// `compact`, or `0`/`off`/`false`). Loads already-cached on-disk PSO blobs into
+/// D3D12 memory in the background at low priority after warmup ends so never-yet-drawn
+/// combat/explosion shaders do not stall foreground draws on first appearance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrebindMode {
+    Off,
+    Compact,
+    All,
+}
+
+fn prebind_mode() -> PrebindMode {
+    static MODE: OnceLock<PrebindMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_PSO_PREBIND").ok();
+        match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => PrebindMode::Off,
+            Some("all" | "full" | "1" | "on" | "true") => PrebindMode::All,
+            Some("compact") => PrebindMode::Compact,
+            _ => {
+                // Auto: `All` on >= 48 GiB RAM, `Compact` on >= 24 GiB RAM, `Off` below 24 GiB.
+                match crate::host::total_physical_ram().map(|b| b >> 30) {
+                    Some(gib) if gib >= 48 => PrebindMode::All,
+                    Some(gib) if gib >= 24 => PrebindMode::Compact,
+                    _ => PrebindMode::Off,
+                }
+            }
+        }
+    })
+}
+
+fn start_post_warm_prebind() {
+    let mode = prebind_mode();
+    if mode == PrebindMode::Off || warm::mode() == warm::WarmMode::Off || OFFLINE_PRECOMPILE.load(Ordering::Relaxed) {
+        return;
+    }
+    let extra_cap: usize = match mode {
+        PrebindMode::All => usize::MAX,
+        PrebindMode::Compact => 2_048,
+        PrebindMode::Off => return,
+    };
+    let _ = std::thread::Builder::new().name("larp-pso-prebind".into()).spawn(move || {
+        // Lower thread priority so prebind never competes with gameplay or frame recording.
+        // SAFETY: current thread handle + standard Win32 priority constant.
+        unsafe {
+            windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            )
+            .ok();
+        }
+        // Wait briefly until listed pipelines have finished populating `SHARED`.
+        let wait_start = Instant::now();
+        while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let candidates: Vec<Arc<Pending>> = {
+            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = shared.as_ref() else {
+                return;
+            };
+            map.values()
+                .filter(|p| {
+                    !p.computes()
+                        && p.made.get().is_none()
+                        && !p.keep_resident.load(Ordering::Relaxed)
+                        && !is_bad_key(p.key())
+                        && super::manifest::expected(p.key())
+                            .as_deref()
+                            .is_some_and(super::blobs::has_blob_on_disk)
+                })
+                .take(extra_cap)
+                .cloned()
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        const MIN_FREE_RAM: u64 = 3 << 30;
+        let mut promoted = 0usize;
+        for p in candidates {
+            if crate::host::available_physical_ram().is_some_and(|avail| avail < MIN_FREE_RAM) {
+                break;
+            }
+            if p.made.get().is_some() {
+                continue;
+            }
+            p.keep_resident.store(true, Ordering::Relaxed);
+            p.deferred.store(false, Ordering::Relaxed);
+            p.warmed.store(false, Ordering::Relaxed);
+            start(&p, QUEUED);
+            promoted += 1;
+            // Pace submissions gently so background workers never saturate the device mutex.
+            if promoted.is_multiple_of(32) {
+                while waiting() > 128 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        if promoted > 0 {
+            tracing::info!(
+                promoted,
+                mode = if mode == PrebindMode::All { "all" } else { "compact" },
+                "pipelines: post-warmup cached-blob prebind queued (LARP_PSO_PREBIND=0 disables)"
+            );
+        }
+    });
 }
 
 /// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline

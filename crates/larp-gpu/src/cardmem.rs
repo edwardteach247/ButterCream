@@ -308,6 +308,124 @@ pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
 }
 
+/// Opt-in pressure-adaptive far-texture thinning (`LARP_THIN_FAR=1`,
+/// `03-gimzzy` `70206f3`, GPL-3.0). Default OFF.
+fn thin_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_THIN_FAR").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+const MOST_PRESSURE: u32 = 4;
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+static PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Pressure {
+    level: u32,
+    hot: u32,
+    calm: u32,
+    last_refused: u64,
+    last_lower_frame: u64,
+    bounces: u32,
+    floor: u32,
+}
+
+static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure {
+    level: 0,
+    hot: 0,
+    calm: 0,
+    last_refused: 0,
+    last_lower_frame: 0,
+    bounces: 0,
+    floor: 0,
+});
+
+#[inline]
+fn adaptive_drop(level: u32, band: u32) -> u32 {
+    match level {
+        0 => 0,
+        1 => u32::from(band <= 1),
+        2 => u32::from(band <= 2),
+        3 => 1 + u32::from(band <= 1),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+
+/// Effective mip-band drop for a streamed texture at `band` (`0..=3`),
+/// combining player `texture_drop()` with opt-in `LARP_THIN_FAR=1` pressure thinning.
+#[inline]
+pub fn band_drop(band: u32) -> u32 {
+    let base = texture_drop();
+    let lvl = PRESSURE_LEVEL.load(Relaxed);
+    if lvl == 0 {
+        base
+    } else {
+        base.max(adaptive_drop(lvl, band))
+    }
+}
+
+/// Per-frame update of opt-in `LARP_THIN_FAR=1` pressure thinning (`03-gimzzy` `70206f3`).
+pub(crate) fn pressure_tick() {
+    if !thin_far() {
+        return;
+    }
+    let Some((refused, used, budget)) = crate::pager::pressure_sample() else {
+        return;
+    };
+    let card_over = cached_figures().is_some_and(|f| f.used > f.target());
+    let mut p = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+    let new_refusals = refused > p.last_refused;
+    p.last_refused = refused;
+    let stream_tight = budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(92);
+    let stream_calm = budget > 0 && used.saturating_mul(100) < budget.saturating_mul(80) && !card_over && !new_refusals;
+    let max_level = if new_refusals || stream_tight {
+        MOST_PRESSURE
+    } else if card_over {
+        CARD_OVER_MOST
+    } else {
+        0
+    };
+    let frame = crate::frame::current();
+    if max_level > p.level {
+        p.calm = 0;
+        p.hot += 1;
+        if p.hot >= RAISE_FRAMES {
+            if frame.saturating_sub(p.last_lower_frame) < u64::from(BOUNCE_FRAMES) {
+                p.bounces = p.bounces.saturating_add(1);
+                if p.bounces >= MOST_BOUNCES {
+                    p.floor = p.floor.max(p.level + 1).min(MOST_PRESSURE);
+                }
+            }
+            p.level = (p.level + 1).min(max_level);
+            p.hot = 0;
+            PRESSURE_LEVEL.store(p.level, Relaxed);
+            tracing::info!(level = p.level, floor = p.floor, "LARP_THIN_FAR: raised far-texture thinning level");
+        }
+    } else if stream_calm && p.level > p.floor {
+        p.hot = 0;
+        p.calm += 1;
+        if p.calm >= LOWER_FRAMES {
+            p.level = p.level.saturating_sub(1).max(p.floor);
+            p.calm = 0;
+            p.last_lower_frame = frame;
+            PRESSURE_LEVEL.store(p.level, Relaxed);
+            tracing::info!(level = p.level, "LARP_THIN_FAR: lowered far-texture thinning level");
+        }
+    } else {
+        p.hot = 0;
+        p.calm = 0;
+    }
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);

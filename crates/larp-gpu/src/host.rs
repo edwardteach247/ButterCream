@@ -1675,10 +1675,12 @@ pub(crate) enum CopyClass {
     Pieces = 3,
     /// Changed staged address-table entries (`crate::memory`, DelusionUMFIX).
     Directory = 4,
+    /// Video/texture-object staging (`GELLHORN_VIDEO_STAGE`, `30-port-gellhorn` `4a31468`).
+    Video = 5,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 5;
+const COPY_CLASSES: usize = 6;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -2134,17 +2136,19 @@ pub(crate) fn copy_line(frames: f64) {
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w, d] = [
+    let [h, o, t, w, d, v] = [
         CopyClass::Heap,
         CopyClass::Object,
         CopyClass::Taken,
         CopyClass::Pieces,
         CopyClass::Directory,
+        CopyClass::Video,
     ]
     .map(class);
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of address tables {:.1} ({:.2}); {:.1} lists, \
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of address tables {:.1} ({:.2}), \
+         of video stages {:.1} ({:.2}); {:.1} lists, \
          {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
@@ -2156,11 +2160,60 @@ pub(crate) fn copy_line(frames: f64) {
         w.1,
         d.0,
         d.1,
+        v.0,
+        v.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
     );
+}
+
+/// Pooled GPU `DEFAULT`/`UAV` staging buffer for `GELLHORN_VIDEO_STAGE`
+/// (`30-port-gellhorn` `4a31468`, GPL-3.0).
+struct VideoStage(Option<ID3D12Resource>);
+
+// SAFETY: `ID3D12Resource` is free-threaded.
+unsafe impl Send for VideoStage {}
+
+static VIDEO_STAGES: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+impl VideoStage {
+    fn take(host: &Host, size: u64) -> Option<Self> {
+        let mut pool = VIDEO_STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                // SAFETY: live D3D12 buffer.
+                let w = unsafe { b.GetDesc().Width };
+                (w >= size).then_some((i, w))
+            })
+            .min_by_key(|&(_, w)| w)
+            .map(|(i, _)| i);
+        if let Some(i) = best {
+            return Some(VideoStage(Some(pool.swap_remove(i))));
+        }
+        drop(pool);
+        let cap = size.next_power_of_two().max(4 << 20);
+        host.uav_buffer(Pool::Upload, cap).map(|b| VideoStage(Some(b)))
+    }
+
+    fn buffer(&self) -> &ID3D12Resource {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl Drop for VideoStage {
+    fn drop(&mut self) {
+        const MAX_KEPT: usize = 16;
+        if let Some(buf) = self.0.take() {
+            let mut pool = VIDEO_STAGES.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_KEPT {
+                pool.push(buf);
+            }
+        }
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -14783,17 +14836,24 @@ impl Host {
             to_copy.extend(there);
             back.extend(from);
         }
+        let staged = self.stage_objects(number, &uploads);
         let record_objs = |list: &ID3D12GraphicsCommandList| unsafe {
             crate::barriers::record_textures(list, &to_copy);
-            for u in &uploads {
-                for &(subresource, footprint) in &u.copies {
+            for (idx, u) in uploads.iter().enumerate() {
+                for &(subresource, mut footprint) in &u.copies {
+                    let from_buf = if let Some((stage, places)) = staged.as_ref() {
+                        footprint.Offset = footprint.Offset - u.at + places[idx];
+                        stage.buffer()
+                    } else {
+                        u.buffer.resource()
+                    };
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&u.host.texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                     };
                     let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(u.buffer.resource()),
+                        pResource: std::mem::transmute_copy(from_buf),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                     };
@@ -14831,6 +14891,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         let t4 = hitch.then(std::time::Instant::now);
+        if let Some((stage, _)) = staged {
+            retire(stage);
+        }
         // Until this submission has finished (it is counted started).
         let n_uploads = uploads.len();
         let mut hosts = Vec::with_capacity(n_uploads);
@@ -17205,6 +17268,53 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
+    /// Stages texture-object uploads into a pooled GPU `DEFAULT`/`UAV` buffer via
+    /// the dedicated COPY queue (`GELLHORN_VIDEO_STAGE`, `30-port-gellhorn` `4a31468`,
+    /// GPL-3.0) so `CopyTextureRegion` on the graphics queue reads local VRAM instead
+    /// of traversing PCIe. Default ON on AMD, opt-in `GELLHORN_VIDEO_STAGE=1` elsewhere.
+    fn stage_objects(&self, number: u64, uploads: &[crate::texevents::ObjectUpload]) -> Option<(VideoStage, Vec<u64>)> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| {
+            let default = crate::vendor::vendor() == crate::vendor::AMD;
+            parse_env_override(std::env::var("GELLHORN_VIDEO_STAGE").ok().as_deref(), default)
+        });
+        if !enabled || uploads.is_empty() {
+            return None;
+        }
+        const ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+        let mut places = Vec::with_capacity(uploads.len());
+        let mut total = 0u64;
+        for u in uploads {
+            if u.len == 0 {
+                return None;
+            }
+            let place = total.next_multiple_of(ALIGN);
+            places.push(place);
+            total = place.checked_add(u.len)?;
+        }
+        let stage = VideoStage::take(self, total)?;
+        let copies: Vec<CopyRef<'_>> = uploads
+            .iter()
+            .zip(&places)
+            .map(|(u, &at)| CopyRef {
+                class: CopyClass::Video,
+                to: stage.buffer(),
+                from: u.buffer.resource(),
+                offset: u.at,
+                at,
+                len: u.len,
+            })
+            .collect();
+        self.copy_send_refs(number, &copies);
+        self.behind_copies(crate::queues::GRAPHICS);
+        Some((stage, places))
+    }
+
+    pub(crate) fn wait_graphics_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our graphics queue and caller's live fence.
+        unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) }
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -19902,7 +20012,8 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
+        skip_exit_barrier: bool,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let elide = crate::perf_flags::opt_twin_elide();
@@ -19910,26 +20021,31 @@ impl HostList {
         let need_colour = !elide || asked_colour || twin.plane.is_none();
         if need_colour {
             if !self.twin_copy(depth, twin, sub, false) {
-                return;
+                return false;
             }
             self.clear_last_global_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = &twin.plane else { return false };
         if elide && !asked_plane {
-            return;
+            return false;
         }
         self.holds_twin(twin);
         self.mark_gpu_work();
         let mut recorded_pass: Option<bool> = None;
+        let mut skipped_exit = false;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             recorded_pass = record_plane_pass(self, &depth.texture, &plane.texture, sub);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if skip_exit_barrier {
+                skipped_exit = true;
+            } else {
+                crate::barriers::record_textures(&self.list, &[back]);
+            }
         });
         if let Some(kept_heaps) = recorded_pass {
             // Plane pass is a pure pixel-shader + DSV write (zero UAV writes,
@@ -19948,6 +20064,7 @@ impl HostList {
                 );
             }
         }
+        skipped_exit
     }
 
     /// Notes the title CBV/SRV/UAV view heap currently bound on this host list

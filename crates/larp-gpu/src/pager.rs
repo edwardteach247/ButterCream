@@ -1692,12 +1692,33 @@ const IN_FLIGHT_NS: usize = 26;
 const COUNTS: usize = 27;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
+    if matches!(i, REFUSED_BUDGET | REFUSED_MAPS | REFUSED_ROOM) {
+        REFUSED_TOTAL.fetch_add(n, Relaxed);
+    }
+}
+
+/// Snapshot of cumulative streaming refusals and title `(used, budget)` bytes
+/// for opt-in pressure-adaptive far-texture thinning (`LARP_THIN_FAR=1`,
+/// `03-gimzzy` `70206f3`, GPL-3.0).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let t = title();
+    if t.used == 0 || t.budget == 0 {
+        return None;
+    }
+    // SAFETY: the title's 8-byte counters in its mapped image.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The allocator's frame line, in every build, beside the line of changes

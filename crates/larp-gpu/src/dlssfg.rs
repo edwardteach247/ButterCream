@@ -83,15 +83,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1451,6 +1452,53 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Dedicated high-priority compute queue for FSR 3.1 FG + `mvfg::border`
+/// (`GELLHORN_FG_BESIDE`, `30-port-gellhorn` `3fc50bf`, GPL-3.0).
+struct Beside {
+    queue: ID3D12CommandQueue,
+    lists: Vec<OwnList>,
+    sent: u64,
+}
+
+static NO_BESIDE: AtomicBool = AtomicBool::new(false);
+
+fn beside_on() -> bool {
+    if NO_BESIDE.load(Relaxed) {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("GELLHORN_FG_BESIDE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures) {
+    let mut barriers =
+        [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 1];
+    let mut len = 0usize;
+    for g in &pictures.generated {
+        barriers[len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+        len += 1;
+    }
+    barriers[len].write(transition(
+        &pictures.kept,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        PICTURE_REST,
+    ));
+    len += 1;
+    // SAFETY: open DIRECT command list and live picture resources initialized in `barriers[..len]`.
+    unsafe {
+        let slice = std::slice::from_raw_parts(barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), len);
+        list.ResourceBarrier(slice);
+        for b in &mut barriers[..len] {
+            b.assume_init_drop();
+        }
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1461,6 +1509,11 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    /// Dedicated high-priority compute queue for async-compute FSR FG (`GELLHORN_FG_BESIDE`).
+    beside: Option<Beside>,
+    /// Generated pictures left in compute UAV/SRV states by `run_beside`, settled lazily
+    /// at the start of the first `show()` list (never standalone on title Present!).
+    unsettled: Vec<(u64, Arc<Pictures>)>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1648,6 +1701,8 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
+            beside: None,
+            unsettled: Vec::new(),
             pictures: None,
             feature: None,
             refused: None,
@@ -1676,9 +1731,91 @@ impl Presenting {
         self.run_inner(host, crate::host::presentq::present_live(), record)
     }
 
+    fn run_beside(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        if self.beside.is_none() {
+            let desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain D3D12 compute queue creation.
+            match unsafe { host.device.CreateCommandQueue::<ID3D12CommandQueue>(&desc) } {
+                Ok(queue) => {
+                    self.beside = Some(Beside { queue, lists: Vec::new(), sent: 0 });
+                }
+                Err(e) => {
+                    NO_BESIDE.store(true, Relaxed);
+                    tracing::warn!(error = %e, "frame generation: compute queue unavailable, falling back to graphics queue");
+                    return false;
+                }
+            }
+        }
+        let finished = crate::host::fence_completed_value(&self.fence);
+        self.retiring.retain(|(value, _)| *value > finished);
+        let after = self.sent;
+        let next_val = after + 1;
+        let beside = self.beside.as_mut().unwrap();
+        let index = match beside.lists.iter().position(|l| l.sent <= finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain D3D12 compute allocator/list creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<OwnList> {
+                        let allocator: ID3D12CommandAllocator =
+                            host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        list.Close()?;
+                        Ok(OwnList { allocator, list, sent: 0 })
+                    })()
+                };
+                match made {
+                    Ok(list) => {
+                        beside.lists.push(list);
+                        beside.lists.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no compute list for GELLHORN_FG_BESIDE");
+                        return false;
+                    }
+                }
+            }
+        };
+        let own = &mut beside.lists[index];
+        // SAFETY: list finished, compute queue waits on `&self.fence` at `after` and signals `next_val`.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                record(&own.list);
+                own.list.Close()?;
+                if after != 0 {
+                    beside.queue.Wait(&self.fence, after)?;
+                }
+                beside.queue.ExecuteCommandLists(&[Some(own.list.clone().into())]);
+                beside.queue.Signal(&self.fence, next_val)?;
+                Ok(())
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                self.sent = next_val;
+                beside.sent = next_val;
+                own.sent = next_val;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: compute queue list failed");
+                false
+            }
+        }
+    }
+
     fn run_inner(&mut self, host: &Host, on_present_queue: bool, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         let finished = crate::host::fence_completed_value(&self.fence);
         self.retiring.retain(|(value, _)| *value > finished);
+        let beside_wait = self.beside.as_ref().map_or(0, |b| b.sent);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1714,9 +1851,15 @@ impl Presenting {
                 record(&own.list);
                 own.list.Close()?;
                 if on_present_queue {
+                    if beside_wait > finished {
+                        crate::host::presentq::wait_present_fence(host, &self.fence, beside_wait)?;
+                    }
                     crate::host::presentq::execute_present_list(host, &own.list, Some((&self.fence, self.sent + 1)), false)?;
                     Ok(())
                 } else {
+                    if beside_wait > finished {
+                        host.wait_graphics_fence(&self.fence, beside_wait)?;
+                    }
                     host.run_own(&own.list, &self.fence, self.sent + 1)
                 }
             })()
@@ -1725,6 +1868,11 @@ impl Presenting {
             Ok(()) => {
                 self.sent += 1;
                 own.sent = self.sent;
+                if let Some(b) = self.beside.as_mut()
+                    && b.sent <= self.sent
+                {
+                    b.sent = 0;
+                }
                 true
             }
             Err(e) => {
@@ -1763,9 +1911,27 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         let hdr_composite = pictures.over.len() == 1 && crate::hdr::hdr_active();
         let copy_first = whole && !hdr_composite;
+        // Drain deferred `GELLHORN_FG_BESIDE` settle transitions directly into this
+        // show list (never as a standalone settle submission on title Present!).
+        let mut to_settle: Vec<Arc<Pictures>> = Vec::new();
+        if !self.unsettled.is_empty() {
+            let made = self.sent;
+            let mut keep = Vec::new();
+            for (at, pic) in self.unsettled.drain(..) {
+                if at <= made {
+                    to_settle.push(pic);
+                } else {
+                    keep.push((at, pic));
+                }
+            }
+            self.unsettled = keep;
+        }
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_on_present_queue(host, |list| {
+            for pic in &to_settle {
+                settle_pictures(list, pic);
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1825,6 +1991,9 @@ impl Presenting {
             }
         });
         crate::host::presentq::back_buffer_sent(host);
+        if !to_settle.is_empty() {
+            self.retire(Box::new(to_settle));
+        }
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -2442,11 +2611,15 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let mut deferred_fsr = false;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
+        let use_beside = beside_on()
+            && hudless.is_none()
+            && matches!(feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_)));
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -2498,6 +2671,12 @@ pub(crate) fn present(
                 list.ResourceBarrier(pre_slice);
                 for b in &mut pre_barriers[..pre_len] {
                     b.assume_init_drop();
+                }
+                if use_beside {
+                    // Defer FSR 3.1 FG + `mvfg::border` onto the dedicated high-priority
+                    // compute queue immediately after this graphics copy list runs.
+                    deferred_fsr = true;
+                    return;
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2649,6 +2828,64 @@ pub(crate) fn present(
             }
         }
     });
+    // If FSR FG was deferred onto the dedicated high-priority compute queue (`GELLHORN_FG_BESIDE`),
+    // run FSR + `mvfg::border` beside the title's next frame and defer `settle_pictures` into `show()`.
+    if ran && deferred_fsr
+        && let Some(feature_ref) = feature.as_ref()
+        && let Of::Fsr(context) = &feature_ref.of
+    {
+        let [right, up, forward, position] = view.axes();
+        let frame = crate::fsrfg::Frame {
+            swap_chain,
+            depth: &inputs.copies.depth,
+            vectors: &inputs.copies.vectors,
+            picture: &pictures.kept,
+            output: &pictures.generated[0],
+            size,
+            format,
+            render: inputs.render,
+            jitter: inputs.jitter,
+            vectors_scale: inputs.vectors_scale,
+            planes: inputs.planes,
+            fov: inputs.fov,
+            frame_ms,
+            reset,
+            position,
+            up,
+            right,
+            forward,
+            hudless: None,
+        };
+        let mut beside_ran = p.run_beside(host, |list| {
+            failure = context.generate(list, &frame).err();
+            if let Err(why) = crate::mvfg::border(
+                list,
+                frame.picture,
+                &inputs.copies.vectors,
+                &pictures.generated[0],
+                size,
+                format,
+                inputs.render,
+                inputs.vectors_scale,
+                1.0 / (each as f32 + 1.0),
+                reset || failure.is_some(),
+            ) {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!("FSR frame generation: border mending skipped ({why})");
+                }
+            }
+        });
+        if beside_ran {
+            p.unsettled.push((p.sent, pictures.clone()));
+        } else {
+            // Compute queue submission failed: settle resources back to `PICTURE_REST` on graphics queue.
+            let _ = p.run(host, |list| settle_pictures(list, &pictures));
+            failure = Some("compute queue FSR FG submission failed".to_owned());
+            beside_ran = false;
+        }
+        let _ = beside_ran;
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -3011,6 +3248,17 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    if !p.unsettled.is_empty()
+        && let Some(host) = crate::host::host()
+    {
+        let pending: Vec<Arc<Pictures>> = p.unsettled.drain(..).map(|(_, pic)| pic).collect();
+        let _ = p.run(host, |list| {
+            for pic in &pending {
+                settle_pictures(list, pic);
+            }
+        });
+        p.retire(Box::new(pending));
+    }
     p.wait();
 }
 

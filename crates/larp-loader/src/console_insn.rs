@@ -88,6 +88,15 @@ enum Op {
     ZeroLoop {
         limit: usize,
     },
+    /// The title's pointer-register zeroing loop (`LARP_CLZERO_PTR_LOOP`,
+    /// `eyyun #1386` / `30-port-gellhorn`, GPL-3.0): `mov rax, ptr; add ptr, 0x40;
+    /// clzero; cmp ptr, limit; jb start`.
+    ZeroLoopPtr {
+        ptr: usize,
+        limit: usize,
+        start: u64,
+        after: u64,
+    },
     Rdpru,
     /// `rdpid`, into the general register of this number.
     Rdpid {
@@ -134,6 +143,7 @@ impl Op {
         match self {
             Op::Clzero { .. } => ("clzero", 1 << 0),
             Op::ZeroLoop { .. } => ("clzero loop", 1 << 1),
+            Op::ZeroLoopPtr { .. } => ("clzero pointer loop", 1 << 10),
             Op::Rdpru => ("rdpru", 1 << 2),
             Op::Rdpid { .. } => ("rdpid", 1 << 3),
             Op::Monitorx => ("monitorx", 1 << 4),
@@ -170,6 +180,13 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
             Tail::Loop { limit, end } => {
                 return Decoded {
                     op: Some(Op::ZeroLoop { limit }),
+                    next: end,
+                    short: false,
+                };
+            }
+            Tail::PtrLoop { ptr, limit, start, end } => {
+                return Decoded {
+                    op: Some(Op::ZeroLoopPtr { ptr, limit, start, after: next }),
                     next: end,
                     short: false,
                 };
@@ -250,6 +267,13 @@ enum Tail {
         limit: usize,
         end: u64,
     },
+    /// Pointer-register zeroing loop (`mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb start`).
+    PtrLoop {
+        ptr: usize,
+        limit: usize,
+        start: u64,
+        end: u64,
+    },
     Not,
     /// The bytes end before the loop could be told from other code.
     Short,
@@ -264,42 +288,137 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
         let ins = decoder.decode();
         (decoder.last_error() != DecoderError::NoMoreBytes).then_some(ins)
     };
-    let Some(add) = next() else {
+    let Some(first) = next() else {
         return Tail::Short;
     };
     let adds = matches!(
-        add.code(),
+        first.code(),
         Code::Add_rm64_imm8 | Code::Add_rm64_imm32 | Code::Add_RAX_imm32
-    ) && add.op0_kind() == OpKind::Register
-        && add.op0_register() == Register::RAX
-        && add.try_immediate(1).is_ok_and(|v| v == LINE);
-    if !adds {
-        return Tail::Not;
+    ) && first.op0_kind() == OpKind::Register
+        && first.op0_register() == Register::RAX
+        && first.try_immediate(1).is_ok_and(|v| v == LINE);
+    if adds {
+        let Some(cmp) = next() else {
+            return Tail::Short;
+        };
+        let limit = match cmp.code() {
+            Code::Cmp_rm64_r64 | Code::Cmp_r64_rm64
+                if cmp.op0_kind() == OpKind::Register
+                    && cmp.op1_kind() == OpKind::Register
+                    && cmp.op0_register() == Register::RAX
+                    && cmp.op1_register() != Register::RAX =>
+            {
+                gpr_number(cmp.op1_register())
+            }
+            _ => None,
+        };
+        let Some(limit) = limit else { return Tail::Not };
+        let Some(jb) = next() else { return Tail::Short };
+        return if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) && jb.near_branch_target() == at {
+            Tail::Loop {
+                limit,
+                end: jb.next_ip(),
+            }
+        } else {
+            Tail::Not
+        };
     }
-    let Some(cmp) = next() else {
-        return Tail::Short;
-    };
-    let limit = match cmp.code() {
+    // Second Intel `clzero` loop shape (`eyyun #1386` / `30-port-gellhorn`):
+    // `mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb start`.
+    let cmp_regs = match first.code() {
         Code::Cmp_rm64_r64 | Code::Cmp_r64_rm64
-            if cmp.op0_kind() == OpKind::Register
-                && cmp.op1_kind() == OpKind::Register
-                && cmp.op0_register() == Register::RAX
-                && cmp.op1_register() != Register::RAX =>
+            if first.op0_kind() == OpKind::Register
+                && first.op1_kind() == OpKind::Register
+                && first.op0_register() != Register::RAX
+                && first.op0_register() != Register::RSP
+                && first.op1_register() != Register::RAX
+                && first.op1_register() != Register::RSP
+                && first.op0_register() != first.op1_register() =>
         {
-            gpr_number(cmp.op1_register())
+            gpr_number(first.op0_register()).zip(gpr_number(first.op1_register()))
         }
         _ => None,
     };
-    let Some(limit) = limit else { return Tail::Not };
-    let Some(jb) = next() else { return Tail::Short };
-    if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) && jb.near_branch_target() == at {
-        Tail::Loop {
-            limit,
-            end: jb.next_ip(),
+    let Some((ptr, limit)) = cmp_regs else {
+        return Tail::Not;
+    };
+    let Some(jb) = next() else {
+        return Tail::Short;
+    };
+    if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) {
+        let start = jb.near_branch_target();
+        let back = at.wrapping_sub(start);
+        if (7..=10).contains(&back) {
+            return Tail::PtrLoop {
+                ptr,
+                limit,
+                start,
+                end: jb.next_ip(),
+            };
         }
-    } else {
-        Tail::Not
     }
+    Tail::Not
+}
+
+/// Verifies that the `[start..rip]` prologue before `clzero` is exactly
+/// `mov rax, ptr; add ptr, 0x40`.
+fn ptr_loop_head(head: &[u8], start: u64, ptr: usize) -> bool {
+    let mut decoder = Decoder::with_ip(64, head, start, DecoderOptions::NONE);
+    let mov = decoder.decode();
+    if decoder.last_error() != DecoderError::None {
+        return false;
+    }
+    let is_mov = matches!(mov.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+        && mov.op0_kind() == OpKind::Register
+        && mov.op1_kind() == OpKind::Register
+        && mov.op0_register() == Register::RAX
+        && gpr_number(mov.op1_register()) == Some(ptr);
+    if !is_mov {
+        return false;
+    }
+    let add = decoder.decode();
+    if decoder.last_error() != DecoderError::None {
+        return false;
+    }
+    let is_add = matches!(add.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
+        && add.op0_kind() == OpKind::Register
+        && gpr_number(add.op0_register()) == Some(ptr)
+        && add.try_immediate(1).is_ok_and(|v| v == LINE);
+    is_add && add.next_ip() == start + head.len() as u64
+}
+
+fn clzero_ptr_loop_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_CLZERO_PTR_LOOP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+/// Confirms a decoded `Op::ZeroLoopPtr` by inspecting the `[start..rip]` bytes
+/// on the same code page; falls back to plain `Op::Clzero` otherwise.
+#[cfg(windows)]
+unsafe fn ptr_loop_or_clzero(op: Op, rip: u64, end: u64) -> (Op, u64) {
+    let Op::ZeroLoopPtr { ptr, start, after, .. } = op else {
+        return (op, end);
+    };
+    if clzero_ptr_loop_on()
+        && start < rip
+        && (start & !(PAGE - 1)) == (rip & !(PAGE - 1))
+    {
+        let len = (rip - start) as usize;
+        if (7..=10).contains(&len) {
+            let mut head = [0u8; 10];
+            // SAFETY: `[start..rip]` lies inside the same fetched executable page as `rip`.
+            unsafe { std::ptr::copy_nonoverlapping(start as *const u8, head.as_mut_ptr(), len) };
+            if ptr_loop_head(&head[..len], start, ptr) {
+                return (op, end);
+            }
+        }
+    }
+    (Op::Clzero { addr32: false }, after)
 }
 
 /// A 64-bit general register's number in the encoding (RAX 0 to R15 15).
@@ -600,9 +719,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         let slice = bytes.get(..valid_len).unwrap_or(&[]);
         return if insertq_thunk::resumes(rip) || was_patched(rip, slice) { -1 } else { 0 };
     };
-    let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
+    // SAFETY: `rip` is the faulting executable address just fetched by the CPU.
+    let (op, next) = unsafe { ptr_loop_or_clzero(op, rip, decoded.next) };
+    let len = (next.wrapping_sub(rip) as usize).min(WINDOW);
     // SAFETY: forwarded from the caller.
-    if !unsafe { apply(ctx, op, decoded.next, bytes.get(..len).unwrap_or(&[])) } {
+    if !unsafe { apply(ctx, op, next, bytes.get(..len).unwrap_or(&[])) } {
         return 0;
     }
     let (name, bit) = op.kind();
@@ -656,6 +777,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
             }
             // SAFETY: forwarded from the caller.
             return unsafe { zero(ctx, limit, next) };
+        }
+        Op::ZeroLoopPtr { ptr, limit, start, after } => {
+            // SAFETY: forwarded from the caller.
+            return unsafe { zero_ptr(ctx, ptr, limit, start, after, next) };
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -789,6 +914,65 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
     ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
     if done {
         ctx.Rip = end;
+    }
+    true
+}
+
+/// Emulates `mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb start`
+/// (`LARP_CLZERO_PTR_LOOP`, `eyyun #1386` / `30-port-gellhorn`, GPL-3.0).
+#[cfg(windows)]
+unsafe fn zero_ptr(ctx: &mut CONTEXT, ptr_reg: usize, limit_reg: usize, start: u64, after: u64, end: u64) -> bool {
+    let Some(mut p) = gpr(ctx, ptr_reg).map(|r| *r) else {
+        return false;
+    };
+    let Some(limit) = gpr(ctx, limit_reg).map(|r| *r) else {
+        return false;
+    };
+    let first_line = ctx.Rax & !(LINE - 1);
+    if writable_end(first_line).is_none() {
+        return false;
+    }
+    // SAFETY: `first_line` lies in a writable page.
+    unsafe { std::ptr::write_bytes(first_line as *mut u8, 0, LINE as usize) };
+    let mut zeroed = LINE;
+    if p >= limit {
+        // The `cmp ptr, limit; jb start` falls through after this single line.
+        ZEROED.fetch_add(zeroed, Relaxed);
+        ctx.Rip = after;
+        return true;
+    }
+    let mut rax = ctx.Rax;
+    let mut flags = None;
+    let mut done = false;
+    while zeroed < ZERO_BUDGET {
+        let line = p & !(LINE - 1);
+        let Some(region_end) = writable_end(line) else {
+            break;
+        };
+        let fits = region_end.saturating_sub(line) / LINE;
+        let run = zero_loop_run(p, limit, fits.min((ZERO_BUDGET - zeroed) / LINE));
+        let bytes = run.iterations * LINE;
+        // SAFETY: `run.iterations` cache lines fit in the checked writable region.
+        unsafe { std::ptr::write_bytes(line as *mut u8, 0, bytes as usize) };
+        zeroed += bytes;
+        rax = run.rax.wrapping_sub(LINE);
+        p = run.rax;
+        flags = Some(run.flags);
+        if !run.more {
+            done = true;
+            break;
+        }
+    }
+    ZEROED.fetch_add(zeroed, Relaxed);
+    ctx.Rax = rax;
+    if let Some(r) = gpr(ctx, ptr_reg) {
+        *r = p;
+    }
+    if let Some(f) = flags {
+        ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | f;
+        ctx.Rip = if done { end } else { start };
+    } else {
+        ctx.Rip = after;
     }
     true
 }
