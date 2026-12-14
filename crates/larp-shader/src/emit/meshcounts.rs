@@ -83,19 +83,28 @@ impl Lower<'_> {
             return Ok(());
         };
         let c = self.cur;
+        let zero = self.s.m.i32(0);
         let (mv, mp) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(mesh.max_primitives));
         let v_in = self.s.m.cmp(c, pred::IULT, vr, mv);
         let v = self.s.m.select(c, v_in, vr, mv);
         let p_in = self.s.m.cmp(c, pred::IULT, pr, mp);
         let p = self.s.m.select(c, p_in, pr, mp);
+        // Zero vertices cannot form any valid primitive: clamp `p = 0` when `v == 0`
+        // so downstream rasterizer/pre-cull never references out-of-range vertex 0.
+        let v_zero = self.s.m.cmp(c, pred::EQ, v, zero);
+        let p = self.s.m.select(c, v_zero, zero, p);
         self.mesh_counts = Some((v, p));
         match self.mesh_mode {
             MeshExact::Live => {
                 let void = self.s.t.void;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
-                // the culls of the primitives below the count, before any lane exports its own
+                // Skip pre-cull entirely when `p == 0` (avoids extra passes and guarantees
+                // zero `emitIndices` when the group emits no primitives).
+                let has_prims = self.s.m.cmp(self.cur, pred::NE, p, zero);
+                let at = self.begin_guarded(Some(has_prims));
                 self.mesh_pre_cull(mesh, p, true);
+                self.end_guarded(at, &[]);
             }
             MeshExact::Report | MeshExact::Verify => {
                 let verify = self.mesh_mode == MeshExact::Verify;
