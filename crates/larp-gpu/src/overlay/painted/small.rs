@@ -3,7 +3,7 @@
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_COOL, O_CYAN, O_HOT, O_LABEL, O_WARM, O_WHITE, Snapshot};
+use super::paint::{O_COOL, O_HOT, O_LABEL, O_WARM, O_WHITE, Snapshot};
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -29,6 +29,7 @@ fn temp_colour(temp_c: i32, warm_at: i32, hot_at: i32) -> [u8; 3] {
 /// color-coding for GPU edge and hotspot temperatures.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
+    let pal = super::super::palette();
     // Each group is separated by a crisp 1px vertical divider.
     let mut groups: Vec<Vec<(String, i32, [u8; 3])>> = Vec::with_capacity(5);
 
@@ -38,7 +39,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     ];
     if s.generation.0 > 1 {
         fps_group.push(("FG".into(), 400, O_LABEL));
-        fps_group.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        fps_group.push((format!("{:.0}", s.screen_fps), 600, pal.accent));
     }
     groups.push(fps_group);
 
@@ -128,13 +129,25 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         out.fill_rect((sx * k).round() as i32, sep_margin, sep_w, sep_h, O_LABEL, 0.28);
     }
 
-    // Crisp 1px dark-glass outline + 2px KittyGasm left accent bar.
+    // Crisp 1px warm-oat dark-glass outline + 2px vertical ButterCreme Gold -> Berry Rose left accent bar.
     let border = (1.0 * k).round().max(1.0) as i32;
     let accent = (2.0 * k).round().max(2.0) as i32;
-    out.fill_rect(0, 0, w as i32, border, O_LABEL, 0.18);
-    out.fill_rect(0, h as i32 - border, w as i32, border, O_LABEL, 0.18);
-    out.fill_rect(w as i32 - border, 0, border, h as i32, O_LABEL, 0.18);
-    out.fill_rect(0, 0, accent, h as i32, O_CYAN, 0.90);
+    out.fill_rect(0, 0, w as i32, border, O_LABEL, 0.22);
+    out.fill_rect(0, h as i32 - border, w as i32, border, O_LABEL, 0.22);
+    out.fill_rect(w as i32 - border, 0, border, h as i32, O_LABEL, 0.22);
+    let rows_denom = (h.saturating_sub(1)).max(1) as f32;
+    for py in 0..h {
+        let t = py as f32 / rows_denom;
+        let col = [
+            (f32::from(pal.accent[0]) + (f32::from(pal.accent_2[0]) - f32::from(pal.accent[0])) * t)
+                .round() as u8,
+            (f32::from(pal.accent[1]) + (f32::from(pal.accent_2[1]) - f32::from(pal.accent[1])) * t)
+                .round() as u8,
+            (f32::from(pal.accent[2]) + (f32::from(pal.accent_2[2]) - f32::from(pal.accent[2])) * t)
+                .round() as u8,
+        ];
+        out.fill_rect(0, py as i32, accent, 1, col, 0.94);
+    }
 
     out
 }
