@@ -542,6 +542,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 
 /// Streamline's frame generation can run: loaded, the device handed over,
 /// and the swap chain its proxy.
+#[inline(always)]
 pub(crate) fn ready() -> bool {
     FUNCTIONS.get().is_some() && SWAP_CHAIN_PROXIED.load(Acquire)
 }

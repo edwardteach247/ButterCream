@@ -145,12 +145,14 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 
 /// Frame generation through Streamline can run: device and swap chain are
 /// its proxies.
+#[inline(always)]
 pub(crate) fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
 /// is made through it when the presenter is made).
+#[inline(always)]
 pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
 }

@@ -5202,6 +5202,9 @@ pub(crate) struct HostList {
     /// COM interface pointers already kept in `Deferred::kept_ids`: a hit in
     /// `HostList::keep` returns without locking `deferred`.
     kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Texture keys already recorded in `Deferred::textures` (`HostList::first_use`):
+    /// a hit returns `false` lock-free without locking `deferred` or hashing into `FastSet`.
+    textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     /// Lock-free ring of interned pipeline name IDs bound by this list (for cold
     /// slow-submission / DRED reports; zero `Mutex`, zero `Vec`, zero `Arc` traffic).
     pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
@@ -5222,7 +5225,7 @@ pub(crate) struct HostList {
     /// between the host queues ([`Touch`]). Holding the copies keeps every
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
-    named: Mutex<FastMap<usize, Named>>,
+    named: FastMutex<FastMap<usize, Named>>,
     has_named: std::sync::atomic::AtomicBool,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
@@ -8480,7 +8483,7 @@ impl Touch {
                 t.rt_write = t.rt_write.max(g);
             }
             if list.has_named.load(Ordering::Relaxed) {
-                let named = list.named.lock().unwrap_or_else(|e| e.into_inner());
+                let named = list.named.lock();
                 t.textures.reserve(named.len());
                 for (&key, n) in named.iter() {
                     let entry = t.textures.entry(key).or_default();
@@ -11661,13 +11664,14 @@ impl Host {
                 lately_gen: std::sync::atomic::AtomicU16::new(1),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                textures_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 pipe_ids: [const { std::sync::atomic::AtomicU32::new(0) }; PIPE_RING],
                 pipe_count: std::sync::atomic::AtomicU32::new(0),
                 last_pipe: std::sync::atomic::AtomicU32::new(0),
                 uses_read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY],
                 scratch: Mutex::default(),
                 has_scratch: std::sync::atomic::AtomicBool::new(false),
-                named: Mutex::default(),
+                named: FastMutex::default(),
                 has_named: std::sync::atomic::AtomicBool::new(false),
                 entries: Mutex::default(),
                 has_entries: std::sync::atomic::AtomicBool::new(false),
@@ -15174,7 +15178,7 @@ impl Host {
             let any_run_names = pre.is_none()
                 && runs.iter().any(|r| {
                     r.has_named.load(Ordering::Relaxed) && {
-                        let named = r.named.lock().unwrap_or_else(|e| e.into_inner());
+                        let named = r.named.lock();
                         ptrs.iter().any(|p| named.contains_key(p))
                     }
                 });
@@ -19485,6 +19489,9 @@ impl HostList {
                 for kept in &mut self.kept_lately {
                     *kept.get_mut() = 0;
                 }
+                for tex in &mut self.textures_lately {
+                    *tex.get_mut() = 0;
+                }
                 for read in &mut self.uses_read_lately {
                     *read.get_mut() = 0;
                 }
@@ -19496,7 +19503,7 @@ impl HostList {
         crate::query::reset_owned(&mut self.queries);
         self.zones.reset_owned();
         if std::mem::replace(self.has_named.get_mut(), false) {
-            let named = self.named.get_mut().unwrap_or_else(|e| e.into_inner());
+            let named = self.named.get_mut();
             for (_, entry) in named.drain() {
                 if std::sync::Arc::strong_count(&entry._copy) == 1 {
                     reap.push_texture(entry._copy);
@@ -19740,6 +19747,9 @@ impl HostList {
                 for kept in &self.kept_lately {
                     kept.store(0, Ordering::Relaxed);
                 }
+                for tex in &self.textures_lately {
+                    tex.store(0, Ordering::Relaxed);
+                }
                 for read in &self.uses_read_lately {
                     read.store(0, Ordering::Relaxed);
                 }
@@ -19754,7 +19764,7 @@ impl HostList {
         self.zones.reset();
         if self.has_named.load(Ordering::Relaxed) {
             self.has_named.store(false, Ordering::Relaxed);
-            self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+            self.named.lock().reuse();
         }
         if self.has_entries.load(Ordering::Relaxed) {
             self.has_entries.store(false, Ordering::Relaxed);
@@ -19949,7 +19959,7 @@ impl HostList {
         if !write && no_rest {
             // `!write` implies `!copyback::writes(legal_for(flags, wanted))` and `use_class(wanted) == TEXTURE_READ`.
             let before = {
-                let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+                let mut named = self.named.lock();
                 match named.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut o) => {
                         std::mem::replace(&mut o.get_mut().last, TEXTURE_READ)
@@ -19990,7 +20000,7 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let class = use_class(wanted);
         let (before, _new) = {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let mut named = self.named.lock();
             let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
@@ -20050,7 +20060,7 @@ impl HostList {
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
-        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let named = self.named.lock();
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
     }
 
@@ -20087,7 +20097,7 @@ impl HostList {
             {
                 continue;
             }
-            let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
+            let named = named_guard.get_or_insert_with(|| self.named.lock());
             named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
         }
         if named_guard.is_some() {
@@ -20129,7 +20139,7 @@ impl HostList {
             {
                 continue;
             }
-            let named = named_guard.get_or_insert_with(|| self.named.lock().unwrap_or_else(|e| e.into_inner()));
+            let named = named_guard.get_or_insert_with(|| self.named.lock());
             named.entry(key).or_insert_with(|| Named::of(copy)).write |= written;
         }
         if named_guard.is_some() {
@@ -20331,7 +20341,7 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let key = std::sync::Arc::as_ptr(depth) as usize;
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let mut named = self.named.lock();
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
             if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
@@ -21064,7 +21074,7 @@ impl HostList {
         stride_dw: u32,
         prefix_dw: u32,
         args_dw: u32,
-        src_bufs: &[ID3D12Resource],
+        src_buf_raws: &[usize],
         entries: &[(u16, u64)],
         prefixes: &[u32],
     ) -> bool {
@@ -21091,14 +21101,18 @@ impl HostList {
         };
         let mut src_map = [0u16; 16];
         let mut src_map_vec: Option<Vec<u16>> = None;
-        for (i, sb) in src_bufs.iter().enumerate() {
-            let sraw = sb.as_raw();
-            let mapped = match d.mdei_src_bufs.iter().position(|b| b.as_raw() == sraw) {
+        for (i, &sraw) in src_buf_raws.iter().enumerate() {
+            let mapped = match d.mdei_src_bufs.iter().position(|b| b.as_raw() as usize == sraw) {
                 Some(idx) => idx as u16,
                 None => {
                     if d.mdei_src_bufs.len() >= usize::from(u16::MAX) {
                         return false;
                     }
+                    let ptr = sraw as *mut std::ffi::c_void;
+                    // SAFETY: live indirect source buffer kept alive by `list.hold_copy` / `rect_indirect_cache`.
+                    let Some(sb) = (unsafe { ID3D12Resource::from_raw_borrowed(&ptr) }) else {
+                        return false;
+                    };
                     let idx = d.mdei_src_bufs.len() as u16;
                     d.mdei_src_bufs.push(sb.clone());
                     idx
@@ -21246,7 +21260,7 @@ impl HostList {
         if !self.has_named.load(Ordering::Relaxed) {
             return true;
         }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.named.lock().is_empty()
     }
 
     /// Notes a pipeline the list binds (100% lock-free ring of interned `u32` IDs:
@@ -22486,8 +22500,26 @@ impl HostList {
 
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
+    #[inline(always)]
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        let slot = lately_slot(key);
+        let tagged = lately_tag(key, self.lately_gen.load(Ordering::Relaxed));
+        if let Some(t) = tagged
+            && lately_has(&self.textures_lately, slot, t)
+        {
+            return false;
+        }
+        self.first_use_miss(key, slot, tagged)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_use_miss(&self, key: usize, slot: usize, tagged: Option<usize>) -> bool {
+        let first = self.deferred().textures.insert(key);
+        if let Some(t) = tagged {
+            lately_put(&self.textures_lately, slot, t);
+        }
+        first
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -22786,8 +22818,7 @@ impl HostList {
             deferred_empty
         };
         deferred_empty
-            && (!self.has_named.load(Ordering::Relaxed)
-                || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+            && (!self.has_named.load(Ordering::Relaxed) || self.named.lock().is_empty())
     }
 }
 

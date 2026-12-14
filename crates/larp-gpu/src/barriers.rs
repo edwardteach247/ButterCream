@@ -3246,6 +3246,61 @@ fn record(
     let is_compute = crate::queues::compute_queue()
         && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if is_compute {
+        const INLINE: usize = 8;
+        if globals.len() <= INLINE && buffers.len() <= INLINE && textures.len() <= INLINE {
+            let mut g_buf = [std::mem::MaybeUninit::<Global>::uninit(); INLINE];
+            let mut b_buf = [std::mem::MaybeUninit::<Buffer>::uninit(); INLINE];
+            let mut t_buf = [std::mem::MaybeUninit::<Texture>::uninit(); INLINE];
+            let mut gn = 0usize;
+            for g in globals {
+                let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
+                let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
+                if s0 != SYNC_NONE || s1 != SYNC_NONE {
+                    g_buf[gn].write(Global { sync: [s0, s1], access: [a0, a1] });
+                    gn += 1;
+                }
+            }
+            let mut bn = 0usize;
+            for b in buffers {
+                let (s0, a0) = compute_global_side(b.sync[0], b.access[0]);
+                let (s1, a1) = compute_global_side(b.sync[1], b.access[1]);
+                if s0 != SYNC_NONE || s1 != SYNC_NONE {
+                    let mut nb = *b;
+                    nb.sync = [s0, s1];
+                    nb.access = [a0, a1];
+                    b_buf[bn].write(nb);
+                    bn += 1;
+                }
+            }
+            let mut tn = 0usize;
+            for t in textures {
+                let (Some((s0, a0, l0)), Some((s1, a1, l1))) = (
+                    compute_texture_side(t.sync[0], t.access[0], t.layout[0]),
+                    compute_texture_side(t.sync[1], t.access[1], t.layout[1]),
+                ) else {
+                    crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
+                    continue;
+                };
+                let mut nt = *t;
+                nt.sync = [s0, s1];
+                nt.access = [a0, a1];
+                nt.layout = [l0, l1];
+                t_buf[tn].write(nt);
+                tn += 1;
+            }
+            if gn != 0 || bn != 0 || tn != 0 {
+                // SAFETY: `g_buf[..gn]`, `b_buf[..bn]`, `t_buf[..tn]` are fully initialized above.
+                let (gs, bs, ts) = unsafe {
+                    (
+                        std::slice::from_raw_parts(g_buf.as_ptr().cast::<Global>(), gn),
+                        std::slice::from_raw_parts(b_buf.as_ptr().cast::<Buffer>(), bn),
+                        std::slice::from_raw_parts(t_buf.as_ptr().cast::<Texture>(), tn),
+                    )
+                };
+                record_plain(list7, gs, bs, ts);
+            }
+            return;
+        }
         let mut g = globals.to_vec();
         let mut b = buffers.to_vec();
         let mut t = textures.to_vec();

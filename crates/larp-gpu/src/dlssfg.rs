@@ -359,6 +359,7 @@ pub(crate) fn select_skodar_at_start() -> bool {
 
 /// Skodar is the generator asked for. Its selection is frozen when the
 /// host starts, when the other Streamline backend stays off.
+#[inline(always)]
 pub(crate) fn skodar_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == 5
 }
@@ -433,6 +434,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
+#[inline(always)]
 fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
@@ -457,6 +459,7 @@ static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
 /// The frames generated to each of the title's now (0: off).
+#[inline(always)]
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
@@ -3434,6 +3437,7 @@ pub(crate) fn report(frames: f64) {
 /// The frames asked to be generated to each of the title's (0 off, up to
 /// three), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
+#[inline(always)]
 pub(crate) fn asked_count() -> u32 {
     asked()
 }

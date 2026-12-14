@@ -17,7 +17,7 @@
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -37,28 +37,31 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+#[cold]
+#[inline(never)]
+fn init_enabled(state: &AtomicU8) -> bool {
+    let off = std::env::var("LARP_FG_HUDLESS")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+    state.store(if off { 1 } else { 2 }, Ordering::Relaxed);
+    if off {
+        tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+    }
+    !off
+}
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
 /// detection ever misbehaves on a machine: frame generation then works
 /// exactly as it did before this capture existed).
-#[inline]
+#[inline(always)]
 pub(crate) fn wanted() -> bool {
-    static OFF: AtomicBool = AtomicBool::new(false);
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
-        CHECKED.store(true, Ordering::Relaxed);
-        if off {
-            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
-        }
-    }
-    !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0
-            || ((crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready()))
-                && crate::dlssfg::asked_count() != 0))
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    let on = if s != 0 { s == 2 } else { init_enabled(&STATE) };
+    on && (crate::dlssfg::generated_each() != 0
+        || ((crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready()))
+            && crate::dlssfg::asked_count() != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures

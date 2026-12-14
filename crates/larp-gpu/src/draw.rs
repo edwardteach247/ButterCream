@@ -1071,7 +1071,6 @@ struct MdeiRun {
     indirect_epoch: u64,
     pso_raw: usize,
     root_raw: usize,
-    root_sig: Option<ID3D12RootSignature>,
     kind: u32,
     stride: u32,
     compute: bool,
@@ -1111,7 +1110,9 @@ struct MdeiRun {
     union_srv_mask: u64,
     /// Running 64-bit bitmask of varying root-constant parameter indices (`popcnt <= 2`).
     union_const_mask: u64,
-    bufs: Vec<ID3D12Resource>,
+    /// Raw `ID3D12Resource` pointers for indirect argument buffers (kept alive by
+    /// `list.hold_copy` / `rect_indirect_cache` until flush; avoids per-run COM AddRef/Release).
+    buf_raws: Vec<usize>,
     draws: Vec<MdeiDrawEntry>,
     /// Flat packed captured root-constant words referenced by `MdeiConstRef`.
     const_words: Vec<u32>,
@@ -1129,10 +1130,9 @@ impl MdeiRun {
         self.fast_append_ok = false;
         self.all_srvs_cached = false;
         self.persistent_len = 0;
-        self.root_sig = None;
         self.union_srv_mask = 0;
         self.union_const_mask = 0;
-        self.bufs.clear();
+        self.buf_raws.clear();
         self.draws.clear();
         self.const_words.clear();
     }
@@ -1185,16 +1185,19 @@ impl MdeiRun {
         });
     }
 
-    fn intern_buf(&mut self, buf: &ID3D12Resource) -> Option<u16> {
-        let raw = buf.as_raw();
-        if let Some(idx) = self.bufs.iter().position(|b| b.as_raw() == raw) {
-            return Some(idx as u16);
-        }
-        if self.bufs.len() >= usize::from(u16::MAX) {
+    #[inline]
+    fn intern_buf_raw(&mut self, raw: usize) -> Option<u16> {
+        if raw == 0 {
             return None;
         }
-        let idx = self.bufs.len() as u16;
-        self.bufs.push(buf.clone());
+        if let Some(idx) = self.buf_raws.iter().position(|&b| b == raw) {
+            return Some(idx as u16);
+        }
+        if self.buf_raws.len() >= usize::from(u16::MAX) {
+            return None;
+        }
+        let idx = self.buf_raws.len() as u16;
+        self.buf_raws.push(raw);
         Some(idx)
     }
 }
@@ -15363,9 +15366,7 @@ impl State {
                     && !list.has_indirect_hazard_for(bounded_raw as usize)
                     && self.mdei_run.can_accept_capture(cap);
                 if cap_ok {
-                    if let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
-                        && let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf)
-                    {
+                    if let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize) {
                         self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap);
                         if !used_fast {
                             self.mdei_table_dirty_mask[bind_idx] = 0;
@@ -15526,10 +15527,10 @@ impl State {
             && !list.has_indirect_hazard_for(bounded_raw as usize)
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
-            && let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
+            && !bounded_raw.is_null()
         {
             self.mdei_run.clear_for_reuse();
-            if let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf) {
+            if let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize) {
                 self.mdei_run.active = true;
                 self.mdei_run.direct = false;
                 self.mdei_run.list_id = cur_list_id;
@@ -15537,7 +15538,6 @@ impl State {
                 self.mdei_run.indirect_epoch = list.indirect_epoch();
                 self.mdei_run.pso_raw = pso_raw_cur;
                 self.mdei_run.root_raw = root_raw_cur;
-                self.mdei_run.root_sig = Some(p.root.clone());
                 self.mdei_run.kind = exec_kind;
                 self.mdei_run.stride = exec_stride;
                 self.mdei_run.compute = is_compute;
@@ -16127,7 +16127,6 @@ impl State {
         self.mdei_run.indirect_epoch = list.indirect_epoch();
         self.mdei_run.pso_raw = pso_raw_cur;
         self.mdei_run.root_raw = root_raw_cur;
-        self.mdei_run.root_sig = Some(p.root.clone());
         self.mdei_run.kind = exec_kind;
         self.mdei_run.stride = if exec_kind == 1 { 20 } else { 16 };
         self.mdei_run.compute = false;
@@ -16221,14 +16220,17 @@ impl State {
                     }
                 }
             } else {
-                let src_buf = &self.mdei_run.bufs[usize::from(d0.src_buf_idx)];
-                // SAFETY: open list, immortal plain signature, live source buffer held by `mdei_run.bufs` & `list.hold_copy`.
+                let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
+                // SAFETY: open list, immortal plain signature, live source buffer held by `list.hold_copy` / `rect_indirect_cache`.
                 unsafe {
                     if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
                         list.list.Dispatch(1, 1, 1);
                     } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
                         list.list7.DispatchMesh(1, 1, 1);
-                    } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                    } else if let (Some(sig), Some(src_buf)) = (
+                        ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw),
+                        ID3D12Resource::from_raw_borrowed(&src_raw),
+                    ) {
                         list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                     }
                 }
@@ -16314,14 +16316,10 @@ impl State {
                 } else if tiny_mesh {
                     list.list7.DispatchMesh(1, 1, 1);
                 } else {
-                    list.list.ExecuteIndirect(
-                        sig,
-                        1,
-                        &self.mdei_run.bufs[usize::from(d0.src_buf_idx)],
-                        d0.src_at,
-                        None,
-                        0,
-                    );
+                    let src_raw = self.mdei_run.buf_raws[usize::from(d0.src_buf_idx)] as *mut std::ffi::c_void;
+                    if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
+                        list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                    }
                 }
                 for idx in 1..n {
                     let d = &self.mdei_run.draws[idx];
@@ -16346,14 +16344,10 @@ impl State {
                     } else if tiny_mesh {
                         list.list7.DispatchMesh(1, 1, 1);
                     } else {
-                        list.list.ExecuteIndirect(
-                            sig,
-                            1,
-                            &self.mdei_run.bufs[usize::from(d.src_buf_idx)],
-                            d.src_at,
-                            None,
-                            0,
-                        );
+                        let src_raw = self.mdei_run.buf_raws[usize::from(d.src_buf_idx)] as *mut std::ffi::c_void;
+                        if let Some(src_buf) = ID3D12Resource::from_raw_borrowed(&src_raw) {
+                            list.list.ExecuteIndirect(sig, 1, src_buf, d.src_at, None, 0);
+                        }
                     }
                 }
             }
@@ -16371,7 +16365,9 @@ impl State {
     ///   `HostList`'s prelude gather.
     fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool, direct: bool) -> bool {
         let n = self.mdei_run.draws.len();
-        let Some(root_sig) = self.mdei_run.root_sig.as_ref() else {
+        let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
+        // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
+        let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
             return false;
         };
 
@@ -16563,12 +16559,12 @@ impl State {
                 return false;
             }
             if !list.push_mdei_run(
-                &dst_buf,
+                dst_buf,
                 dst_off,
                 stride_dw,
                 prefix_dw,
                 args_dw,
-                &self.mdei_run.bufs,
+                &self.mdei_run.buf_raws,
                 &self.mdei_run.entry_scratch,
                 &self.mdei_run.prefix_scratch,
             ) {
@@ -16591,7 +16587,7 @@ impl State {
                 list.list7.DispatchMesh(1, 1, 1);
             } else {
                 list.list
-                    .ExecuteIndirect(mdei_sig, n as u32, &exec_buf, exec_off, None, 0);
+                    .ExecuteIndirect(mdei_sig, n as u32, exec_buf, exec_off, None, 0);
             }
         }
 

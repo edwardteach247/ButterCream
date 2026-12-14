@@ -1358,17 +1358,17 @@ fn mdei_rings() -> Option<&'static MdeiRings> {
 
 /// Allocates a disjoint 256-byte-aligned slice inside the shared device-local
 /// fence-guarded 32 MiB MDEI destination command buffer ring.
-pub(crate) fn mdei_alloc_dst(size: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn mdei_alloc_dst(size: u64, align: u64) -> Option<(&'static ID3D12Resource, u64)> {
     let rings = mdei_rings()?;
     let eff_align = align.max(MDEI_RING_ALIGN);
     let off = rings.dst_ring.alloc(rings.dst_cap, size, eff_align)?;
-    Some((rings.dst_buf.clone(), off))
+    Some((&rings.dst_buf, off))
 }
 
 /// Copies CPU-packed MDEI prefix words and gather job headers into a disjoint
 /// 256-byte-aligned slice of the shared persistently-mapped 32 MiB upload ring
 /// and returns `(upload_buf, slice_gpu_va)`.
-pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(&'static ID3D12Resource, u64)> {
     let bytes = (words.len() as u64).checked_mul(4)?;
     let rings = mdei_rings()?;
     let off = rings.upload_ring.alloc(rings.upload_cap, bytes, MDEI_RING_ALIGN)?;
@@ -1381,14 +1381,14 @@ pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(ID3D12Resource, u64)> 
             words.len(),
         );
     }
-    Some((rings.upload_buf.clone(), rings.upload_gpu + off))
+    Some((&rings.upload_buf, rings.upload_gpu + off))
 }
 
 /// Copies CPU-packed direct-draw MDEI command records `[prefix, draw_args]`
 /// into the shared persistently-mapped 32 MiB upload ring (in `GENERIC_READ`
 /// state, valid for `ExecuteIndirect` with ZERO prelude compute dispatch and
 /// ZERO resource barriers!) and returns `(upload_buf, byte_offset)`.
-pub(crate) fn mdei_alloc_upload_offset(words: &[u32], align: u64) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn mdei_alloc_upload_offset(words: &[u32], align: u64) -> Option<(&'static ID3D12Resource, u64)> {
     let bytes = (words.len() as u64).checked_mul(4)?;
     let rings = mdei_rings()?;
     let eff_align = align.max(MDEI_RING_ALIGN);
@@ -1401,7 +1401,7 @@ pub(crate) fn mdei_alloc_upload_offset(words: &[u32], align: u64) -> Option<(ID3
             words.len(),
         );
     }
-    Some((rings.upload_buf.clone(), off))
+    Some((&rings.upload_buf, off))
 }
 
 /// SM 5.1 HLSL compute shader packing `[cpu_prefix_dwords, gpu_indirect_args]`
