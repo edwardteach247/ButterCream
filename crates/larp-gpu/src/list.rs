@@ -804,12 +804,41 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut state))
 }
 
+/// Fast lock-free check used by `sendprep` so splitting never blocks the title's
+/// submit thread waiting for async parallel-encode workers to finish chunks.
+pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: closed title command lists passed to `ExecuteCommandLists`.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.has_pending_chunks
+            && list
+                .earlier
+                .iter()
+                .any(|p| matches!(&p.host, PartHost::Pending(h) if !h.is_ready()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum DetachedHost {
+    Ready(crate::host::HostList),
+    Pending(crate::encode::ChunkHandle),
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
+///
+/// Stage 3.3: may carry `Pending(ChunkHandle)` off the title's submit thread
+/// and join cleanly on `larp-submit` via [`resolve_detached`].
 pub(crate) struct Detached {
-    host: crate::host::HostList,
+    inner: DetachedHost,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
@@ -817,8 +846,87 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    #[inline]
+    fn ready(host: crate::host::HostList, uploads: Vec<Vec<u8>>, state: Option<crate::draw::State>) -> Self {
+        Self {
+            inner: DetachedHost::Ready(host),
+            _uploads: uploads,
+            _state: state,
+        }
+    }
+
+    #[inline]
+    fn pending(handle: crate::encode::ChunkHandle) -> Self {
+        Self {
+            inner: DetachedHost::Pending(handle),
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self.inner, DetachedHost::Pending(_))
+    }
+
+    #[inline(always)]
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        match &self.inner {
+            DetachedHost::Ready(h) => h,
+            DetachedHost::Pending(_) => unreachable!("resolve_detached must run before reading Detached::host"),
+        }
+    }
+}
+
+/// Expands any `DetachedHost::Pending(ChunkHandle)` entries inside `lists`
+/// (on `larp-submit` / `recycle`) and remaps `order` indices accordingly.
+/// O(N) branch-only no-op when no pending chunks are present.
+pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>) {
+    if !lists.iter().any(Detached::is_pending) {
+        return;
+    }
+    let old = std::mem::take(lists);
+    let mut map: Vec<std::ops::Range<usize>> = Vec::with_capacity(old.len());
+    lists.reserve(old.len());
+    for item in old {
+        let start = lists.len();
+        match item.inner {
+            DetachedHost::Ready(h) => {
+                lists.push(Detached::ready(h, item._uploads, item._state));
+            }
+            DetachedHost::Pending(handle) => {
+                let mut ups = item._uploads;
+                if let Some(encoded) = handle.wait() {
+                    let count = encoded.hosts.len();
+                    if count == 0 {
+                        let mut st = encoded.state;
+                        st.clear();
+                        keep_spare_state(st);
+                    } else {
+                        let mut st = Some(encoded.state);
+                        for (idx, h) in encoded.hosts.into_iter().enumerate() {
+                            let is_last = idx + 1 == count;
+                            let part_state = if is_last { st.take() } else { None };
+                            let part_ups = if is_last { std::mem::take(&mut ups) } else { Vec::new() };
+                            lists.push(Detached::ready(h, part_ups, part_state));
+                        }
+                    }
+                }
+                if let Some(mut st) = item._state {
+                    st.clear();
+                    keep_spare_state(st);
+                }
+                drop(ups);
+            }
+        }
+        map.push(start..lists.len());
+    }
+    let old_order = std::mem::take(order);
+    order.reserve(old_order.len());
+    for idx in old_order {
+        if let Some(range) = map.get(idx) {
+            order.extend(range.clone());
+        }
     }
 }
 
@@ -1279,7 +1387,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
     let shard = thread_shard();
     if !crate::perf_flags::opt_list_reuse() {
         let mut ran_vec: Vec<bool> = Vec::new();
-        for (lists, ran) in batch {
+        for (mut lists, mut ran) in batch {
+            resolve_detached(&mut lists, &mut ran);
             let n_lists = lists.len();
             let mut ran_bits = 0u64;
             if n_lists <= 64 {
@@ -1297,7 +1406,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     }
                 }
             }
-            for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            for (i, Detached { inner, _uploads, _state }) in lists.into_iter().enumerate() {
+                let DetachedHost::Ready(host) = inner else { continue };
                 if let Some(mut state) = _state {
                     state.clear();
                     keep_spare_state(state);
@@ -1351,7 +1461,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         IDLE_COUNT[2].load(std::sync::atomic::Ordering::Relaxed),
     ];
     let mut ran_vec: Vec<bool> = Vec::new();
-    for (lists, ran) in batch {
+    for (mut lists, mut ran) in batch {
+        resolve_detached(&mut lists, &mut ran);
         let n_lists = lists.len();
         let mut ran_bits = 0u64;
         if n_lists <= 64 {
@@ -1369,7 +1480,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 }
             }
         }
-        for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
+        for (i, Detached { inner, _uploads, _state }) in lists.into_iter().enumerate() {
+            let DetachedHost::Ready(mut host) = inner else { continue };
             if let Some(mut state) = _state {
                 state.clear_into(&mut reap);
                 states.push(state);
@@ -1830,21 +1942,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             pieces.push((
                 part.waits,
-                Detached {
-                    host: h,
-                    _uploads: Vec::new(),
-                    _state: chunk_state,
-                },
+                Detached::ready(h, Vec::new(), chunk_state),
             ));
         }
         if let Some(host) = host {
             pieces.push((
                 gate,
-                Detached {
-                    host,
-                    _uploads: uploads,
-                    _state: Some(state),
-                },
+                Detached::ready(host, uploads, Some(state)),
             ));
         } else if let Some(idx) = last_ready_no_state {
             pieces[idx].1._uploads = uploads;
@@ -1920,7 +2024,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        resolve_pending_parts(list);
+        if list.has_pending_chunks
+            && list.earlier.first().and_then(Part::ready_host).is_none()
+            && list.host.is_none()
+        {
+            resolve_pending_parts(list);
+        }
         if list.host.is_none() && list.earlier.is_empty() {
             continue;
         }
@@ -1948,6 +2057,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, first_host);
         let earlier = std::mem::take(&mut list.earlier);
+        list.has_pending_chunks = false;
         let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
             std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
@@ -1958,22 +2068,40 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let start = taken.len();
         let mut last_ready_no_state: Option<usize> = None;
         for part in earlier {
-            let PartHost::Ready(h, chunk_state) = part.host else { continue };
-            if chunk_state.is_none() {
-                last_ready_no_state = Some(taken.len());
+            match part.host {
+                PartHost::Ready(h, chunk_state) => {
+                    if chunk_state.is_none() {
+                        last_ready_no_state = Some(taken.len());
+                    }
+                    taken.push(Detached::ready(h, Vec::new(), chunk_state));
+                }
+                PartHost::Pending(handle) => match handle.try_take() {
+                    Ok(Some(encoded)) => {
+                        let count = encoded.hosts.len();
+                        if count == 0 {
+                            let mut st = encoded.state;
+                            st.clear();
+                            keep_spare_state(st);
+                        } else {
+                            let mut st = Some(encoded.state);
+                            for (idx, h) in encoded.hosts.into_iter().enumerate() {
+                                let part_state = if idx + 1 == count { st.take() } else { None };
+                                if part_state.is_none() {
+                                    last_ready_no_state = Some(taken.len());
+                                }
+                                taken.push(Detached::ready(h, Vec::new(), part_state));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(still_pending) => {
+                        taken.push(Detached::pending(still_pending));
+                    }
+                },
             }
-            taken.push(Detached {
-                host: h,
-                _uploads: Vec::new(),
-                _state: chunk_state,
-            });
         }
         if let Some(host) = host {
-            taken.push(Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            });
+            taken.push(Detached::ready(host, uploads, Some(state)));
         } else if let Some(idx) = last_ready_no_state {
             taken[idx]._uploads = uploads;
             taken[idx]._state = Some(state);

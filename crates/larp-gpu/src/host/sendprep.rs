@@ -235,7 +235,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<&'static str> {
 fn plan(lists: &[This]) -> Vec<usize> {
     let n = lists.len();
     let p = parts();
-    if n < 2 || p <= 1 {
+    if n < 2 || p <= 1 || crate::list::any_has_pending_chunks(lists) {
         return vec![0, n];
     }
     for i in 1..n {
@@ -264,11 +264,9 @@ fn plan(lists: &[This]) -> Vec<usize> {
     if quick_weight < MIN_WEIGHT {
         return vec![0, n];
     }
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let sums: Vec<Summary> = super::with_in_air_snapshot(|written, by_copy| {
+        hosts.iter().map(|h| summary(h, Some((written, by_copy)))).collect()
+    });
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < MIN_WEIGHT {
         return vec![0, n];

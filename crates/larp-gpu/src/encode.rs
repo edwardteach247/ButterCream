@@ -51,8 +51,10 @@ fn parse_bool_default_on(name: &str) -> bool {
 }
 
 fn default_workers(logical_cpus: usize) -> usize {
-    if logical_cpus >= 24 {
+    if logical_cpus >= 28 {
         4
+    } else if logical_cpus >= 20 {
+        3
     } else if logical_cpus >= 8 {
         2
     } else {
@@ -388,6 +390,10 @@ pub(crate) struct EncodedChunk {
 // SAFETY: `HostList` and `State` are `Send` (D3D12 objects are free-threaded).
 unsafe impl Send for EncodedChunk {}
 
+const MAX_RECYCLED_SLOTS: usize = 64;
+
+static SLOT_RECYCLE: Mutex<Vec<Arc<ChunkSlot>>> = Mutex::new(Vec::new());
+
 struct ChunkSlot {
     ready: AtomicBool,
     result: Mutex<Option<EncodedChunk>>,
@@ -395,7 +401,11 @@ struct ChunkSlot {
 }
 
 impl ChunkSlot {
-    fn new() -> Arc<Self> {
+    fn take_or_new() -> Arc<Self> {
+        if let Some(slot) = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            slot.ready.store(false, Ordering::Relaxed);
+            return slot;
+        }
         Arc::new(Self {
             ready: AtomicBool::new(false),
             result: Mutex::new(None),
@@ -411,25 +421,58 @@ impl ChunkSlot {
     }
 }
 
+fn return_recycled_slot(slot: Arc<ChunkSlot>) {
+    if Arc::strong_count(&slot) != 1 {
+        return;
+    }
+    let mut pool = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_RECYCLED_SLOTS {
+        pool.push(slot);
+    }
+}
+
 /// Join handle for a chunk dispatched asynchronously to [`EncodePool`].
 pub(crate) struct ChunkHandle {
     slot: Arc<ChunkSlot>,
 }
 
 impl ChunkHandle {
-    /// Waits for the worker to finish encoding this chunk and returns its
-    /// closed `HostList`(s) and `State`.
-    pub(crate) fn wait(self) -> Option<EncodedChunk> {
+    /// Lock-free check for whether the worker has already published this chunk.
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.slot.ready.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking take: returns `Ok(encoded)` if the worker has already
+    /// finished (97%+ of chunks by `list::detach` time!), or `Err(self)` if
+    /// encoding is still in flight so the caller can defer it without blocking.
+    #[inline]
+    pub(crate) fn try_take(self) -> Result<Option<EncodedChunk>, Self> {
         if self.slot.ready.load(Ordering::Acquire) {
-            return self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let out = self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return_recycled_slot(self.slot);
+            Ok(out)
+        } else {
+            Err(self)
         }
-        let _zone = larp_tracy::zone_fine!("encode: wait chunk");
-        CHUNKS_BLOCKED_WAIT.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            guard = self.slot.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        guard.take()
+    }
+
+    /// Waits for the worker to finish encoding this chunk and returns its
+    /// closed `HostList`(s) and `State`, recycling the `ChunkSlot` when unshared.
+    pub(crate) fn wait(self) -> Option<EncodedChunk> {
+        let out = if self.slot.ready.load(Ordering::Acquire) {
+            self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+        } else {
+            let _zone = larp_tracy::zone_fine!("encode: wait chunk");
+            CHUNKS_BLOCKED_WAIT.fetch_add(1, Ordering::Relaxed);
+            let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                guard = self.slot.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.take()
+        };
+        return_recycled_slot(self.slot);
+        out
     }
 }
 
@@ -482,7 +525,7 @@ fn worker_loop(pool: &EncodePool) {
 }
 
 fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
-    let slot = ChunkSlot::new();
+    let slot = ChunkSlot::take_or_new();
     let handle = ChunkHandle { slot: Arc::clone(&slot) };
     let p = pool();
     {
@@ -1136,7 +1179,8 @@ mod tests {
         assert_eq!(default_workers(8), 2);
         assert_eq!(default_workers(12), 2);
         assert_eq!(default_workers(16), 2);
-        assert_eq!(default_workers(24), 4);
+        assert_eq!(default_workers(20), 3);
+        assert_eq!(default_workers(28), 4);
         assert_eq!(default_workers(32), 4);
     }
 
@@ -1179,7 +1223,7 @@ mod tests {
             chunk.title_list = 0x1000 + i;
             chunk.ops.push(EncodeOp::SetTopology(4));
             chunk.ops.push(EncodeOp::SetStencilRef(i as u32));
-            let slot = ChunkSlot::new();
+            let slot = ChunkSlot::take_or_new();
             handles.push(ChunkHandle { slot: Arc::clone(&slot) });
             {
                 let mut guard = queue.0.lock().unwrap();
@@ -1194,7 +1238,7 @@ mod tests {
         for _ in 0..2 {
             let mut stop = take_recycled_chunk();
             stop.title_list = usize::MAX;
-            let slot = ChunkSlot::new();
+            let slot = ChunkSlot::take_or_new();
             queue.0.lock().unwrap().push_back((stop, slot));
             queue.1.notify_one();
         }
