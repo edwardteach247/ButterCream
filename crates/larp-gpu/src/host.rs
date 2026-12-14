@@ -3594,9 +3594,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 /// the question of how far the title's frames run ahead of the picture.
 #[derive(Default)]
 struct PresentsAhead {
-    /// Presents in the air by the submission they flew as, and when their
-    /// `Present` returned.
-    flying: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// Presents in the air by `(submission_id, frame_number, present_returned_at)`.
+    flying: std::collections::VecDeque<(u64, u64, std::time::Instant)>,
     presents: u64,
     /// Earlier presents in the air at a present: summed, the most.
     air: (u64, u64),
@@ -3609,6 +3608,14 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 static PRESENTS_FLYING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Highest `crate::frame::current()` whose present submission has landed on the GPU
+/// (used by fence-guarded ring allocators such as the 32 MiB MDEI ring!).
+static LAST_LANDED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+pub(crate) fn last_landed_frame() -> u64 {
+    LAST_LANDED_FRAME.load(Ordering::Acquire)
+}
 
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
@@ -3617,13 +3624,17 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
+    let frame = crate::frame::current();
+    if flown <= finished() {
+        LAST_LANDED_FRAME.fetch_max(frame, Ordering::Release);
+    }
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    p.flying.push_back((flown, frame, std::time::Instant::now()));
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
@@ -3634,13 +3645,18 @@ fn presents_landed(last: u64) {
     }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, since)) = p.flying.front() {
+    let mut max_frame = 0u64;
+    while let Some(&(flown, frame, since)) = p.flying.front() {
         if flown > last {
             break;
         }
         p.flying.pop_front();
+        max_frame = max_frame.max(frame);
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
+    }
+    if max_frame > 0 {
+        LAST_LANDED_FRAME.fetch_max(max_frame, Ordering::Release);
     }
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
@@ -5361,12 +5377,15 @@ pub(crate) struct HostList {
     /// (compute dispatch, copy, clear UAV, `any_stores` draw, clamp, RT write).
     /// Gates cross-list prelude hoisting of MDEI argument gathers.
     has_prior_gpu_write: std::sync::atomic::AtomicBool,
-    /// True once this recording has an earlier GPU buffer producer that could be
-    /// observed by a later `ExecuteIndirect` on THIS SAME `HostList` (compute
-    /// dispatch, buffer copy, clamp, RT build, foreign pass, or a barrier/sync
-    /// following a prior GPU UAV write). In-pass graphics UAV draws without an
-    /// intervening barrier cannot feed an `ExecuteIndirect` on the same list.
+    /// True once this recording has an earlier arbitrary GPU buffer producer
+    /// (compute dispatch, RT build, foreign pass, or a barrier/sync following a
+    /// prior GPU UAV write) that could overwrite any indirect argument buffer.
     has_prior_indirect_hazard: std::sync::atomic::AtomicBool,
+    /// Specific `ID3D12Resource` raw pointers written on this list by scoped
+    /// operations (`copy_owned`, indirect clamp/rect expand) so unrelated indirect
+    /// argument buffers stay MDEI-eligible instead of latching a list-wide kill!
+    written_bufs: [std::sync::atomic::AtomicUsize; 8],
+    written_bufs_len: std::sync::atomic::AtomicU8,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -11531,6 +11550,8 @@ impl Host {
                 has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
                 has_prior_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_prior_indirect_hazard: std::sync::atomic::AtomicBool::new(false),
+                written_bufs: [const { std::sync::atomic::AtomicUsize::new(0) }; 8],
+                written_bufs_len: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -19310,6 +19331,7 @@ impl HostList {
         *self.has_mdei_pre.get_mut() = false;
         *self.has_prior_gpu_write.get_mut() = false;
         *self.has_prior_indirect_hazard.get_mut() = false;
+        *self.written_bufs_len.get_mut() = 0;
         if std::mem::replace(self.has_synced_twin.get_mut(), false) {
             *self.synced_twin.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -19611,6 +19633,7 @@ impl HostList {
         self.has_mdei_pre.store(false, Ordering::Relaxed);
         self.has_prior_gpu_write.store(false, Ordering::Relaxed);
         self.has_prior_indirect_hazard.store(false, Ordering::Relaxed);
+        self.written_bufs_len.store(0, Ordering::Relaxed);
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
@@ -20756,14 +20779,56 @@ impl HostList {
         }
     }
 
+    /// Notes that this recording emitted a scoped GPU write to ONE specific
+    /// host buffer `buf_raw` (`copy_owned`, clamp/rect scratch) so only later
+    /// `ExecuteIndirect` calls reading THAT exact buffer are blocked from MDEI
+    /// prelude hoisting (instead of permanently disabling MDEI list-wide!).
+    #[inline]
+    pub(crate) fn note_written_buffer(&self, buf_raw: usize) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+        if self.has_prior_indirect_hazard.load(Ordering::Relaxed) || buf_raw == 0 {
+            return;
+        }
+        let len = usize::from(self.written_bufs_len.load(Ordering::Relaxed));
+        for i in 0..len {
+            if self.written_bufs[i].load(Ordering::Relaxed) == buf_raw {
+                return;
+            }
+        }
+        if len < self.written_bufs.len() {
+            self.written_bufs[len].store(buf_raw, Ordering::Relaxed);
+            self.written_bufs_len.store((len + 1) as u8, Ordering::Relaxed);
+        } else {
+            // Overflowed 8 distinct written buffers: conservatively fall back to list-wide hazard.
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn has_prior_gpu_write(&self) -> bool {
         self.has_prior_gpu_write.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn has_prior_indirect_hazard(&self) -> bool {
         self.has_prior_indirect_hazard.load(Ordering::Relaxed)
+    }
+
+    /// True if prelude-hoisting an indirect argument read from `buf_raw` is
+    /// unsafe because an earlier command on THIS list could have written `buf_raw`.
+    #[inline]
+    pub(crate) fn has_indirect_hazard_for(&self, buf_raw: usize) -> bool {
+        if self.has_prior_indirect_hazard.load(Ordering::Relaxed) {
+            return true;
+        }
+        let len = usize::from(self.written_bufs_len.load(Ordering::Relaxed));
+        for i in 0..len {
+            if self.written_bufs[i].load(Ordering::Relaxed) == buf_raw {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline(always)]

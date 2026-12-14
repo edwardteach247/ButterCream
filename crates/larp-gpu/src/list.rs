@@ -2618,6 +2618,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+    list.note_written_buffer(windows::core::Interface::as_raw(&to.buffer) as usize);
     true
 }
 
@@ -2661,7 +2662,6 @@ pub(crate) fn copy_buffer_region_on(
         && let Some(from) = buffer_range(src, src_offset, len)
     {
         list.bump_indirect_epoch();
-        list.note_prior_indirect_hazard();
         if !crate::rt::size_copied(list, to as usize, from as usize, len)
             && !copy_owned(list, to as u64, from as u64, len)
         {
@@ -2730,7 +2730,6 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
         crate::resource::buffer_bytes(src),
     ) {
         list.bump_indirect_epoch();
-        list.note_prior_indirect_hazard();
         if !copy_owned(list, to as u64, from as u64, a.min(b)) {
             list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
         }
@@ -2807,7 +2806,8 @@ pub(crate) fn copy_texture_region_on(
     const FOOTPRINT: u32 = 1;
     let source_box_ptr = source_box.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
-        list.note_prior_indirect_hazard();
+        // Texture-to-buffer readback writes a private staging readback buffer (copied to
+        // title memory on `larp-relay` after the list runs), never an indirect-arg buffer.
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
         // title's buffer (`HostList::defer_read_back`).
@@ -3496,7 +3496,6 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         list.bump_indirect_epoch();
-        list.note_prior_indirect_hazard();
         if !copy_owned(list, dst, src, len) {
             let len = len as usize;
             list.defer(move || {
