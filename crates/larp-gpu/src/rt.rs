@@ -1214,31 +1214,16 @@ struct Structure {
     /// `buildq::READY_PENDING` = async compute build recorded but not launched,
     /// `1..READY_PENDING` = signaled `buildq` fence value).
     ready_fence: Arc<AtomicU64>,
-    /// Set `true` (`Release`) once the command list carrying this structure's
-    /// build/copy reaches `Host::submit`, preventing cross-list `PERFORM_UPDATE`
-    /// refits against an unsubmitted acceleration structure.
-    submitted: Arc<AtomicBool>,
-    /// `HostList::id()` on which an inline build/copy was recorded (`0` for
-    /// cached or async `buildq` builds) so back-to-back build+refit on the
-    /// same list remains valid before submission.
-    recorded_list_id: u64,
+    /// Set `true` (`Release`) ONLY if the command list or async `buildq::Pending`
+    /// carrying this structure's build/copy was reset/dropped without submission,
+    /// preventing `PERFORM_UPDATE` refits against discarded builds while allowing
+    /// valid same-list, cross-list, and async-compute refits.
+    abandoned: Arc<AtomicBool>,
 }
 
 #[inline]
-fn structure_refit_ready(
-    submitted: &AtomicBool,
-    recorded_list_id: u64,
-    ready_fence: &AtomicU64,
-    current_list_id: u64,
-) -> bool {
-    if submitted.load(Ordering::Acquire) {
-        return true;
-    }
-    if current_list_id != 0 && recorded_list_id == current_list_id {
-        return true;
-    }
-    let f = ready_fence.load(Ordering::Acquire);
-    f != 0 && f != buildq::READY_PENDING
+fn structure_refit_ready(abandoned: &AtomicBool) -> bool {
+    !abandoned.load(Ordering::Acquire)
 }
 
 /// Lightweight descriptor + memory-epoch fingerprint of a static rehydrated BLAS (`P6A`).
@@ -3895,8 +3880,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 decoded: None,
                 rehydrate_fp,
                 ready_fence: Arc::new(AtomicU64::new(0)),
-                submitted: Arc::new(AtomicBool::new(true)),
-                recorded_list_id: 0,
+                abandoned: Arc::new(AtomicBool::new(false)),
             },
         )
     };
@@ -4221,8 +4205,7 @@ fn record_copy(
         l.hold(Box::new(lease));
     }
     let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
-    let submitted = Arc::new(AtomicBool::new(false));
-    let recorded_list_id = if compute { 0 } else { l.id() };
+    let abandoned = Arc::new(AtomicBool::new(false));
     let old = put(
         m,
         dest,
@@ -4245,16 +4228,15 @@ fn record_copy(
             decoded,
             rehydrate_fp: None,
             ready_fence: Arc::clone(&ready_fence),
-            submitted: Arc::clone(&submitted),
-            recorded_list_id,
+            abandoned: Arc::clone(&abandoned),
         },
     );
     drop(map_guard);
     drop(old);
     if let Some(p) = compute_pending {
-        buildq::note_build(p, dest, ready_fence, !top, copy_positions);
+        buildq::note_build(p, dest, ready_fence, abandoned, !top, copy_positions);
     } else {
-        l.note_rt_builds(vec![submitted]);
+        l.note_rt_builds(vec![abandoned]);
     }
     C[C_COPIES].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -5641,9 +5623,8 @@ fn record_jobs(
     let mut dropped_structures: Vec<Structure> = Vec::new();
     // Per-AS `ready_fence` registrations for `compute_pending`, flushed once
     // outside `MAP.write()` after scratch allocation succeeds.
-    let mut pending_notes: Vec<(u64, Arc<AtomicU64>, bool, bool)> = Vec::new();
-    let mut submitted_flags: Vec<Arc<AtomicBool>> = Vec::new();
-    let current_list_id = if compute { 0 } else { l.id() };
+    let mut pending_notes: Vec<(u64, Arc<AtomicU64>, Arc<AtomicBool>, bool, bool)> = Vec::new();
+    let mut abandoned_flags: Vec<Arc<AtomicBool>> = Vec::new();
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
     let prealloc_ranges: Vec<Option<Arc<Range>>> = if crate::shader_replace::positions_read()
         && !crate::posfetch::skip_copies()
@@ -5726,12 +5707,12 @@ fn record_jobs(
                     let can_update = if let Some(bm) = batch_map.as_ref() {
                         bm.as_ref().and_then(|m| m.get(&job.dest)).is_some_and(|s| {
                             update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
-                                && structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id)
+                                && structure_refit_ready(&s.abandoned)
                         })
                     } else {
                         map_read().as_ref().and_then(|m| m.get(&job.dest)).is_some_and(|s| {
                             update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
-                                && structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id)
+                                && structure_refit_ready(&s.abandoned)
                         })
                     };
                     if !can_update {
@@ -5754,7 +5735,7 @@ fn record_jobs(
                         s.lease.clone(),
                         s.build_flags,
                         s.geom_sig,
-                        structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id),
+                        structure_refit_ready(&s.abandoned),
                     )
                 });
                 let mut flags = job.flags;
@@ -5945,12 +5926,12 @@ fn record_jobs(
                 None
             };
             let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
-            let submitted = Arc::new(AtomicBool::new(false));
+            let abandoned = Arc::new(AtomicBool::new(false));
             if compute {
                 let writes_pos = if job.top { instances.is_some() } else { range.is_some() };
-                pending_notes.push((job.dest, Arc::clone(&ready_fence), !job.top, writes_pos));
+                pending_notes.push((job.dest, Arc::clone(&ready_fence), Arc::clone(&abandoned), !job.top, writes_pos));
             } else {
-                submitted_flags.push(Arc::clone(&submitted));
+                abandoned_flags.push(Arc::clone(&abandoned));
             }
             if let Some(old) = put(
                 m,
@@ -5974,8 +5955,7 @@ fn record_jobs(
                     decoded,
                     rehydrate_fp: job.rehydrate_fp.take(),
                     ready_fence,
-                    submitted,
-                    recorded_list_id: current_list_id,
+                    abandoned,
                 },
             ) {
                 dropped_structures.push(old);
@@ -6066,8 +6046,8 @@ fn record_jobs(
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
         buildq::note_builds(p, pending_notes);
-    } else if !submitted_flags.is_empty() {
-        l.note_rt_builds(submitted_flags);
+    } else if !abandoned_flags.is_empty() {
+        l.note_rt_builds(abandoned_flags);
     }
     // `LARP_RT_PARALLEL_BUILDS` (Atlas Loom C50A/C65A/C66/C67A + LarpCeption a521335):
     // a pure-BLAS or pure-TLAS call whose post-build sizes are not copied on the card holds
@@ -8716,5 +8696,14 @@ mod live_parts_tests {
         assert_eq!(comp[0], build | compute);
         assert_eq!(comp[1].0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
         assert_ne!(comp[1].0 & compute.0, 0);
+    }
+
+    #[test]
+    fn structure_refit_ready_allows_inflight_and_blocks_abandoned() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let abandoned = AtomicBool::new(false);
+        assert!(super::structure_refit_ready(&abandoned));
+        abandoned.store(true, Ordering::Release);
+        assert!(!super::structure_refit_ready(&abandoned));
     }
 }
