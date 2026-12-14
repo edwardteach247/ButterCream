@@ -2159,4 +2159,73 @@ mod palette_and_slider_tests {
         assert!(slider_column(&panel, (out_w, out_h), [col34_px / out_w as f32, off_y], false).is_none());
         assert!(slider_column(&panel, (out_w, out_h), [col34_px / out_w as f32, off_y], true).is_some());
     }
+
+    #[test]
+    #[ignore = "writes preview PPM; run with LARP_BRAND_SHOT_DIR"]
+    fn brand_classic_shot() {
+        let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        set_theme("buttercreme");
+        let panel = Panel {
+            columns: 76,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        Span { column: 1, text: "ButterCreme Settings".into(), tone: Tone::Heading },
+                        Span { column: 30, text: "[Picture]".into(), tone: Tone::Value },
+                        Span { column: 41, text: "Untested".into(), tone: Tone::Dim },
+                        Span { column: 51, text: "Controls".into(), tone: Tone::Dim },
+                        Span { column: 61, text: "Gamepad".into(), tone: Tone::Dim },
+                    ],
+                },
+                Row {
+                    band: Band::Selected,
+                    spans: vec![
+                        Span { column: 2, text: "Resolution".into(), tone: Tone::Heading },
+                        Span { column: 34, text: "< 2560x1440 >".into(), tone: Tone::Value },
+                        Span { column: 60, text: "next start".into(), tone: Tone::Later },
+                    ],
+                },
+                Row {
+                    band: Band::Slider { selected: true, editing: false, start: 34, end: 57, mark: 42000 },
+                    spans: vec![
+                        Span { column: 2, text: "FOV (On Foot)".into(), tone: Tone::Heading },
+                        Span { column: 59, text: "+12 deg".into(), tone: Tone::Value },
+                        Span { column: 68, text: "[Reset]".into(), tone: Tone::Dim },
+                    ],
+                },
+                Row {
+                    band: Band::Slider { selected: false, editing: false, start: 34, end: 57, mark: 24000 },
+                    spans: vec![
+                        Span { column: 2, text: "Exposure".into(), tone: Tone::Text },
+                        Span { column: 59, text: "+0.20".into(), tone: Tone::Value },
+                        Span { column: 68, text: "[Reset]".into(), tone: Tone::Dim },
+                    ],
+                },
+                Row {
+                    band: Band::Editing,
+                    spans: vec![
+                        Span { column: 2, text: "Sprint / Run".into(), tone: Tone::Heading },
+                        Span { column: 34, text: "Press a key...".into(), tone: Tone::Later },
+                        Span { column: 60, text: "now".into(), tone: Tone::Now },
+                    ],
+                },
+                Row { band: Band::Rule, spans: vec![] },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        Span { column: 2, text: "Drag sliders with mouse or Left/Right. Press M for Painted F10.".into(), tone: Tone::Dim },
+                    ],
+                },
+            ],
+        };
+        let pic = raster(&panel, Look::menu(1));
+        let mut ppm = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+        for p in &pic.pixels {
+            ppm.extend_from_slice(p);
+        }
+        std::fs::write(dir.join("05-f10-classic-buttercreme.ppm"), ppm).unwrap();
+    }
 }

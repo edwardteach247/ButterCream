@@ -109,6 +109,18 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    Start {
+        key: "overlay_theme",
+        store: Store::Menu,
+        values: &[
+            ("buttercreme", "ButterCreme"),
+            ("velvet", "Red Velvet"),
+            ("midnight", "Vice Night"),
+            ("obsidian", "Obsidian"),
+            ("frosting", "Light Frosting"),
+        ],
+        first: Some("LARP_OVERLAY_THEME"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -321,6 +333,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         }
     }
     s.sync.record(o.key, value);
+    if o.key == "overlay_theme" {
+        larp_gpu::overlay::set_theme(value);
+        println!("settings       menu: overlay_theme -> {}", name(o.values[to].1));
+        return;
+    }
     if o.key == "panel_style" {
         larp_gpu::overlay::perf::set_panel_style(value);
         println!("settings       menu: panel_style -> {}", name(o.values[to].1));

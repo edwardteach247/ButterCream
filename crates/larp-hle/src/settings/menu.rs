@@ -56,6 +56,10 @@ const COLUMNS: u16 = 76;
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
+const SLIDER_VAL_AT: u16 = 28;
+const SLIDER_START: u16 = 39;
+const SLIDER_END: u16 = 58;
+const SLIDER_RESET: &str = "[Reset]";
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
@@ -162,8 +166,150 @@ pub(super) struct Menu {
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// Interactive mouse-drag state for classic `Band::Slider` rows (`skuza-oss/vodka` `ad61e45`).
+    slider_held: bool,
+    /// Active drag `(page_list_row_idx, opt_idx)` while left mouse button is held on a slider.
+    slider_drag: Option<(usize, usize)>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+}
+
+fn is_slider_option(opt: &super::Opt) -> bool {
+    opt.env.is_none()
+        && matches!(
+            opt.def.target,
+            Target::Fov(_)
+                | Target::Exposure
+                | Target::HdrPaperWhite
+                | Target::DrawScale
+                | Target::CrowdDensity
+                | Target::TrafficDensity
+        )
+        && !opt.def.choices.is_empty()
+}
+
+fn slider_cursor_norm() -> Option<[f32; 2]> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let mut pid = 0u32;
+        let mut point = POINT::default();
+        let mut rect = RECT::default();
+        // SAFETY: stack-owned output structs querying the foreground window of this process.
+        unsafe {
+            let hwnd = wm::GetForegroundWindow();
+            if hwnd.is_null()
+                || wm::GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                || pid != std::process::id()
+                || wm::GetClientRect(hwnd, &mut rect) == 0
+                || rect.right <= 0
+                || rect.bottom <= 0
+                || wm::GetCursorPos(&mut point) == 0
+                || ScreenToClient(hwnd, &mut point) == 0
+            {
+                return None;
+            }
+        }
+        Some([point.x as f32 / rect.right as f32, point.y as f32 / rect.bottom as f32])
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn poll_classic_slider_mouse(s: &mut State) -> bool {
+    if !classic(s) || !matches!(s.menu.page, TAB_PICTURE | TAB_UNTESTED) || !mouse::live_enabled() {
+        s.menu.slider_drag = None;
+        return false;
+    }
+    #[cfg(windows)]
+    let down = {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        // SAFETY: read held bit of left mouse button.
+        unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 }
+    };
+    #[cfg(not(windows))]
+    let down = false;
+    let was_held = std::mem::replace(&mut s.menu.slider_held, down);
+    let dragging = s.menu.slider_drag.is_some();
+    if !dragging && (!down || was_held) {
+        return false;
+    }
+    let output = {
+        let sz = larp_gpu::overlay::perf::output_size();
+        if sz.0 > 0 && sz.1 > 0 { sz } else { (1920, 1080) }
+    };
+    let Some((slider_slot, column)) =
+        slider_cursor_norm().and_then(|p| overlay::menu_slider_column(output, p, dragging))
+    else {
+        if let Some((_, opt_idx)) = s.menu.slider_drag.take() {
+            s.menu.edit = None;
+            let opt = &s.opts[opt_idx];
+            super::ours(opt.def.target, opt.written());
+            return true;
+        }
+        return false;
+    };
+    apply_slider_mouse(s, slider_slot, column, down)
+}
+
+fn apply_slider_mouse(s: &mut State, slider_slot: usize, column: f32, down: bool) -> bool {
+    let page = s.menu.page;
+    let list = on_page(s, page);
+    let top = s.menu.top[page];
+    let (row_idx, opt_idx) = match s.menu.slider_drag {
+        Some(pair) => pair,
+        None => {
+            let mut seen = 0usize;
+            let mut found = None;
+            for slot in 0..VISIBLE {
+                if let Some(&o) = list.get(top + slot)
+                    && o != STYLE_ROW
+                    && is_slider_option(&s.opts[o])
+                {
+                    if seen == slider_slot {
+                        found = Some((top + slot, o));
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            let Some(pair) = found else { return false };
+            pair
+        }
+    };
+    let (start, end) = (f32::from(SLIDER_START), f32::from(SLIDER_END));
+    let on_reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + SLIDER_RESET.len() as f32).contains(&column);
+    if s.menu.slider_drag.is_none() && !on_reset && !(start..=end).contains(&column) {
+        return false;
+    }
+    s.menu.cursor[page] = row_idx;
+    s.menu.note = None;
+    if s.menu.slider_drag.is_none() && on_reset {
+        s.menu.edit = None;
+        change(s, opt_idx, None);
+        return true;
+    }
+    let last = s.opts[opt_idx].def.choices.len();
+    let frac = ((column - start) / (end - start)).clamp(0.0, 1.0);
+    let idx = (frac * last as f32).round() as usize;
+    let changed = s.menu.edit != Some(idx) || s.menu.slider_drag.is_none();
+    if down {
+        s.menu.slider_drag = Some((row_idx, opt_idx));
+        s.menu.edit = Some(idx);
+        let def = s.opts[opt_idx].def;
+        if !def.target.in_block() {
+            super::ours(def.target, pick(idx).map(|i| def.choices[i].value));
+        }
+    } else {
+        s.menu.slider_drag = None;
+        s.menu.edit = None;
+        change(s, opt_idx, pick(idx));
+    }
+    changed || !down
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -502,6 +648,8 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if poll_classic_slider_mouse(s) && s.menu.open {
+        show(s);
     }
     true
 }
@@ -646,6 +794,8 @@ fn finish_close(s: &mut State) {
     s.menu.look.ask_close = false;
     super::set_menu_open(false);
     s.menu.edit = None;
+    s.menu.slider_drag = None;
+    s.menu.slider_held = false;
     s.menu.rebind = None;
     s.menu.pad_bind = None;
     s.menu.rebind_swallow = false;
@@ -1354,14 +1504,14 @@ fn show_controls(s: &State) {
             spans.push(span(VALUE_AT, value, Tone::Value));
             spans.push(span(WHEN_AT, tag, tag_tone));
         }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
+        let band = if selected && (s.menu.rebind.is_some() || s.menu.edit.is_some()) {
+            Band::Editing
+        } else if selected {
+            Band::Selected
+        } else {
+            Band::Plain
+        };
+        rows.push(row(band, spans));
     }
 
     rows.push(rule());
@@ -1627,10 +1777,14 @@ fn show_pad(s: &State) {
                 spans.push(span(VALUE_AT, value, tone));
             }
         }
-        rows.push(row(
-            if selected { Band::Selected } else { Band::Plain },
-            spans,
-        ));
+        let band = if selected && (s.menu.pad_bind.is_some() || s.menu.edit.is_some()) {
+            Band::Editing
+        } else if selected {
+            Band::Selected
+        } else {
+            Band::Plain
+        };
+        rows.push(row(band, spans));
     }
     rows.push(rule());
     let about_text = match list[at] {
@@ -1726,7 +1880,44 @@ fn show_classic(s: &State) {
         }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        if is_slider_option(opt) {
+            let active_edit = s.menu.edit.filter(|_| selected);
+            let shown_pick = active_edit.map_or(opt.wanted, pick);
+            let total = opt.def.choices.len().max(1);
+            let mark = (index(shown_pick) * usize::from(u16::MAX) / total) as u16;
+            let short_val = opt.display_text(shown_pick);
+            let val_text = if larp_core::i18n::display_width(&short_val) > 10 {
+                opt.text(shown_pick)
+            } else {
+                short_val
+            };
+            let (w, wt) = when_text(opt.when(s.live));
+            let mut spans = vec![
+                span(LABEL_AT, setting_label(opt.def), label_tone),
+                span(SLIDER_VAL_AT, val_text, Tone::Value),
+                span(
+                    WHEN_AT,
+                    SLIDER_RESET,
+                    if shown_pick.is_some() { Tone::Text } else { Tone::Dim },
+                ),
+            ];
+            if larp_core::i18n::display_width(w) <= 6 {
+                spans.push(span(WHEN_AT + 8, w, wt));
+            }
+            rows.push(row(
+                Band::Slider {
+                    selected,
+                    editing: active_edit.is_some(),
+                    start: SLIDER_START,
+                    end: SLIDER_END,
+                    mark,
+                },
+                spans,
+            ));
+            continue;
+        }
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        let is_editing = selected && s.menu.edit.is_some();
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -1756,7 +1947,9 @@ fn show_classic(s: &State) {
             spans.retain(|sp| sp.column != WHEN_AT);
         }
         rows.push(row(
-            if selected {
+            if is_editing {
+                Band::Editing
+            } else if selected {
                 Band::Selected
             } else {
                 Band::Plain
