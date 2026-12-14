@@ -277,6 +277,9 @@ dependencies = [
  "larp-tracy",
  "memchr",
  "mimalloc",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
  "tracing",
  "windows",
  "windows-sys",
@@ -361,8 +364,12 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-core",
  "larp-deflate",
  "larp-tracy",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
  "thiserror",
  "windows",
  "windows-sys",

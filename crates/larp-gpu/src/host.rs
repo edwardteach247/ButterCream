@@ -5179,6 +5179,8 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Older `card_constants` buffers grown mid-list, kept alive until list reset.
+    card_constants_old: Mutex<Vec<ID3D12Resource>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -11258,6 +11260,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                card_constants_old: Mutex::default(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -18920,10 +18923,13 @@ impl HostList {
         if std::mem::replace(self.has_rt_boundary.get_mut(), false) {
             self.rt_boundary.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if std::mem::replace(self.has_card_constants.get_mut(), false)
-            && let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            (c.1, c.2) = (0, false);
+        if std::mem::replace(self.has_card_constants.get_mut(), false) {
+            if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                (c.1, c.2) = (0, false);
+            }
+            for old in self.card_constants_old.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                reap.push_resource(old);
+            }
         }
         if std::mem::replace(self.has_notes.get_mut(), false) {
             self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -19156,12 +19162,13 @@ impl HostList {
         if self.has_rt_boundary.swap(false, Ordering::Relaxed) {
             self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_card_constants.swap(false, Ordering::Relaxed)
-            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        if self.has_card_constants.swap(false, Ordering::Relaxed) {
+            if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                // Every submission of the list has run: the buffer is free, and
+                // in the common state again.
+                (c.1, c.2) = (0, false);
+            }
+            self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if self.has_notes.swap(false, Ordering::Relaxed) {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -20573,6 +20580,102 @@ impl HostList {
         let (buffer, at) = self.card_constants_at(shadow, address, len)?;
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+    }
+
+    /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`,
+    /// growing the per-list card-constants buffer on demand (`Mangrove` `ROOT-VIEWS-FIX-1`).
+    pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<u64> {
+        const SIZE: u64 = 1 << 20;
+        const MAX_SIZE: u64 = 64 << 20;
+        let host = host()?;
+        let offset = shadow.offset_in(address)?;
+        if len == 0 || shadow.left(address) < len {
+            return None;
+        }
+        let zeros = end.saturating_sub(len);
+        let zero_buffer = if zeros > 0 {
+            Some(crate::shadow::zeros_buffer().filter(|z| unsafe { z.GetDesc().Width } >= zeros)?)
+        } else {
+            None
+        };
+        let room = len.max(end).next_multiple_of(256);
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            let buffer = host.uav_buffer(Pool::Bind, SIZE.max(room))?;
+            name(&buffer, || "list constants on the card".into());
+            *c = Some((buffer, 0, false));
+        }
+        {
+            let (old, used, _) = c.as_ref()?;
+            // SAFETY: live D3D12 buffer.
+            let cap = unsafe { old.GetDesc().Width };
+            if *used + room > cap {
+                let mut next = cap.saturating_mul(2).max(room.next_power_of_two());
+                if next > MAX_SIZE {
+                    if room <= MAX_SIZE {
+                        next = MAX_SIZE;
+                    } else {
+                        return None;
+                    }
+                }
+                let buffer = host.uav_buffer(Pool::Bind, next)?;
+                name(&buffer, || "list constants on the card".into());
+                if let Some((prev, ..)) = c.replace((buffer, 0, false)) {
+                    self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
+                }
+            }
+        }
+        let (buffer, used, readable) = c.as_mut()?;
+        let buffer: &ID3D12Resource = buffer;
+        let at = *used;
+        *used += room;
+        let constants = if self.alloc_kind == crate::allocators::COMPUTE {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
+        self.mark_gpu_work();
+        // SAFETY: an open list; source, destination, and zero buffers are live and bounds-checked.
+        unsafe {
+            if *readable {
+                self.list.ResourceBarrier(&[
+                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                    D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    },
+                ]);
+            } else {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
+            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            if let Some(ref zb) = zero_buffer {
+                self.list.CopyBufferRegion(buffer, at + len, zb, 0, zeros);
+            }
+            self.list
+                .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            *readable = true;
+            self.has_card_constants.store(true, Ordering::Relaxed);
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+                std::ptr::from_ref(shadow) as usize,
+                address as usize,
+                (address + len) as usize,
+            ));
+            self.has_card_reads.store(true, Ordering::Relaxed);
+            Some(buffer.GetGPUVirtualAddress() + at)
+        }
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256

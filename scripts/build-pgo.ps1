@@ -17,7 +17,7 @@
 param(
     [string]$PgoDir = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-data',
     [string]$TrainOutRoot = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-train-runs',
-    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache-highfps4',
+    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache-highfps5',
     [string]$WarmMode = 'used_only',
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,

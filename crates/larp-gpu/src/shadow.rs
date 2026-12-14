@@ -8274,7 +8274,7 @@ fn zeros_of(
 
 /// The committed buffer of zeros a null root view reads (`NULL_PAGE`).
 /// Retries once per frame on transient OOM instead of permanently poisoning.
-pub(crate) fn zeros() -> Option<u64> {
+fn zeros_pair() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
     static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
@@ -8284,7 +8284,17 @@ pub(crate) fn zeros() -> Option<u64> {
             "zeros for views at a null address",
         )
     })
-    .map(|z| z.1)
+}
+
+pub(crate) fn zeros() -> Option<u64> {
+    zeros_pair().map(|z| z.1)
+}
+
+/// The underlying 64 KiB read-only zero buffer backing [`zeros`], used by
+/// `HostList::card_constants_padded` to zero-pad direct root views past a
+/// view's end (`Mangrove` `ROOT-VIEWS-FIX-1`).
+pub(crate) fn zeros_buffer() -> Option<ID3D12Resource> {
+    zeros_pair().map(|z| z.0.clone())
 }
 
 /// The bytes of a table shaders index by view heap slot (`SLOT_STRIDES` / `SLOT_SHIFTS`).

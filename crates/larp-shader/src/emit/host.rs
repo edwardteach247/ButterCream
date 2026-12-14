@@ -61,6 +61,89 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Picks a hardware DXGI adapter matching `LARP_D3D12_ADAPTER` or `LARP_ADAPTER`
+/// (0-based index or case-insensitive substring), else the hardware adapter with
+/// the most dedicated VRAM (`28-vodka-gtx10` / AMRIATO, GPL-3.0-or-later).
+pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    // SAFETY: plain DXGI enumeration queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            all.push((
+                adapter,
+                String::from_utf16_lossy(&desc.Description[..len]),
+                desc.DedicatedVideoMemory as u64,
+            ));
+        }
+        let named = std::env::var("LARP_D3D12_ADAPTER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("LARP_ADAPTER")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        pick_adapter(all, named.as_deref())
+    }
+}
+
+fn pick_adapter<A>(all: Vec<(A, String, u64)>, named: Option<&str>) -> Option<(A, String, u64)> {
+    let trimmed = named.map(str::trim).filter(|n| !n.is_empty());
+    if let Some(raw) = trimmed
+        && let Ok(idx) = raw.parse::<usize>()
+        && idx < all.len()
+    {
+        return all.into_iter().nth(idx);
+    }
+    let lower = trimmed.map(str::to_lowercase);
+    let mut best: Option<(A, String, u64)> = None;
+    for a in all {
+        if let Some(n) = &lower
+            && a.1.to_lowercase().contains(n.as_str())
+        {
+            return Some(a);
+        }
+        if best.as_ref().is_none_or(|b| a.2 > b.2) {
+            best = Some(a);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::pick_adapter;
+
+    fn cards() -> Vec<((), String, u64)> {
+        vec![
+            ((), "NVIDIA GeForce GTX 1650".to_owned(), 4 << 30),
+            ((), "NVIDIA GeForce GTX 1080".to_owned(), 8 << 30),
+            ((), "Intel(R) UHD Graphics".to_owned(), 128 << 20),
+        ]
+    }
+
+    #[test]
+    fn picks_by_index_or_substring_else_most_vram() {
+        assert_eq!(pick_adapter(cards(), None).unwrap().1, "NVIDIA GeForce GTX 1080");
+        assert_eq!(pick_adapter(cards(), Some("  ")).unwrap().1, "NVIDIA GeForce GTX 1080");
+        assert_eq!(pick_adapter(cards(), Some("0")).unwrap().1, "NVIDIA GeForce GTX 1650");
+        assert_eq!(pick_adapter(cards(), Some("1650")).unwrap().1, "NVIDIA GeForce GTX 1650");
+        assert_eq!(pick_adapter(cards(), Some("rtx 4090")).unwrap().1, "NVIDIA GeForce GTX 1080");
+        assert!(pick_adapter(Vec::<((), String, u64)>::new(), None).is_none());
+    }
+}
+
 impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
@@ -84,7 +167,12 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                if let Some((adapter, _, _)) = hardware_adapter() {
+                    let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device);
+                }
+                if device.is_none() {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
@@ -593,5 +681,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::new(),
         user_data_reg: 0,
         packed_t252: false,
+        direct_constants: Vec::new(),
     }
 }

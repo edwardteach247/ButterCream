@@ -920,6 +920,14 @@ pub fn load(path: PathBuf) {
             ours(o.def.target, o.written());
         }
     }
+    if opts
+        .iter()
+        .find(|o| o.def.key == "global_illumination_quality")
+        .and_then(|o| o.written())
+        == Some(3.0)
+    {
+        larp_gpu::set_ultra_gi_reflections(true);
+    }
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())

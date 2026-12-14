@@ -600,6 +600,9 @@ fn view_stride_and_kind_from_elements(stride: u32, raw: bool, format: u32) -> u3
 /// not a buffer view.
 #[inline]
 fn view_stride_and_kind(view: &View) -> Option<u32> {
+    if matches!(view, View::Constant(..)) {
+        return Some(larp_shader::emit::VIEW_CONSTANT);
+    }
     let (stride, raw, format) = view_elements(view)?;
     Some(view_stride_and_kind_from_elements(stride, raw, format))
 }
@@ -1957,6 +1960,7 @@ impl HostHeap {
     fn write_stride_lockfree(&self, index: u32, stride_val: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         const STRIDE_BITS_MASK: u32 = larp_shader::emit::VIEW_STRIDE_BITS
+            | larp_shader::emit::VIEW_CONSTANT
             | larp_shader::emit::VIEW_INTEGER
             | larp_shader::emit::VIEW_SIGNED;
         const SHIFT_META_MASK: u32 =
@@ -2070,10 +2074,11 @@ impl HostHeap {
         let opt = crate::perf_flags::opt_view_mirror();
         let stride_val = stride_and_kind.unwrap_or(0);
         self.write_stride_lockfree(index, stride_val);
+        let is_buf = stride_and_kind.is_some_and(|w| w & larp_shader::emit::VIEW_CONSTANT == 0);
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         if opt
-            && stride_and_kind.is_none()
+            && !is_buf
             && self
                 .is_buffer
                 .get(word)
@@ -2086,7 +2091,7 @@ impl HostHeap {
         // requested (skipped during `mirror_for_pass` which is itself draining
         // `self.changed` and updating `Picks` right now).
         if opt
-            && stride_and_kind.is_some()
+            && is_buf
             && self
                 .is_buffer
                 .get(word)
@@ -2098,7 +2103,7 @@ impl HostHeap {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride_and_kind.is_some() {
+        let was = if is_buf {
             if let Some(w) = self.is_buffer.get(word) {
                 w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2920,6 +2925,7 @@ impl HostHeap {
                                 .get(reg_word)
                                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit == 0)
                         {
+                            self.write_stride_lockfree(index, larp_shader::emit::VIEW_CONSTANT);
                             if crate::bufahead::on() {
                                 let (addr, size) = super::constant_range(i, generation);
                                 if !self.in_heap_view(addr, u64::from(size)) {
@@ -5948,7 +5954,7 @@ mod tests {
 
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        use larp_shader::emit::{VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
         let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
@@ -5966,7 +5972,11 @@ mod tests {
         // What a shader reads of the stride.
         let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
-        assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+        assert_eq!(
+            VIEW_STRIDE_BITS & (VIEW_CONSTANT | VIEW_INTEGER | VIEW_SIGNED),
+            0
+        );
+        assert_eq!(view_stride_and_kind(&View::Constant(0, 256)), Some(VIEW_CONSTANT));
         for v in [
             uav(12, 0, 0),
             uav(57, 0, 0),
@@ -5975,7 +5985,6 @@ mod tests {
             uav(39, 0, 1),
             uav(0, 16, 0),
             srv(12),
-            View::Constant(0, 256),
         ] {
             assert_eq!(
                 view_stride_and_kind(&v),

@@ -6,10 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[path = "../larp-shader/src_hash.rs"]
+mod src_hash;
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=src/shader_cache.rs");
+    println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let cache_digest = src_hash::digest(&here, &[PathBuf::from("src/shader_cache.rs")])
+        .expect("src/shader_cache.rs read");
+    println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={cache_digest}");
     let root = here.join("..").join("..");
     natives(&root);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

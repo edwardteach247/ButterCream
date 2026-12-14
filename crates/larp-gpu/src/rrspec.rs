@@ -13,8 +13,23 @@ use crate::object::This;
 
 const TRACES: [&str; 2] = ["41d9434155880e8a", "6d7fe7745ab9c6d8"];
 const HIT_ENTRY: u32 = 18;
-const FRESH_FRAMES: u64 = 1;
+const DEFAULT_FRESH_FRAMES: u64 = 4;
+const MAX_FRESH_FRAMES: u64 = 12;
 const GROUP: u32 = 8;
+
+/// Maximum age in frames of the reflections hit-distance UAV (`LARP_RR_FRESH_FRAMES`,
+/// default `4`, clamped `1..=12`, Whiskey / Tequila). Prevents single-frame SR fallback
+/// flickers during camera cuts or frame-pacing jitter without reusing ancient targets.
+fn fresh_frames() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_RR_FRESH_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(1, MAX_FRESH_FRAMES))
+            .unwrap_or(DEFAULT_FRESH_FRAMES)
+    })
+}
 const HEAPS: usize = 16;
 
 const ROOT: &str = "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0), UAV(u0))";
@@ -159,9 +174,14 @@ impl Said {
 static SAID_TEXTURES: Mutex<Said> = Mutex::new(Said::new());
 
 fn fresh(seen: &[Option<(usize, u64)>], now: u64) -> Option<usize> {
+    fresh_within(seen, now, fresh_frames())
+}
+
+fn fresh_within(seen: &[Option<(usize, u64)>], now: u64, limit: u64) -> Option<usize> {
     seen.iter()
         .flatten()
-        .find(|(_, f)| now.saturating_sub(*f) <= FRESH_FRAMES)
+        .filter(|(_, f)| *f <= now && now - *f <= limit)
+        .max_by_key(|(_, f)| *f)
         .map(|&(r, _)| r)
 }
 
@@ -375,8 +395,10 @@ mod tests {
         let uavs = [(2, 18, 0xB), (1, 17, 0xA1), (1, 18, 0xA2), (1, 19, 0xA3)];
         assert_eq!(hit_texture(&uavs), Some(0xA2));
         assert_eq!(hit_texture(&[(1, 17, 1), (1, 18, 2)]), None);
-        assert_eq!(fresh(&[Some((1, 10)), Some((2, 12))], 11), Some(1));
-        assert_eq!(fresh(&[Some((1, 10)), Some((2, 12))], 12), Some(2));
+        assert_eq!(fresh_within(&[Some((1, 10)), Some((2, 12))], 11, DEFAULT_FRESH_FRAMES), Some(1));
+        assert_eq!(fresh_within(&[Some((1, 10)), Some((2, 12))], 12, DEFAULT_FRESH_FRAMES), Some(2));
+        assert_eq!(fresh_within(&[Some((1, 10)), Some((2, 12))], 16, DEFAULT_FRESH_FRAMES), Some(2));
+        assert_eq!(fresh_within(&[Some((1, 10)), Some((2, 12))], 17, DEFAULT_FRESH_FRAMES), None);
         assert_eq!(view_format(DXGI_FORMAT_R32_TYPELESS), Some(DXGI_FORMAT_R32_FLOAT));
         assert_eq!(view_format(DXGI_FORMAT_R32_UINT), None);
         assert!(source().contains("65504.0"));

@@ -14,7 +14,7 @@
 param(
     [string]$Preset = "counselor-5m",
     [string]$Tour = "",
-    [ValidateSet("release", "diag")]
+    [ValidateSet("release", "diag", "fast-rel", "diag-fast")]
     [string]$Profile = "release",
     [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
@@ -54,6 +54,32 @@ if ($tourMode) {
 }
 
 if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing $exePath. Build first." }
+# Auto-seed runtime SDK DLLs & shader-replace into fast-rel / diag-fast from target\release if missing
+if ($Profile -in @("fast-rel", "diag-fast")) {
+    $seedSrc = Join-Path $repoRoot "target\release"
+    if (Test-Path -LiteralPath $seedSrc -PathType Container) {
+        foreach ($sub in @("D3D12", "fsr", "zrox")) {
+            $srcSub = Join-Path $seedSrc $sub
+            $dstSub = Join-Path $binDir $sub
+            if ((Test-Path -LiteralPath $srcSub -PathType Container) -and -not (Test-Path -LiteralPath $dstSub)) {
+                Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
+            }
+        }
+        $srTarget = Join-Path $repoRoot "target\shader-replace"
+        $srDst = Join-Path $binDir "shader-replace"
+        if ((Test-Path -LiteralPath $srTarget -PathType Container) -and -not (Test-Path -LiteralPath $srDst)) {
+            cmd.exe /c "mklink /J `"$srDst`" `"$srTarget`"" | Out-Null
+        }
+        foreach ($pat in @("nvngx_*.dll", "sl.*.dll", "dxcompiler.dll", "dxil.dll", "SDL3.dll")) {
+            Get-ChildItem -LiteralPath $seedSrc -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $dstDll = Join-Path $binDir $_.Name
+                if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
+                    Copy-Item -LiteralPath $_.FullName -Destination $dstDll -Force
+                }
+            }
+        }
+    }
+}
 if (-not (Test-Path -LiteralPath $gameExe)) { throw "Missing $gameExe." }
 if (-not (Test-Path -LiteralPath $presetPath)) { throw "Missing preset $presetPath." }
 
@@ -243,7 +269,7 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER_SCALE"] = "0.58"
     $envMap["LARP_REFLEX"] = "off"
 }
-if ($Profile -eq "diag") {
+if ($Profile -in @("diag", "diag-fast")) {
     $envMap["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
     $envMap["LARP_CARD_TIMES"] = "1"
     $envMap["LARP_MEM_MAP"] = "0"

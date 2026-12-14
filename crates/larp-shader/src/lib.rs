@@ -40,6 +40,19 @@ pub enum ShaderError {
 }
 
 /// The translator's own sources, by which translations kept on disk tell
+/// whether this translator made them (`larp-gpu` `shader_cache`): the
+/// BLAKE3 (hex) of the core sources [`sources`] names, each as its tokens
+/// without comments, doc comments and `#[cfg(test)]` items (`build.rs`,
+/// `src_hash.rs`, which read the list from [`sources`] itself). A rebuild
+/// that changed no token of that code keeps them (the fork larp-amd,
+/// 4436f8f1); a change to comments, documentation or tests alone does too
+/// (KittyGasm).
+pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
+
+/// How many files [`SOURCES`] is the digest of.
+pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
+
+/// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,
 /// 4436f8f1). Every source file of the crate but the data files of the
@@ -54,7 +67,14 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/latency.rs"),
+        include_str!("emit/bitcode/legacy.rs"),
+        include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/remat.rs"),
+        include_str!("emit/bitcode/sink.rs"),
+        include_str!("emit/bitcode/spec.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
@@ -71,6 +91,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_bounds.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
@@ -82,6 +103,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tiles.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("fold.rs"),
@@ -109,19 +131,39 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_CAP_HANDLE_HOIST",
     "LARP_CASCADE_TILES_U32",
+    "LARP_CLAMP_PROVE",
+    "LARP_DIRECT_ALONE",
+    "LARP_DIRECT_BUFFERS",
+    "LARP_DIRECT_BUFFERS_SRV",
+    "LARP_DIRECT_CBV",
     "LARP_DXC_OPT",
+    "LARP_EXCHANGE_OPT",
+    "LARP_F16_CARRY_FREE",
     "LARP_F16_NATIVE",
+    "LARP_FMA_SPLIT",
     "LARP_GLOBAL_GFX_RS",
     "LARP_GLOBAL_ROOT_SIG",
     "LARP_HDR_CLAMP",
+    "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_FLOAT",
     "LARP_INTERP_HIGH_HALF",
     "LARP_ISA_EXACT",
     "LARP_JOIN_EDGES",
+    "LARP_KILLS_GO_ON",
+    "LARP_LDS_MEET_ALL",
+    "LARP_LOAD_SPEC",
+    "LARP_LOOP_FOLD",
+    "LARP_LOOP_PREFETCH",
     "LARP_LOOP_REPORT",
+    "LARP_LOOP_SHAPE",
+    "LARP_LOOP_SHAPE_DEMOTE",
+    "LARP_LOOP_SHAPE_OFF",
+    "LARP_MAXMIN_PROVE",
+    "LARP_MESH_DECL_BOUNDS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_NAN_GUARD",
+    "LARP_NATIVE_AMD",
     "LARP_NATIVE_HALF",
     "LARP_NO_LIVE_QUADS",
     "LARP_PACKED_T252",
@@ -129,12 +171,129 @@ pub const SWITCHES: &[&str] = &[
     "LARP_POSTFX_GRID",
     "LARP_PRUNE_UAV_FENCES",
     "LARP_PS_KEEP_WATERFALL",
+    "LARP_QUAD_BRANCHES",
     "LARP_RAW_STORE_I16",
+    "LARP_REMAT",
+    "LARP_REPEATED_TESTS",
+    "LARP_ROOT_VIEWS",
     "LARP_RQ_PROCEED_CAP",
+    "LARP_SELECTIVE_SKIPS",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_PROFILES",
+    "LARP_SINK",
+    "LARP_SMEM_VEC",
     "LARP_TILE_ALLOC_PATCH",
+    "LARP_ULTRAWIDE_TILES",
     "LARP_USER_ZERO",
+    "LARP_W32_BARRIER_OPT",
     "LARP_WAVE32_NATIVE",
     "LARP_WAVE_FOLDED",
 ];
+
+#[cfg(test)]
+#[path = "../src_hash.rs"]
+mod src_hash;
+
+#[cfg(test)]
+mod src_hash_tests {
+    use super::src_hash::{canonical, digest};
+
+    fn keyed(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        let start = lib.find("pub fn sources()").unwrap();
+        let body = &lib[start..];
+        let end = body.find("\n}").unwrap();
+        body[..end]
+            .split("include_str!(\"")
+            .skip(1)
+            .map(|rest| std::path::Path::new("src").join(&rest[..rest.find('"').unwrap()]))
+            .collect()
+    }
+
+    #[test]
+    fn the_keyed_files_are_the_core_sources() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = keyed(root);
+        assert_eq!(files.len(), super::sources().len());
+        for (file, text) in files.iter().zip(super::sources()) {
+            let on_disk = std::fs::read_to_string(root.join(file)).unwrap();
+            assert_eq!(
+                on_disk.replace("\r\n", "\n"),
+                text.replace("\r\n", "\n"),
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_is_the_digest_of_the_sources_as_they_are() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = keyed(root);
+        assert!(files.iter().any(|f| f.ends_with("emit/lower.rs")));
+        assert!(files.iter().any(|f| f.ends_with("emit/postfx.rs")));
+        assert!(!files.iter().any(|f| f.to_string_lossy().replace('\\', "/").contains("emit/by_hash/")));
+        assert_eq!(digest(root, &files).unwrap(), super::SOURCES);
+    }
+
+    const CODE: &str = "pub fn f(a: u32) -> u32 {\n    a + 1\n}\n";
+
+    #[test]
+    fn comments_doc_comments_and_layout_do_not_count() {
+        let commented = "//! The module.\n\n/// Adds one.\npub fn f(a: u32) -> u32 { // here\n    /* the sum */ a\n        + 1\n}\n";
+        assert_eq!(canonical(commented).unwrap(), canonical(CODE).unwrap());
+    }
+
+    #[test]
+    fn test_only_items_do_not_count() {
+        let tested = format!(
+            "{CODE}#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{ assert_eq!(super::f(1), 2); }}\n}}\n\
+             #[cfg(test)]\nconst N: usize = 3;\nstruct S;\nimpl S {{\n    #[cfg(test)]\n    fn only_in_tests() {{}}\n}}\n"
+        );
+        let plain = format!("{CODE}struct S;\nimpl S {{}}\n");
+        assert_eq!(canonical(&tested).unwrap(), canonical(&plain).unwrap());
+    }
+
+    #[test]
+    fn code_counts() {
+        let base = canonical(CODE).unwrap();
+        assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a + 2\n}\n").unwrap(), base);
+        assert_ne!(canonical("pub fn f(a: u32) -> u32 {\n    a - 1\n}\n").unwrap(), base);
+        assert_ne!(canonical("pub fn g(a: u32) -> u32 {\n    a + 1\n}\n").unwrap(), base);
+        assert_ne!(
+            canonical("fn h(a: &mut u32) { *a += 1; }").unwrap(),
+            canonical("fn h(a: &mut u32) { *a -= 1; }").unwrap()
+        );
+        assert_ne!(
+            canonical("const S: &str = \"a\";").unwrap(),
+            canonical("const S: &str = \"b\";").unwrap()
+        );
+        assert_eq!(
+            canonical("/// a\nconst S: u8 = 1;").unwrap(),
+            canonical("/// b\nconst S: u8 = 1;").unwrap()
+        );
+    }
+
+    #[test]
+    fn other_conditions_than_test_count() {
+        let plain = canonical("fn f() {}\n").unwrap();
+        assert_ne!(canonical("fn f() {}\n#[cfg(not(test))]\nfn g() {}\n").unwrap(), plain);
+        assert_ne!(canonical("fn f() {}\n#[cfg(all(test, windows))]\nfn g() {}\n").unwrap(), plain);
+        assert_ne!(canonical("fn f() {}\n#[cfg_attr(test, allow(dead_code))]\nfn g() {}\n").unwrap(), plain);
+    }
+
+    #[test]
+    fn every_keyed_file_parses() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = keyed(root);
+        for file in &files {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            assert!(canonical(&text).is_ok(), "{} does not parse", file.display());
+        }
+        assert!(files.len() > 20, "{} files", files.len());
+        assert_eq!(super::SOURCES.len(), 64);
+        assert_eq!(super::SOURCE_FILES.parse::<usize>().unwrap(), files.len());
+    }
+}

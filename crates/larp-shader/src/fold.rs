@@ -424,7 +424,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
         unreachable!("a VALU encoding")
     };
     let mut side = Side::default();
-    let mut w = inst.words.clone();
+    let mut w = inst.words.to_vec();
     let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
     let dwords = |i: usize| match v.src.get(i) {
         Some(&Operand::Scalar { dwords, .. } | &Operand::Vector { dwords, .. }) => dwords,
@@ -661,7 +661,7 @@ fn writes_memory(inst: &Instruction, name: &str) -> bool {
 /// The copy of vector memory instruction `inst` for `half`: its VGPRs moved to
 /// the twins for the upper half.
 fn memory_copy(inst: &Instruction, name: &str, half: Half, x: &Spare) -> Result<Side, Why> {
-    let mut w = inst.words.clone();
+    let mut w = inst.words.to_vec();
     let byte = |w: &mut Vec<u32>, i: usize, shift: u32| -> Result<(), Why> {
         let v = w[i] >> shift & 0xFF;
         let v = twin(v, half, x)?;

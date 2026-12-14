@@ -211,8 +211,12 @@ impl Optimizer {
             }
             let shader_refl: Object = shader_refl.cast();
             // ID3D12ShaderReflection::GetRequiresFlags is vtable slot 21.
+            // `D3D_SHADER_REQUIRES_*` matches `SFI0` (`D3D_SHADER_FEATURE_*`)
+            // bit-for-bit EXCEPT bit 1 (`0x2`): `GetRequiresFlags` reports
+            // `D3D_SHADER_REQUIRES_EARLY_DEPTH_STENCIL = 0x2`, while `SFI0`
+            // reserves `0x2` for SM 4/5 CS-with-raw-buffers (never set on SM 6.x).
             let get_req: unsafe extern "system" fn(Object) -> u64 = method(shader_refl, 21);
-            let flags = get_req(shader_refl);
+            let flags = get_req(shader_refl) & !0x2;
             release(shader_refl);
             Some(flags)
         }
@@ -390,6 +394,7 @@ const PASS_NAMES: &[&str] = &[
     "-adce",
     "-bdce",
     "-dce",
+    "-simplifycfg",
     "-globaldce",
     "-loop-simplify",
     "-hlsl-dxilfinalize",
@@ -528,9 +533,9 @@ pub(crate) fn optimize_with_sfi0(bitcode: &[u8], dxil_header: &[u8; 24]) -> Opti
         Err(hr) => {
             STATS_FALLBACK.fetch_add(1, Ordering::Relaxed);
             if !LOGGED_FALLBACK.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "larp-shader: IDxcOptimizer fallback on a module (hr={hr:#x}); using built-in DXIL optimizer"
-                );
+                larp_core::out::stderr(format_args!(
+                    "larp-shader: IDxcOptimizer fallback on a module (hr={hr:#x}); using built-in DXIL optimizer\n"
+                ));
             }
             None
         }
@@ -753,6 +758,86 @@ mod tests {
         if let Some(ir) = disassemble_dxil(&c_half) {
             assert!(ir.contains("dx.op.tertiary.f16"), "expected tertiary.f16:\n{ir}");
             assert!(ir.contains("fadd fast half") || ir.contains("fadd half"), "expected native fadd half:\n{ir}");
+        }
+
+        // 5. Pixel shader with `EARLY_DEPTH` (`ForceEarlyDepthStencil`) and a stale
+        //    `SAMPLER_HEAP` bit: `reflect_sfi0` must mask out `D3D_SHADER_REQUIRES_EARLY_DEPTH_STENCIL`
+        //    (`0x2`, not a valid SM 6.x `SFI0` bit) and `DXC_DERIVABLE_FLAGS` must let
+        //    `-hlsl-dxilfinalize` drop unused `SAMPLER_HEAP`.
+        let mut s5 = Shader::new(true);
+        let c5 = s5.entry;
+        s5.outputs.push(crate::emit::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        });
+        let zero_i32 = s5.m.i32(0);
+        let one_f32 = s5.m.f32(1.0f32.to_bits());
+        let voidt5 = s5.t.void;
+        for col in 0..4u8 {
+            let c = s5.m.i8(col);
+            s5.op(
+                c5,
+                "storeOutput.f32",
+                crate::emit::bitcode::Attr::NoUnwind,
+                voidt5,
+                5,
+                &[zero_i32, zero_i32, c, one_f32],
+            );
+        }
+        s5.m.terminate(c5, crate::emit::bitcode::Term::Ret);
+        s5.flags = crate::emit::shader::flags::EARLY_DEPTH | crate::emit::shader::flags::SAMPLER_HEAP;
+        let mut c_ps = s5.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut c_ps)
+                .expect("EARLY_DEPTH + dead SAMPLER_HEAP PS failed dxil.dll validation");
+        }
+
+        // 6. Compute shader whose `lds_dwords` grows AFTER `Shader::lds()` was materialized
+        //    (e.g., `alloc_exchange_slot` in `LARP_EXCHANGE_OPT`): `sync_lds_size()` must resize
+        //    `@lds` and all prior GEPs so dedicated exchange slots stay strictly in bounds.
+        let mut s6 = Shader::new(false);
+        s6.threads = Some([64, 1, 1]);
+        s6.lds_dwords = 8;
+        let c6 = s6.entry;
+        let lds6 = s6.lds();
+        let idx0 = s6.m.i32(0);
+        let p0 = s6.m.element(c6, lds6, idx0);
+        let val0 = s6.m.i32(42);
+        s6.m.store(c6, p0, val0);
+        // Grow LDS after `@lds` was already created with [8 x i32].
+        s6.lds_dwords = 24;
+        let idx20 = s6.m.i32(20);
+        let p20 = s6.m.element(c6, lds6, idx20);
+        s6.m.store(c6, p20, val0);
+        let mode6 = s6.m.i32(9);
+        let voidt6 = s6.t.void;
+        s6.op(c6, "barrier", crate::emit::bitcode::Attr::NoDuplicate, voidt6, 80, &[mode6]);
+        let _r0 = s6.m.load(c6, p0);
+        let _r20 = s6.m.load(c6, p20);
+        s6.m.terminate(c6, crate::emit::bitcode::Term::Ret);
+        s6.sync_lds_size();
+        let mut c_lds = s6.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut c_lds)
+                .expect("resized @lds compute shader failed dxil.dll validation");
+        }
+        if let Some(ir) = disassemble_dxil(&c_lds) {
+            assert!(
+                ir.contains("[24 x i32]"),
+                "expected resized [24 x i32] @lds in DXIL:\n{ir}"
+            );
+            assert!(
+                !ir.contains("[8 x i32]"),
+                "stale [8 x i32] GEP remained after sync_lds_size:\n{ir}"
+            );
         }
     }
 

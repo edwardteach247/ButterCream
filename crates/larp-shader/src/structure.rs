@@ -93,6 +93,12 @@ pub struct Bools {
     buckets: Vec<u32>,
     /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
     ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
+    /// Pairs [`Self::disjoint`] lately proved disjoint, by the hash of the pair
+    /// ([`disjoint_key`]; `u64::MAX`: empty), a later one overwriting: a lost one is proved
+    /// again. The nodes never change, so neither does a pair's answer.
+    apart: Vec<u64>,
+    /// Pairs stored in `apart` since it last grew.
+    apart_stored: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -143,12 +149,71 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    /// (only looked up in and added to, never walked: its hash orders nothing)
+    none: HashSet<Box<[u32]>, BuildHasherDefault<FxWords>>,
+}
+
+/// [`Fx`] eight bytes a step: a condition set of [`Meets`] is hashed as one slice, which
+/// [`Fx`] takes a byte at a time.
+#[derive(Default)]
+struct FxWords(Fx);
+
+impl Hasher for FxWords {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.0
+                .write_u64(u64::from_le_bytes(w.try_into().expect("eight bytes")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.0.write_u64(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0.write_u32(n);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0.write_u64(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n);
+    }
 }
 
 const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
 const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
-const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
+/// Cap on the lossy `ite` cache (16 bytes a slot, so 4 MiB at most): keeps
+/// multi-thread L3 footprint bounded without changing node numbering.
+const ITE_MAX_LEN: usize = 1 << 18; // 262144 slots (4 MiB)
+
+/// Slots in a fresh [`Bools::apart`]; it grows 4x when an eighth full, up to `APART_MAX`.
+const APART_MIN: usize = 1 << 8;
+/// Cap on the lossy [`Bools::apart`] (8 bytes a slot, so 2 MiB at most).
+const APART_MAX: usize = 1 << 18;
+
+/// The key of the pair (`a`, `b` negated where `neg`) in [`Bools::apart`]: node numbers are
+/// below `MAX_NODES`, so it is never `u64::MAX`.
+#[inline]
+fn disjoint_key(a: Bool, b: Bool, neg: bool) -> u64 {
+    u64::from(a.0) | u64::from(b.0) << 32 | u64::from(neg) << 31
+}
+
+/// The slot of `key` in a [`Bools::apart`] of `len` slots.
+#[inline]
+fn apart_slot(key: u64, len: usize) -> usize {
+    let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((x ^ x >> 29) as usize) & (len - 1)
+}
 
 #[inline]
 fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
@@ -176,6 +241,8 @@ impl Bools {
             next: vec![u32::MAX, u32::MAX],
             buckets: vec![u32::MAX; 256],
             ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
+            apart: vec![u64::MAX; APART_MIN],
+            apart_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -192,6 +259,8 @@ impl Bools {
         self.next.push(u32::MAX);
         self.buckets.fill(u32::MAX);
         self.ite_cache.fill(ITE_EMPTY);
+        self.apart.fill(u64::MAX);
+        self.apart_stored = 0;
         self.atoms.clear();
         self.born.clear();
         self.ids.clear();
@@ -215,6 +284,8 @@ impl Bools {
             next: self.next.clone(),
             buckets: self.buckets.clone(),
             ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
+            apart: vec![u64::MAX; APART_MIN],
+            apart_stored: 0,
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -479,9 +550,52 @@ impl Bools {
         found
     }
 
+    /// Whether every lane that satisfies `a` satisfies `b`: whether `a` and the negation of
+    /// `b` are [`Self::disjoint`], read off the nodes without making `a ∧ ¬b`.
     pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        self.disjoint(a, b, true)
+    }
+
+    /// Whether no lane satisfies both `a` and `b` (`b` negated where `neg`): whether
+    /// `a ∧ b` (`a ∧ ¬b`) is the constant false. The same Shannon expansion [`Self::ite`]
+    /// makes that node by, walked without making a node.
+    fn disjoint(&mut self, a: Bool, b: Bool, neg: bool) -> bool {
+        if a == Bool::FALSE {
+            return true;
+        }
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return (b == Bool::TRUE) == neg;
+        }
+        if a == Bool::TRUE {
+            return false;
+        }
+        if a == b {
+            return neg;
+        }
+        let key = disjoint_key(a, b, neg);
+        let slot = apart_slot(key, self.apart.len());
+        if self.apart[slot] == key {
+            return true;
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        if !(self.disjoint(a0, b0, neg) && self.disjoint(a1, b1, neg)) {
+            return false;
+        }
+        self.apart_stored += 1;
+        if self.apart_stored * 8 > self.apart.len() && self.apart.len() < APART_MAX {
+            let grown = (self.apart.len() * 4).min(APART_MAX);
+            let old = std::mem::replace(&mut self.apart, vec![u64::MAX; grown]);
+            for k in old.into_iter().filter(|&k| k != u64::MAX) {
+                let at = apart_slot(k, self.apart.len());
+                self.apart[at] = k;
+            }
+            self.apart_stored = 0;
+        }
+        let slot = apart_slot(key, self.apart.len());
+        self.apart[slot] = key;
+        true
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -2017,6 +2131,75 @@ mod given_tests {
         // Explicitly test the diamond with every target in pool.
         for &b in &pool {
             assert_eq!(bools.given(b, diamond), given_reference(&mut bools, b, diamond));
+        }
+    }
+
+    #[test]
+    fn implication_read_off_the_nodes_is_the_made_nodes() {
+        let mut state = 0x6A09_E667_F3BC_C908_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut b = Bools::new();
+        let mut pool: Vec<Bool> = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..9 {
+            pool.push(b.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..600 {
+            let f = pool[next() as usize % pool.len()];
+            let g = pool[next() as usize % pool.len()];
+            let r = match next() % 3 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                _ => b.xor(f, g),
+            };
+            pool.push(r);
+        }
+        let nots: Vec<Bool> = pool.iter().map(|&y| b.not(y)).collect();
+        let mut made = b.same_nodes();
+        let nodes = b.nodes.len();
+        let mut checked = 0;
+        for i in 0..pool.len() {
+            for j in (0..pool.len()).step_by(7) {
+                let k = (i + j) % pool.len();
+                let (x, y, ny) = (pool[i], pool[k], nots[k]);
+                let want_implies = made.and(x, ny) == Bool::FALSE;
+                let want_apart = made.and(x, y) == Bool::FALSE;
+                assert_eq!(b.implies(x, y), want_implies, "{x:?} => {y:?}");
+                assert_eq!(b.disjoint(x, y, false), want_apart, "{x:?} and {y:?}");
+                assert_eq!(b.disjoint(x, y, true), want_implies);
+                assert!(b.implies(x, x) && b.disjoint(x, nots[i], false));
+                assert_eq!(b.implies(x, Bool::FALSE), x == Bool::FALSE);
+                assert!(b.implies(x, Bool::TRUE) && b.implies(Bool::FALSE, y));
+                assert_eq!(b.implies(Bool::TRUE, y), y == Bool::TRUE);
+                assert_eq!(b.nodes.len(), nodes, "a node made");
+                checked += 1;
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
+    }
+
+    #[test]
+    fn fx_words_hashes_a_boxed_condition_set_as_its_slice() {
+        use std::hash::BuildHasher;
+        let words = BuildHasherDefault::<FxWords>::default();
+        let work: Vec<u32> = (0..9).map(|n| 0x9E37_79B9u32.wrapping_mul(n + 1)).collect();
+        let mut seen = Meets::default();
+        for len in 0..=6 {
+            let cut = &work[3..3 + len];
+            let boxed: Box<[u32]> = cut.into();
+            assert_eq!(words.hash_one(&boxed), words.hash_one(cut), "length {len}");
+            assert!(!seen.none.contains(cut), "length {len}");
+            seen.none.insert(boxed);
+            assert!(seen.none.contains(cut), "length {len}");
+        }
+        assert_eq!(seen.none.len(), 7);
+        for len in 0..=6 {
+            let padded: Vec<u32> = work[3..3 + len].iter().copied().chain([0]).collect();
+            assert!(!seen.none.contains(&padded[..]), "length {len} and a zero");
         }
     }
 }

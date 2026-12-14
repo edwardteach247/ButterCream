@@ -66,15 +66,259 @@ const LDS_BYTES: &[(usize, u64, u32)] = &[
     (9728, 0x4a91_3b36_d8c4_f41d, 3584),
 ];
 
+/// Full-resolution Ultra GI reflection temporal-resolve cache widening (`71883e40620a567a`,
+/// `34992f2b65a789a5`): widens LDS and fill passes, so only apply when Ultra GI
+/// reflections are active (`host_ultra_gi_reflections`, `27-cnf-kittygasm` `39bdc67`).
+fn is_ultra_gi_temporal_resolve(len: usize, fnv: u64) -> bool {
+    matches!(
+        (len, fnv),
+        (8512, 0x425f_4f8e_ab8c_7578) | (9728, 0x4a91_3b36_d8c4_f41d)
+    )
+}
+
 /// Extra LDS bytes [`LDS_BYTES`] gives the program whose stored GFX10 code is `code`.
 pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
     let (len, fnv) = (code.len(), code_key(code));
+    if is_ultra_gi_temporal_resolve(len, fnv) && !super::host_ultra_gi_reflections() {
+        return None;
+    }
     LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
 }
 
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+
+/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`, `larpcity/larp` #2998 / Whiskey).
+const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
+const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
+
+fn fog_tile_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FOG_TILE_BOUNDS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
+    })
+}
+
+/// `LARP_SUN_TILE_PACK` (on unless `=0`, Whiskey): narrows upper sun-shadow tile
+/// field `s20` to 4 bits before packing into `R8_UINT` (`2f03a2df10503cef`).
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        every_host: true,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        every_host: true,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+    },
+];
+
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SUN_TILE_PACK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
+    })
+}
+
+/// AMD-only per-hash pass masks (`05-larp-dilih` / AMD `#324`): on AMD,
+/// `0xc1eee35dbc50a9ef` (`CS_UpdateSkinnedAttachMeshTreeParticles`) drops
+/// `REUSE | LOADS | FIXED` (mask `43 = DEAD | FOLD | FACTS | FIRST`) to avoid
+/// `amdxc64` crash on mismatched uniform/non-uniform index CSE.
+const OPT_PASSES_AMD: &[(u64, u32)] = &[
+    (0xc1ee_e35d_bc50_a9ef, 43),
+];
+
+/// Per-shader optimization profile (`Whiskey`, `LARP_SHADER_PROFILES`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    #[default]
+    Auto,
+    Standard,
+    Balanced,
+    Aggressive,
+    NoFixed,
+    NoHoist,
+    RematOnly,
+    BalancedRemat,
+    BalancedSinkRemat,
+    AggressiveRemat,
+    AggressiveSinkRemat,
+    NoHoistRemat,
+    NoFixedRemat,
+    WideLoads,
+    BalancedWide,
+    BalancedRematWide,
+    BalancedSinkRematWide,
+    NoHoistWide,
+    AggressiveSinkRematWide,
+    LoopOnlyDesc,
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" | "exp9b" => Some(Self::Balanced),
+            "aggressive" | "agg" | "exp9" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" | "exp10" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn parse_profile_spec(spec: &str) -> EnvProfiles {
+    let mut map = std::collections::HashMap::new();
+    let mut wildcard = None;
+    for raw_line in spec.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split([',', ';']) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = token.split_once('=') else {
+                continue;
+            };
+            let Some(prof) = OptProfile::parse(rhs) else {
+                continue;
+            };
+            let key = lhs.trim();
+            if key == "*" {
+                wildcard = Some(prof);
+            } else {
+                let hex = key
+                    .strip_prefix("0x")
+                    .or_else(|| key.strip_prefix("0X"))
+                    .unwrap_or(key);
+                if let Ok(h) = u64::from_str_radix(hex, 16) {
+                    map.insert(h, prof);
+                }
+            }
+        }
+    }
+    EnvProfiles { map, wildcard }
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
+            return EnvProfiles {
+                map: std::collections::HashMap::new(),
+                wildcard: None,
+            };
+        };
+        let trimmed = val.trim();
+        let text = if let Some(path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(path).unwrap_or_default()
+        } else {
+            trimmed.to_owned()
+        };
+        parse_profile_spec(&text)
+    })
+}
+
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    if h == 0 {
+        return OptProfile::Auto;
+    }
+    let env = env_profiles();
+    if let Some(&prof) = env.map.get(&h) {
+        return prof;
+    }
+    if let Some(prof) = env.wildcard {
+        return prof;
+    }
+    PROFILES
+        .iter()
+        .find(|e| e.0 == h)
+        .map_or(OptProfile::Auto, |e| e.1)
+}
+
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
+pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
+    if !super::host_amd() {
+        return None;
+    }
+    OPT_PASSES_AMD.iter().find(|e| e.0 == h).map(|e| e.1)
+}
 
 const S_NOP: u32 = 0xBF80_0000;
 
@@ -110,10 +354,16 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let amd: &[Code] = if super::host_amd() { CODE_AMD } else { &[] };
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
+    let fog: &[Code] = if fog_tile_bounds() { FOG_TILE_BOUNDS } else { &[] };
+    let sun: &[Code] = if sun_tile_pack() { SUN_TILE_PACK } else { &[] };
+    let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
+        .chain(fog)
+        .chain(sun)
         .chain(amd)
         .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| ultra_gi || !is_ultra_gi_temporal_resolve(r.len, r.fnv))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -127,6 +377,7 @@ pub(crate) fn replace_code(code: &mut [u8]) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
+    let _ = super::tiles::patch_gfx10(code);
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -553,6 +804,21 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    let own = rules_for_host(container);
+    if !(super::lower::host_runs_wave64() && !super::host_uses_wave32()) {
+        return own;
+    }
+    let forced = super::lower::with_forced_wave32(|| rules_for_host(container));
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
+}
+
+fn rules_for_host(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -653,6 +919,33 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // (tag 9) AMD-only per-hash opt pass mask
+    if let Some(mask) = opt_passes_of(h) {
+        f.u64(9);
+        f.u32(mask);
+        any = true;
+    }
+    // (tag 10) >4096px lighting tile-list bit-30 rewrite
+    if program.as_ref().is_some_and(|p| super::tiles::would_patch(&p.code)) {
+        f.u64(10);
+        any = true;
+    }
+    // (tag 11) per-shader OptProfile override (`by_hash/profiles.rs` / `LARP_SHADER_PROFILES`)
+    let prof = opt_profile_of(h);
+    if prof != OptProfile::Auto {
+        f.u64(11);
+        f.u64(prof.tag());
+        any = true;
+    }
+    // (tag 12) conditional Ultra GI temporal-resolve cache widening (`27-cnf-kittygasm` `39bdc67`)
+    if super::host_ultra_gi_reflections()
+        && program
+            .as_ref()
+            .is_some_and(|p| is_ultra_gi_temporal_resolve(p.code.len(), code_key(&p.code)))
+    {
+        f.u64(12);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

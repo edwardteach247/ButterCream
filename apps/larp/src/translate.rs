@@ -175,7 +175,9 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    // As the layer does, with our replacements (`shader_replace`).
+    // As the layer does, with our replacements (`shader_replace`), keeping offline
+    // `--jobs N` batches deterministic by never consulting host GPU state mid-batch.
+    shader_replace::without_host();
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).

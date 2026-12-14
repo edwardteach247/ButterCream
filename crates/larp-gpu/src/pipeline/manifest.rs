@@ -48,6 +48,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_CHARGE_PLAIN",
     "LARP_DLSS_KEEP_SR",
     "LARP_RR_PREWARM_SR",
+    "LARP_RR_FRESH_FRAMES",
     "LARP_APU_MMCSS",
     "LARP_TEXHEAP_BLOCK_MB",
     "LARP_TEXHEAP_COMPACT",
@@ -192,6 +193,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRAFFIC_DENSITY",
     "LARP_FOV",
     "LARP_PLAY_LOG",
+    "LARP_SHADER_SPECIALIZE",
+    "LARP_SHADER_SPECIALIZE_MAX",
+    "LARP_SHADER_SPECIALIZE_VARIANTS",
+    "LARP_DIRECT_BUFFERS_HOST",
+    "LARP_DIRECT_SRV_ALIGN",
+    "LARP_CACHE_KEY_RV",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
@@ -597,8 +604,17 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         hash.update(b"no_live_quads=");
         hash.update(key.as_bytes());
     }
-    hash.update(&[u8::from(larp_shader::emit::join_edges())]);
-    hash.update(&[u8::from(larp_shader::emit::postfx_grid_enabled())]);
+    if let Some(key) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"kills_go_on=");
+        hash.update(key.as_bytes());
+    }
+    hash.update(&[
+        u8::from(larp_shader::emit::heap_first_lane()),
+        u8::from(larp_shader::emit::repeated_tests_enabled()),
+        u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::postfx_grid_enabled()),
+        u8::from(larp_shader::emit::host_ultra_gi_reflections()),
+    ]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
