@@ -305,3 +305,81 @@ fn byte_gate_blocks_workers_and_never_blocks_try_acquire() {
     gate.release(50);
     assert_eq!(gate.current(), 0);
 }
+
+#[test]
+fn packed_vault_zero_copy_mmap_live_append_recovery_and_replacement() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let pso2 = "fedcba9876543210fedcba9876543210";
+    let key1 = parse_blob_key(PSO).unwrap();
+    let key2 = parse_blob_key(pso2).unwrap();
+
+    // 1. Fresh packed store writes PSO into `blobs.pack` (no loose files created).
+    let store = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let pack = store.pack.as_ref().unwrap();
+    assert!(pack.append(key1, BLOB_A, false).unwrap());
+    pack.flush_index();
+    let entries_dir = store.entries.as_ref().unwrap().clone();
+    assert!(!path_of(&entries_dir, PSO).exists(), "packed writes do not create loose files");
+    assert!(entries_dir.join(PACK_FILE).is_file());
+    assert!(entries_dir.join(PACK_IDX_FILE).is_file());
+    drop(store);
+
+    // 2. Reopen: loads index from `blobs.pack.idx` + maps read-only view; live append
+    //    of a second blob succeeds while the initial prefix stays mmapped!
+    let store = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let pack = store.pack.as_ref().unwrap();
+    assert!(pack.mapped.is_some(), "existing blobs.pack must be memory-mapped");
+    assert!(store.on_disk(PSO));
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert_eq!(pack.pack_hits.load(Relaxed), 1);
+
+    // Append second blob while mmap is live, read both, then replace key1.
+    assert!(pack.append(key2, BLOB_B, false).unwrap());
+    match read(&store, pso2) {
+        Found::Blob(b) => assert_eq!(b.as_slice(), BLOB_B),
+        _ => panic!("newly appended blob must be readable via seek_read"),
+    }
+    assert!(pack.append(key1, BLOB_B, true).unwrap());
+    match read(&store, PSO) {
+        Found::Blob(b) => assert_eq!(b.as_slice(), BLOB_B),
+        _ => panic!("replaced blob must take precedence (last-writer-wins)"),
+    }
+    drop(store);
+
+    // 3. Crash recovery: remove `blobs.pack.idx` and append torn trailing bytes;
+    //    reopen must scan `blobs.pack`, keep last-writer-wins key1=BLOB_B & key2=BLOB_B.
+    let _ = fs::remove_file(entries_dir.join(PACK_IDX_FILE));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(entries_dir.join(PACK_FILE)).unwrap();
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+    }
+    let recovered = Store::new_with_pack(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    assert!(recovered.pack.as_ref().unwrap().mapped.is_some());
+    match read(&recovered, PSO) {
+        Found::Blob(b) => assert_eq!(b.as_slice(), BLOB_B),
+        _ => panic!("recovered key1 must match latest replacement"),
+    }
+    match read(&recovered, pso2) {
+        Found::Blob(b) => assert_eq!(b.as_slice(), BLOB_B),
+        _ => panic!("recovered key2 must survive torn tail"),
+    }
+    drop(recovered);
+
+    // 4. Legacy loose-file backward compatibility + transparent background migration.
+    let scratch2 = Scratch::new();
+    let store2 = Store::new_with_pack(&scratch2.0, Scope::NativeWindows(Some(A)), true);
+    let entries2 = store2.entries.as_ref().unwrap().clone();
+    write(&entries2, PSO, BLOB_A, false);
+    assert!(store2.on_disk(PSO));
+    assert!(!driver.request(&store2, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    // Wait briefly for background PackMigrate to copy loose blob into blobs.pack.
+    let began = Instant::now();
+    while !store2.pack.as_ref().unwrap().contains(&key1) && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(store2.pack.as_ref().unwrap().contains(&key1), "loose blob migrated to blobs.pack");
+}

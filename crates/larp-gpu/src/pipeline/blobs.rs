@@ -128,6 +128,11 @@ fn parse_blob_key(name: &str) -> Option<[u8; 16]> {
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Optional append-only memory-mapped packed blob vault (`blobs.pack` +
+    /// `blobs.pack.idx`, Stage 2.1 Wall 20) replacing ~95k loose NTFS opens
+    /// with O(1) zero-copy mmap reads while staying 100% backward-compatible
+    /// with existing loose caches.
+    pack: Option<Arc<PackVault>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -140,8 +145,482 @@ struct Store {
     disk_index: OnceLock<RwLock<crate::host::FastSet<[u8; 16]>>>,
 }
 
+const PACK_FILE: &str = "blobs.pack";
+const PACK_IDX_FILE: &str = "blobs.pack.idx";
+const PACK_MAGIC: &[u8; 8] = b"VICPACK1";
+const PACK_IDX_MAGIC: &[u8; 8] = b"VICPIDX1";
+const PACK_REC_HDR: usize = 16 + 8 + 16; // key + len + blake3_16
+const PACK_IDX_HDR: usize = 8 + 8 + 8;   // magic + pack_len + count
+const PACK_IDX_REC: usize = 16 + 8 + 8 + 16; // key + offset + len + blake3_16
+const PACK_IDX_TRAILER: usize = 16;      // blake3_16 of header+records
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackEntry {
+    /// Byte offset of payload inside `blobs.pack` (past record header).
+    offset: u64,
+    /// Byte length of payload.
+    len: u64,
+    /// First 16 bytes of `blake3::hash(payload)`.
+    hash16: [u8; 16],
+}
+
+/// Read-only Windows memory mapping of the initial immutable prefix of `blobs.pack`.
+struct PackMapping {
+    mapping: windows_sys::Win32::Foundation::HANDLE,
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    _file: std::fs::File,
+}
+
+// SAFETY: `PackMapping` exposes an immutable read-only OS file mapping whose
+// handles are owned exclusively by this struct and released once on `Drop`.
+unsafe impl Send for PackMapping {}
+unsafe impl Sync for PackMapping {}
+
+impl PackMapping {
+    fn open(path: &Path, map_len: usize) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+        if map_len == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty pack"));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)?;
+        let max = u64::try_from(map_len).unwrap_or(u64::MAX);
+        // SAFETY: `file` is a valid open handle; `max` is within file bounds.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                (max >> 32) as u32,
+                max as u32,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `mapping` is valid and `map_len <= max`.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_len) };
+        if view.Value.is_null() {
+            // SAFETY: closing newly created mapping on MapViewOfFile failure.
+            unsafe { CloseHandle(mapping) };
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { mapping, view, len: map_len, _file: file })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `view.Value` is mapped read-only for `self.len` bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for PackMapping {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // SAFETY: handles created by `PackMapping::open` and released once here.
+        unsafe {
+            UnmapViewOfFile(self.view);
+            CloseHandle(self.mapping);
+        }
+    }
+}
+
+struct PackWriterState {
+    file: Option<std::fs::File>,
+    write_offset: u64,
+    dirty: bool,
+}
+
+struct PackVault {
+    dir: PathBuf,
+    pack_path: PathBuf,
+    idx_path: PathBuf,
+    mapped: Option<Arc<PackMapping>>,
+    reader: OnceLock<std::fs::File>,
+    index: RwLock<crate::host::FastMap<[u8; 16], PackEntry>>,
+    writer: Mutex<PackWriterState>,
+    migrating: Mutex<crate::host::FastSet<[u8; 16]>>,
+    pack_hits: AtomicU64,
+    pack_appends: AtomicU64,
+    pack_migrated: AtomicU64,
+}
+
+#[inline]
+fn align8(n: u64) -> u64 {
+    (n + 7) & !7
+}
+
+fn blobs_pack_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            return false;
+        }
+        !matches!(
+            std::env::var("LARP_BLOB_PACK").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+impl PackVault {
+    fn open(dir: &Path) -> Arc<Self> {
+        let pack_path = dir.join(PACK_FILE);
+        let idx_path = dir.join(PACK_IDX_FILE);
+        let mut index = crate::host::FastMap::default();
+        let mut valid_len = 0u64;
+        let mut dirty = false;
+
+        if let Ok(meta) = std::fs::metadata(&pack_path)
+            && meta.is_file()
+            && meta.len() >= PACK_MAGIC.len() as u64
+        {
+            let file_len = meta.len();
+            // Fast path: load verified `blobs.pack.idx` if it matches `file_len`.
+            let loaded_from_idx = Self::try_load_index(&idx_path, file_len, &mut index);
+            if let Some(indexed_len) = loaded_from_idx {
+                valid_len = indexed_len;
+                if indexed_len < file_len {
+                    // Crash recovery: scan any tail records appended after last idx flush.
+                    valid_len = Self::scan_tail(&pack_path, indexed_len, file_len, &mut index);
+                    dirty = true;
+                }
+            } else {
+                // No valid index: recover full index directly from `blobs.pack`.
+                valid_len = Self::scan_tail(&pack_path, 0, file_len, &mut index);
+                dirty = valid_len > 0;
+            }
+        }
+
+        let mapped = if valid_len > PACK_MAGIC.len() as u64
+            && let Ok(map_len) = usize::try_from(valid_len)
+        {
+            PackMapping::open(&pack_path, map_len).ok().map(Arc::new)
+        } else {
+            None
+        };
+
+        let entries = index.len();
+        if entries > 0 {
+            tracing::info!(
+                entries,
+                mb = format_args!("{:.1}", valid_len as f64 / (1024.0 * 1024.0)),
+                mapped = mapped.is_some(),
+                "pipeline blobs: opened packed mmap vault (blobs.pack)"
+            );
+        }
+
+        Arc::new(Self {
+            dir: dir.to_path_buf(),
+            pack_path,
+            idx_path,
+            mapped,
+            reader: OnceLock::new(),
+            index: RwLock::new(index),
+            writer: Mutex::new(PackWriterState {
+                file: None,
+                write_offset: valid_len,
+                dirty,
+            }),
+            migrating: Mutex::new(crate::host::FastSet::default()),
+            pack_hits: AtomicU64::new(0),
+            pack_appends: AtomicU64::new(0),
+            pack_migrated: AtomicU64::new(0),
+        })
+    }
+
+    fn try_load_index(
+        idx_path: &Path,
+        actual_pack_len: u64,
+        out: &mut crate::host::FastMap<[u8; 16], PackEntry>,
+    ) -> Option<u64> {
+        let bytes = std::fs::read(idx_path).ok()?;
+        if bytes.len() < PACK_IDX_HDR + PACK_IDX_TRAILER {
+            return None;
+        }
+        if &bytes[..8] != PACK_IDX_MAGIC {
+            return None;
+        }
+        let body_len = bytes.len() - PACK_IDX_TRAILER;
+        if blake3::hash(&bytes[..body_len]).as_bytes()[..16] != bytes[body_len..] {
+            return None;
+        }
+        let pack_len = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let count = u64::from_le_bytes(bytes[16..24].try_into().ok()?) as usize;
+        if pack_len > actual_pack_len || pack_len < PACK_MAGIC.len() as u64 {
+            return None;
+        }
+        let expected_len = PACK_IDX_HDR.checked_add(count.checked_mul(PACK_IDX_REC)?)?;
+        if body_len != expected_len {
+            return None;
+        }
+        out.reserve(count);
+        let mut cursor = PACK_IDX_HDR;
+        for _ in 0..count {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&bytes[cursor..cursor + 16]);
+            let offset = u64::from_le_bytes(bytes[cursor + 16..cursor + 24].try_into().ok()?);
+            let len = u64::from_le_bytes(bytes[cursor + 24..cursor + 32].try_into().ok()?);
+            let mut hash16 = [0u8; 16];
+            hash16.copy_from_slice(&bytes[cursor + 32..cursor + 48]);
+            cursor += PACK_IDX_REC;
+            if len == 0 || offset.checked_add(len).is_none_or(|end| end > pack_len) {
+                out.clear();
+                return None;
+            }
+            out.insert(key, PackEntry { offset, len, hash16 });
+        }
+        Some(pack_len)
+    }
+
+    fn scan_tail(
+        pack_path: &Path,
+        from_offset: u64,
+        file_len: u64,
+        out: &mut crate::host::FastMap<[u8; 16], PackEntry>,
+    ) -> u64 {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(pack_path)
+        else {
+            return from_offset;
+        };
+        let mut pos = from_offset;
+        if pos == 0 {
+            let mut magic = [0u8; 8];
+            if file.read_exact(&mut magic).is_err() || &magic != PACK_MAGIC {
+                return 0;
+            }
+            pos = PACK_MAGIC.len() as u64;
+        } else if file.seek(SeekFrom::Start(pos)).is_err() {
+            return from_offset;
+        }
+        let mut hdr = [0u8; PACK_REC_HDR];
+        while pos + PACK_REC_HDR as u64 <= file_len {
+            if file.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&hdr[0..16]);
+            let len = u64::from_le_bytes(hdr[16..24].try_into().unwrap_or_default());
+            let mut hash16 = [0u8; 16];
+            hash16.copy_from_slice(&hdr[24..40]);
+            let payload_off = pos + PACK_REC_HDR as u64;
+            let Some(payload_end) = payload_off.checked_add(len) else {
+                break;
+            };
+            let next_pos = align8(payload_end);
+            if len == 0 || next_pos > file_len {
+                break;
+            }
+            if file.seek(SeekFrom::Start(next_pos)).is_err() {
+                break;
+            }
+            out.insert(key, PackEntry { offset: payload_off, len, hash16 });
+            pos = next_pos;
+        }
+        pos
+    }
+
+    #[inline]
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn read(&self, key: &[u8; 16]) -> Found {
+        let entry = {
+            let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let Some(&entry) = guard.get(key) else {
+                return Found::Absent;
+            };
+            entry
+        };
+        let Ok(offset) = usize::try_from(entry.offset) else {
+            return Found::Damaged;
+        };
+        let Ok(len) = usize::try_from(entry.len) else {
+            return Found::Damaged;
+        };
+        if let Some(map) = &self.mapped
+            && offset.checked_add(len).is_some_and(|end| end <= map.len)
+        {
+            let slice = &map.as_slice()[offset..offset + len];
+            if blake3::hash(slice).as_bytes()[..16] == entry.hash16 {
+                self.pack_hits.fetch_add(1, Relaxed);
+                return Found::Blob(BlobData::Mapped {
+                    map: Arc::clone(map),
+                    offset,
+                    len,
+                });
+            }
+            return Found::Damaged;
+        }
+        // Entry was appended during this process past the initial mmap prefix:
+        // read directly via positional `seek_read` on a shared file handle.
+        let reader = self.reader.get_or_init(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&self.pack_path)
+                .expect("blobs.pack readable after append")
+        });
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            use std::os::windows::fs::FileExt;
+            match reader.seek_read(&mut buf[filled..], entry.offset + filled as u64) {
+                Ok(0) | Err(_) => return Found::Damaged,
+                Ok(n) => filled += n,
+            }
+        }
+        if blake3::hash(&buf).as_bytes()[..16] == entry.hash16 {
+            self.pack_hits.fetch_add(1, Relaxed);
+            Found::Blob(BlobData::Raw(buf))
+        } else {
+            Found::Damaged
+        }
+    }
+
+    /// Appends `(key, blob)` to `blobs.pack` and updates the in-memory index.
+    /// Returns `Ok(true)` if written, `Ok(false)` if already present and `!replace`.
+    fn append(&self, key: [u8; 16], blob: &[u8], replace: bool) -> std::io::Result<bool> {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        if blob.is_empty() {
+            return Ok(false);
+        }
+        if !replace && self.contains(&key) {
+            return Ok(false);
+        }
+        let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !replace && self.contains(&key) {
+            return Ok(false);
+        }
+        if ws.file.is_none() {
+            std::fs::create_dir_all(&self.dir)?;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&self.pack_path)?;
+            if ws.write_offset == 0 {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(PACK_MAGIC)?;
+                ws.write_offset = PACK_MAGIC.len() as u64;
+            } else {
+                file.seek(SeekFrom::Start(ws.write_offset))?;
+            }
+            ws.file = Some(file);
+        }
+        let hash16: [u8; 16] = blake3::hash(blob).as_bytes()[..16].try_into().unwrap();
+        let mut hdr = [0u8; PACK_REC_HDR];
+        hdr[0..16].copy_from_slice(&key);
+        hdr[16..24].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+        hdr[24..40].copy_from_slice(&hash16);
+        let write_offset = ws.write_offset;
+        let payload_off = write_offset + PACK_REC_HDR as u64;
+        let payload_end = payload_off + blob.len() as u64;
+        let next_off = align8(payload_end);
+        let pad_len = (next_off - payload_end) as usize;
+        let pad = [0u8; 8];
+        let file = ws.file.as_mut().unwrap();
+        file.seek(SeekFrom::Start(write_offset))?;
+        file.write_all(&hdr)?;
+        file.write_all(blob)?;
+        if pad_len > 0 {
+            file.write_all(&pad[..pad_len])?;
+        }
+        ws.write_offset = next_off;
+        ws.dirty = true;
+        self.index.write().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            PackEntry {
+                offset: payload_off,
+                len: blob.len() as u64,
+                hash16,
+            },
+        );
+        self.pack_appends.fetch_add(1, Relaxed);
+        Ok(true)
+    }
+
+    fn flush_index(&self) {
+        let pack_len = {
+            let ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if !ws.dirty || ws.write_offset <= PACK_MAGIC.len() as u64 {
+                return;
+            }
+            ws.write_offset
+        };
+        let snapshot: Vec<([u8; 16], PackEntry)> = {
+            let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        let body_len = PACK_IDX_HDR + snapshot.len() * PACK_IDX_REC;
+        let mut buf = Vec::with_capacity(body_len + PACK_IDX_TRAILER);
+        buf.extend_from_slice(PACK_IDX_MAGIC);
+        buf.extend_from_slice(&pack_len.to_le_bytes());
+        buf.extend_from_slice(&(snapshot.len() as u64).to_le_bytes());
+        for (key, entry) in snapshot {
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&entry.offset.to_le_bytes());
+            buf.extend_from_slice(&entry.len.to_le_bytes());
+            buf.extend_from_slice(&entry.hash16);
+        }
+        let trailer = blake3::hash(&buf);
+        buf.extend_from_slice(&trailer.as_bytes()[..16]);
+        let tmp = self.idx_path.with_extension(format!("idx.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &buf)
+            .and_then(|()| std::fs::rename(&tmp, &self.idx_path))
+            .is_ok()
+        {
+            let mut ws = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if ws.write_offset == pack_len {
+                ws.dirty = false;
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn mark_migrating(&self, key: [u8; 16]) -> bool {
+        self.migrating.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+    }
+
+    fn unmark_migrating(&self, key: &[u8; 16]) {
+        self.migrating.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+}
+
 impl Store {
     fn new(root: &Path, scope: Scope<'_>) -> Self {
+        Self::new_with_pack(root, scope, blobs_pack_enabled())
+    }
+
+    fn new_with_pack(root: &Path, scope: Scope<'_>, use_pack: bool) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -153,8 +632,14 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
+        let pack = if use_pack {
+            entries.as_deref().map(PackVault::open)
+        } else {
+            None
+        };
         Self {
             entries,
+            pack,
             pending: Arc::default(),
             pending_count: Arc::new(AtomicUsize::new(0)),
             disk_index: OnceLock::new(),
@@ -235,6 +720,9 @@ impl Store {
         let Some(key) = parse_blob_key(name) else {
             return path_of(dir, name).metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64);
         };
+        if self.pack.as_ref().is_some_and(|p| p.contains(&key)) {
+            return true;
+        }
         let index = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
         index.read().unwrap_or_else(|e| e.into_inner()).contains(&key)
     }
@@ -244,6 +732,9 @@ impl Store {
 /// (guards `LARP_WARM=auto` against a stale `shaders-ready.txt` after cache wipe).
 pub(super) fn cache_present() -> bool {
     let Some(s) = store() else { return false };
+    if s.pack.as_ref().is_some_and(|p| !p.is_empty()) {
+        return true;
+    }
     let Some(dir) = s.entries.as_ref() else { return false };
     if let Some(index) = s.disk_index.get() {
         return !index.read().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -427,6 +918,9 @@ pub(crate) fn save_created() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
+    }
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        pack.flush_index();
     }
     super::flush_store_flags_cache();
 }
@@ -641,6 +1135,8 @@ pub(crate) fn has_blob_on_disk(name: &str) -> bool {
 enum BlobData {
     Pending(Arc<[u8]>),
     File(Vec<u8>),
+    Mapped { map: Arc<PackMapping>, offset: usize, len: usize },
+    Raw(Vec<u8>),
 }
 
 impl BlobData {
@@ -649,6 +1145,8 @@ impl BlobData {
         match self {
             Self::Pending(b) => b,
             Self::File(v) => &v[HEADER..],
+            Self::Mapped { map, offset, len } => &map.as_slice()[*offset..*offset + *len],
+            Self::Raw(v) => v,
         }
     }
 }
@@ -663,7 +1161,8 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the mmap `blobs.pack`
+/// vault, or in a legacy loose file on disk.
 fn read(store: &Store, name: &str) -> Found {
     if store.pending_count.load(Acquire) > 0
         && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
@@ -673,6 +1172,17 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(pack) = &store.pack
+        && let Some(key) = parse_blob_key(name)
+    {
+        match pack.read(&key) {
+            found @ (Found::Blob(_) | Found::Damaged) => {
+                COUNTS.read.add(began.elapsed());
+                return found;
+            }
+            Found::Absent => {}
+        }
+    }
     let path = path_of(dir, name);
     let bytes = std::fs::read(&path);
     let found = match bytes {
@@ -684,7 +1194,20 @@ fn read(store: &Store, name: &str) -> Found {
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole {
-                crate::cacheprune::touch_if_stale(&path);
+                // Transparently compact accessed loose blobs into `blobs.pack`
+                // on the background writer thread so subsequent runs read via
+                // zero-copy mmap with zero NTFS opens or cache invalidation.
+                if let Some(pack) = &store.pack
+                    && let Some(key) = parse_blob_key(name)
+                    && pack.mark_migrating(key)
+                {
+                    let copy: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
+                    if !send(Job::PackMigrate { pack: Arc::clone(pack), key, blob: copy }) {
+                        pack.unmark_migrating(&key);
+                    }
+                } else {
+                    crate::cacheprune::touch_if_stale(&path);
+                }
                 Found::Blob(BlobData::File(bytes))
             } else {
                 Found::Damaged
@@ -1106,11 +1629,18 @@ enum Job {
     /// (`replace`: the one there was refused or damaged).
     Entry {
         dir: PathBuf,
+        pack: Option<Arc<PackVault>>,
         pending: Arc<Pending>,
         pending_count: Arc<AtomicUsize>,
         name: String,
         blob: Arc<[u8]>,
         replace: bool,
+    },
+    /// Background loose-to-pack compaction (zero-backpressure upgrade).
+    PackMigrate {
+        pack: Arc<PackVault>,
+        key: [u8; 16],
+        blob: Arc<[u8]>,
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
@@ -1240,6 +1770,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        pack: store.pack.clone(),
         pending: store.pending.clone(),
         pending_count: store.pending_count.clone(),
         name: name.to_owned(),
@@ -1310,9 +1841,21 @@ fn send(job: Job) -> bool {
                     say("a save of the list");
                 }
                 match job {
-                    Job::Entry { dir, pending, pending_count, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pack, pending, pending_count, name, blob, replace } => {
+                        if let Some(pack) = &pack
+                            && let Some(key) = parse_blob_key(&name)
+                        {
+                            write_packed(pack, &dir, key, &name, &blob, replace);
+                        } else {
+                            write(&dir, &name, &blob, replace);
+                        }
                         forget(&pending, &pending_count, &name, &blob);
+                    }
+                    Job::PackMigrate { pack, key, blob } => {
+                        if pack.append(key, &blob, false).unwrap_or(false) {
+                            pack.pack_migrated.fetch_add(1, Relaxed);
+                        }
+                        pack.unmark_migrating(&key);
                     }
                     Job::Created => {
                         save_created();
@@ -1352,6 +1895,39 @@ fn send(job: Job) -> bool {
     writer
         .as_ref()
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).try_send(job).is_ok())
+}
+
+/// Appends a compiled blob into `blobs.pack` (single append syscall instead of
+/// NTFS create+write+rename per PSO), updating `disk_index` on success.
+fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &[u8], replace: bool) {
+    let _zone = larp_tracy::zone!("pipeline blob: write packed");
+    let began = Instant::now();
+    match pack.append(key, blob, replace) {
+        Ok(true) => {
+            COUNTS.write.add(began.elapsed());
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add((PACK_REC_HDR + blob.len()) as u64, Relaxed);
+            if replace {
+                let loose = path_of(dir, name);
+                if loose.is_file() {
+                    let _ = std::fs::remove_file(loose);
+                }
+            }
+            if let Some(s) = store()
+                && let Some(index) = s.disk_index.get()
+            {
+                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            COUNTS.write.add(began.elapsed());
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, path = %pack.pack_path.display(), "pipeline blobs: packed append failed; falling back to loose file");
+            }
+            write(dir, name, blob, replace);
+        }
+    }
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -1468,6 +2044,9 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        pack.flush_index();
+    }
     say("the end");
 }
 
@@ -1505,10 +2084,22 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let (pack_hits, pack_appends, pack_migrated) = store()
+        .and_then(|s| s.pack.as_ref())
+        .map_or((0, 0, 0), |p| {
+            (
+                p.pack_hits.load(Relaxed),
+                p.pack_appends.load(Relaxed),
+                p.pack_migrated.load(Relaxed),
+            )
+        });
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
+        pack_hits,
+        pack_appends,
+        pack_migrated,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,

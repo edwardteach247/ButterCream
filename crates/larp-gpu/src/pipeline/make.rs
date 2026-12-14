@@ -671,8 +671,9 @@ impl Pending {
             self.completion.notify();
             return;
         }
+        let cached_on_disk = has_blob(self);
         let host = || {
-            let _in_flight = InFlight::begin(&self.key, &self.shaders);
+            let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
             match &self.base {
                 None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
                 Some(base) => {
@@ -1093,10 +1094,11 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return None;
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
         let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         let pressed = p.pressed.load(Ordering::Acquire);
         if pressed {
+            // Claim-before-start (Stage 2.1): claim directly on this foreground
+            // P-core thread instead of waking a LOWEST/E-core background worker first.
             let began = Instant::now();
             wait_for(p, frame);
             let made = matches!(p.made.get(), Some(Some(_)));
@@ -1108,6 +1110,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
         {
+            start(p, REQUESTED);
             let dropped = p.dropped_frame.load(Ordering::Acquire);
             if dropped == NO_DROPPED_FRAME {
                 wait_budgeted(p, frame, budget);
@@ -1130,8 +1133,10 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && !wait_all_graphics()
             && crate::hitch::world_frames_drawn() >= 180
             && let Some(budget) = unseen_gfx_wait_budget()
-            && p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(2_000)
+            && (p.first_asked.get_or_init(Instant::now).elapsed() < Duration::from_millis(15_000)
+                || p.queue_state.load(Ordering::Relaxed) == MAKING)
         {
+            start(p, REQUESTED);
             // Warm gameplay past world entry: if a cached PSO blob already exists
             // on disk, spend at most a brief micro-wait (<= 2 ms) so fast blob
             // loads draw on the very first frame with zero pop-in; slow/uncached
@@ -1140,8 +1145,13 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_budgeted(p, frame, budget.min(Duration::from_millis(2)));
             }
         } else if waits_for_all() || cull {
+            // Claim-before-start (Stage 2.1, Wall 20): claim `p` directly on this
+            // foreground P-core thread BEFORE waking background LOWEST/E-core
+            // workers via `start(p, REQUESTED)`, eliminating priority-inversion
+            // `PipelineWait` stalls where a background worker races to steal `p`.
             wait_for(p, frame);
         } else {
+            start(p, REQUESTED);
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
@@ -1325,7 +1335,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let started = Instant::now();
     let made_here_flag = {
         let _in_use_wait = InUseWaitGuard::enter(frame);
-        let made_here_flag = claim(p);
+        let made_here_flag = claim_for_sync_wait(p);
         if made_here_flag {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
             make_here(p);
@@ -1341,9 +1351,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     boosted_tid = tid;
                 }
                 let step = if boosted_tid == 0 {
-                    Duration::from_millis(10)
+                    Duration::from_millis(1)
                 } else {
-                    Duration::from_secs(1)
+                    Duration::from_millis(250)
                 };
                 held = p.completion.done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
                 if started.elapsed() >= said {
@@ -1564,6 +1574,26 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    true
+}
+
+/// Atomically claims `p` for immediate foreground execution (`make_here`),
+/// including when `p` is still `NOT_QUEUED` (claim-before-start), so a
+/// foreground render thread never wakes a `LOWEST`/E-core worker to race on `p`.
+/// Maintains the `WAITING` invariant balanced against `finished(p)`.
+fn claim_for_sync_wait(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() {
+        return false;
+    }
+    let state = p.queue_state.load(Ordering::Relaxed);
+    if state == MAKING {
+        return false;
+    }
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    if state == NOT_QUEUED {
+        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
     true
 }
 
@@ -2286,11 +2316,21 @@ fn finish_warm_hold() {
 /// `compact`, or `0`/`off`/`false`). Loads already-cached on-disk PSO blobs into
 /// D3D12 memory in the background at low priority after warmup ends so never-yet-drawn
 /// combat/explosion shaders do not stall foreground draws on first appearance.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PrebindMode {
     Off,
     Compact,
     All,
+}
+
+fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
+    // Stage 2.1 (Wall 20): `All` on >= 24 GiB RAM so cached Downtown/Explosion/Rain
+    // PSOs prebind in background right after world entry; `Compact` (4,096) on >= 16 GiB.
+    match ram_gib {
+        Some(gib) if gib >= 24 => PrebindMode::All,
+        Some(gib) if gib >= 16 => PrebindMode::Compact,
+        _ => PrebindMode::Off,
+    }
 }
 
 fn prebind_mode() -> PrebindMode {
@@ -2301,14 +2341,7 @@ fn prebind_mode() -> PrebindMode {
             Some("0" | "off" | "false" | "no") => PrebindMode::Off,
             Some("all" | "full" | "1" | "on" | "true") => PrebindMode::All,
             Some("compact") => PrebindMode::Compact,
-            _ => {
-                // Auto: `All` on >= 48 GiB RAM, `Compact` on >= 24 GiB RAM, `Off` below 24 GiB.
-                match crate::host::total_physical_ram().map(|b| b >> 30) {
-                    Some(gib) if gib >= 48 => PrebindMode::All,
-                    Some(gib) if gib >= 24 => PrebindMode::Compact,
-                    _ => PrebindMode::Off,
-                }
-            }
+            _ => default_prebind_mode(crate::host::total_physical_ram().map(|b| b >> 30)),
         }
     })
 }
@@ -2320,7 +2353,7 @@ fn start_post_warm_prebind() {
     }
     let extra_cap: usize = match mode {
         PrebindMode::All => usize::MAX,
-        PrebindMode::Compact => 2_048,
+        PrebindMode::Compact => 4_096,
         PrebindMode::Off => return,
     };
     let _ = std::thread::Builder::new().name("larp-pso-prebind".into()).spawn(move || {
@@ -2345,8 +2378,8 @@ fn start_post_warm_prebind() {
             };
             map.values()
                 .filter(|p| {
-                    !p.computes()
-                        && p.made.get().is_none()
+                    p.made.get().is_none()
+                        && (!p.computes() || p.lazy.load(Ordering::Relaxed))
                         && !p.keep_resident.load(Ordering::Relaxed)
                         && !is_bad_key(p.key())
                         && super::manifest::expected(p.key())
@@ -2370,6 +2403,7 @@ fn start_post_warm_prebind() {
                 continue;
             }
             p.keep_resident.store(true, Ordering::Relaxed);
+            p.lazy.store(false, Ordering::Relaxed);
             p.deferred.store(false, Ordering::Relaxed);
             p.warmed.store(false, Ordering::Relaxed);
             start(&p, QUEUED);
@@ -3839,6 +3873,19 @@ fn next_urgent_blob() -> Arc<Pending> {
     }
 }
 
+/// Strictly pops `REQUESTED` live-gameplay asks (never background warmup jobs)
+/// so dedicated P-core `ABOVE_NORMAL` urgent-req lanes never exceed startup
+/// warmup concurrency caps while eliminating `LOWEST`/E-core priority inversion.
+fn next_urgent_requested(worker: usize) -> Arc<Pending> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some((p, true)) = queue.pop(worker, false) {
+            return p;
+        }
+        queue = REQUESTED_AVAIL.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Maximum default warmup/in-play workers on native Windows AMD RDNA 4
 /// (`0x1002:0x75xx`, `12-funk-larp f13bc22` `W6A-2`) to avoid `amdxc64.dll`
 /// parallel compiler crashes/hangs unless `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` is set.
@@ -3926,12 +3973,14 @@ fn workers() -> bool {
             ram_cap.max(in_play)
         };
         let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, startup_cap);
-        let urgent_lanes = if logical >= 8 { 2 } else { 1 };
+        let urgent_lanes = (logical / 4).clamp(2, 4);
+        let urgent_req_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
             in_play,
             startup,
             urgent_lanes,
-            "host pipeline workers: pool sized (BELOW_NORMAL boot, LOWEST play + urgent-blob lane)"
+            urgent_req_lanes,
+            "host pipeline workers: pool sized (NORMAL boot, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
         );
         let preload_cpus = crate::affinity::plan(startup);
         for i in 0..startup {
@@ -3940,6 +3989,9 @@ fn workers() -> bool {
         }
         for i in 0..urgent_lanes {
             spawn_urgent_blob_worker(i);
+        }
+        for i in 0..urgent_req_lanes {
+            spawn_urgent_requested_worker(i);
         }
         running
     })
@@ -4040,7 +4092,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
             }
             let began = Instant::now();
@@ -4100,6 +4152,36 @@ fn spawn_urgent_blob_worker(idx: usize) {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "host pipeline workers: urgent-blob lane not started");
+    }
+}
+
+/// Dedicated P-core `ABOVE_NORMAL` worker for any live gameplay `REQUESTED`
+/// pipeline (cached or uncached), never offloaded via `bulk_thread` so draw-asked
+/// compiles never suffer E-core / `LOWEST` priority inversion (Stage 2.1, Wall 20).
+fn spawn_urgent_requested_worker(idx: usize) {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-urgent-req-{idx}"));
+    if let Some(stack) = worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    let spawned = builder.spawn(move || {
+        WORKER_SLOT.set(slot);
+        super::blobs::waits_for_room();
+        disable_worker_power_throttling();
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        loop {
+            let p = next_urgent_requested(slot);
+            let _req = RequestedCompileGuard::enter();
+            let _compile = Compile::begin(slot, &p);
+            let _ = run_make(&p, &BUSY);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "host pipeline workers: urgent-req lane not started");
     }
 }
 
@@ -4430,10 +4512,45 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     keys
 }
 
+/// Lock-free in-memory crash ring recording active pipeline builds (64-bit
+/// key prefix per slot, 0 = empty) so cached-blob loads pay ZERO NTFS file
+/// create/delete syscalls (Stage 2.1, Wall 20), while genuinely uncached cold
+/// compiles still write an NTFS `in-flight/<key>` marker to survive uncatchable
+/// driver crashes (`0xC0000409`).
+const IN_FLIGHT_RING_SLOTS: usize = 32;
+static IN_FLIGHT_RING: [AtomicU64; IN_FLIGHT_RING_SLOTS] = [const { AtomicU64::new(0) }; IN_FLIGHT_RING_SLOTS];
+
+fn in_flight_key_tag(key: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h.max(1)
+}
+
+fn acquire_in_flight_slot(tag: u64) -> Option<usize> {
+    let start = (tag as usize) & (IN_FLIGHT_RING_SLOTS - 1);
+    for probe in 0..IN_FLIGHT_RING_SLOTS {
+        let idx = (start + probe) & (IN_FLIGHT_RING_SLOTS - 1);
+        if IN_FLIGHT_RING[idx]
+            .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Lightweight pre-compile crash marker (`in-flight/<key>`, no fsync; `32-tequesta 911f5f7`):
-/// catches uncatchable driver crashes (stack overflow, heap corruption, `0xC0000409`) that
-/// bypass `seh_guard.c` and terminates the process before `HostPipeline::new` returns.
-struct InFlight(Option<std::path::PathBuf>);
+/// uses a zero-syscall in-memory atomic ring slot for already-verified cached-blob loads,
+/// and writes an NTFS marker only for uncached cold driver compiles that can crash
+/// uncatchably (stack overflow, heap corruption, `0xC0000409`) bypassing `seh_guard.c`.
+struct InFlight {
+    slot: Option<usize>,
+    disk: Option<std::path::PathBuf>,
+}
 
 fn in_flight_dir() -> Option<&'static std::path::Path> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -4458,21 +4575,29 @@ fn marker_text(fingerprint: &str, shaders: &[Arc<Shader>]) -> String {
 }
 
 impl InFlight {
-    fn begin(key: &str, shaders: &[Arc<Shader>]) -> Self {
+    fn begin(key: &str, shaders: &[Arc<Shader>], cached_on_disk: bool) -> Self {
+        let slot = acquire_in_flight_slot(in_flight_key_tag(key));
+        if cached_on_disk {
+            // Already-verified cached blob: skip NTFS create/delete syscalls.
+            return Self { slot, disk: None };
+        }
         let Some(dir) = in_flight_dir() else {
-            return Self(None);
+            return Self { slot, disk: None };
         };
         let path = dir.join(key);
         if std::fs::write(&path, marker_text(&warm_fingerprint(), shaders)).is_err() {
-            return Self(None);
+            return Self { slot, disk: None };
         }
-        Self(Some(path))
+        Self { slot, disk: Some(path) }
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
+        if let Some(slot) = self.slot.take() {
+            IN_FLIGHT_RING[slot].store(0, Ordering::Release);
+        }
+        if let Some(path) = &self.disk {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -5145,5 +5270,22 @@ mod tests {
         // Hysteresis keeps pressure active until free RAM rises above floor + 512 MiB (3072 MiB).
         assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 2800 << 20, floor), Some("free RAM"));
         assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 3200 << 20, floor), None);
+    }
+
+    #[test]
+    fn stage2_1_prebind_defaults_and_in_flight_ring() {
+        assert_eq!(default_prebind_mode(None), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(12)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(16)), PrebindMode::Compact);
+        assert_eq!(default_prebind_mode(Some(24)), PrebindMode::All);
+        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::All);
+
+        // Cached-on-disk InFlight acquires an atomic ring slot with zero disk file.
+        let guard = InFlight::begin("0123456789abcdef0123456789abcdef", &[], true);
+        assert!(guard.disk.is_none());
+        let slot = guard.slot.expect("ring slot acquired");
+        assert_ne!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
+        drop(guard);
+        assert_eq!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
     }
 }

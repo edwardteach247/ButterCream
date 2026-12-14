@@ -1,6 +1,8 @@
 //! Compute pipelines actually dispatched during the opening world scene, plus
 //! any compute pipeline whose on-demand load waited >= 50 ms (`LARP_LAZY_COMPUTE`,
-//! on by default; `=0` disables and eagerly preloads all compute PSOs).
+//! off by default on systems with >= 16 GiB RAM so all ~2,682 compute PSOs are
+//! preloaded eagerly at startup with zero mid-explosion `PipelineWait` stalls;
+//! on by default below 16 GiB RAM, or override with `=1` / `=0`).
 
 use std::collections::HashSet;
 use std::fs;
@@ -11,12 +13,34 @@ use std::sync::{Mutex, OnceLock};
 const DIRECTORY: &str = "opening-compute-v1";
 const SLOW_FILE: &str = "slow-compute-keys.txt";
 
+/// Default `LARP_LAZY_COMPUTE` policy: eager compute preload (returns `false`)
+/// whenever total physical RAM is >= 16 GiB (or unknown), keeping lazy compute
+/// only on < 16 GiB RAM systems to conserve memory.
+fn default_lazy_compute(total_ram_bytes: Option<u64>) -> bool {
+    total_ram_bytes.is_some_and(|b| (b >> 30) < 16)
+}
+
+fn parse_lazy_compute(raw: Option<&str>, total_ram_bytes: Option<u64>) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => default_lazy_compute(total_ram_bytes),
+    }
+}
+
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_LAZY_COMPUTE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        let on = parse_lazy_compute(
+            std::env::var("LARP_LAZY_COMPUTE").ok().as_deref(),
+            crate::host::total_physical_ram(),
+        );
+        if !on {
+            tracing::info!(
+                "startup: eager compute preload active (preloading all compute PSOs; LARP_LAZY_COMPUTE=1 for <16 GiB lazy mode)"
+            );
+        }
+        on
     })
 }
 
@@ -141,5 +165,18 @@ mod tests {
         write(&dir, vec![b.clone()]).unwrap();
         assert_eq!(read(&dir), HashSet::from([a, b]));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lazy_compute_defaults_off_on_16gib_or_more_and_respects_overrides() {
+        assert!(parse_lazy_compute(None, Some(8 << 30)));
+        assert!(parse_lazy_compute(None, Some(15 << 30)));
+        assert!(!parse_lazy_compute(None, Some(16 << 30)));
+        assert!(!parse_lazy_compute(None, Some(32 << 30)));
+        assert!(!parse_lazy_compute(None, None));
+        assert!(parse_lazy_compute(Some("1"), Some(32 << 30)));
+        assert!(parse_lazy_compute(Some("true"), Some(64 << 30)));
+        assert!(!parse_lazy_compute(Some("0"), Some(8 << 30)));
+        assert!(!parse_lazy_compute(Some("off"), Some(8 << 30)));
     }
 }
