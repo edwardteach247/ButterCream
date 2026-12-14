@@ -2098,10 +2098,14 @@ pub(crate) fn window_use() -> [u64; 7] {
 pub(crate) fn let_go_idle() {
     crate::cardmem::placeline::mover();
     if DIR_RETIRED_COUNT.load(Ordering::Acquire) != 0 {
+        // Advance the EBR safe watermark strictly OUTSIDE `BUFFERS.write()` so
+        // `FlushProcessWriteBuffers()` never stalls concurrent recording/submit
+        // readers behind the global write lock!
+        let safe = advance_dir_safe_epoch();
         let drained = match BUFFERS.try_write() {
-            Ok(mut map) => map.reclaim_dir_retired(true),
+            Ok(mut map) => map.reclaim_dir_retired_up_to(safe),
             Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().reclaim_dir_retired(true),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().reclaim_dir_retired_up_to(safe),
         };
         reap_dir_retired(drained);
     }
@@ -4807,13 +4811,36 @@ const DIR_PAGE_SIZE: u64 = 1u64 << DIR_PAGE_SHIFT;
 const DIR_PAGE_MASK: u64 = !(DIR_PAGE_SIZE - 1);
 /// Maximum title address indexed by the 48-bit hybrid radix directory (`256 TiB`).
 const DIR_MAX_ADDR: u64 = 1u64 << 48;
-/// Entries spanning more than `4 MiB` live in [`WideSnapshot`] instead of page
-/// buckets (bounding per-mutation page bucket updates to `<= 65`).
-const DIR_WIDE_LIMIT: u64 = 4 << 20;
+/// Highest retired `ShadowDir` epoch guaranteed safe to reclaim by a completed
+/// out-of-lock `FlushProcessWriteBuffers()` + `min_active_dir_epoch()` sweep.
+static DIR_SAFE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Re-entrancy guard ensuring at most one thread runs an overflow EBR sweep at a time.
+static DIR_FLUSH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Advances [`DIR_SAFE_EPOCH`] strictly OUTSIDE `BUFFERS.write()`.
+///
+/// Soundness: any reader pinning after `flush_process_write_buffers()` observes
+/// `DIR_EPOCH >= snap_epoch` and therefore only sees `ShadowDir` pointers live
+/// at or after `snap_epoch` (never any object retired with `retire_epoch < snap_epoch`).
+/// Any reader already pinned before `flush_process_write_buffers()` has its
+/// `slot.epoch` visible in `min_active_dir_epoch()`. Thus every object with
+/// `retire_epoch < min_active_dir_epoch().min(snap_epoch)` has zero live readers.
+#[inline]
+fn advance_dir_safe_epoch() -> u64 {
+    let snap_epoch = DIR_EPOCH.load(Ordering::Acquire);
+    flush_process_write_buffers();
+    let safe = min_active_dir_epoch().min(snap_epoch);
+    DIR_SAFE_EPOCH.fetch_max(safe, Ordering::AcqRel).max(safe)
+}
+
+/// Entries spanning more than `512 KiB` live in [`WideSnapshot`] instead of page
+/// buckets (bounding per-mutation page bucket updates to `<= 9` instead of 65).
+const DIR_WIDE_LIMIT: u64 = 512 << 10;
 const DIR_L2_LEN: usize = 4096;
 const DIR_L1_LEN: usize = 4096;
 const DIR_L0_LEN: usize = 256;
-const DIR_RETIRE_BATCH: usize = 64;
+const DIR_RETIRE_BATCH: usize = 512;
+const DIR_RETIRE_OVERFLOW: usize = 4096;
 
 /// Lock-free count of objects awaiting EBR reclamation on the global `BUFFERS`
 /// table (checked by [`let_go_idle`] before trying `BUFFERS.try_write()`).
@@ -4933,6 +4960,26 @@ impl<S> Drop for RetiredDirObj<S> {
 fn reap_dir_retired(drained: Vec<RetiredDirObj>) {
     if !drained.is_empty() {
         crate::host::reap_now(0, drained);
+    }
+    // Bounded burst safety valve strictly OUTSIDE `BUFFERS.write()`: if a huge
+    // streaming spike queues >= DIR_RETIRE_OVERFLOW retired `ShadowDir` objects
+    // before the next frame-end `let_go_idle()`, one thread advances the EBR
+    // safe epoch lock-free and drains via non-blocking `try_write()`.
+    if DIR_RETIRED_COUNT.load(Ordering::Relaxed) >= DIR_RETIRE_OVERFLOW
+        && DIR_FLUSH_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let safe = advance_dir_safe_epoch();
+        let extra = match BUFFERS.try_write() {
+            Ok(mut map) => map.reclaim_dir_retired_up_to(safe),
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().reclaim_dir_retired_up_to(safe),
+        };
+        DIR_FLUSH_ACTIVE.store(false, Ordering::Release);
+        if !extra.is_empty() {
+            crate::host::reap_now(0, extra);
+        }
     }
 }
 
@@ -5440,18 +5487,16 @@ impl<S: 'static> BuffersTable<S> {
         }
     }
 
-    /// Reclaims retired `ShadowDir` buckets/snapshots once `len >= DIR_RETIRE_BATCH`
-    /// (or unconditionally when `force` is true). Caller MUST drop the returned
-    /// `Vec` (or hand it to `crate::host::reap_now`) AFTER releasing `BUFFERS.write()`.
-    fn reclaim_dir_retired(&mut self, force: bool) -> Vec<RetiredDirObj<S>> {
-        if self.dir_retired.is_empty() || (!force && self.dir_retired.len() < DIR_RETIRE_BATCH) {
+    /// Pops retired `ShadowDir` buckets/snapshots with `retire_epoch < safe_epoch`
+    /// without issuing any IPI (`FlushProcessWriteBuffers`). Caller MUST drop the
+    /// returned `Vec` (or hand it to `reap_dir_retired`) AFTER releasing `BUFFERS.write()`.
+    fn reclaim_dir_retired_up_to(&mut self, safe_epoch: u64) -> Vec<RetiredDirObj<S>> {
+        if self.dir_retired.is_empty() || safe_epoch == 0 {
             return Vec::new();
         }
-        flush_process_write_buffers();
-        let min_active = min_active_dir_epoch();
         let mut drained = Vec::new();
         while let Some(&(retire_epoch, _)) = self.dir_retired.front() {
-            if retire_epoch >= min_active {
+            if retire_epoch >= safe_epoch {
                 break;
             }
             if let Some((_, obj)) = self.dir_retired.pop_front() {
@@ -5462,6 +5507,29 @@ impl<S: 'static> BuffersTable<S> {
             DIR_RETIRED_COUNT.store(self.dir_retired.len(), Ordering::Release);
         }
         drained
+    }
+
+    /// Reclaims retired `ShadowDir` buckets/snapshots.
+    /// - When `force == false` (all hot call sites inside `BUFFERS.write()`):
+    ///   NEVER calls `FlushProcessWriteBuffers()`! Only drains entries already
+    ///   strictly below the lock-free [`DIR_SAFE_EPOCH`] watermark once
+    ///   `dir_retired.len() >= DIR_RETIRE_BATCH`.
+    /// - When `force == true` (standalone tests / explicit synchronous flush):
+    ///   flushes process write buffers and drains below `min_active_dir_epoch()`.
+    fn reclaim_dir_retired(&mut self, force: bool) -> Vec<RetiredDirObj<S>> {
+        if self.dir_retired.is_empty() {
+            return Vec::new();
+        }
+        if !force {
+            if self.dir_retired.len() < DIR_RETIRE_BATCH {
+                return Vec::new();
+            }
+            let safe = DIR_SAFE_EPOCH.load(Ordering::Acquire);
+            return self.reclaim_dir_retired_up_to(safe);
+        }
+        flush_process_write_buffers();
+        let min_active = min_active_dir_epoch();
+        self.reclaim_dir_retired_up_to(min_active)
     }
 
     /// Exact check whether any registered buffer overlaps `[start, end)`: stops
