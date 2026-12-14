@@ -961,6 +961,22 @@ pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
 const DIRECT_STRIPE_SHIFT: usize = 13;
 const DIRECT_STRIPES: usize = 2048;
 
+/// Bounded spin -> yield -> 1 ms sleep backoff (`P1-Z13`) for waiting on
+/// short-lived cross-thread writers (`DIRECT_SLOTS` / `STAGING_IN_FLIGHT`) so
+/// a preempted writer thread can never pin `larp-submit` at 100% CPU.
+#[inline]
+fn wait_backoff(spins: &mut u32) {
+    let s = *spins;
+    *spins = s.saturating_add(1);
+    if s < 64 {
+        std::hint::spin_loop();
+    } else if s < 128 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Number of unlocked staging-buffer copies currently in flight after reserving
 /// disjoint staging slices under `FEED.lock()`. `take_for_send()` drains `FEED`
 /// in <1 us, drops `FEED.lock()`, and waits for `STAGING_IN_FLIGHT == 0` before
@@ -1781,11 +1797,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
             }
             let wait_fh = fallback_mask & COPY_MASK_FH != 0;
+            let mut spins = 0u32;
             while any_direct_in_flight()
                 || any_thread_slot_in_flight()
                 || (wait_fh && (any_direct_fh_in_flight() || any_thread_fh_slot_in_flight()))
             {
-                std::hint::spin_loop();
+                wait_backoff(&mut spins);
             }
         }
         let mut feed = feed();
@@ -3057,8 +3074,9 @@ pub(crate) fn take_for_send(
     };
     // Wait for any unlocked staging writes into the drained slices to complete
     // before `ExecuteCommandLists` reads the upload arenas.
+    let mut spins = 0u32;
     while STAGING_IN_FLIGHT.load(Ordering::Acquire) != 0 {
-        std::hint::spin_loop();
+        wait_backoff(&mut spins);
     }
     if crate::cardzones::times() {
         lie(&queued);

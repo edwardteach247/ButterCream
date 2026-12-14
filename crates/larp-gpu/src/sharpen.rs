@@ -625,6 +625,7 @@ pub(crate) fn record_as(
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
         return;
     }
+    crate::barriers::loom_work(list);
     // SAFETY: live host texture borrowed for this call.
     let Some(out_tex) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
@@ -733,6 +734,7 @@ pub(crate) fn record_from(
     if GIVEN_UP.get().is_some() {
         return;
     }
+    crate::barriers::loom_work(list);
     // SAFETY: the host texture of the title's output, alive through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };

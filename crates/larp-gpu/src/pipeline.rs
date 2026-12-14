@@ -93,6 +93,12 @@ impl Drop for Shader {
 }
 
 impl Shader {
+    /// Resident console container size in bytes (zero-I/O approximation for hold ordering).
+    #[inline]
+    pub(crate) fn container_resident_len(&self) -> usize {
+        self.container.resident_len()
+    }
+
     /// Opt-in `LARP_MEM`: exposes spillable container and DXIL slots to the RAM manager.
     pub(crate) fn mem_parts(&self) -> [Option<(crate::memman::Kind, &crate::memman::Slot)>; 3] {
         use crate::memman::Kind;
@@ -109,26 +115,42 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Every container seen, by full content hash, sharded 32-way by first hash
+/// byte to eliminate lock contention across parallel shader-compile workers.
+const SHADER_SHARDS: usize = 32;
+static SHADERS: [Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>>; SHADER_SHARDS] =
+    [const { Mutex::new(None) }; SHADER_SHARDS];
+
+#[inline]
+fn shader_shard(key: &[u8; 32]) -> &'static Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> {
+    &SHADERS[(key[0] as usize) & (SHADER_SHARDS - 1)]
+}
 
 /// Opt-in `LARP_MEM`: snapshot of all cached shaders without blocking active compiles.
 pub(crate) fn mem_shaders() -> Option<Vec<Arc<Shader>>> {
-    let g = SHADERS.try_lock().ok()?;
-    Some(g.as_ref().map_or_else(Vec::new, |m| m.values().cloned().collect()))
+    let mut out = Vec::new();
+    for shard in &SHADERS {
+        let g = shard.try_lock().ok()?;
+        if let Some(m) = g.as_ref() {
+            out.extend(m.values().cloned());
+        }
+    }
+    Some(out)
 }
 
 /// Opt-in `LARP_MEMORY_EXPERIMENT`: forgets shaders and pipelines owned only by the cache.
 pub(crate) fn trim_unused() {
     make::trim_unused();
     let mut released = Vec::new();
-    if let Some(shaders) = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let unused: Vec<_> = shaders
-            .iter()
-            .filter(|(_, shader)| Arc::strong_count(shader) == 1)
-            .map(|(key, _)| *key)
-            .collect();
-        released.extend(unused.into_iter().filter_map(|key| shaders.remove(&key)));
+    for shard in &SHADERS {
+        if let Some(shaders) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let unused: Vec<_> = shaders
+                .iter()
+                .filter(|(_, shader)| Arc::strong_count(shader) == 1)
+                .map(|(key, _)| *key)
+                .collect();
+            released.extend(unused.into_iter().filter_map(|key| shaders.remove(&key)));
+        }
     }
     if !released.is_empty() {
         tracing::debug!(shaders = released.len(), "memory trim: cache-only shaders released");
@@ -228,10 +250,11 @@ fn shader_hashed_backed(
     full: blake3::Hash,
     backing: Option<(Arc<std::path::Path>, u64)>,
 ) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = *full.as_bytes();
+    let mut shaders = shader_shard(&key).lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
+        .entry(key)
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1619,10 +1642,23 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
+/// Set on process shutdown ([`save_pipeline_cache`]) so background maintenance
+/// threads (`cacheprune`) stop immediately.
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn exiting() -> bool {
+    EXITING.load(Ordering::Relaxed)
+}
+
+/// Registers a one-shot callback invoked when startup pipeline warmup hold ends
+/// (used by `pgo-generate` builds to reset LLVM profile counters before gameplay).
+pub use make::on_warm_hold_ended;
+
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    EXITING.store(true, Ordering::Release);
     blobs::end();
     blobs::save_created();
 }

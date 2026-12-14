@@ -2786,4 +2786,28 @@ mod tests {
             }
         }
     }
+
+    /// `#1855`'s BC1 and BC4 streams (verified against GDK `BCPackDecompress` output).
+    #[test]
+    fn decodes_the_bc1_and_bc4_streams_of_issue_1855() {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        const BC1: &str = "101010101010101003030303030303030101204020204020010104100404100400000000000000000202051105051105101010100303030301010101010101010000000002020202";
+        const BC4: &str = "101010101010101003030303030303030101010140404040010101011010101000000000000000000202020211111111101010100303030340404040101010100000000011111111";
+        let tables = Tables::builtin().unwrap();
+        for (bc, packed, expected) in [(1u8, BC1, "00000000aaaaaaaa"), (4u8, BC4, "8080499224499224")] {
+            let src = unhex(packed);
+            let want = unhex(expected);
+            let mut out = [0u8; 8];
+            decode(bc, &src, &mut out, &tables).unwrap();
+            assert_eq!(&out[..], &want[..], "decode BC{bc}");
+            let mut fast_out = [0u8; 8];
+            unpack(bc, &src, &mut fast_out, &tables, None).unwrap();
+            assert_eq!(&fast_out[..], &want[..], "unpack BC{bc}");
+        }
+    }
 }

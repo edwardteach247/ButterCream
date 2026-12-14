@@ -288,3 +288,20 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn byte_gate_blocks_workers_and_never_blocks_try_acquire() {
+    let gate = ByteGate::new();
+    assert!(gate.try_acquire(100, 128));
+    assert!(!gate.try_acquire(50, 128));
+    assert_eq!(gate.current(), 100);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| gate.acquire(50, 128, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(10));
+        gate.release(100);
+        assert!(waiter.join().unwrap());
+    });
+    assert_eq!(gate.current(), 50);
+    gate.release(50);
+    assert_eq!(gate.current(), 0);
+}

@@ -1,10 +1,17 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`, plus the plain-C SEH compiler guard (`d3d12ma/seh_guard.c`) for `pipeline/blobs.rs`.
+//! `src/texheap.rs`, the plain-C SEH compiler guard (`d3d12ma/seh_guard.c`) for `pipeline/blobs.rs`,
+//! and Mangrove's native compute programs (`shaders/native/*.hlsl`) into `OUT_DIR/native_programs.rs`.
 //! Only a Windows target has D3D12.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
     println!("cargo:rerun-if-changed=d3d12ma");
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let root = here.join("..").join("..");
+    natives(&root);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -24,4 +31,205 @@ fn main() {
         .file("d3d12ma/seh_guard.c")
         .warnings(false)
         .compile("larp_seh_guard");
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).ok()?.modified().ok()
+}
+
+/// DC-NATIVE-1..3: compiles `shaders/native/<hash>.compute.hlsl` variants for both
+/// view-heap sizes in parallel (with mtime caching) into `OUT_DIR/native/`, and emits
+/// `OUT_DIR/native_programs.rs` (`PROGRAMS: &[(&str, &str, u32, &[u8])]`).
+fn natives(root: &Path) {
+    const VARIANTS: [(&str, &[&str]); 6] = [
+        ("fused", &[]),
+        ("exact", &["NATIVE_EXACT"]),
+        ("check", &["NATIVE_CHECK"]),
+        ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+        ("compare", &["NATIVE_COMPARE", "NATIVE_TOL=8u"]),
+        ("compare-exact", &["NATIVE_COMPARE", "NATIVE_TOL=0u"]),
+    ];
+    const TEXEL_VARIANTS: [(&str, &[&str]); 4] = [
+        ("fused", &[]),
+        ("exact", &["NATIVE_EXACT"]),
+        ("check", &["NATIVE_CHECK"]),
+        ("check-exact", &["NATIVE_CHECK", "NATIVE_EXACT"]),
+    ];
+    const GRAPHICS_VARIANTS: [(&str, &[&str]); 2] = [("fused", &[]), ("exact", &["NATIVE_EXACT"])];
+    const HEAPS: [u32; 2] = [1_000_000, 2_097_152];
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let table = out.join("native_programs.rs");
+    let src = root.join("shaders").join("native");
+    let check_hdr = src.join("native_check.hlsli");
+    let heap_hdr = root.join("shaders").join("replace").join("view_heap_layout.hlsli");
+    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", check_hdr.display());
+    println!("cargo:rerun-if-changed={}", heap_hdr.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        std::fs::write(&table, "pub(crate) static PROGRAMS: &[(&str, &str, u32, &[u8])] = &[];\n").expect("native table");
+        return;
+    }
+    let dxc = native_dxc();
+    let dir = out.join("native");
+    std::fs::create_dir_all(&dir).expect("OUT_DIR/native");
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&src)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "hlsl")).collect())
+        .unwrap_or_default();
+    names.sort();
+
+    let hdr_mtime = [mtime(&check_hdr), mtime(&heap_hdr)].into_iter().flatten().max();
+
+    struct Job {
+        hash: String,
+        variant: &'static str,
+        heap: u32,
+        target: &'static str,
+        path: PathBuf,
+        to: PathBuf,
+        gis: bool,
+        defines: Vec<&'static str>,
+    }
+
+    let mut jobs = Vec::new();
+    for path in &names {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("a native source's name");
+        let (hash, stage) = stem.split_once('.').expect("<hash>.compute.hlsl");
+        let target = match stage {
+            "compute" => "cs_6_6",
+            "pixel" => "ps_6_6",
+            "mesh" => "ms_6_6",
+            _ => "",
+        };
+        assert!(
+            !target.is_empty() && hash.len() == 16,
+            "{}: native programs are <16 hex>.<compute|pixel|mesh>.hlsl",
+            path.display()
+        );
+        let src_text = std::fs::read_to_string(path).unwrap_or_default();
+        let variants: &[(&str, &[&str])] = if stage != "compute" {
+            &GRAPHICS_VARIANTS
+        } else if src_text.contains("// native: texel-check") {
+            &TEXEL_VARIANTS
+        } else {
+            &VARIANTS
+        };
+        let prepass: &[(&str, &[&str])] =
+            if stage == "compute" && src_text.contains("// native: prepass") {
+                &[("prepass", &["NATIVE_PREPASS"])]
+            } else {
+                &[]
+            };
+        let all_gis = src_text.contains("// native: all-gis");
+        let exact_gis = src_text.contains("// native: exact-gis");
+        let need_mtime = [mtime(path), hdr_mtime].into_iter().flatten().max();
+        for &(variant, defines) in variants.iter().chain(prepass) {
+            for heap in HEAPS {
+                let to = dir.join(format!("{hash}-{variant}-{heap}.dxil"));
+                let fresh = mtime(&to).is_some_and(|out_t| {
+                    std::fs::metadata(&to).is_ok_and(|m| m.len() > 0)
+                        && need_mtime.is_none_or(|src_t| out_t >= src_t)
+                });
+                let gis = all_gis || (exact_gis && defines.contains(&"NATIVE_EXACT"));
+                jobs.push((
+                    fresh,
+                    Job {
+                        hash: hash.to_owned(),
+                        variant,
+                        heap,
+                        target,
+                        path: path.clone(),
+                        to,
+                        gis,
+                        defines: defines.to_vec(),
+                    },
+                ));
+            }
+        }
+    }
+
+    let to_build: Vec<&Job> = jobs.iter().filter(|(fresh, _)| !*fresh).map(|(_, j)| j).collect();
+    if !to_build.is_empty() {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(to_build.len()).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = to_build.get(idx) else { break };
+                        let mut command = std::process::Command::new(&dxc);
+                        command.args([
+                            "-nologo",
+                            "-T",
+                            job.target,
+                            "-E",
+                            "main",
+                            "-HV",
+                            "2021",
+                            "-enable-16bit-types",
+                            "-O3",
+                            "-Qstrip_reflect",
+                            "-Qstrip_debug",
+                        ]);
+                        if job.gis {
+                            command.arg("-Gis");
+                        }
+                        command.arg(format!("-DLARP_VIEW_HEAP_SIZE={}u", job.heap));
+                        for d in &job.defines {
+                            command.arg(format!("-D{d}"));
+                        }
+                        let run = command
+                            .arg(&job.path)
+                            .arg("-Fo")
+                            .arg(&job.to)
+                            .output()
+                            .unwrap_or_else(|e| {
+                                panic!("dxc ({}) did not start: {e}; name it in DXC", dxc.display())
+                            });
+                        assert!(
+                            run.status.success(),
+                            "{} ({}, {}):\n{}",
+                            job.path.display(),
+                            job.variant,
+                            job.heap,
+                            String::from_utf8_lossy(&run.stderr)
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    let mut text = String::from("pub(crate) static PROGRAMS: &[(&str, &str, u32, &[u8])] = &[\n");
+    for (_, job) in &jobs {
+        text.push_str(&format!(
+            "    ({:?}, {:?}, {}, include_bytes!({:?})),\n",
+            job.hash,
+            job.variant,
+            job.heap,
+            job.to.display().to_string()
+        ));
+    }
+    text.push_str("];\n");
+    std::fs::write(&table, text).expect("native table");
+}
+
+/// dxc: `DXC`, else the newest of the Windows Kits, else `dxc` on PATH.
+fn native_dxc() -> PathBuf {
+    if let Some(d) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|v| v.path().join("x64").join("dxc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found.pop().unwrap_or_else(|| "dxc".into())
 }

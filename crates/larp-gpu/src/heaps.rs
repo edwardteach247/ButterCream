@@ -294,6 +294,12 @@ static CREATING: [Mutex<()>; KINDS] = [
     Mutex::new(()),
 ];
 
+/// Bounded 2 s single-flight upload-heap growth coordinator (`01-vodka #677`),
+/// preventing a stalled `CreateHeap(Upload)` or same-thread re-entry from hanging
+/// title threads indefinitely (falling back to a committed buffer instead).
+static UPLOAD_REFILL: crate::refill::Refill = crate::refill::Refill::new();
+const UPLOAD_GROW_LIMIT: Duration = Duration::from_secs(2);
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -514,7 +520,18 @@ fn start_warmer() {
                     let Some(kind) = kind_from_index(idx) else { continue };
                     let hs = heap_size(kind);
                     // Don't compete with a foreground CreateHeap of the same kind.
-                    let Ok(_creating) = CREATING[idx].try_lock() else { continue };
+                    let _upload_permit = if kind == Kind::Upload {
+                        let Some(p) = UPLOAD_REFILL.begin(Duration::ZERO) else { continue };
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    let _creating = if kind == Kind::Upload {
+                        None
+                    } else {
+                        let Ok(g) = CREATING[idx].try_lock() else { continue };
+                        Some(g)
+                    };
                     loop {
                         let card_pressure = if kind == Kind::CardTransient {
                             crate::cardmem::low_vram()
@@ -568,6 +585,7 @@ fn start_warmer() {
                         pool.empty_count += 1;
                     }
                     drop(_creating);
+                    drop(_upload_permit);
                 }
             }
         });
@@ -712,12 +730,29 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     // Single-flight per-kind creation: serialize only callers that missed the
     // pool so 16 threads never issue 16 concurrent CreateHeap calls,
-    // while never holding POOLS across the driver call.
-    let _creating = CREATING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    // while never holding POOLS across the driver call. Upload heaps use a
+    // bounded 2 s timeout (`UPLOAD_REFILL`) with safe re-entry fallback.
+    let (_upload_permit, _creating) = if kind == Kind::Upload {
+        let Some(p) = UPLOAD_REFILL.begin(UPLOAD_GROW_LIMIT) else {
+            return match try_take_locked(kind, len, false) {
+                TakeAttempt::Existing(heap, i, at, should_warm) => {
+                    if should_warm {
+                        request_warm(kind);
+                    }
+                    Some((heap, i, at))
+                }
+                _ => None,
+            };
+        };
+        (Some(p), None)
+    } else {
+        (None, Some(CREATING[kind as usize].lock().unwrap_or_else(|e| e.into_inner())))
+    };
     // Re-check: another thread or larp-heap-warm may have installed a heap while we waited.
     let attempt = match try_take_locked(kind, len, true) {
         TakeAttempt::Existing(heap, i, at, should_warm) => {
             drop(_creating);
+            drop(_upload_permit);
             if should_warm {
                 request_warm(kind);
             }
@@ -793,6 +828,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     drop(pool);
     drop(_creating);
+    drop(_upload_permit);
     if recovered {
         tracing::info!(kind = kind as usize, "heap creation for placed buffers recovered after out of memory");
     }

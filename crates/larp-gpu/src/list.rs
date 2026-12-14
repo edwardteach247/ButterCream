@@ -799,6 +799,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     let mut state = list.state.borrow_mut();
     state.flush_mdei(host);
+    crate::barriers::loom_layer(host);
     host.note_prior_indirect_hazard();
     Some(f(host, &mut state))
 }
@@ -2355,6 +2356,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 }
 
 pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
+    crate::barriers::loom_work(list);
     list.note_barrier_after_write();
     thread_local! {
         static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
@@ -2620,6 +2622,7 @@ pub(crate) fn copy_buffer_region_on(
     src_offset: u64,
     len: u64,
 ) {
+    crate::barriers::loom_work(list);
     if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
@@ -2664,6 +2667,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
+    crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -2763,6 +2767,7 @@ pub(crate) fn copy_texture_region_on(
     src: CopyLocation,
     source_box: Option<[u32; 6]>,
 ) {
+    crate::barriers::loom_work(list);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -3086,6 +3091,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (ensure_host(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    crate::barriers::loom_work(list);
     let texture = &copy.texture;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -3186,6 +3192,7 @@ pub(crate) fn resolve_on(
     src_sub: u32,
     format: u32,
 ) {
+    crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -3279,6 +3286,7 @@ pub(crate) fn clear_rtv_on(
     color: &[f32; 4],
     rects: Option<&[windows::Win32::Foundation::RECT]>,
 ) {
+    crate::barriers::loom_work(list);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -3344,6 +3352,7 @@ pub(crate) fn clear_dsv_on(
     stencil: u8,
     rects: Option<&[windows::Win32::Foundation::RECT]>,
 ) {
+    crate::barriers::loom_work(list);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),

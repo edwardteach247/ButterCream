@@ -266,6 +266,45 @@ struct ApuPool {
     wake: Condvar,
 }
 
+/// Registers the calling APU decode thread with Windows MMCSS `"Pro Audio"`
+/// (`27-cnf-kittygasm 61071e5`, `LARP_APU_MMCSS=0` disables) so audio never
+/// crackles under heavy CPU recording/compilation load.
+fn register_pro_audio_mmcss() {
+    #[cfg(windows)]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            !std::env::var("LARP_APU_MMCSS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        });
+        if !on {
+            return;
+        }
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::core::w;
+        type AvSetMmThreadCharacteristicsW = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+        // SAFETY: dynamic lookup of `avrt.dll!AvSetMmThreadCharacteristicsW`; optional on Wine.
+        unsafe {
+            let avrt = LoadLibraryW(w!("avrt.dll"));
+            if avrt.is_null() {
+                return;
+            }
+            let Some(proc) = GetProcAddress(avrt, c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>()) else {
+                return;
+            };
+            let set_mm: AvSetMmThreadCharacteristicsW = std::mem::transmute(proc);
+            let mut task_index = 0u32;
+            let handle = set_mm(w!("Pro Audio"), &mut task_index);
+            if !handle.is_null() {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!("audio decoder: APU worker pool registered with Windows MMCSS \"Pro Audio\" (LARP_APU_MMCSS=0 disables)");
+                }
+            }
+        }
+    }
+}
+
 fn apu_pool() -> &'static ApuPool {
     static POOL: OnceLock<Arc<ApuPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -277,15 +316,18 @@ fn apu_pool() -> &'static ApuPool {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
                 .name(format!("larp-apu-{i}"))
-                .spawn(move || loop {
-                    let (conn, stream_idx) = {
-                        let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front().unwrap()
-                    };
-                    conn.drain_stream(stream_idx);
+                .spawn(move || {
+                    register_pro_audio_mmcss();
+                    loop {
+                        let (conn, stream_idx) = {
+                            let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front().unwrap()
+                        };
+                        conn.drain_stream(stream_idx);
+                    }
                 });
         }
         pool

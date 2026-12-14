@@ -47,6 +47,26 @@ const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 const IDLE_POLL_SECS: u64 = 300;
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 3072;
+/// On `>= 32 GB` RAM hosts (`>= 30 GiB` usable), keep NVIDIA `*.nvph` shader
+/// cache views warm in physical RAM while `>= 6 GiB` physical RAM remains
+/// available (`Mangrove` RAM-gated `*.nvph` keep-warm; `LARP_DRIVER_CACHE_KEEP_WARM=0` disables).
+const KEEP_WARM_MIN_TOTAL: u64 = 30 << 30;
+const KEEP_WARM_MIN_AVAIL: u64 = 6 << 30;
+
+fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool {
+    match env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => return false,
+        Some("1" | "on" | "true" | "yes") => return available >= KEEP_WARM_MIN_AVAIL,
+        _ => {}
+    }
+    total.is_some_and(|t| t >= KEEP_WARM_MIN_TOTAL) && available >= KEEP_WARM_MIN_AVAIL
+}
+
+fn should_keep_warm(available: u64) -> bool {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("LARP_DRIVER_CACHE_KEEP_WARM").ok());
+    keep_warm_for(crate::host::total_physical_ram(), available, env.as_deref())
+}
 
 fn pressure_backoff(base_period: Duration, zero_gain_streak: u32) -> Duration {
     let mult: u64 = match zero_gain_streak {
@@ -156,8 +176,21 @@ fn run(every: u64) {
             }
             continue;
         }
-        let views = fresh(found.clone(), &done);
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
+        if should_keep_warm(available) {
+            static LOGGED_KEEP_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    avail_mb = available >> 20,
+                    "driver shader cache: keeping *.nvph warm in RAM (>= 32 GB host with >= 6 GB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
+                );
+            }
+            if looks >= LOOKS {
+                period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+            }
+            continue;
+        }
+        let views = fresh(found.clone(), &done);
         let now = Instant::now();
         let pressure_ready = next_pressure_at.is_none_or(|at| now >= at);
         let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) && pressure_ready {
@@ -455,6 +488,20 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Windows\System32\locale.nls"
         ));
+    }
+
+    #[test]
+    fn keep_warm_gates_trim_by_ram_and_headroom() {
+        let g16 = Some(16u64 << 30);
+        let g32 = Some(32u64 << 30);
+        let avail_high = 10u64 << 30;
+        let avail_low = 4u64 << 30;
+        assert!(!keep_warm_for(g16, avail_high, None));
+        assert!(keep_warm_for(g32, avail_high, None));
+        assert!(!keep_warm_for(g32, avail_low, None));
+        assert!(!keep_warm_for(g32, avail_high, Some("0")));
+        assert!(keep_warm_for(g16, avail_high, Some("1")));
+        assert!(!keep_warm_for(g16, avail_low, Some("1")));
     }
 
     /// A touched view of a section is in the working set, and out of it

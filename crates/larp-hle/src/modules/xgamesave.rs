@@ -22,7 +22,9 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
+
+mod order;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -92,11 +94,28 @@ fn is_transient_fs_err(e: &std::io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
-/// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// FIFO order for synchronous access and accepted background save commits
+/// (`01-vodka` `xgamesave/order.rs`): mutex never wraps disk I/O.
+static SAVES: LazyLock<Arc<order::Order>> = LazyLock::new(Arc::default);
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+fn saves_lock() -> order::Turn<'static> {
+    SAVES.enter()
+}
+
+pub(super) fn flush_on_console_event() {
+    if !SAVES.flush(std::time::Duration::from_secs(3)) {
+        tracing::warn!("game save: console close timed out waiting for pending updates");
+    }
+}
+
+/// Allow accepted commits a shared grace period across orderly exit paths.
+/// A stalled writer can leave a `.new` directory; the previous committed
+/// version stays readable until the atomic rename publishes its replacement.
+pub(crate) fn shutdown() {
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+    if !SAVES.shutdown(GRACE) {
+        tracing::warn!("game save: shutdown grace expired, pending updates may be lost");
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -589,6 +608,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -673,9 +693,8 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
-    fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+    /// Applies the update as one new version of the container under the caller's FIFO turn.
+    fn submit(&self, _turn: order::Turn<'_>) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -751,7 +770,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
     let update = Update { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
-    assert_eq!(update.submit(), S_OK);
+    assert_eq!(update.submit(saves_lock()), S_OK);
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
@@ -1109,28 +1128,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut Arc<Update>) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut Arc<Update>,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -1151,24 +1170,33 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(update).changes.push((name, Some(data)));
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+extern "system" fn submit_async(_: This, update: *const Arc<Update>, block: *mut AsyncBlock) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let Some(snapshot) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    // Run disk commit and `sync_all()` off the title thread in strict FIFO order
+    // (`01-vodka` `xgamesave/order.rs`). Cancellation ends the wait, not the
+    // accepted commit; any subsequent read/delete acquires a later FIFO ticket.
+    SAVES.schedule(
+        || xasync::pending_status(block, identity),
+        move |turn| snapshot.submit(turn),
+    )
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

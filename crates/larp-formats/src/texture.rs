@@ -1102,6 +1102,20 @@ impl Layout {
                             tiled_row,
                             linear_row,
                         ),
+                        64 => copy_uniform_unchecked::<64, DETILE>(
+                            src,
+                            dst,
+                            &mr.uniform_offsets,
+                            tiled_row,
+                            linear_row,
+                        ),
+                        128 => copy_uniform_unchecked::<128, DETILE>(
+                            src,
+                            dst,
+                            &mr.uniform_offsets,
+                            tiled_row,
+                            linear_row,
+                        ),
                         _ => {}
                     }
                     for &(t, l, len) in &mr.general {

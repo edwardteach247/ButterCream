@@ -371,10 +371,57 @@ fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
     }
 }
 
+/// `LARP_DLSS_VRAM_RESERVE_MB` (`05-larp-dilih`, default `512` MiB on `< 13 GiB`
+/// cards while Ray Reconstruction or Frame Generation is active; `0`/`off` disables;
+/// `1..=2048` overrides): lowers the copy-placement cap on cards under 13 GiB so
+/// NGX / Streamline features keep dedicated VRAM headroom.
+const DLSS_RESERVE_UNDER: u64 = 13 << 30;
+const DEFAULT_DLSS_RESERVE_MB: u64 = 512;
+
+fn parse_dlss_reserve_mb(v: Option<&str>) -> u64 {
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_DLSS_RESERVE_MB << 20;
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    match raw.parse::<u64>() {
+        Ok(mb) if (1..=2048).contains(&mb) => mb << 20,
+        _ => DEFAULT_DLSS_RESERVE_MB << 20,
+    }
+}
+
+fn dlss_vram_reserve() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let bytes = parse_dlss_reserve_mb(std::env::var("LARP_DLSS_VRAM_RESERVE_MB").ok().as_deref());
+        if bytes > 0 {
+            tracing::debug!(
+                reserve_mb = bytes >> 20,
+                "cardmem: reserving VRAM headroom under 13 GiB when DLSS RR or FG is active (LARP_DLSS_VRAM_RESERVE_MB=0 disables)"
+            );
+        }
+        bytes
+    })
+}
+
+fn rr_or_fg_active() -> bool {
+    crate::dlss::rr_active()
+        || crate::dlssfg::running().is_some()
+        || crate::dlssfg::asked_count() > 0
+        || crate::xefg::presents()
+}
+
 pub(crate) fn effective_placeable_cap(budget: u64) -> u64 {
-    match placeline::percent() {
+    let base = match placeline::percent() {
         Some(p) => budget / 100 * p,
         None => placeable_cap(budget, low_vram()),
+    };
+    let reserve = dlss_vram_reserve();
+    if reserve > 0 && budget < DLSS_RESERVE_UNDER && rr_or_fg_active() {
+        base.saturating_sub(reserve)
+    } else {
+        base
     }
 }
 
@@ -407,7 +454,7 @@ pub(crate) enum AliasMode {
     Buffers,
 }
 
-pub(crate) fn alias_mode() -> AliasMode {
+fn alias_mode_asked() -> Option<AliasMode> {
     static ASKED: std::sync::LazyLock<Option<AliasMode>> = std::sync::LazyLock::new(|| {
         match std::env::var("LARP_ALIAS_SHARE").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Ok("1" | "on" | "all") => Some(AliasMode::All),
@@ -417,8 +464,12 @@ pub(crate) fn alias_mode() -> AliasMode {
             _ => None,
         }
     });
+    *ASKED
+}
+
+pub(crate) fn alias_mode() -> AliasMode {
     static BY_BUDGET: std::sync::OnceLock<AliasMode> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    alias_mode_asked().unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&m) => m,
         None => figures().map_or(AliasMode::Off, |f| {
             *BY_BUDGET.get_or_init(|| if budget_triggers_share(f.budget) { AliasMode::All } else { AliasMode::Off })
@@ -431,14 +482,37 @@ pub(crate) fn share_pool() -> bool {
     alias_mode() != AliasMode::Off
 }
 
+/// Whether the alias pool may share by need (`02-larpcity #6272`/`#6148`): on native
+/// Windows GPUs with `13..16 GiB` DXGI budget (e.g., 16 GB cards at 4K where pool members
+/// exceed `SHARE_OVER = 25%` of budget) when `LARP_ALIAS_SHARE` is not explicitly set.
+pub(crate) fn may_share_by_need() -> bool {
+    if alias_mode_asked().is_some() || share_pool() {
+        return false;
+    }
+    figures().is_some_and(|f| f.budget < SHARE_NEED_UNDER)
+}
+
+/// Decides whether an alias pool whose own-memory sum is `own` bytes should share on
+/// a card with DXGI `budget` (`02-larpcity #6272`): true when unconditional sharing is on,
+/// or when `may_share_by_need()` and `own > budget * SHARE_OVER / 100`.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> bool {
+    if share_pool() {
+        return true;
+    }
+    if !may_share_by_need() {
+        return false;
+    }
+    budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && u128::from(own) * 100 > u128::from(b) * u128::from(SHARE_OVER))
+}
+
 /// Whether alias-pool buffers share memory (false under `LARP_ALIAS_SHARE=textures` or `0`).
 pub(crate) fn share_buffers() -> bool {
-    matches!(alias_mode(), AliasMode::All | AliasMode::Buffers)
+    matches!(alias_mode(), AliasMode::All | AliasMode::Buffers) || may_share_by_need()
 }
 
 /// Whether alias-pool textures share memory (false under `LARP_ALIAS_SHARE=buffers` or `0`).
 pub(crate) fn share_textures() -> bool {
-    matches!(alias_mode(), AliasMode::All | AliasMode::Textures)
+    matches!(alias_mode(), AliasMode::All | AliasMode::Textures) || may_share_by_need()
 }
 
 fn pack_copies_for(is_amd: bool, budget: Option<u64>, env_override: Option<&str>) -> bool {
@@ -474,13 +548,20 @@ const HIGH_VRAM_FROM: u64 = 13 << 30;
 /// water/translucency pixels never inherit stale `#8080FF` bytes from siblings.
 /// Override with `LARP_ALIAS_SHARE=0|1|textures`.
 const SHARE_UNDER: u64 = HIGH_VRAM_FROM;
+/// Budget under which Wine/Proton unconditionally shares the alias pool (`02-larpcity #6148`).
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+/// Budget ceiling for need-based alias pool sharing (`02-larpcity #6272`, `<16 GiB` DXGI budget).
+const SHARE_NEED_UNDER: u64 = 16 << 30;
+/// Percentage of DXGI budget past which a pool triggers need-based sharing (`02-larpcity #6272`).
+const SHARE_OVER: u64 = 25;
 
 fn budget_triggers_low_vram(budget: u64) -> bool {
     budget < LOW_VRAM_UNDER
 }
 
 fn budget_triggers_share(budget: u64) -> bool {
-    budget < SHARE_UNDER
+    let limit = if crate::host::on_wine() { SHARE_UNDER_WINE } else { SHARE_UNDER };
+    budget < limit
 }
 
 /// Extra VRAM bytes requested back by other pools (`heaps::take` allocating a new
@@ -655,9 +736,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let compacted = crate::mips::compacted();
+    let compact_str = if compacted[0] > 0 || compacted[2] > 0 || compacted[3] > 0 {
+        format!(
+            "; compacted: {} textures ({} MB), {} kept dropped, {} refused",
+            compacted[0],
+            mb(compacted[1]),
+            compacted[2],
+            compacted[3]
+        )
+    } else {
+        String::new()
+    };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),

@@ -1046,6 +1046,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
+    crate::barriers::loom_work(list);
     list.mark_gpu_work();
     unsafe {
         list.list.ResourceBarrier(&[

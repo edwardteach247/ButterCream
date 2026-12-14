@@ -37,20 +37,26 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod affinity;
 mod askwhy;
 mod background;
 mod bgidle;
+mod cacheprune;
 mod fgresume;
 mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
 mod made;
+pub(crate) mod native;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
 mod copyheaps;
 mod hostmem;
+mod ownedslab;
+mod placedrt;
 mod poolheap;
 mod residency;
 pub mod heapfeed;
@@ -277,6 +283,13 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Marks the current thread as running a critical-path phase (lighting / RT BVH)
+/// so synchronous fallback heap sweeps defer to a non-critical worker (`15-larpception`).
+pub use draw::set_defer_heap_pass;
+
+/// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
+pub use affinity::set_preload_cores;
 
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
 pub fn set_q3_indirect_split(on: bool) {

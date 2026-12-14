@@ -33,7 +33,7 @@ pub(crate) struct Job {
 /// Packed GPU detile batch for one `mips::detile` read (`Op::GpuDetile`).
 pub(crate) struct Batch {
     /// Upload buffer holding `[pat_x, pat_y, pat_z, pad, raw_tiled_bytes]`.
-    pub(crate) src_buffer: ID3D12Resource,
+    pub(crate) src_buffer: std::sync::Arc<crate::host::PooledUpload>,
     /// Byte offset inside `src_buffer` where `[pat_x, ...]` begins (512-byte aligned).
     pub(crate) src_offset: u64,
     /// Total linear bytes required in the transient VRAM staging buffer.
@@ -504,7 +504,7 @@ pub(crate) unsafe fn record_dispatches(
         list.SetComputeRootSignature(&pipe.root);
         let scratch_gpu = scratch.GetGPUVirtualAddress();
         for (batch, &slice_base) in batches.iter().zip(&offsets) {
-            let src_gpu = batch.src_buffer.GetGPUVirtualAddress() + batch.src_offset;
+            let src_gpu = batch.src_buffer.resource().GetGPUVirtualAddress() + batch.src_offset;
             list.SetComputeRootShaderResourceView(1, src_gpu);
             list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
             for job in &batch.jobs {

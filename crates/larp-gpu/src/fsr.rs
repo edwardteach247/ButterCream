@@ -421,6 +421,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
+            crate::barriers::loom_work(list);
             list.mark_gpu_work();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {

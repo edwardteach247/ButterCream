@@ -338,8 +338,6 @@ fn queue() -> Option<&'static Queue> {
 /// `rt::TOP_CACHE` while held.
 #[derive(Default)]
 struct PendingMeta {
-    #[allow(dead_code)]
-    dests: Vec<u64>,
     /// Direct handles to destination `Structure::ready_fence` atomics so
     /// `launch()` stamps them without acquiring `rt::MAP` or `rt::TOP_CACHE`.
     dest_fences: Vec<Arc<AtomicU64>>,
@@ -372,15 +370,12 @@ impl Drop for Pending {
 /// `with_list` holds `p.list` because `p.meta` is a strictly separate leaf lock).
 pub(super) fn note_build(
     p: &Pending,
-    dest: u64,
+    _dest: u64,
     ready_fence: Arc<AtomicU64>,
     is_blas: bool,
     writes_positions: bool,
 ) {
     let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
-    if !meta.dests.contains(&dest) {
-        meta.dests.push(dest);
-    }
     meta.dest_fences.push(ready_fence);
     meta.writes_any_blas |= is_blas;
     meta.writes_positions |= writes_positions;
@@ -396,10 +391,11 @@ pub(super) fn note_builds(
         return;
     }
     let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
-    for (dest, ready_fence, is_blas, writes_positions) in iter {
-        if !meta.dests.contains(&dest) {
-            meta.dests.push(dest);
-        }
+    let (hint, _) = iter.size_hint();
+    if hint > 0 {
+        meta.dest_fences.reserve(hint);
+    }
+    for (_dest, ready_fence, is_blas, writes_positions) in iter {
         meta.dest_fences.push(ready_fence);
         meta.writes_any_blas |= is_blas;
         meta.writes_positions |= writes_positions;

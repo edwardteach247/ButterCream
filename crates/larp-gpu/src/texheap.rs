@@ -109,8 +109,39 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
     }
 }
 
+/// 256 MiB hysteresis band on spare-target lowering (`27-cnf-kittygasm 99a6382`)
+/// so small frame-to-frame VRAM dips never thrash spare heap create/destroy.
+const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
+static LAST_SPARE_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn apply_spare_hysteresis(
+    raw: usize,
+    previous: usize,
+    figures: Option<crate::cardmem::Figures>,
+    env_override: Option<usize>,
+    avail_ram: Option<u64>,
+) -> usize {
+    if env_override.is_some() || raw >= previous {
+        return raw;
+    }
+    let Some(f) = figures else {
+        return raw;
+    };
+    let target = f.target();
+    if f.used > target || target == 0 {
+        return raw;
+    }
+    // Re-evaluate `adaptive_spare_target` with 256 MiB of hysteresis headroom;
+    // only drop `previous` once even the padded percentage crosses the threshold.
+    let padded_used = f.used.saturating_sub(SPARE_HYSTERESIS_BYTES);
+    let padded_pct = ((padded_used.saturating_mul(100)) / target).min(u32::MAX as u64) as u32;
+    let padded = adaptive_spare_target(None, Some(padded_pct), avail_ram);
+    if padded < previous { padded } else { previous }
+}
+
 fn effective_spare_target() -> usize {
     let env = spare_target_env();
+    let figures = crate::cardmem::cached_figures();
     let used_pct = crate::cardmem::used_target_percent();
     let avail_ram = crate::host::available_physical_ram();
     let mut base = adaptive_spare_target(env, used_pct, avail_ram);
@@ -131,7 +162,14 @@ fn effective_spare_target() -> usize {
     if env.is_none() && (TRIM_EXCESS.load(Ordering::Acquire) > 0 || crate::cardmem::over_target()) {
         base = base.min(1);
     }
-    base
+    let prev = LAST_SPARE_TARGET.load(Ordering::Relaxed);
+    let next = if env.is_none() && !crate::cardmem::settling() && TRIM_EXCESS.load(Ordering::Acquire) == 0 {
+        apply_spare_hysteresis(base, prev, figures, env, avail_ram)
+    } else {
+        base
+    };
+    LAST_SPARE_TARGET.store(next, Ordering::Relaxed);
+    next
 }
 
 /// Whether title texture objects (`resource.rs::host_texture`) sub-allocate from
@@ -656,30 +694,54 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_attach_piece(texture: *mut c_void, piece: *mut c_void) -> HRESULT;
     fn larp_d3d12ma_release_piece(piece: *mut c_void);
+    fn larp_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
+    fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
+    fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
 
 extern "C" fn late_may_grow(block: u64) -> i32 {
     i32::from(crate::cardmem::may_grow(block))
 }
 
-/// The size of a heap of the pools': 64 MiB on 16+ GB GPUs, and 32 MiB on
-/// <= 12 GB GPUs (doubles empty-block reclamation granularity so fragmented
-/// `heaps' free space` actually drains and recycles back into the spare pool
-/// or returns to WDDM; override via `LARP_TEXHEAP_BLOCK_MB`).
+/// The size of a heap of the pools':
+/// - `64 MiB` on `>= 13 GiB` VRAM GPUs;
+/// - `32 MiB` on `9..13 GiB` (and `< 9 GiB` <= 1440p) GPUs;
+/// - `8 MiB` on `< 9 GiB` GPUs at `> 4 MP` (`4K`, `14-minixs`) to slash stranded
+///   D3D12MA slack (`~306 MiB -> ~150 MiB`);
+/// Override via `LARP_TEXHEAP_BLOCK_MB` (`8..=128`).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_LOW_VRAM: u64 = 32 << 20;
+const BLOCK_LOW_VRAM_4K: u64 = 8 << 20;
+const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
+const BLOCK_4K_PIXELS: u64 = 4_000_000;
 
 #[inline]
-fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -> u64 {
+fn choose_block_size_for_res(budget: Option<u64>, low_vram: bool, pixels: u64, env_mb: Option<u64>) -> u64 {
     if let Some(mb) = env_mb {
-        return mb.clamp(16, 128) << 20;
+        return mb.clamp(8, 128) << 20;
     }
     const HIGH_VRAM_BUDGET: u64 = 13 << 30;
-    if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
+    if budget.is_some_and(|b| b > 0 && b < BLOCK_TIGHT_UNDER) && pixels > BLOCK_4K_PIXELS {
+        BLOCK_LOW_VRAM_4K
+    } else if low_vram || budget.is_some_and(|b| b < HIGH_VRAM_BUDGET) {
         BLOCK_LOW_VRAM
     } else {
         BLOCK
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn choose_block_size(budget: Option<u64>, low_vram: bool, env_mb: Option<u64>) -> u64 {
+    choose_block_size_for_res(budget, low_vram, 0, env_mb)
 }
 
 pub(crate) fn block_size() -> u64 {
@@ -689,7 +751,9 @@ pub(crate) fn block_size() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
         let budget = crate::cardmem::figures().map(|f| f.budget);
-        choose_block_size(budget, crate::cardmem::low_vram(), env_mb)
+        let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
+        let pixels = u64::from(w).saturating_mul(u64::from(h));
+        choose_block_size_for_res(budget, crate::cardmem::low_vram(), pixels, env_mb)
     })
 }
 
@@ -764,7 +828,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
+                    let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
                     tracing::info!(
+                        tight_alignment = tight,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
                         block >> 20
@@ -901,6 +968,11 @@ pub(crate) fn place_texture2(
     if alignment != 0 {
         placed_desc.Alignment = alignment;
     }
+    if how & 8 != 0 {
+        // `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (0x400, Agility SDK 1.616+).
+        placed_desc.Flags =
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(placed_desc.Flags.0 | 0x400);
+    }
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: `heap_raw` is non-owning (kept alive by `piece` until attached or
     // released below); wrap in `ManuallyDrop` so Rust never calls `Release()`.
@@ -978,14 +1050,78 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
+    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+}
+
+/// `[block_count, pooled_bytes, all_bytes, taken_bytes]` for `#5691` compaction.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
-    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    // SAFETY: live allocator and our own out pointers.
     unsafe {
         larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, taken])
+}
+
+/// Whether stranded free space across pooled texture heaps warrants compaction
+/// (`LarpCity #5691`): requires >= 3 blocks of stranded free space under normal
+/// near-target pressure, or >= 2 blocks while already over VRAM target.
+#[inline]
+pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    if block == 0 || pooled <= taken {
+        return false;
+    }
+    let free = pooled.saturating_sub(taken);
+    let slack = block.saturating_mul(if card_over { 2 } else { 3 });
+    free >= slack
+}
+
+/// The pool heap holding `texture` as a non-zero ID (`None` for own-heap or unplaced).
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+    // SAFETY: live allocator & resource, our own out pointers.
+    unsafe { larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut heap, &mut taken, &mut size) };
+    (heap != 0).then_some(heap)
+}
+
+/// Non-target pool heaps holding at most `most_milli` thousandths of a block,
+/// sparsest first (up to `cap`), plus free bytes in denser heaps (`LarpCity #5691`).
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut heaps = vec![0u64; cap];
+    let (mut count, mut free) = (0u64, 0u64);
+    // SAFETY: live allocator and our own output buffer of `cap` u64s.
+    unsafe { larp_d3d12ma_sparse(allocator.0, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
+    heaps.truncate((count as usize).min(cap));
+    Some((heaps, free))
+}
+
+/// Places a copy-destination clone of `old` in an existing denser heap of the
+/// same pool (`NEVER_ALLOCATE`; `LarpCity #5691`).
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    // SAFETY: live allocator, device, and `old` resource; our own out pointers.
+    let hr = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if hr.is_err() || texture.is_null() {
+        return None;
+    }
+    // SAFETY: `larp_d3d12ma_relocate` transferred one COM ref to us.
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 #[cfg(test)]

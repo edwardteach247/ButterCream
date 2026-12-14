@@ -118,7 +118,11 @@ pub(crate) fn identity() -> Vec<u8> {
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if !nvidia(device) {
+        return;
+    }
+    if crate::host::on_wine() {
+        prime_wine(device);
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -259,8 +263,68 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
-fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
+/// The pipelines [`prime_wine`] made: kept for the process, so that vkd3d-proton
+/// keeps the places it gave their samplers (`09-darner 2cda7a35`).
+struct WinePrimed {
+    _pipelines: Vec<(ID3D12RootSignature, ID3D12PipelineState)>,
+}
+// SAFETY: D3D12 objects are free-threaded; these are only held.
+unsafe impl Send for WinePrimed {}
+static WINE_PRIMED: OnceLock<Mutex<WinePrimed>> = OnceLock::new();
+
+/// Under Wine (vkd3d-proton) with NVIDIA: a small compute pipeline that samples
+/// through each of the title's samplers ([`TITLE`]), made in canonical order
+/// right after the device so `VK_EXT_descriptor_heap` assigns deterministic
+/// sampler slots across runs without changing blob names.
+fn prime_wine(device: &ID3D12Device) {
+    let code = [SAMPLE, COMPARE].map(|source| {
+        crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .inspect_err(|e| tracing::warn!(error = %e, "static samplers (Wine): the shader that samples through them was not compiled"))
+            .ok()
+    });
+    let mut pipelines = Vec::with_capacity(TITLE.len());
+    for w in &TITLE {
+        let Some(bytes) = code[usize::from(compares(w))].as_deref() else {
+            return;
+        };
+        let made = sampling_root(device, w).and_then(|root| {
+            // SAFETY: `root` and `bytes` live through the call; the description
+            // borrows `root` without taking a reference of its own.
+            let pso = unsafe {
+                device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+            }?;
+            Ok((root, pso))
+        });
+        match made {
+            Ok(pair) => pipelines.push(pair),
+            Err(e) => {
+                tracing::warn!(error = %e, sampler = ?w, "static samplers (Wine): a pipeline was not made, the rest are left to come");
+                break;
+            }
+        }
+    }
+    tracing::info!(samplers = pipelines.len(), "static samplers: met first, in a fixed order, through a pipeline each (NVIDIA under Wine)");
+    let _ = WINE_PRIMED.set(Mutex::new(WinePrimed { _pipelines: pipelines }));
+}
+
+const COMPARE: &str = "Texture2D t : register(t0); SamplerComparisonState s : register(s0);
+RWTexture2D<float> o : register(u0);
+[numthreads(1, 1, 1)] void main() { o[uint2(0, 0)] = t.SampleCmpLevelZero(s, float2(0.5, 0.5), 0.5); }";
+
+const SAMPLE: &str = "Texture2D t : register(t0); SamplerState s : register(s0);
+RWTexture2D<float> o : register(u0);
+[numthreads(1, 1, 1)] void main() { o[uint2(0, 0)] = t.SampleLevel(s, float2(0.5, 0.5), 0).x; }";
+
+fn compares(w: &Words) -> bool {
+    (w[0] >> 7) & 3 == 1
+}
+
+fn sampler_desc(w: &Words) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
@@ -274,7 +338,53 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         ShaderRegister: 0,
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+fn sampling_root(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    let sampler = sampler_desc(w);
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 1,
+        },
+    ];
+    let table = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: &table,
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        ..Default::default()
+    };
+    // SAFETY: `table`, `ranges`, and `sampler` live through the call; blob is read before release.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    let sampler = sampler_desc(w);
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
     // SAFETY: the description points at `sampler`, which lives through the
     // call; the blob is read before it is released.
@@ -302,6 +412,17 @@ mod tests {
             min_lod: f32::from_bits(w[8]),
             max_lod: f32::from_bits(w[9]),
         }
+    }
+
+    #[test]
+    fn wine_priming_picks_the_comparing_shader_for_exactly_the_comparing_samplers() {
+        for w in &TITLE {
+            assert_eq!(compares(w), w[6] != 1, "sampler {w:x?}");
+        }
+        assert_eq!(TITLE.iter().filter(|w| compares(w)).count(), 2);
+        assert!(compares(&[0x95, 0, 0, 0, 0, 0, 4, 0, 0, 0]));
+        assert!(!compares(&[0x55, 0, 0, 0, 0, 0, 1, 0, 0, 0]));
+        assert!(!compares(&[0x115, 0, 0, 0, 0, 0, 1, 0, 0, 0]));
     }
 
     #[test]

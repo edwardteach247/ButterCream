@@ -85,6 +85,21 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod copybatch;
+mod deep;
+mod loom;
+mod rtpar;
+
+pub(crate) use loom::ListState as LoomState;
+pub(crate) use loom::{
+    dispatch as loom_dispatch, layer as loom_layer, opened as loom_opened, second as loom_second,
+    work as loom_work,
+};
+pub(crate) use rtpar::{
+    Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare,
+    settle as rt_settle,
+};
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1916,6 +1931,23 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
+/// DC-NATIVE-3: a native program's prepass wrote to `buffer` as unordered access (compute);
+/// the program that follows reads it as constants (compute). One buffer barrier on the whole
+/// buffer orders and makes visible the prepass's writes to the constant reads.
+/// Native Windows D3D12 Enhanced Barriers strictly require `offset == 0` and `size == u64::MAX`
+/// on `D3D12_BUFFER_BARRIER` (subranges fail `Close()` with `E_INVALIDARG 0x80070057`).
+pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D12Resource) {
+    const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+    let barrier = [Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+        resource: buffer.as_raw(),
+        offset: 0,
+        size: u64::MAX,
+    }];
+    record(&list.list7, &[], &barrier, &[]);
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
@@ -3016,6 +3048,7 @@ fn exact_clamp_sync_enabled() -> bool {
 /// before a compute helper (`expand_rect_draw`, `bound_split`, `record_check`)
 /// reads indirect arguments. Replaces unconditional global `Read::widen()`.
 pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
+    loom::dispatch(list);
     if !scoped_indirect_widen_enabled() {
         return;
     }
@@ -3093,6 +3126,29 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let batch = copybatch::on();
+    if batch
+        && matches!(wait, Wait::BufferCopyBefore | Wait::TextureCopyBefore)
+        && loom::copy_before(list)
+    {
+        #[cfg(feature = "diagnostics")]
+        {
+            list.note_op(|| format!("wait (ours, copy-batch joined): global {}", copybatch::BETWEEN.text()));
+            recorded(list, wait.site());
+            crate::passes::by(wait.site());
+        }
+        list.mark_gpu_barrier_work();
+        copybatch::joined();
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        if is_compute && crate::queues::compute_queue() {
+            let mut g = vec![copybatch::BETWEEN];
+            record_in_place(&list.list7, true, &mut g, &mut Vec::new(), &mut Vec::new());
+        } else {
+            record_plain(&list.list7, &[copybatch::BETWEEN], &[], &[]);
+        }
+        return;
+    }
+    loom::work(list);
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -3109,6 +3165,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.mark_gpu_barrier_work();
     let g = wait.global();
     list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
+    if batch
+        && matches!(wait, Wait::BufferCopyAfter | Wait::TextureCopyAfter)
+        && loom::hold_copy_after(list, g)
+    {
+        copybatch::held();
+        return;
+    }
     record(&list.list7, &[g], &[], &[]);
 }
 
@@ -3514,6 +3577,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             });
         }
         read.coalesce_buffers();
+        if !is_compute
+            && !do_zeros
+            && read.twins.is_empty()
+            && deep::on()
+            && !read.textures.is_empty()
+        {
+            deep::refine_textures(&mut read.textures, &read.tex_no_elide);
+        }
         if narrow_barriers_enabled()
             && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
         {
@@ -3562,18 +3633,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        let has_side_effects =
+            !read.twins.is_empty() || do_zeros || !read.twin_aliases.is_empty() || !read.twin_uavs.is_empty();
+        let pure_global = read.buffers.is_empty() && read.textures.is_empty() && !has_side_effects;
+        if has_side_effects {
+            loom::work(list);
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !read.twin_uavs.is_empty() {
             list.twin_uavs(&read.twin_uavs);
         }
-        let pure_global = read.buffers.is_empty()
-            && read.textures.is_empty()
-            && read.twins.is_empty()
-            && !do_zeros
-            && read.twin_aliases.is_empty()
-            && read.twin_uavs.is_empty();
         if pure_global && dedup_global_barriers_enabled() && !read.kept.is_empty() {
             if let Some(prev) = list.last_global_barrier() {
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
@@ -3582,17 +3653,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() && !do_zeros && read.twin_aliases.is_empty() && read.twin_uavs.is_empty() {
+            if !has_side_effects {
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
             } else {
                 list.mark_gpu_barrier_work();
             }
-            {
-                let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
-                record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
-            }
-            if pure_global && read.kept.len() == 1 {
-                list.set_last_global_barrier(read.kept[0]);
+            if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
+                {
+                    let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
+                    record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                }
+                if pure_global && read.kept.len() == 1 {
+                    list.set_last_global_barrier(read.kept[0]);
+                }
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -4289,6 +4362,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
         return;
     }
+    loom::dispatch(list);
     list.note_barriers(&[EXPOSURE_WAIT], &[], &[]);
     #[cfg(feature = "diagnostics")]
     {
@@ -4303,6 +4377,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    loom::work(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[], &[]);

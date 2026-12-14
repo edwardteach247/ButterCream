@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -295,7 +295,18 @@ fn store() -> Option<&'static Store> {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
-    }))
+    }));
+    let s = STORE.get()?;
+    if cfg!(not(test)) && !OFFLINE.load(Relaxed) {
+        crate::cacheprune::spawn_background(
+            dir.clone(),
+            s.entries.clone(),
+            native.is_some(),
+            crate::shader_cache::dir(),
+            &s.disk_index,
+        );
+    }
+    Some(s)
 }
 
 /// The first native scope opened takes over the unscoped `blobs` folder
@@ -609,10 +620,28 @@ pub(crate) fn has_blob_on_disk(name: &str) -> bool {
     store().is_some_and(|s| s.on_disk(name))
 }
 
+/// Zero-copy blob storage returned by [`read`]: either an in-flight writer
+/// `Arc<[u8]>` or the raw file bytes read from disk (avoiding a redundant
+/// `Arc::from(&bytes[HEADER..])` full-blob copy on every cached PSO load).
+enum BlobData {
+    Pending(Arc<[u8]>),
+    File(Vec<u8>),
+}
+
+impl BlobData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pending(b) => b,
+            Self::File(v) => &v[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(BlobData),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -624,12 +653,13 @@ fn read(store: &Store, name: &str) -> Found {
     if store.pending_count.load(Acquire) > 0
         && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
     {
-        return Found::Blob(blob.clone());
+        return Found::Blob(BlobData::Pending(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    let path = path_of(dir, name);
+    let bytes = std::fs::read(&path);
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -638,7 +668,12 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                crate::cacheprune::touch_if_stale(&path);
+                Found::Blob(BlobData::File(bytes))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -740,7 +775,6 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
-#[repr(C)]
 #[repr(C)]
 #[derive(Default)]
 struct CompilerFault {
@@ -927,7 +961,9 @@ fn open_driver_cache<T>(create: &impl Fn(Option<&[u8]>) -> windows::core::Result
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var("LARP_DRIVER_CACHE_OPEN").as_deref() == Ok("0") {
+        if std::env::var("LARP_DRIVER_CACHE_OPEN").as_deref() == Ok("0")
+            || std::env::var("LARP_DRIVER_CACHE_AT_MENU").as_deref() == Ok("0")
+        {
             return;
         }
         let began = Instant::now();
@@ -957,18 +993,19 @@ fn pipeline_in<T>(
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            let slice = blob.as_slice();
             if cfg!(not(test)) && KINDS[kind] != "compute" {
                 open_driver_cache(&create);
             }
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(slice))
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(slice.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -1070,13 +1107,80 @@ enum Job {
     },
 }
 
-const MAX_WRITER_BYTES: u64 = 128 << 20;
+/// Dynamic byte-budget backpressure gate (`15-larpception PR #153`): bounds
+/// queued blob bytes to `min(256 MiB, commit_left / 8)` (floor `16 MiB`).
+/// Pipeline compile workers wait on `room` via condvar (zero sleep-polling),
+/// while title threads use non-blocking `try_acquire` and never stall.
+struct ByteGate {
+    bytes: Mutex<u64>,
+    room: Condvar,
+}
+
+impl ByteGate {
+    const fn new() -> Self {
+        Self { bytes: Mutex::new(0), room: Condvar::new() }
+    }
+
+    fn acquire(&self, len: u64, cap: u64, patience: Duration) -> bool {
+        let deadline = Instant::now() + patience;
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *bytes == 0 || bytes.saturating_add(len) <= cap {
+                *bytes += len;
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, _) = self.room.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner());
+            bytes = next;
+        }
+    }
+
+    fn try_acquire(&self, len: u64, cap: u64) -> bool {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if *bytes == 0 || bytes.saturating_add(len) <= cap {
+            *bytes += len;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&self, len: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_sub(len);
+        self.room.notify_all();
+    }
+
+    fn current(&self) -> u64 {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+const MAX_WRITER_BYTES: u64 = 256 << 20;
+const MIN_WRITER_BYTES: u64 = 16 << 20;
 const MAX_WRITER_JOBS: usize = 1024;
-static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
+static QUEUED_BYTES: ByteGate = ByteGate::new();
 static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CREATED_WANTED: AtomicBool = AtomicBool::new(false);
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 static OFFLINE_WRITER: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling pipeline worker thread as willing to wait on [`QUEUED_BYTES`]
+/// for blob-writer room (`15-larpception PR #153`). Title threads never call this.
+pub(crate) fn waits_for_room() {
+    WAITS_FOR_ROOM.set(true);
+}
+
+fn queue_bytes_cap() -> u64 {
+    super::make::commit_left()
+        .map_or(MAX_WRITER_BYTES, |h| (h / 8).clamp(MIN_WRITER_BYTES, MAX_WRITER_BYTES))
+}
 
 /// Unlike gameplay, the offline `larp precompile` command can wait for room
 /// in the bounded writer so no newly compiled blob is skipped.
@@ -1088,14 +1192,8 @@ pub(super) fn offline_writes() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn reserve_bytes(counter: &AtomicU64, bytes: u64, limit: u64) -> bool {
-    counter
-        .try_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|&total| total <= limit))
-        .is_ok()
-}
-
 /// Publishes the blob for this process and, when scoped, queues it for the
-/// bounded async disk writer (capped at `MAX_WRITER_BYTES` / `MAX_WRITER_JOBS`).
+/// bounded async disk writer (capped dynamically at `min(256 MiB, commit_left/8)`).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let Some(dir) = &store.entries else {
         // Incomplete native identity: retain in-process only.
@@ -1107,21 +1205,15 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     };
     let bytes = blob.len() as u64;
     let offline = OFFLINE.load(Relaxed);
-    let startup_bulk = offline || super::make::bulk_building();
     let _offline = offline.then(|| OFFLINE_WRITER.lock().unwrap_or_else(|e| e.into_inner()));
-    if startup_bulk && bytes <= MAX_WRITER_BYTES {
-        let wait_limit = if offline { Duration::from_secs(30) } else { Duration::from_secs(5) };
-        let until = Instant::now() + wait_limit;
-        // Backpressure compile workers during startup/offline burst instead of
-        // silently dropping freshly compiled blobs; never wait with `pending` locked.
-        while (WRITER_BYTES.load(Relaxed) + bytes > MAX_WRITER_BYTES
-            || COUNTS.queue.load(Relaxed) as usize >= MAX_WRITER_JOBS)
-            && Instant::now() < until
-        {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    if !reserve_bytes(&WRITER_BYTES, bytes, MAX_WRITER_BYTES) {
+    let cap = queue_bytes_cap();
+    let acquired = if offline || WAITS_FOR_ROOM.get() {
+        let patience = if offline { Duration::from_secs(30) } else { Duration::from_secs(5) };
+        QUEUED_BYTES.acquire(bytes, cap, patience)
+    } else {
+        QUEUED_BYTES.try_acquire(bytes, cap)
+    };
+    if !acquired {
         WRITER_SKIPPED.fetch_add(1, Relaxed);
         return;
     }
@@ -1145,7 +1237,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
             pending.remove(name);
             store.pending_count.fetch_sub(1, Release);
         }
-        WRITER_BYTES.fetch_sub(bytes, Relaxed);
+        QUEUED_BYTES.release(bytes);
         WRITER_SKIPPED.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
@@ -1159,7 +1251,7 @@ fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc
         pending_count.fetch_sub(1, Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
-    WRITER_BYTES.fetch_sub(blob.len() as u64, Relaxed);
+    QUEUED_BYTES.release(blob.len() as u64);
 }
 
 /// Sends `job` to the bounded writer, started on first use; whether it went.
@@ -1411,7 +1503,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
-        queued_mb = WRITER_BYTES.load(Relaxed) >> 20,
+        queued_mb = QUEUED_BYTES.current() >> 20,
         skipped_at_writer_limit = WRITER_SKIPPED.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),

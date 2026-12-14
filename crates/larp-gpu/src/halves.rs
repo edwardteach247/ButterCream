@@ -19,7 +19,7 @@ use crate::descriptor::View;
 const BUFFER: u32 = 1;
 
 /// The format of `view` if it is a typed buffer view.
-fn buffer_format(view: &View) -> Option<u32> {
+pub(crate) fn buffer_format(view: &View) -> Option<u32> {
     match view {
         View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) if desc[1] == BUFFER => {
             Some(desc[0])

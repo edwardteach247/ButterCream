@@ -409,7 +409,13 @@ unsafe fn order_locked(base: usize) {
                 if task != 0 {
                     places[n].write(at as u8);
                     let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
-                    let t = took(key_of(base, task));
+                    let measured = took(key_of(base, task));
+                    let t = if measured > 0 {
+                        if crate::subrender_lpt::is_task_ready(task) { measured } else { 0 }
+                    } else {
+                        let (ready, seed_us) = crate::subrender_lpt::eval_task(task);
+                        if ready { seed_us } else { 0 }
+                    };
                     if number < min_num {
                         min_num = number;
                     }
@@ -474,6 +480,7 @@ unsafe extern "C" fn running(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     // SAFETY: the task the thread took from the ring.
     let key = unsafe { key_of(BASE.load(Relaxed), regs.rcx) };
+    crate::subrender_lpt::on_exec_enter(regs.rcx as usize);
     RUNNING.set(Some((regs.ret, key, Instant::now())));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
@@ -487,7 +494,9 @@ unsafe extern "C" fn ran(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's slot for the return address.
     unsafe { *slot = ret };
-    learn(key, began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+    let dt_us = began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
+    learn(key, dt_us);
 }
 
 /// (A row begins: before its shares of the chunks are dealt out.) The
@@ -509,6 +518,7 @@ unsafe extern "C" fn dealt(_rax: u64, slot: *mut u64) {
     // SAFETY: the title's reserve word, which its own code changes with
     // interlocked steps.
     unsafe { &*((base + RESERVE) as *const AtomicU32) }.store(MOST_RESERVE, Relaxed);
+    crate::subrender_lpt::on_row_begin();
 }
 
 fn bytes(base: usize, rva: usize, n: usize) -> &'static [u8] {
@@ -538,29 +548,30 @@ pub fn check(base: usize) {
 }
 
 /// Hooks the row's calls (see the module), if [`check`] found the code as
-/// the build has it.
+/// the build has it. Returns `true` when `RUN_CALL` (`0x43c430f`) was hooked.
 ///
 /// # Safety
 /// `base` is the title's mapped image, and no title code runs yet.
-pub unsafe fn install(base: usize) {
+pub unsafe fn install(base: usize) -> bool {
     if !CHECKED.load(Relaxed) {
-        return;
+        return false;
     }
     if std::env::var("LARP_RECORD_ORDER").is_ok_and(|v| v.trim() == "0") {
         tracing::info!("recording tasks as queued (LARP_RECORD_ORDER=0)");
-        return;
+        return false;
     }
     tracing::info!("recording tasks longest first (LARP_RECORD_ORDER=0 turns it off)");
     let (stub, stub_dealt) = match (callhook::after_stub(ran), callhook::after_stub(dealt)) {
         (Ok(ran), Ok(dealt)) => (ran, dealt),
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(error = %e, "no stub for a recording task's return: the title's threads take the tasks as queued");
-            return;
+            return false;
         }
     };
     BASE.store(base, Relaxed);
     AFTER.store(stub, Relaxed);
     DEALT.store(stub_dealt, Relaxed);
+    let mut run_hooked = false;
     for (site, target, before) in CALLS {
         // SAFETY: the caller's promise; [`check`] found the call there. A
         // call left alone leaves the tasks as queued (nothing learnt, or
@@ -571,10 +582,14 @@ pub unsafe fn install(base: usize) {
                 at = format_args!("{:#x}", PREFERRED + site),
                 "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
             );
-            return;
+            return run_hooked;
+        }
+        if site == RUN_CALL {
+            run_hooked = true;
         }
     }
     tracing::info!("the title's recording threads take a row's recording tasks longest first");
+    run_hooked
 }
 
 #[cfg(test)]

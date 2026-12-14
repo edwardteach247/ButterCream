@@ -351,6 +351,11 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Whether DLSS Ray Reconstruction is the active or requested upscaler.
+pub(crate) fn rr_active() -> bool {
+    upscaler() == DLSS_RR
+}
+
 /// Whether an external PC upscaler (DLSS, FSR, or DittoSR) is enabled and
 /// ready to answer instead of the title's built-in temporal upscaler.
 pub fn external_active() -> bool {
@@ -1812,6 +1817,52 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+/// Keep a standby SR/RR sibling feature in `ctx.kept` across same-resolution
+/// RR <-> SR mode flips instead of destroying it and waiting on settle
+/// (`01-vodka f66e98a`; `LARP_DLSS_KEEP_SR=0` disables).
+fn keep_sr_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DLSS_KEEP_SR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    }) && crate::rrhold::keep_cap() > 0
+}
+
+/// Pre-create a standby SR feature into `ctx.kept` when the first RR feature
+/// is made on cards with `>=10 GiB` budget and `>=2 GiB` VRAM headroom so
+/// even the first cutscene/fade RR -> SR fallback is 0 ms (`01-vodka 360e65a`;
+/// `LARP_RR_PREWARM_SR=0` disables).
+fn prewarm_sr_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RR_PREWARM_SR")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    }) && keep_sr_on()
+}
+
+fn vram_headroom_for_standby_sr() -> bool {
+    if crate::vendor::own_mb() < crate::dlssfg::SMALL_CARD_MB {
+        return false;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return true;
+    };
+    const MIN_BUDGET: u64 = 10 << 30;
+    const MIN_HEADROOM: u64 = 2 << 30;
+    f.budget >= MIN_BUDGET && f.budget.saturating_sub(f.used) >= MIN_HEADROOM
+}
+
+fn same_shape_other_mode(
+    f: &Feature,
+    flags: u32,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+    rr: bool,
+) -> bool {
+    f.rr != rr && taken_fits(f, flags, render, output, auto_exposure, f.rr)
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1945,6 +1996,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        crate::barriers::loom_work(list);
         list.mark_gpu_work();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -2030,6 +2082,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (Some(feature), old, true)
             } else if *refused == Some(asked) {
                 (None, slot.take(), false)
+            } else if keep_sr_on()
+                && vram_headroom_for_standby_sr()
+                && slot
+                    .as_ref()
+                    .is_some_and(|f| same_shape_other_mode(f, ctx.flags, wanted_render, upscale, auto_exposure, rr))
+            {
+                // Same-resolution RR <-> SR mode flip with >=2 GiB VRAM headroom:
+                // keep the existing sibling alive in `ctx.kept` so returning to it
+                // is 0 ms instead of destroying + waiting on settle (`01-vodka`).
+                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
+                remake.old = None;
+                remake.asked = None;
+                remake.gave_up = None;
+                drop(remake);
+                made_here = true;
+                let made = {
+                    let _held = lock();
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
+                };
+                *refused = made.is_none().then_some(asked);
+                if let Some(made) = made {
+                    let feature = Arc::new(made);
+                    let old = slot.replace(feature.clone());
+                    (Some(feature), old, true)
+                } else {
+                    (None, None, false)
+                }
             } else {
                 let now = Instant::now();
                 let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
@@ -2110,7 +2189,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
         };
-        // Keep replaced feature in per-context pool (VRAM-gated) on reuse, or drop outside the lock.
+        // Keep replaced feature in per-context pool (VRAM-gated) on reuse/flip, or drop outside the lock.
         if let Some(old) = old {
             if keep_old {
                 let gone = crate::rrhold::put(
@@ -2121,6 +2200,36 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 drop(gone);
             } else {
                 drop(old);
+            }
+        }
+        // Pre-create standby SR alongside a newly-created RR feature when VRAM
+        // headroom allows (`LARP_RR_PREWARM_SR`), so even the first cutscene or
+        // missing-guide fallback switches in 0 ms without a mid-frame NGX hitch.
+        if made_here && rr && feature.is_some() && prewarm_sr_on() && vram_headroom_for_standby_sr() {
+            let has_sr = ctx
+                .kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, false));
+            if !has_sr {
+                let standby = {
+                    let _held = lock();
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
+                };
+                if let Some(standby) = standby {
+                    tracing::info!(
+                        render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
+                        output = format_args!("{}x{}", upscale[0], upscale[1]),
+                        "DLSS: pre-warmed standby SR feature alongside RR (LARP_RR_PREWARM_SR)"
+                    );
+                    let gone = crate::rrhold::put(
+                        &mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()),
+                        Arc::new(standby),
+                        crate::rrhold::keep_cap(),
+                    );
+                    drop(gone);
+                }
             }
         }
         let Some(feature) = feature else {

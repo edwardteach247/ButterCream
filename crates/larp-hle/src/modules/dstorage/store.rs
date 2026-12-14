@@ -646,7 +646,7 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Ve
 pub(crate) struct FileId {
     path: Box<str>,
     path_hash: u64,
-    size: u64,
+    pub(crate) size: u64,
     time: u64,
 }
 
@@ -741,20 +741,82 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
-/// Per-thread reader handle and reusable scratch buffer for cache hits.
+/// Learn sequential runs independently on each storage worker (`09-darner`).
+/// The first two records and all random/large reads use the exact requested length.
+#[derive(Default)]
+struct Ahead {
+    end: Option<u64>,
+    base: u64,
+    bytes: Vec<u8>,
+    valid: usize,
+    streak: u8,
+}
+
+impl Ahead {
+    const fn new() -> Self {
+        Self {
+            end: None,
+            base: 0,
+            bytes: Vec::new(),
+            valid: 0,
+            streak: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.end = None;
+        self.valid = 0;
+        self.streak = 0;
+    }
+
+    fn read(&mut self, file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+        const WINDOW: usize = 64 * 1024;
+        self.streak = if self.end == Some(at) {
+            self.streak.saturating_add(1)
+        } else {
+            1
+        };
+        self.end = at.checked_add(out.len() as u64);
+        if let Some(delta) = at.checked_sub(self.base)
+            && delta <= self.valid as u64
+            && out.len() <= self.valid - delta as usize
+        {
+            out.copy_from_slice(&self.bytes[delta as usize..][..out.len()]);
+            return Ok(());
+        }
+        self.valid = 0;
+        if self.streak >= 3 && out.len() <= WINDOW / 2 {
+            self.bytes.resize(WINDOW, 0);
+            if let Ok(n) = file.seek_read(&mut self.bytes, at)
+                && n >= out.len()
+            {
+                self.base = at;
+                self.valid = n;
+                out.copy_from_slice(&self.bytes[..out.len()]);
+                return Ok(());
+            }
+        }
+        read_all_at(file, out, at)
+    }
+}
+
+/// Per-thread reader handle, sequential read-ahead buffer, and reusable scratch
+/// buffer for cache hits.
 struct Reader {
     open: Option<(PathBuf, std::fs::File)>,
+    ahead: Ahead,
     scratch: Vec<u8>,
 }
 
 impl Reader {
     const fn new() -> Self {
-        Self { open: None, scratch: Vec::new() }
+        Self { open: None, ahead: Ahead::new(), scratch: Vec::new() }
     }
 
-    fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
+    fn file_for(&mut self, path: &Path) -> Option<(&std::fs::File, &mut Ahead)> {
         let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
         if !matches {
+            self.ahead.reset();
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -762,7 +824,7 @@ impl Reader {
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
         }
-        self.open.as_ref().map(|(_, file)| file)
+        self.open.as_ref().map(|(_, file)| (file, &mut self.ahead))
     }
 
     fn take_scratch(&mut self, len: usize) -> Vec<u8> {
@@ -827,6 +889,21 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
+    /// Non-counting check for whether `self` is already in the store index
+    /// (used to skip unnecessary archive prefetching).
+    pub(crate) fn may_be_cached(&self) -> bool {
+        if STATE.load(Acquire) != READY {
+            return false;
+        }
+        STORE.get().is_some_and(|store| {
+            store
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&self.key)
+        })
+    }
+
     /// Where the stored result is, if there is one (a miss costs no read).
     pub(crate) fn find(&self) -> Option<Loc> {
         if STATE.load(Acquire) != READY {
@@ -897,11 +974,11 @@ impl Wanted<'_> {
         let start = RECORD_HEAD + loc.path_len as usize;
         READER.with_borrow_mut(|reader| {
             let mut record = reader.take_scratch(total);
-            let Some(f) = reader.file_for(&store.data) else {
+            let Some((f, ahead)) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return Err(Unread::NoReader);
             };
-            let ok = read_all_at(f, &mut record[..total], loc.offset).is_ok()
+            let ok = ahead.read(f, &mut record[..total], loc.offset).is_ok()
                 && self.head_is_mine(&record[..start], loc)
                 && (!verify_crc || zlib_rs::crc32::crc32(0, &record[start..total]) == loc.crc);
             if ok {
@@ -926,12 +1003,12 @@ impl Wanted<'_> {
         let body = loc.offset + head_len as u64;
         READER.with_borrow_mut(|reader| {
             let mut head = reader.take_scratch(head_len);
-            let Some(f) = reader.file_for(&store.data) else {
+            let Some((f, ahead)) = reader.file_for(&store.data) else {
                 reader.return_scratch(head);
                 return Err(Unread::NoReader);
             };
-            let ok = read_all_at(f, &mut head[..head_len], loc.offset).is_ok()
-                && read_all_at(f, out, body).is_ok()
+            let ok = ahead.read(f, &mut head[..head_len], loc.offset).is_ok()
+                && ahead.read(f, out, body).is_ok()
                 && self.head_is_mine(&head[..head_len], loc)
                 && (!verify_crc || zlib_rs::crc32::crc32(0, out) == loc.crc);
             reader.return_scratch(head);
@@ -1220,5 +1297,28 @@ mod tests {
         // Ending where the third starts leaves it.
         evict(&mut map, &mut by_off, 0, 300);
         assert!(map.contains_key(&key(3)));
+    }
+
+    #[test]
+    fn sequential_window_handles_random_reads_short_tail_and_eof() {
+        let dir = std::env::temp_dir().join(format!("larp-dstorage-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ahead.bin");
+        let data: Vec<_> = (0..90_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut ahead = Ahead::default();
+        for at in [0usize, 100, 200, 300, 81_000, 81_100, 81_200, 89_900, 450] {
+            let mut out = [0; 100];
+            ahead.read(&file, &mut out, at as u64).unwrap();
+            assert_eq!(out, data[at..at + 100]);
+            if at == 200 || at == 81_200 {
+                assert!(ahead.valid > 100);
+            }
+        }
+        assert!(ahead.read(&file, &mut [0; 50], 89_999).is_err());
+        assert!(ahead.bytes.len() <= 65_536);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

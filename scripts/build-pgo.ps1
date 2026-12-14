@@ -17,9 +17,10 @@
 param(
     [string]$PgoDir = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-data',
     [string]$TrainOutRoot = '<WORKSPACE>\runs\buttercreme-fullnative\pgo-train-runs',
-    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache-highfps3',
+    [string]$CacheDir = '<WORKSPACE>\runs\fullnative-cache-highfps4',
     [string]$WarmMode = 'used_only',
     [switch]$SkipTrain,
+    [switch]$AlsoBuildDiag,
     [switch]$AlsoBuildDiagAndTracy
 )
 
@@ -58,7 +59,7 @@ try {
 
         Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=false, cgu=16)...'
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
-        & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp
+        & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
 
         # Remove any build-script / proc-macro profraw files produced during cargo build.
@@ -101,6 +102,7 @@ try {
         & $profdata merge -o $merged ($raws | ForEach-Object { $_.FullName })
         if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed (exit $LASTEXITCODE)." }
         & $profdata show $merged
+        & $profdata show --topn=100 $merged | Set-Content -LiteralPath (Join-Path $PgoDir 'top100.txt') -Encoding UTF8
         # Prune raw .profraw files after merge to preserve disk space
         Remove-Item -Path (Join-Path $PgoDir '*.profraw') -Force -ErrorAction SilentlyContinue
     } elseif (-not (Test-Path -LiteralPath $merged -PathType Leaf)) {
@@ -112,12 +114,15 @@ try {
     & cargo build --release -p larp
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
 
-    if ($AlsoBuildDiagAndTracy) {
+    if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {
         $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
         Write-Host '[build-pgo] Building Fat-LTO diag binary...'
         & cargo build --profile diag -p larp --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw "diag build failed (exit $LASTEXITCODE)." }
+    }
 
+    if ($AlsoBuildDiagAndTracy) {
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
         Write-Host '[build-pgo] Building Fat-LTO tracy binary...'
         & cargo build --profile tracy -p larp --features tracy
         if ($LASTEXITCODE -ne 0) { throw "tracy build failed (exit $LASTEXITCODE)." }
