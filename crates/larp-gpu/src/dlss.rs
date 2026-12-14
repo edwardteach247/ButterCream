@@ -1055,11 +1055,26 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// Auto-selected DLSS SR preset by NVIDIA GPU generation (`35-shadder` `e138276`, GPL-3.0):
+/// Turing/Ampere RTX 20/30 (`0x1E00..=0x25FF`, lacking FP8 Tensor Cores) pick fast CNN
+/// Preset E (`5`), while Ada/Blackwell RTX 40/50 (`>= 0x2600`) pick Transformer Preset M (`13`).
+fn auto_preset_for_device(vendor: u32, device: u32) -> u32 {
+    const PRESET_E: u32 = 5;
+    if vendor == crate::vendor::NVIDIA && (0x1E00..=0x25FF).contains(&device) {
+        PRESET_E
+    } else {
+        PRESET_M
+    }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: `auto`, a letter, or the number), else M.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
         Ok(v) => {
             let v = v.trim();
+            if v.eq_ignore_ascii_case("auto") {
+                return auto_preset_for_device(crate::vendor::vendor(), crate::vendor::device());
+            }
             match v.parse::<u32>() {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {

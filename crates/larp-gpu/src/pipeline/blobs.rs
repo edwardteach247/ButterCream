@@ -273,7 +273,22 @@ pub(crate) fn prewarm_disk_index() {
     });
 }
 
+/// `LARP_PIPELINE_BLOBS=0` disables disk pipeline blob reads/writes for
+/// driver-cache triage (`03-gimzzy`, GPL-3.0). Enabled by default.
+fn blobs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
 fn store() -> Option<&'static Store> {
+    if !blobs_enabled() {
+        return None;
+    }
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };

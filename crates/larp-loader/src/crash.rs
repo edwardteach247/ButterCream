@@ -72,9 +72,25 @@ pub fn log_crash(text: &str) {
     append_to_log(&text);
 }
 
+/// Cap `crashes.log` at 512 KiB (`32-tequesta` `3de09f8`, GPL-3.0), retaining
+/// the newest 256 KiB tail whenever an append would exceed the cap.
+const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+const KEEP_CRASH_LOG_TAIL: usize = 256 * 1024;
+
 fn append_to_log(text: &str) {
     use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    if let Ok(meta) = std::fs::metadata(file)
+        && meta.len() >= MAX_CRASH_LOG_BYTES
+        && let Ok(bytes) = std::fs::read(file)
+    {
+        let start = bytes.len().saturating_sub(KEEP_CRASH_LOG_TAIL);
+        let cut = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(start, |p| start + p + 1);
+        let _ = std::fs::write(file, &bytes[cut..]);
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
