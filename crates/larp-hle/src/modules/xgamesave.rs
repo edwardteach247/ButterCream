@@ -318,7 +318,14 @@ fn commit(
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH)
+            .open(path)?;
         file.write_all(data)?;
         file.sync_all()
     };
@@ -795,6 +802,24 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+#[inline]
+fn reportable_size(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
+fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
+    let mut file = std::fs::File::open(path).map_err(|e| io_error(dir, &e))?;
+    let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
+    let Some(size) = reportable_size(len) else {
+        tracing::warn!(blob = name, size = len, "game save: refusing to read blob larger than 4 GiB");
+        return Err(NO_ACCESS);
+    };
+    let mut data = Vec::with_capacity(size as usize);
+    use std::io::Read;
+    file.read_to_end(&mut data).map_err(|e| io_error(dir, &e))?;
+    Ok(data)
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
@@ -806,7 +831,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_blob(&c.dir, &version.blob(i), &name)?;
             Ok((name, data))
         })
         .collect()
@@ -817,9 +842,10 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
     let mut out = vec![0u8; blobs.len() * BLOB];
     for (i, (name, data)) in blobs.iter().enumerate() {
+        let size = reportable_size(data.len() as u64).ok_or(NO_ACCESS)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -827,10 +853,10 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -1035,10 +1061,14 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Ok(size) = u32::try_from(size) else {
+            tracing::warn!(blob = %name, size, "game save: skipping blob larger than 4 GiB");
+            continue;
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1064,7 +1094,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
@@ -1083,7 +1116,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)

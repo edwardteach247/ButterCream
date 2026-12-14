@@ -161,7 +161,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let seeks = seek_penalty(&file);
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(name, file, seeks, id));
     put(out, file)
 }
 
@@ -312,6 +312,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    path: String,
     file: std::fs::File,
     /// Best-effort read-ahead mapping (`20-tequila`, `LARP_DSTORAGE_PREFETCH`).
     #[cfg(windows)]
@@ -333,7 +334,7 @@ struct File {
 }
 
 impl File {
-    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+    fn new(path: String, file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         // Keep per-worker reopened handles enabled on SSDs and unknown volumes,
         // and only serialize through the shared handle on spinning HDDs (`Some(true)`).
         let hdd = seeks == Some(true);
@@ -359,6 +360,7 @@ impl File {
             None
         };
         Self {
+            path,
             file,
             #[cfg(windows)]
             mapping: prefetch::Mapping::default(),
@@ -1061,6 +1063,37 @@ fn caught(request: &Request, run: impl FnOnce() -> Result<Served, HRESULT>) -> R
     })
 }
 
+#[inline]
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.1 > 0 && b.1 > 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+#[inline]
+fn conflicts_with_running(l: &Lane, req: &QueuedRequest) -> bool {
+    if l.running.is_empty() {
+        return false;
+    }
+    let dst = req.address_destination();
+    let mem_src = if (req.options & MEMORY_SOURCE != 0) && !req.source.is_null() && req.source_size > 0 {
+        Some((req.source as usize, req.source_size as usize))
+    } else {
+        None
+    };
+    if dst.is_none() && mem_src.is_none() {
+        return false;
+    }
+    l.running.values().flatten().any(|&running_dst| {
+        dst.is_some_and(|d| ranges_overlap(d, running_dst))
+            || mem_src.is_some_and(|s| ranges_overlap(s, running_dst))
+    })
+}
+
+fn drop_unrun_command(command: Command) {
+    if let Command::Read(_, Some(into)) = command {
+        larp_gpu::mips::landed(into, false);
+    }
+}
+
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its oldest batch (`oldest`) or least-bytes lane (`fair`), preserving
@@ -1089,16 +1122,29 @@ impl Lanes {
             (clock[l.class], std::cmp::Reverse(l.class), within, seq)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
-        let eligible = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
-
-        let (_, winner_id, winner_seq, winner_staging) = self
+        let eligible_class = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
+        let mut saw_overlap = false;
+        let winner = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
-                eligible(req).then_some((key(l, *seq), id, *seq, staging_bytes(req)))
+                if !eligible_class(req) {
+                    return None;
+                }
+                if conflicts_with_running(l, req) {
+                    saw_overlap = true;
+                    return None;
+                }
+                Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
-            .min_by_key(|&(k, _, _, _)| k)?;
+            .min_by_key(|&(k, _, _, _)| k);
+        let Some((_, winner_id, winner_seq, winner_staging)) = winner else {
+            if saw_overlap {
+                self.starved = true;
+            }
+            return None;
+        };
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -1124,7 +1170,8 @@ impl Lanes {
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    (eligible(req) && fits(staging_bytes(req))).then_some((key(l, *seq), id))
+                    (eligible_class(req) && !conflicts_with_running(l, req) && fits(staging_bytes(req)))
+                        .then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -1565,12 +1612,15 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        drop_unrun_command(command);
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            drop(lanes);
+            drop_unrun_command(command);
+            return; // closed: dropped (a status releases its array; mip buffer landed false)
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
@@ -1590,6 +1640,8 @@ fn queue(this: QueueRef, command: Command) {
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
+        drop(lanes);
+        drop_unrun_command(command);
         return;
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
@@ -1775,25 +1827,55 @@ fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>
     }
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
-    let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
-    if let Some(next) = next {
-        request.prefetch_next(next);
-    }
-    let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out, records)?;
-            if bc == 0 && (options & ZLIB != 0) {
-                crate::exitgame::patch_inflated(&mut out[..n]);
+    let mut prefetched = false;
+    let mut decode = || -> Result<(), HRESULT> {
+        kept = None;
+        cache_bytes = None;
+        let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
+        if !prefetched {
+            prefetched = true;
+            if let Some(next) = next {
+                request.prefetch_next(next);
             }
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            } else if zlib_admit && zlib_ram_cache().accepts(n) {
-                cache_bytes = Some(Arc::from(&out[..n]));
-            }
-            Ok(n)
+        }
+        let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, &source, out, records)?;
+                if bc == 0 && (options & ZLIB != 0) {
+                    crate::exitgame::patch_inflated(&mut out[..n]);
+                }
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                } else if zlib_admit && zlib_ram_cache().accepts(n) {
+                    cache_bytes = Some(Arc::from(&out[..n]));
+                }
+                Ok(n)
+            })
         })
-    })?;
+    };
+    if let Err(hr) = decode() {
+        if hr != INVALID_DATA || options & MEMORY_SOURCE != 0 {
+            return Err(hr);
+        }
+        let path = source_path(request);
+        tracing::warn!(
+            path,
+            offset = request.offset,
+            source_size = request.source_size,
+            "dstorage: file bytes did not decode: retrying read once"
+        );
+        if let Err(hr) = decode() {
+            tracing::error!(
+                path,
+                offset = request.offset,
+                source_size = request.source_size,
+                "dstorage: file bytes failed to decode after retry: archive may be damaged; verify game files"
+            );
+            return Err(hr);
+        }
+        tracing::warn!(path, offset = request.offset, "dstorage: second read decoded cleanly");
+    }
     if let (Some(key), Some(bytes)) = (zlib_only_key, cache_bytes) {
         zlib_ram_cache().insert(key, bytes);
     }
@@ -1807,6 +1889,12 @@ fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+/// The archive path for a file-backed request.
+fn source_path(request: &Request) -> &str {
+    // SAFETY: caller only calls this when `MEMORY_SOURCE` is clear and `request.source` is valid.
+    &unsafe { &*request.source.cast::<Instance<File>>() }.state.path
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -2517,7 +2605,7 @@ mod queue_tests {
         let id = store::FileId::of("test.exe", &file).unwrap();
         let source = Instance::create(
             Object::new("dstorage file", &FILE_VTABLE),
-            File::new(file, None, Some(id)),
+            File::new("test.exe".to_owned(), file, None, Some(id)),
         );
         let mut destination = [0xa5u8; 16];
         let req = Request {

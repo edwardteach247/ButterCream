@@ -7476,6 +7476,39 @@ fn unregister_from<'a, S: 'a>(
     }
 }
 
+/// Drops and retires the host copy of an orphaned old alias-pool buffer
+/// (`03-gimzzy 70206f3`, `LARP_OLD_POOL`) without unregistering its title entry.
+pub(crate) fn drop_host_copy(start: u64, resource: usize) -> bool {
+    let (gone, drained) = {
+        let mut map = buffers_write();
+        let target = map.get(&(start, resource)).and_then(|entry| {
+            if entry.taken || entry.object.is_some() {
+                return None;
+            }
+            entry.shadow.as_ref().map(|s| (entry.end, s.clone()))
+        });
+        let gone = if let Some((end, shadow)) = target {
+            map.set_entry_shadow((start, resource), end, None, true);
+            crate::descriptor::stage::changed(start, end);
+            if let Some(rb) = shadow.readback() {
+                rb.invalidate_copy();
+            }
+            Some(shadow)
+        } else {
+            None
+        };
+        let drained = map.reclaim_dir_retired(false);
+        (gone, drained)
+    };
+    reap_dir_retired(drained);
+    if let Some(shadow) = gone {
+        crate::host::retire_release(0, shadow);
+        true
+    } else {
+        false
+    }
+}
+
 /// The title released it; lists that still hold its copy keep it alive, and
 /// any copy still stored in the table is retired outside `BUFFERS.write()`.
 pub(crate) fn unregister(resource: usize, start: u64) {

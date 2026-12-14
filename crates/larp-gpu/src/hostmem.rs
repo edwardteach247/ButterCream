@@ -229,7 +229,14 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        place,
+        bytes,
+        watched: 0,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -245,6 +252,27 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     }
 }
 
+/// Calls `crate::poolheap::destroyed(id)` when the host destroys `object`
+/// (`03-gimzzy 70206f3`, GPL-3.0-or-later). Uses a distinct private-data GUID
+/// so it never collides with `tag()`'s `KEY` on the same resource.
+pub(crate) fn watch(object: &ID3D12Object, id: u64) {
+    if id == 0 {
+        return;
+    }
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool: Pool::AliasPool,
+        place: Place::Card,
+        bytes: 0,
+        watched: id,
+    }));
+    // SAFETY: a COM object of ours; `IUnknown` owns the initial reference.
+    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+    // SAFETY: plain private-data attachment on a live D3D12 object.
+    let _ = unsafe { object.SetPrivateDataInterface(&WATCH_KEY, &unknown) };
+}
+
 /// A counted object's pool, place and bytes: private data of the object, a
 /// minimal COM object (its first field the table of `IUnknown`'s three
 /// methods) whose last release takes the bytes out.
@@ -255,6 +283,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    watched: u64,
 }
 
 #[repr(C)]
@@ -268,6 +297,8 @@ static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, re
 
 /// The key of a [`Tag`] in an object's private data.
 const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
+/// Separate private-data key for [`watch`] lifetime observers.
+const WATCH_KEY: GUID = GUID::from_u128(0x7c19_5e42_a8b3_4f01_9d64_3a2b_8e7c_1504);
 
 impl Tag {
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
@@ -295,9 +326,14 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `tag`/`watch`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.bytes != 0 {
+                sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            }
+            if tag.watched != 0 {
+                crate::poolheap::destroyed(tag.watched);
+            }
         }
         left
     }
@@ -314,6 +350,11 @@ pub(crate) struct Account {
 }
 
 impl Account {
+    /// Card-side bytes accounted to `pool`.
+    pub(crate) fn card_bytes(&self, pool: Pool) -> u64 {
+        self.pools[pool as usize][Place::Card as usize]
+    }
+
     /// What the layer took at `place`: its pools and its heaps' free space.
     pub(crate) fn total(&self, place: Place) -> u64 {
         self.pools.iter().map(|p| p[place as usize]).sum::<u64>() + self.free[place as usize]

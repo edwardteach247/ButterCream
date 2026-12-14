@@ -591,6 +591,12 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Count of live recording lists and retired staged views waiting on them (`03-gimzzy 70206f3`).
+pub(crate) fn held_back() -> (usize, usize) {
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    (order.live.len(), order.ended.len())
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).

@@ -65,7 +65,8 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        let aniso = !point_1x && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -196,5 +197,21 @@ mod anisotropy_tests {
         assert_eq!(raised(16, true, Some(8)), 16);
         assert_eq!(raised(1, true, Some(16)), 1);
         assert_eq!(raised(4, false, Some(16)), 4);
+    }
+
+    #[test]
+    fn aniso_point_1x_stays_point_filter_not_anisotropic() {
+        let mut words = [0u32; 27];
+        words[1] = 2; // mag: ANISO_POINT
+        words[2] = 2; // min: ANISO_POINT
+        words[3] = 1; // mip: point
+        words[13] = 1; // anisotropy: 1x
+        let desc = super::console(&words);
+        assert_eq!(desc.Filter.0, 0x0, "1x ANISO_POINT should map to MIN_MAG_MIP_POINT");
+        assert_eq!(desc.MaxAnisotropy, 1);
+
+        words[13] = 4; // anisotropy: 4x -> genuinely anisotropic
+        let desc4 = super::console(&words);
+        assert_eq!(desc4.Filter.0, 0x55, "4x ANISO_POINT should map to ANISOTROPIC");
     }
 }

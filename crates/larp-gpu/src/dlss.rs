@@ -405,6 +405,7 @@ pub fn external_active() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::mips::frame_reset();
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);

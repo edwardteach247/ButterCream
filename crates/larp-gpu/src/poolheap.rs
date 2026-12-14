@@ -58,7 +58,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -152,15 +152,19 @@ unsafe impl Send for State {}
 
 impl State {
     /// The layouts of placements before `placement`, and of reservations
-    /// not in `live`, are replaced.
-    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
+    /// not in `live`, are replaced. Returns replaced heaps to demote to
+    /// `Priority::Minimum` outside `STATE` lock (`03-gimzzy 70206f3`).
+    fn replace(&mut self, placement: u64, live: &[(usize, usize)]) -> Vec<ID3D12Heap> {
+        let mut demote = Vec::new();
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
             let mut heaps = l.heaps;
             if let Some(twin_heap) = l.twin_heap {
                 heaps.push(twin_heap);
             }
+            demote.extend(heaps.iter().cloned());
             self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0 });
         }
+        demote
     }
 
     /// Takes the replaced layouts with nothing placed in their heaps
@@ -209,6 +213,137 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// [`replaced_due`] goes by without the lock.
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Frame-reset old alias-pool orphan reclamation (`03-gimzzy 70206f3`, GPL-3.0-or-later):
+/// 60 frames after the title gives back an alias-pool reservation, drop host copies
+/// still sitting in that dead pool (`LARP_OLD_POOL=0` disables); at 300 frames, log
+/// any resources still holding old pool heaps.
+const OLD_EMPTY: u64 = 60;
+const OLD_LOOK: u64 = 300;
+static OLD: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+static OLD_SINCE: AtomicU64 = AtomicU64::new(0);
+static OLD_EMPTIED: AtomicBool = AtomicBool::new(false);
+static ALIVE_ID: AtomicU64 = AtomicU64::new(1);
+static ALIVE: Mutex<BTreeMap<u64, (u64, String)>> = Mutex::new(BTreeMap::new());
+
+fn old_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_OLD_POOL")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn demote_heaps(heaps: &[ID3D12Heap]) {
+    if heaps.is_empty() {
+        return;
+    }
+    if let Some(host) = crate::host::host() {
+        for heap in heaps {
+            crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Minimum);
+        }
+    }
+}
+
+/// Called by `regions::own` when the title releases an old alias-pool reservation.
+pub(crate) fn given_back(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let items: Vec<(usize, usize, bool)> = {
+        let g = state();
+        let Some(s) = g.as_ref() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for &(from, to) in ranges {
+            for (&addr, m) in s.members.range(from..to) {
+                out.push((addr, m.object, m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER));
+            }
+        }
+        out
+    };
+    if items.is_empty() {
+        return;
+    }
+    OLD.lock().unwrap_or_else(|e| e.into_inner()).extend(items);
+    OLD_EMPTIED.store(false, Relaxed);
+    OLD_SINCE.store(crate::frame::current().max(1), Relaxed);
+}
+
+/// Called from `hostmem::watch` when a pool-placed host resource is destroyed.
+pub(crate) fn destroyed(id: u64) {
+    ALIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// Called once per frame from `frame.rs` to reclaim orphaned old alias-pool copies.
+pub(crate) fn old_pool_tick() {
+    let since = OLD_SINCE.load(Relaxed);
+    if since == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if !OLD_EMPTIED.load(Relaxed) && frame >= since.saturating_add(OLD_EMPTY) {
+        OLD_EMPTIED.store(true, Relaxed);
+        let candidates = std::mem::take(&mut *OLD.lock().unwrap_or_else(|e| e.into_inner()));
+        let left_behind: Vec<(usize, usize, bool)> = {
+            let g = state();
+            let Some(s) = g.as_ref() else {
+                return;
+            };
+            candidates
+                .into_iter()
+                .filter(|&(addr, obj, _)| {
+                    s.members.get(&addr).is_some_and(|m| m.object == obj)
+                        && crate::regions::pool_range_of(addr).is_none()
+                })
+                .collect()
+        };
+        if !left_behind.is_empty() && old_pool_on() {
+            let (mut bufs, mut texs) = (0usize, 0usize);
+            for (addr, obj, is_buf) in left_behind {
+                if is_buf {
+                    if crate::shadow::drop_host_copy(addr as u64, obj) {
+                        bufs += 1;
+                    }
+                } else if crate::resource::drop_host_copy(obj) {
+                    texs += 1;
+                }
+            }
+            if bufs > 0 || texs > 0 {
+                tracing::info!(
+                    buffers = bufs,
+                    textures = texs,
+                    "alias pool: released orphaned host copies 60 frames after frame reset (LARP_OLD_POOL)"
+                );
+            }
+        }
+    }
+    if frame >= since.saturating_add(OLD_LOOK) {
+        OLD_SINCE.store(0, Relaxed);
+        let cur = crate::regions::pool_placements();
+        let old_alive: Vec<String> = ALIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|(p, _)| *p != cur)
+            .take(8)
+            .map(|(_, d)| d.clone())
+            .collect();
+        if !old_alive.is_empty() {
+            let alias_mb = crate::hostmem::now().card_bytes(crate::hostmem::Pool::AliasPool) >> 20;
+            let (live_lists, ended_views) = crate::descriptor::stage::held_back();
+            tracing::debug!(
+                old_resources = old_alive.len(),
+                alias_mb,
+                live_lists,
+                ended_views,
+                sample = ?old_alive,
+                "alias pool: resources from prior placement still alive 300 frames after reset"
+            );
+        }
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -353,14 +488,19 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
         return None;
     }
-    let (ended, heaps) = {
+    let (ended, heaps, demote) = {
         let mut g = state();
         let s = g.as_mut()?;
-        s.replace(placement, &crate::regions::pool_ranges());
+        let demote = s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (
+            ended,
+            s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>(),
+            demote,
+        )
     };
+    demote_heaps(&demote);
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
 }
@@ -421,7 +561,17 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            use windows::core::Interface;
+            if let Ok(obj) = resource.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Object>() {
+                let id = ALIVE_ID.fetch_add(1, Relaxed);
+                let desc = unsafe { resource.GetDesc() };
+                let label = format!("{:?} {}x{} f{}", desc.Dimension.0, desc.Width, desc.Height, desc.Format.0);
+                ALIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (crate::regions::pool_placements(), label));
+                crate::hostmem::watch(&obj, id);
+            }
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
@@ -458,7 +608,8 @@ fn ensure_layout(s: &mut State, range: (usize, usize), placement: u64) -> Option
         // The layouts of placements before this one, and of reservations the
         // title freed, are replaced: a submission has their heaps let go.
         let live = crate::regions::pool_ranges();
-        s.replace(placement, &live);
+        let demote = s.replace(placement, &live);
+        demote_heaps(&demote);
         s.publish();
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {

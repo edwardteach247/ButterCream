@@ -208,9 +208,9 @@ RWTexture2D<float4> g_dst : register(u0);
 
 float3 sanitize(float3 c) {
     return float3(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0
+        (c.r > 0.0) ? min(c.r, 16384.0) : 0.0,
+        (c.g > 0.0) ? min(c.g, 16384.0) : 0.0,
+        (c.b > 0.0) ? min(c.b, 16384.0) : 0.0
     );
 }
 
@@ -243,9 +243,10 @@ float3 from_work(float3 t, float max_linear) {
     float u = min(tm, 0.9999);
     float u2 = u * u;
     float m = u2 / max(1.0 - u2, 1e-4);
-    // Bound linear peak relative to local neighborhood so highlights never
-    // spike near the Reinhard asymptote into bloom blowups or fireflies.
-    m = min(m, max_linear * 1.25 + 0.25);
+    // Bound linear peak relative to local neighborhood and strictly below
+    // 32768.0 so R16G16B16A16_FLOAT (max 65504.0) never overflows to +Inf
+    // into sunlit bloom/auto-exposure flashbang whiteouts.
+    m = min(min(m, max_linear * 1.25 + 0.25), 32767.0);
     return t * (m / tm);
 #else
     return saturate(t);
