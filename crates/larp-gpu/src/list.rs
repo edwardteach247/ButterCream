@@ -1527,6 +1527,40 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Work of another API's that has to run on the queue between two places of
+/// list `this` (`crate::nr`): finalizes any Phase 19B parallel-encoded split
+/// chunks and pending MDEI draws first, then cuts the recording here so `job`
+/// runs on the host queue right after the first half (`crate::host`).
+pub(crate) fn cut_for_queue(this: This, job: crate::host::QueueJob) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    exit_split_mode(list);
+    resolve_pending_parts(list);
+    flush_pending_mdei(list);
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    let Some(fresh) = fresh_list(current.alloc_kind()) else {
+        return false;
+    };
+    let open = crate::query::hand_over(current);
+    current.set_queue_job(job);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: PartHost::Ready(done, None) });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state.borrow_mut().replay(host);
+        crate::query::take_over(host, open);
+    }
+    true
+}
+
 /// The memory value waits have named, as the 8-byte words they read: a
 /// bottom-of-pipe value write into one of them ends its host list
 /// ([`end_at_write`]). The title waits for values in slots it keeps for

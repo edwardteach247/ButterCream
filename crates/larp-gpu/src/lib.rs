@@ -97,6 +97,8 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod mvfg;
+pub mod nr;
+pub mod rr;
 pub mod capture;
 pub mod screenshot;
 pub mod console;

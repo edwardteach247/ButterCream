@@ -153,6 +153,8 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    max_render: [u32; 2],
+    reset_next: AtomicBool,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -323,7 +325,17 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                context: Mutex::new(context),
+                max_render: title.max_render,
+                reset_next: AtomicBool::new(false),
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -380,6 +392,38 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// The upscaler's colour, depth and motion vectors for DLSS 5 Neural Rendering
+/// (`crate::nr::before_upscale`), each in the state the title's barriers left it in.
+fn neural(title: &DispatchUpscale, ctx_flags: u32, title_list: This) {
+    let named = title.resources.map(|r| r.resource as This);
+    let mut frame = None;
+    crate::list::with_state(title_list, |list, _| {
+        let input = |i: usize| {
+            crate::dlss::input_resource(list, named[i]).map(|r| crate::nr::Input {
+                resource: r.clone(),
+                state: legacy_state(title.resources[i].state),
+            })
+        };
+        let Some(colour) = input(0) else { return };
+        frame = Some(crate::nr::Upscaled {
+            colour,
+            depth: input(1),
+            motion: input(2),
+            motion_scale: normalized_motion_scale(title.vectors_scale, title.render),
+            depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+            reset: title.reset != 0,
+        });
+    });
+    if let Some(frame) = frame {
+        crate::nr::before_upscale(title_list, frame);
+    }
+}
+
+fn normalized_motion_scale(scale: [f32; 2], render: [u32; 2]) -> [f32; 2] {
+    let over = |s: f32, n: u32| if n == 0 { s } else { s / n as f32 };
+    [over(scale[0], render[0]), over(scale[1], render[1])]
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -394,6 +438,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         return ffx::ERROR;
     };
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    if crate::nr::on() {
+        neural(&title, ctx_flags, title_list);
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -418,30 +465,164 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut denoised_colour: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
+        let mut rr_replaced_upscaler = false;
         if missing.is_empty() {
-            let mut d = title;
-            d.header.next = std::ptr::null_mut();
             crate::barriers::loom_work(list);
             list.mark_gpu_work();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
+            // Optional AMD FSR Ray Regeneration or WrongGPU DLSS-RR Preset F (`crate::rr`).
+            if let Some(backend) = crate::rr::active_backend() {
+                let colour_res = host[0].unwrap();
+                let depth_res = host[1].unwrap();
+                let motion_res = host[2].unwrap();
+                let output_res = host[OUTPUT].unwrap();
+                let stated_legacy = |i: usize| {
+                    let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    legacy_state(s)
                 };
+                if let Some(guides) = crate::rr::gather(list, title.render, ctx_flags, Some(colour_res)) {
+                    let rr_params = crate::rr::DispatchParams {
+                        colour: colour_res,
+                        depth: depth_res,
+                        motion: motion_res,
+                        output: output_res,
+                        colour_state: stated_legacy(0),
+                        depth_state: stated_legacy(1),
+                        motion_state: stated_legacy(2),
+                        output_state: stated_legacy(OUTPUT),
+                        render: title.render,
+                        upscale: title.upscale,
+                        jitter: title.jitter,
+                        vectors_scale: title.vectors_scale,
+                        planes: title.planes,
+                        fov: title.fov,
+                        ctx_flags,
+                        reset: title.reset != 0,
+                    };
+                    match backend {
+                        crate::rr::Backend::WrongGpu => {
+                            crate::cardzones::own(list, "layer: WrongGPU DLSS-RR");
+                            match crate::rr::wronggpu::evaluate(list, &rr_params, &guides) {
+                                Ok(true) => {
+                                    crate::rr::eval_succeeded();
+                                    crate::rr::took(true);
+                                    rr_replaced_upscaler = true;
+                                    result = Some(ffx::OK);
+                                }
+                                Ok(false) => {
+                                    crate::rr::took(false);
+                                }
+                                Err(why) => {
+                                    crate::rr::eval_failed(&why);
+                                    crate::rr::took(false);
+                                }
+                            }
+                        }
+                        crate::rr::Backend::FsrRr => {
+                            crate::cardzones::own(list, "layer: AMD FSR Ray Regeneration");
+                            match crate::rr::fsr_rr::denoise(list, &rr_params, &guides) {
+                                Ok(clean) => {
+                                    crate::rr::eval_succeeded();
+                                    crate::rr::took(true);
+                                    denoised_colour = Some(clean);
+                                }
+                                Err(why) => {
+                                    crate::rr::eval_failed(&why);
+                                    crate::rr::took(false);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    crate::rr::took(false);
+                }
+            } else {
+                crate::rr::took(false);
             }
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
-            if runtime.library == ffx::Library::Amd {
-                d.pre_exposure = effective_pre_exposure(d.pre_exposure, host[3].is_some());
+
+            // Optional WrongGPU DLSS Model M Super Resolution (pairs with FSR-RR or runs solo).
+            if !rr_replaced_upscaler && crate::rr::wronggpu_sr::active() {
+                let stated_legacy = |i: usize| {
+                    let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    legacy_state(s)
+                };
+                let (colour_res, colour_state) = match denoised_colour.as_ref() {
+                    Some(clean) => (clean, 0x40u32 | 0x80u32),
+                    None => (host[0].unwrap(), stated_legacy(0)),
+                };
+                let exp_opt = host[3].map(|e| (e, stated_legacy(3)));
+                let sr_params = crate::rr::DispatchParams {
+                    colour: colour_res,
+                    depth: host[1].unwrap(),
+                    motion: host[2].unwrap(),
+                    output: host[OUTPUT].unwrap(),
+                    colour_state,
+                    depth_state: stated_legacy(1),
+                    motion_state: stated_legacy(2),
+                    output_state: stated_legacy(OUTPUT),
+                    render: title.render,
+                    upscale: title.upscale,
+                    jitter: title.jitter,
+                    vectors_scale: title.vectors_scale,
+                    planes: title.planes,
+                    fov: title.fov,
+                    ctx_flags,
+                    reset: title.reset != 0 || runtime.reset_next.load(Relaxed),
+                };
+                crate::cardzones::own(list, "layer: WrongGPU Model M");
+                match crate::rr::wronggpu_sr::evaluate(
+                    list,
+                    &sr_params,
+                    exp_opt,
+                    title.pre_exposure,
+                    title.frame_ms,
+                    runtime.max_render,
+                ) {
+                    Ok(true) => {
+                        runtime.reset_next.store(false, Relaxed);
+                        rr_replaced_upscaler = true;
+                        result = Some(ffx::OK);
+                    }
+                    Ok(false) => {}
+                    Err(why) => {
+                        tracing::warn!(why, "WrongGPU Model M failed this frame; falling back to AMD FSR");
+                    }
+                }
             }
-            crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+
+            if !rr_replaced_upscaler {
+                let mut d = title;
+                d.header.next = std::ptr::null_mut();
+                d.command_list = list.list.as_raw();
+                for (i, resource) in d.resources.iter_mut().enumerate() {
+                    let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    *resource = if i == 0
+                        && let Some(ref clean) = denoised_colour
+                    {
+                        ffx::resource(clean, ffx::STATE_COMPUTE_READ)
+                    } else {
+                        match host[i] {
+                            Some(h) => ffx::resource(h, stated),
+                            None => ffx::Resource::NONE,
+                        }
+                    };
+                }
+                let sharpness = crate::sharpen::strength();
+                d.sharpen = u8::from(sharpness > 0.0);
+                d.sharpness = sharpness;
+                if runtime.library == ffx::Library::Amd {
+                    d.pre_exposure = effective_pre_exposure(d.pre_exposure, host[3].is_some());
+                }
+                if runtime.reset_next.swap(false, Relaxed) {
+                    d.reset = 1;
+                }
+                crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
+                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

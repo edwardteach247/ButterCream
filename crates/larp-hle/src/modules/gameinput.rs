@@ -1162,6 +1162,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     use std::sync::atomic::AtomicBool;
     const F2: u8 = 0x71;
+    const F6: u8 = 0x75;
     const F9: u8 = 0x78;
     const F11: u8 = 0x7A;
     const F12: u8 = 0x7B;
@@ -1184,6 +1185,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     static CORNER_R: AtomicBool = AtomicBool::new(false);
     static CORNER_B: AtomicBool = AtomicBool::new(false);
     static F2_HELD: AtomicBool = AtomicBool::new(false);
+    static F6_HELD: AtomicBool = AtomicBool::new(false);
     static F11_HELD: AtomicBool = AtomicBool::new(false);
     static F12_HELD: AtomicBool = AtomicBool::new(false);
     static CLIP_HELD: AtomicBool = AtomicBool::new(false);
@@ -1195,6 +1197,13 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let f2 = has(F2);
     if F2_HELD.swap(f2, Ordering::Relaxed) != f2 && f2 {
         larp_gpu::overlay::perf::toggle_advisor();
+    }
+
+    // F6 DLSS 5 Neural Rendering live toggle (only captured when LARP_NR is loaded)
+    let nr_loaded = larp_gpu::nr::is_loaded();
+    let f6 = nr_loaded && has(F6);
+    if F6_HELD.swap(f6, Ordering::Relaxed) != f6 && f6 {
+        larp_gpu::nr::toggle_live();
     }
 
     // F12 file screenshot (.png + HDR .jxr)
@@ -1267,6 +1276,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
     keys.retain(|k| {
         !matches!(k.virtual_key, F2 | F9 | F12)
+            && !(nr_loaded && k.virtual_key == F6)
             && !(clip && k.virtual_key == KEY_2)
             && !(profile_take && k.virtual_key == F11)
     });

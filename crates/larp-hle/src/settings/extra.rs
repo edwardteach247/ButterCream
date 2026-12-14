@@ -19,6 +19,8 @@ pub(super) enum Store {
     Menu,
     /// `controls.ini`, by its key.
     Controls,
+    /// `dlssnr-amd.ini` beside `kgnr.dll` (`LARP_NR`, DLSS 5 Neural Rendering).
+    NrIni,
 }
 
 /// A row the layer takes at its next start.
@@ -127,6 +129,49 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
         first: Some("--card-budget"),
     },
+    Start { key: "nr_enabled", store: Store::NrIni, values: ON_OFF, first: None },
+    Start {
+        key: "nr_style",
+        store: Store::NrIni,
+        values: &[("0", "Standard"), ("1", "Natural"), ("2", "Cinematic")],
+        first: None,
+    },
+    Start {
+        key: "nr_intensity",
+        store: Store::NrIni,
+        values: &[("0.50", "0.50"), ("0.75", "0.75"), ("1.00", "1.00"), ("1.15", "1.15"), ("1.25", "1.25"), ("1.50", "1.50"), ("1.75", "1.75"), ("2.00", "2.00")],
+        first: None,
+    },
+    Start {
+        key: "nr_structure",
+        store: Store::NrIni,
+        values: &[("0.50", "0.50"), ("0.75", "0.75"), ("1.00", "1.00"), ("1.15", "1.15"), ("1.25", "1.25"), ("1.50", "1.50")],
+        first: None,
+    },
+    Start {
+        key: "nr_tone",
+        store: Store::NrIni,
+        values: &[("0.00", "0.00"), ("0.20", "0.20"), ("0.40", "0.40"), ("0.60", "0.60"), ("0.80", "0.80"), ("1.00", "1.00")],
+        first: None,
+    },
+    Start {
+        key: "nr_skin",
+        store: Store::NrIni,
+        values: &[("0.25", "Soft (0.25)"), ("0.50", "Natural (0.50)"), ("-1.00", "Match Scene")],
+        first: None,
+    },
+    Start {
+        key: "nr_color",
+        store: Store::NrIni,
+        values: &[("0.75", "0.75"), ("0.85", "0.85"), ("0.95", "0.95"), ("1.00", "1.00"), ("1.15", "1.15")],
+        first: None,
+    },
+    Start {
+        key: "nr_scale",
+        store: Store::NrIni,
+        values: &[("0.65", "65% (Fastest)"), ("0.75", "75% (Balanced)"), ("0.85", "85% (Sharp)"), ("1.00", "100% (Full)")],
+        first: None,
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -195,9 +240,13 @@ fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     let o = &STARTS[i];
+    if o.key == "nr_enabled" {
+        return usize::from(!larp_gpu::nr::live_enabled());
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
+        Store::NrIni => nr_ini_value(o.key),
     }
     .or_else(|| {
         if !super::sync::enabled() {
@@ -214,6 +263,13 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         }
         Some(trimmed.to_ascii_lowercase())
     });
+    if o.store == Store::NrIni
+        && let Some(raw) = kept.as_deref()
+        && let Ok(parsed) = raw.parse::<f32>()
+        && let Some(idx) = o.values.iter().position(|(v, _)| v.parse::<f32>().is_ok_and(|f| (f - parsed).abs() < 0.015))
+    {
+        return idx;
+    }
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
 }
 
@@ -242,12 +298,26 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key == "nr_enabled" {
+        larp_gpu::nr::set_live_enabled(value == "1");
+        s.sync.record(o.key, value);
+        return;
+    }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
+        }
+        Store::NrIni => {
+            if let Err(e) = set_nr_ini_value(o.key, value) {
+                println!("settings       menu: dlssnr-amd.ini not written ({e})");
+            } else {
+                println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+            }
+            s.sync.record(o.key, value);
+            return;
         }
     }
     s.sync.record(o.key, value);
@@ -291,6 +361,131 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+}
+
+// ---------------------------------------------------------- dlssnr-amd.ini
+
+fn nr_ini_keys(key: &str) -> Option<(&'static str, &'static str)> {
+    match key {
+        "nr_style" => Some(("Style", "NRStyle")),
+        "nr_intensity" => Some(("Intensity", "NRIntensity")),
+        "nr_structure" => Some(("LocalStructure", "NRLocalStructure")),
+        "nr_tone" => Some(("LocalTone", "NRLocalTone")),
+        "nr_skin" => Some(("SkinStructure", "NRSkinStructure")),
+        "nr_color" => Some(("ColourStrength", "NRColorStrength")),
+        "nr_scale" => Some(("WorkingScale", "NRResolutionScale")),
+        _ => None,
+    }
+}
+
+fn ini_read_section_key(text: &str, target_section: &str, target_key: &str) -> Option<String> {
+    let mut section = String::new();
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{FEFF}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(name) = rest.strip_suffix(']')
+        {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        if section != target_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(target_key)
+        {
+            let v = v.split([';', '#']).next().unwrap_or("").trim();
+            if !v.is_empty() {
+                found = Some(v.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn ini_set_section_key(text: &str, target_section: &str, target_key: &str, value: &str, spaced: bool) -> String {
+    let sep = if spaced { " = " } else { "=" };
+    let new_line = format!("{target_key}{sep}{value}");
+    let mut out: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut saw_section = false;
+    let mut replaced = false;
+    for raw in text.lines() {
+        let stripped = raw.trim_end_matches('\r');
+        let line = stripped.trim().trim_start_matches('\u{FEFF}');
+        if let Some(rest) = line.strip_prefix('[')
+            && let Some(name) = rest.strip_suffix(']')
+        {
+            if section == target_section && !replaced {
+                out.push(new_line.clone());
+                replaced = true;
+            }
+            section = name.trim().to_ascii_lowercase();
+            if section == target_section {
+                saw_section = true;
+            }
+            out.push(stripped.to_owned());
+            continue;
+        }
+        if section == target_section
+            && !line.is_empty()
+            && !line.starts_with(';')
+            && !line.starts_with('#')
+            && let Some((k, _)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(target_key)
+        {
+            if !replaced {
+                out.push(new_line.clone());
+                replaced = true;
+            }
+            continue;
+        }
+        out.push(stripped.to_owned());
+    }
+    if saw_section && !replaced {
+        out.push(new_line);
+    }
+    out.join("\r\n") + "\r\n"
+}
+
+fn nr_ini_value(key: &str) -> Option<String> {
+    let path = larp_gpu::nr::ini_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let (dlss_key, reno_key) = nr_ini_keys(key)?;
+    let reno_on = ini_read_section_key(&text, "renodx", "Enabled")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    if reno_on {
+        ini_read_section_key(&text, "renodx", reno_key)
+            .or_else(|| ini_read_section_key(&text, "dlssnr", dlss_key))
+    } else {
+        ini_read_section_key(&text, "dlssnr", dlss_key)
+    }
+}
+
+fn set_nr_ini_value(key: &str, value: &str) -> std::io::Result<()> {
+    let Some(path) = larp_gpu::nr::ini_path() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "LARP_NR not set"));
+    };
+    let text = std::fs::read_to_string(&path)?;
+    let Some((dlss_key, reno_key)) = nr_ini_keys(key) else {
+        return Ok(());
+    };
+    let mut updated = ini_set_section_key(&text, "dlssnr", dlss_key, value, false);
+    let reno_val = if key == "nr_color" && value.parse::<f32>().is_ok_and(|f| f > 1.0) {
+        "1.00"
+    } else {
+        value
+    };
+    updated = ini_set_section_key(&updated, "renodx", reno_key, reno_val, true);
+    if key == "nr_skin" && value != "-1.00" {
+        updated = ini_set_section_key(&updated, "dlssnr", "AutoMask", "true", false);
+        updated = ini_set_section_key(&updated, "renodx", "NRAutoMask", "1", true);
+    }
+    std::fs::write(&path, updated)
 }
 
 // ---------------------------------------------------------------- restart

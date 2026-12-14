@@ -406,6 +406,7 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    crate::rr::reset_guides(None);
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::clear();
@@ -794,10 +795,150 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+/// Alternate NGX core for DLSS Frame Generation on AMD RDNA 3/4 GPUs (`nvngx.dll_dlssg_host.dll` from d4r).
+static FG_NGX: OnceLock<Result<(Ngx, String), String>> = OnceLock::new();
 
 /// NGX, once [`prepare`] made it ready.
+#[allow(dead_code)]
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
+}
+
+/// NGX core for DLSS Frame Generation: native NVIDIA driver NGX when available, else
+/// `nvngx.dll_dlssg_host.dll` (d4r's Windows DXIL host for `nvngx_dlssg.dll` on AMD RDNA 3/4).
+pub(crate) fn fg_ngx() -> Option<&'static Ngx> {
+    if let Some(native) = NGX.get() {
+        return Some(native);
+    }
+    if !fg_host_wanted() || crate::host::host().is_none() {
+        return None;
+    }
+    FG_NGX.get_or_init(load_fg_host).as_ref().ok().map(|(ngx, _)| ngx)
+}
+
+fn fg_host_wanted() -> bool {
+    std::env::var("LARP_DLSSG").is_ok_and(|v| v.trim() == "1")
+}
+
+pub(crate) fn fg_host_error() -> Option<String> {
+    if NGX.get().is_some() {
+        return None;
+    }
+    if !fg_host_wanted() {
+        return Some("NGX is not ready, and DLSS-G through d4r is off (set LARP_DLSSG=1)".to_owned());
+    }
+    FG_NGX.get().and_then(|r| r.as_ref().err().cloned())
+}
+
+fn fg_host_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_path) = std::env::var("LARP_DLSSG_HOST_PATH") {
+        let p = std::path::PathBuf::from(env_path.trim());
+        if p.is_file() {
+            out.push(p);
+        } else if !p.as_os_str().is_empty() {
+            out.push(p.join("nvngx.dll_dlssg_host.dll"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        out.push(dir.join("d4r").join("fg").join("dlssg").join("nvngx.dll_dlssg_host.dll"));
+        out.push(dir.join("dlssg").join("nvngx.dll_dlssg_host.dll"));
+    }
+    out
+}
+
+fn load_fg_host() -> Result<(Ngx, String), String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
+    let path = fg_host_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "no nvngx.dll_dlssg_host.dll in bin\\d4r\\fg\\dlssg\\ or LARP_DLSSG_HOST_PATH".to_owned())?;
+    let w = wide(&path.display().to_string());
+    // SAFETY: terminated UTF-16 path; altered search path lets dlssg_host find its own ini & nvngx_dlssg.dll.
+    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        return Err(format!("could not load {}", path.display()));
+    }
+    let module = module as usize;
+    let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
+    let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
+    let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
+    let destroy = export(module, c"NVSDK_NGX_D3D12_DestroyParameters")?;
+    let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
+    let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
+    let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    // SAFETY: standard NGX D3D12 export signatures implemented by nvngx.dll_dlssg_host.dll.
+    let (init, get_capability, allocate, destroy, create, evaluate, release): (
+        InitProjectId,
+        GetParams,
+        GetParams,
+        DestroyParams,
+        CreateFeature,
+        EvaluateFeature,
+        ReleaseFeature,
+    ) = unsafe {
+        (
+            std::mem::transmute::<usize, InitProjectId>(init),
+            std::mem::transmute::<usize, GetParams>(get_capability),
+            std::mem::transmute::<usize, GetParams>(allocate),
+            std::mem::transmute::<usize, DestroyParams>(destroy),
+            std::mem::transmute::<usize, CreateFeature>(create),
+            std::mem::transmute::<usize, EvaluateFeature>(evaluate),
+            std::mem::transmute::<usize, ReleaseFeature>(release),
+        )
+    };
+    let folder = path.parent().map(|d| d.display().to_string());
+    let paths: &'static [*const u16] = Box::leak(
+        folder.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+    );
+    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
+        paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
+        path_count: paths.len() as u32,
+        internal: std::ptr::null_mut(),
+        log: log.then_some(ngx_log as LogCallback),
+        log_level: u32::from(log),
+        other_sinks_off: false,
+    }));
+    let data = wide(&std::env::temp_dir().to_string_lossy());
+    const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+    // SAFETY: terminated strings, live D3D12 host device, static CommonInfo.
+    let result = unsafe {
+        init(
+            PROJECT.as_ptr().cast(),
+            NGX_ENGINE_CUSTOM,
+            c"1.0".as_ptr().cast(),
+            data.as_ptr(),
+            host.device.as_raw(),
+            NGX_VERSION_API,
+            info,
+        )
+    };
+    if !succeeded(result) {
+        return Err(format!("dlssg_host init refused ({result:#x})"));
+    }
+    let layout = probe(allocate, destroy).ok_or("dlssg_host parameter maps have unknown layout")?;
+    let label = path.display().to_string();
+    tracing::info!(core = %label, layout = layout.name, "DLSS Frame Generation: loaded d4r dlssg_host on host D3D12");
+    Ok((
+        Ngx {
+            capability: get_capability,
+            allocate,
+            destroy,
+            create,
+            evaluate,
+            release,
+            layout,
+            preset: PRESET_M,
+            negate_jitter: false,
+            rr: false,
+            rr_preset: 0,
+        },
+        label,
+    ))
 }
 
 /// NGX's calls are not thread-safe: every one goes under this.
