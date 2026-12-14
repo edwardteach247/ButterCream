@@ -29,6 +29,8 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
+    /// Asking whether to apply or discard staged changes on F10 close (`Esc`/`B`).
+    pub(super) ask_close: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -65,76 +67,124 @@ struct Tab {
     sections: Vec<Section>,
 }
 
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
+/// 4 authored tabs; `Graphics` (index 2) is inserted automatically from
+/// `Page::Untested` settings grouped into 5 tiered sections, giving 5 clean
+/// single-purpose tabs (`Performance`, `Display`, `Graphics`, `Controls`, `System`).
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
-        "look.tab.display",
+        "Performance",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits"]),
-            ("look.section.language", &["language"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart", "*quit"]),
+            ("Upscaling", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "taa"]),
+            ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "+mfg_unlocker", "reflex", "antilag2", "sync_interval"]),
+            ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
+            ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
         ],
     ),
     (
-        "look.tab.controls",
+        "Display",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "+vehicle_auto_center"]),
-            ("look.section.pad", &["+prompts", "key_icons", "+ds_triggers"]),
+            ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
+            ("Image & HDR", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
+            ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("HUD", &["hud_scale", "hud_placement"]),
         ],
     ),
     (
-        "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
+        "Controls",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "fsr4_int8"]),
-            ("look.section.detail", &["taa", "texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
+            ("Mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+vehicle_auto_center"]),
+            ("Controller & Prompts", &["+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength"]),
         ],
     ),
     (
-        "look.tab.frames",
+        "System",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "dlss_mfg_unlock"]),
-            ("look.section.compat", &["mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
+            ("Menu & Language", &["language", "*style", "*see", "*text"]),
+            ("Session", &["exit_game", "*restart", "*quit"]),
         ],
     ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// Sections inside the unified `Graphics` page for `Page::Untested` settings.
+const GRAPHICS_SECTIONS: [&str; 5] = [
+    "Lighting & Reflections",
+    "Shadows & Ray Tracing",
+    "Water & Volumetrics",
+    "World & Detail",
+    "Advanced & LOD Distance",
+];
 
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
+/// Confirmed no-op title settings (no reader in the title binary).
+fn hidden_untested(key: &str) -> bool {
+    matches!(key, "desired_fps" | "graphics_quality_preset" | "texture_quality" | "sharpen_intensity")
+}
+
+/// GPU vendor filter: hides NVIDIA-only controls on non-NVIDIA cards and
+/// AMD-only controls on NVIDIA cards (`larp_gpu::vendor::vendor()`).
+fn hidden_for_vendor(key: &str, vendor_id: u32) -> bool {
+    const AMD: u32 = larp_gpu::vendor::AMD;
+    const NVIDIA: u32 = larp_gpu::vendor::NVIDIA;
+    if vendor_id == 0 {
+        return false;
+    }
+    let nvidia_only = matches!(
+        key,
+        "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "+mfg_unlocker" | "*heap" | "nvapi_cvv"
+    );
+    let amd_only = matches!(key, "antilag2" | "fsr4_int8");
+    (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD && vendor_id == NVIDIA)
+}
+
+fn graphics_section(key: &str) -> usize {
+    if key.starts_with("texture_distance_")
+        || key.starts_with("tex_")
+        || matches!(
+            key,
+            "manual_mip_bias"
+                | "texture_upgrades_a_frame"
+                | "texture_streaming_quality"
+                | "decoration_resolution_shift"
+                | "small_cull_threshold"
+                | "async_compute_enabled"
+                | "transfer_queues_enabled"
+                | "vrs_enabled"
+                | "map_msaa"
+                | "lens_flares_screen_res_div_exponent"
+                | "ssro_sample_count"
+        )
+    {
+        4
+    } else if key.contains("shadow") || key.starts_with("rt_") || key.starts_with("bvh") {
         1
     } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-    {
         2
+    } else if key.contains("lod")
+        || key.contains("texture")
+        || key.starts_with("grass")
+        || key.starts_with("tree")
+        || key.starts_with("vehicle")
+        || key.starts_with("ped")
+        || key.starts_with("weapon")
+        || key.starts_with("hair")
+        || key.starts_with("fur")
+        || key.starts_with("decal")
+        || key.starts_with("damage")
+        || key.starts_with("imposter")
+        || key.starts_with("deepsurface")
+        || key.starts_with("tessellation")
+        || key.starts_with("pom_")
+        || key.starts_with("timecycle")
+    {
+        3
     } else {
         0
     }
 }
 
-/// The tabs with the options there are, every option in one of them.
+/// The 5 tabs with every relevant option placed cleanly in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
+    let vendor_id = larp_gpu::vendor::vendor();
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -148,6 +198,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
+                            if let Some(o) = find(k) {
+                                placed[o] = true;
+                            }
+                            if hidden_for_vendor(k, vendor_id) {
+                                return None;
+                            }
                             if k == "*style" {
                                 return Some(Item::Style);
                             }
@@ -173,7 +229,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Console);
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
                             Some(Item::Opt(o))
                         })
                         .collect(),
@@ -181,20 +236,27 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
-    // Tested options this layout does not name: under "Other" in the first tab.
+    // Tested options not explicitly listed: under "Other" in Display.
     let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && !hidden_for_vendor(s.opts[o].def.key, vendor_id))
         .map(Item::Opt)
         .collect();
-    tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
+    if !other.is_empty() {
+        tabs[1].sections.push(Section { title: "look.section.other", items: other });
+    }
+    // Unified Graphics tab inserted at index 2 (between Display and Controls).
+    let mut gfx_sections: Vec<Section> = GRAPHICS_SECTIONS
+        .iter()
+        .map(|&title| Section { title, items: Vec::new() })
+        .collect();
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
+        if opt.def.page == Page::Untested && !hidden_untested(opt.def.key) {
+            gfx_sections[graphics_section(opt.def.key)].items.push(Item::Opt(o));
         }
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    gfx_sections.retain(|sec| !sec.items.is_empty());
+    if !gfx_sections.is_empty() {
+        tabs.insert(2, Tab { name: "Graphics", sections: gfx_sections });
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -208,7 +270,41 @@ fn rows(tab: &Tab) -> Vec<Item> {
 }
 
 fn t(key: &str) -> &str {
-    larp_core::i18n::text(key)
+    larp_core::i18n::lookup(key).unwrap_or(key)
+}
+
+fn start_label(key: &str) -> String {
+    let loc = format!("look.start.{key}.label");
+    if let Some(found) = larp_core::i18n::lookup(&loc) {
+        return found.to_owned();
+    }
+    match key {
+        "panel_style" => "F9 bar style",
+        "panel_corner" => "F9 panel corner",
+        "panel_scale" => "F9 panel scale",
+        "panel_opacity" => "F9 panel opacity",
+        "panel_color" => "F9 panel color",
+        "panel_small_detail" => "F9 bar detail",
+        _ => key,
+    }
+    .to_owned()
+}
+
+fn start_about(key: &str) -> String {
+    let loc = format!("look.start.{key}.about");
+    if let Some(found) = larp_core::i18n::lookup(&loc) {
+        return found.to_owned();
+    }
+    match key {
+        "panel_style" => "Switches the compact F9 overlay between the dark-glass painted telemetry pill bar and the classic monospace text bar.",
+        "panel_corner" => "Chooses which corner of the screen the F9 performance panel sits in. Takes effect immediately.",
+        "panel_scale" => "Scales the F9 performance bar size and typography. Takes effect immediately.",
+        "panel_opacity" => "Adjusts the backdrop opacity behind the painted F9 performance bar. Takes effect immediately.",
+        "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
+        "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
+        _ => "",
+    }
+    .to_owned()
 }
 
 fn visible_indices(def: &larp_game::settings::Setting) -> Vec<usize> {
@@ -290,6 +386,17 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     let armed_restart = s.menu.note.as_deref() == Some(t("look.restart.again"));
     let armed_quit = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
+    // Staged changes confirmation on close: A/Enter applies, X/Space discards, B/Esc stays.
+    if s.menu.look.ask_close {
+        if act & CONFIRM != 0 {
+            menu::close(s);
+        } else if act & RESET != 0 {
+            menu::close_discard(s);
+        } else if act & BACK != 0 {
+            s.menu.look.ask_close = false;
+        }
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -444,7 +551,11 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        if menu::staged_count(s) > 0 {
+            s.menu.look.ask_close = true;
+        } else {
+            menu::close(s);
+        }
     }
 }
 
@@ -483,6 +594,8 @@ struct View {
     foot_note: Option<String>,
     pad: bool,
     ask_reset: bool,
+    ask_close: bool,
+    staged: usize,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
@@ -597,7 +710,7 @@ fn view(s: &State) -> View {
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
-                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        label: start_label(o.key),
                         value: values[at].clone(),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
@@ -648,7 +761,7 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                            let pending = opt.staged || (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
@@ -703,13 +816,14 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let live_start = matches!(o.key, "display_mode" | "prompts") || o.key.starts_with("panel_");
+            let mut notes = if live_start { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
             (
-                t(&format!("look.start.{}.label", o.key)).to_owned(),
-                t(&format!("look.start.{}.about", o.key)).to_owned(),
+                start_label(o.key),
+                start_about(o.key),
                 o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
                 notes,
             )
@@ -791,8 +905,10 @@ fn view(s: &State) -> View {
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
+    let staged = menu::staged_count(s);
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if staged > 0 => Some(format!("{staged} staged change(s) — close menu to apply in one batch")),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
@@ -811,6 +927,8 @@ fn view(s: &State) -> View {
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
+        ask_close: s.menu.look.ask_close,
+        staged,
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
@@ -1488,6 +1606,44 @@ fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
     foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
 }
 
+/// Paints the full-screen opaque Apply / Discard / Stay modal when closing F10 with staged changes.
+fn paint_close(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+    let help_font = (BODY_FACE, geo.px(25.0), 400);
+    let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
+    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    let big = (HEAD_FACE, geo.px(80.0), 400);
+    let title = "APPLY STAGED CHANGES?";
+    let body = format!(
+        "{} setting change(s) are staged and ready to apply in a single batch.",
+        v.staged.max(1)
+    );
+    let mut yy = 448.0;
+    for l in c.wrap(title, big, geo.s(960.0)) {
+        c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
+        yy += 86.0;
+    }
+    let ly = yy - 86.0 + 53.0;
+    c.gradient(
+        geo.x(480.0),
+        geo.y(ly),
+        geo.x(1130.0),
+        geo.y(ly) + geo.s(2.0).max(1.0),
+        PINK,
+        mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8),
+    );
+    let mut ty = ly + 45.0;
+    for l in c.wrap(&body, help_font, geo.s(660.0)) {
+        c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+        ty += 39.0;
+    }
+    let mut right = geo.x(1884.0);
+    right = foot_button(c, geo, right, foot_mid, "STAY", 'B', v.pad, foot_px);
+    right -= geo.s(36.0);
+    right = foot_button(c, geo, right, foot_mid, "DISCARD", 'X', v.pad, foot_px);
+    right -= geo.s(36.0);
+    foot_button(c, geo, right, foot_mid, "APPLY", 'A', v.pad, foot_px);
+}
+
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
@@ -1498,6 +1654,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     if v.ask_reset {
         paint_reset(&mut c, v, geo, w, h);
+        return Some((w, h, c.finish()));
+    }
+    if v.ask_close {
+        paint_close(&mut c, v, geo, w, h);
         return Some((w, h, c.finish()));
     }
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
@@ -1749,12 +1909,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn untested_tabs() {
-        assert_eq!(untested_tab("shadow_soft_shadows"), 1);
-        assert_eq!(untested_tab("rt_local_shadows"), 1);
-        assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
-        assert_eq!(untested_tab("lighting_quality"), 0);
+    fn graphics_sections_and_vendor_filter() {
+        assert_eq!(graphics_section("shadow_soft_shadows"), 1);
+        assert_eq!(graphics_section("rt_local_shadows"), 1);
+        assert_eq!(graphics_section("water_quality"), 2);
+        assert_eq!(graphics_section("tex_lod_scale_hd"), 4);
+        assert_eq!(graphics_section("grass_quality"), 3);
+        assert_eq!(graphics_section("lighting_quality"), 0);
+        assert!(hidden_untested("desired_fps"));
+        assert!(!hidden_untested("shadow_soft_shadows"));
+
+        assert!(hidden_for_vendor("reflex", larp_gpu::vendor::AMD));
+        assert!(!hidden_for_vendor("reflex", larp_gpu::vendor::NVIDIA));
+        assert!(hidden_for_vendor("antilag2", larp_gpu::vendor::NVIDIA));
+        assert!(!hidden_for_vendor("antilag2", larp_gpu::vendor::AMD));
+        assert!(!hidden_for_vendor("reflex", 0));
+    }
+
+    #[test]
+    fn close_modal_paints_over_menu() {
+        let mut v = sample(false);
+        v.ask_close = true;
+        v.staged = 3;
+        let (w, h, px) = paint(&v, 640, 360).expect("painted close modal");
+        assert_eq!(px.len(), (w * h) as usize);
+        assert!(px.iter().all(|p| p[3] == 255));
     }
 
     #[test]
@@ -1799,6 +1978,8 @@ mod tests {
             foot_note: Some("pending".into()),
             pad: false,
             ask_reset,
+            ask_close: false,
+            staged: 0,
             see: 20,
             text: 1.0,
             words: Words {

@@ -67,6 +67,11 @@ pub fn feed_watchdog_at(at: usize) {
     larp_gpu::pipeline::feed_watchdog_at(at);
 }
 
+/// Checks or enables Windows Developer Mode (`larp windows-dev-mode`).
+pub fn windows_dev_mode() -> i32 {
+    larp_gpu::background::command()
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

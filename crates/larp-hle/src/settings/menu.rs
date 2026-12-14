@@ -506,9 +506,144 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
-pub(super) fn close(s: &mut State) {
+/// `LARP_F10_STAGED` (default ON; `0`/`off` applies every F10 edit immediately).
+fn staged_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_F10_STAGED").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Heavy/frame-resetting options are staged while F10 is open and applied in a
+/// single batch when F10 closes; instant visual previews still update live.
+pub(super) fn defer_until_close(def: &larp_game::settings::Setting) -> bool {
+    if !staged_enabled() || matches!(def.when, When::Start(_)) {
+        return false;
+    }
+    match def.target {
+        Target::Exposure
+        | Target::Sharpening
+        | Target::HdrPaperWhite
+        | Target::HdrMinNits
+        | Target::HdrMaxNits
+        | Target::HdrFullFrameNits
+        | Target::HdrTonemap { .. }
+        | Target::HudPlacement
+        | Target::HudScale
+        | Target::Language
+        | Target::FirstPerson
+        | Target::Fov(_)
+        | Target::DrawScale
+        | Target::CrowdDensity
+        | Target::TrafficDensity
+        | Target::DsTriggerStrength => false,
+        Target::Field { .. } if def.key == "gamma" => false,
+        _ => true,
+    }
+}
+
+/// Number of deferred changes currently staged while the F10 menu is open.
+pub(super) fn staged_count(s: &State) -> usize {
+    s.opts.iter().filter(|o| o.staged).count()
+}
+
+/// Discards all deferred changes staged while F10 was open.
+pub(super) fn discard_staged(s: &mut State) -> usize {
+    let mut discarded = 0usize;
+    for opt in &mut s.opts {
+        if !opt.staged {
+            continue;
+        }
+        opt.staged = false;
+        opt.wanted = opt.running;
+        let text = opt.running.map_or("default", |i| opt.def.choices[i].text);
+        s.file.set(opt.def.key, text, opt.def.page);
+        discarded += 1;
+    }
+    if discarded > 0 {
+        println!("settings       menu: discarded {discarded} staged change(s)");
+    }
+    discarded
+}
+
+/// Flushes every deferred staged F10 change in a single `settings.ini` write and
+/// at most one title settings batch / frame reset, recording each change to `f10-sync.json`.
+pub(super) fn apply_staged(s: &mut State) -> usize {
+    let staged_indices: Vec<usize> = s
+        .opts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| o.staged.then_some(i))
+        .collect();
+    if staged_indices.is_empty() {
+        return 0;
+    }
+    let saved = if !s.writable {
+        format!("not written to {}: it did not read at the start", s.path.display())
+    } else {
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        }
+    };
+    let mut any_queued = false;
+    let mut upscaler_changed = false;
+    let mut applied = 0usize;
+    for i in staged_indices {
+        let (def, to, was, when) = {
+            let opt = &mut s.opts[i];
+            opt.staged = false;
+            if opt.wanted == opt.running {
+                continue;
+            }
+            (opt.def, opt.wanted, opt.text(opt.running), opt.when(s.live))
+        };
+        applied += 1;
+        let text = to.map_or("default", |idx| def.choices[idx].text);
+        s.sync.record(def.key, text);
+        match when {
+            When::Now | When::Reset if !def.target.in_block() && def.target != Target::DrawScale => {
+                s.opts[i].running = to;
+                super::ours(def.target, to.map(|idx| def.choices[idx].value));
+                if def.target == Target::Upscaler {
+                    upscaler_changed = true;
+                }
+            }
+            When::Now | When::Reset => {
+                s.opts[i].queued = Some(to);
+                any_queued = true;
+            }
+            When::Start(_) => {}
+        }
+        println!(
+            "settings       menu: {} {} -> {}, applied on close; {saved}",
+            def.key,
+            was,
+            s.opts[i].text(to)
+        );
+    }
+    if upscaler_changed
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        any_queued = true;
+    }
+    if any_queued {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    applied
+}
+
+fn finish_close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.ask_close = false;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -519,6 +654,18 @@ pub(super) fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.handback.start(Instant::now());
     overlay::hide();
+}
+
+/// Closes F10 and flushes any staged changes in one batch.
+pub(super) fn close(s: &mut State) {
+    apply_staged(s);
+    finish_close(s);
+}
+
+/// Closes F10 and discards all staged changes without touching the running game.
+pub(super) fn close_discard(s: &mut State) {
+    discard_staged(s);
+    finish_close(s);
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -905,9 +1052,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
+    let when_now = opt.when(s.live);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
+    if s.menu.open && defer_until_close(def) && matches!(when_now, When::Now | When::Reset) {
+        let opt = &mut s.opts[o];
+        opt.staged = opt.wanted != opt.running;
+        return;
+    }
+    s.opts[o].staged = false;
+    s.sync.record(def.key, text);
     let saved = if !s.writable {
         // What was read is empty: written, it would replace every other value in the file.
         format!("not written to {}: it did not read at the start", s.path.display())
@@ -918,7 +1073,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = match when_now {
         w @ (When::Now | When::Reset) if !def.target.in_block() && def.target != Target::DrawScale => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));

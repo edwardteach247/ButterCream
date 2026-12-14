@@ -280,6 +280,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_SCALE",
     "LARP_PANEL_COLOR",
     "LARP_PANEL_SMALL_DETAIL",
+    "LARP_LAUNCHER_SYNC",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
@@ -296,6 +297,7 @@ const PLACES: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_PIPELINE_CACHE_DIR",
     "LARP_SAVES_DIR",
+    "LARP_F10_SYNC_PATH",
     "LARP_CAPTURE",
     "LARP_INPUT_SCRIPT",
     "LARP_CONTROLS_INI",

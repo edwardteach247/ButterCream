@@ -217,6 +217,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
     },
+    /// Check or enable Windows Developer Mode so D3D12 can disable background shader re-compilation.
+    #[cfg(windows)]
+    WindowsDevMode,
     /// Inspect or raise Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) for slow frames.
     #[cfg(windows)]
     Tdr {
@@ -482,6 +485,14 @@ fn main() -> Result<()> {
         }
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::WindowsDevMode => {
+            let code = larp_hle::modules::d3d12x::windows_dev_mode();
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
