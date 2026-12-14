@@ -73,12 +73,57 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 static GAIN: AtomicU32 = AtomicU32::new(0);
 /// True while WASAPI playback is actively streaming on the 4-ch USB DualSense endpoint.
 static STREAMING: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// Latest scalar rumble levels from `SetRumbleState`, packed as `(low_u16 | (high_u16 << 16))`.
 static RUMBLE_LEVELS: AtomicU32 = AtomicU32::new(0);
 
 /// True while USB DualSense haptics audio is actively playing on channels 3 & 4.
 pub(super) fn is_streaming() -> bool {
     STREAMING.load(Ordering::Acquire)
+}
+
+/// Alias used by `bt_haptics` to defer while USB 4-channel audio is playing.
+pub(super) fn usb_playing() -> bool {
+    is_streaming()
+}
+
+pub(super) fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
+
+pub(super) fn logging() -> bool {
+    LOG.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn set_gain_db(db: Option<f32>) {
+    let g = db.map_or_else(gain_from_env, |db| 10f32.powf(db / 20.0));
+    GAIN.store(g.to_bits(), Ordering::Relaxed);
+}
+
+pub(super) fn shutdown() {
+    STOPPING.store(true, Ordering::Release);
+}
+
+/// Soft-clipper exposed to `bt_haptics`.
+pub(super) fn soft_clip(x: f32) -> f32 {
+    soft_limit(x)
+}
+
+/// Shaper adapter for `bt_haptics` matching the USB haptics gain path.
+pub(super) struct Shaper {
+    _rate: f32,
+}
+
+impl Shaper {
+    pub(super) fn new(rate: f32) -> Self {
+        Self { _rate: rate }
+    }
+
+    pub(super) fn process(&mut self, _frames: &mut [[f32; 2]]) -> f32 {
+        let g = f32::from_bits(GAIN.load(Ordering::Relaxed));
+        if g.is_finite() && g > 0.0 { g } else { 1.0 }
+    }
 }
 
 /// Records the latest scalar `SetRumbleState` motor levels so `RumbleSynth`
@@ -282,7 +327,7 @@ impl Resampler {
 }
 
 /// Stereo frames from the mixer to the player.
-struct Ring {
+pub(super) struct Ring {
     data: Box<[[f32; 2]]>,
     start: usize,
     len: usize,
@@ -293,7 +338,7 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             data: vec![[0.0; 2]; capacity].into_boxed_slice(),
             start: 0,
@@ -306,7 +351,7 @@ impl Ring {
 
     /// Pushes a mixer frame's samples in contiguous runs (`02-larpcity #2436`):
     /// eliminates two integer divides per sample on the title's mixer thread.
-    fn push(&mut self, left: &[f32], right: &[f32]) {
+    pub(super) fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
         let total = left.len().min(right.len());
         let mut done = 0;
@@ -333,7 +378,7 @@ impl Ring {
 
     /// Takes up to `out.len()` frames; returns how many. At most two
     /// contiguous copies: to the end of the ring, then its wrapped start.
-    fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
+    pub(super) fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.len);
         let cap = self.data.len();
         let first = n.min(cap - self.start);
@@ -346,7 +391,7 @@ impl Ring {
 
     /// Drops the oldest frames beyond `max`, so latency stays bounded when
     /// the mixer runs a little faster than the controller.
-    fn trim(&mut self, max: usize) {
+    pub(super) fn trim(&mut self, max: usize) {
         if self.len > max {
             let extra = self.len - max;
             self.start = (self.start + extra) % self.data.len();
@@ -355,9 +400,17 @@ impl Ring {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.start = 0;
         self.len = 0;
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped)
     }
 }
 
@@ -452,16 +505,21 @@ unsafe fn take(group: usize) {
         if left.is_null() || right.is_null() {
             return;
         }
-        if !STREAMING.load(Ordering::Relaxed) {
+        let usb = STREAMING.load(Ordering::Relaxed);
+        let bt = super::bt_haptics::feeding();
+        if !usb && !bt {
             return;
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        // Never block the title's real-time audio mixer thread on the player's mutex.
-        if let Ok(mut guard) = RING_STATE.try_lock()
+        if usb
+            && let Ok(mut guard) = RING_STATE.try_lock()
             && let Some(ring) = guard.as_mut()
         {
             ring.push(left, right);
+        }
+        if bt {
+            super::bt_haptics::feed(left, right);
         }
     }
 }
@@ -505,6 +563,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         tracing::warn!(error = %e, "haptics: the player thread did not start");
         return;
     }
+    super::bt_haptics::start();
     tracing::info!(
         gain_db = format_args!(
             "{:.1}",
@@ -904,7 +963,7 @@ mod tests {
                     self.peak = self.peak.max(l.abs()).max(r.abs());
                 }
             }
-            fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
+            pub(super) fn pop_into(&mut self, out: &mut [[f32; 2]]) -> usize {
                 let n = out.len().min(self.len);
                 let cap = self.data.len();
                 for (i, o) in out[..n].iter_mut().enumerate() {

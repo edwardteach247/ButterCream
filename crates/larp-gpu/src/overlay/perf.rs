@@ -130,6 +130,47 @@ static OUTPUT_H: AtomicU32 = AtomicU32::new(0);
 static GAME_W: AtomicU32 = AtomicU32::new(0);
 static GAME_H: AtomicU32 = AtomicU32::new(0);
 
+/// Live controller kind & battery readout (`04-jaxe`, updated by `padcfg` every 5 s):
+/// `u32::MAX` = no pad; low byte = percent (255 unknown), bits 8..12 = power
+/// (1 battery, 2 charging, 3 full, 4 wired), bits 12..16 = kind (1 Xbox, 2 PS, 3 other/Switch),
+/// bit 16 = approximate XInput tier.
+static PAD_STATE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub fn set_pad(value: u32) {
+    PAD_STATE.store(value, Ordering::Relaxed);
+}
+
+fn pad_line(v: u32) -> Option<(String, super::Tone)> {
+    use super::Tone;
+    if v == u32::MAX {
+        return None;
+    }
+    let kind = match (v >> 12) & 0xF {
+        1 => "XBOX",
+        2 => "PS",
+        _ => "PAD",
+    };
+    let percent = v & 0xFF;
+    let power = (v >> 8) & 0xF;
+    let mut text = kind.to_owned();
+    if percent <= 100 {
+        text.push_str(&format!(" {}{percent}%", if v & (1 << 16) != 0 { "~" } else { "" }));
+    }
+    match power {
+        2 => text.push_str(" CHG"),
+        3 => text.push_str(" FULL"),
+        4 => text.push_str(" WIRED"),
+        _ => {}
+    }
+    let tone = match (percent, power) {
+        (0..=15, 1) => Tone::Rgb([235, 96, 96]),
+        (16..=30, 1) => Tone::Later,
+        (_, 2 | 3 | 4) => Tone::Rgb([132, 204, 148]),
+        _ => Tone::Value,
+    };
+    Some((text, tone))
+}
+
 /// Records the swapchain output resolution for the performance panel.
 pub(crate) fn output(width: u32, height: u32) {
     OUTPUT_W.store(width, Ordering::Relaxed);
@@ -623,6 +664,9 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));
+            }
+            if let Some((pad_text, pad_tone)) = super::pad_line(super::PAD_STATE.load(Ordering::Relaxed)) {
+                rows.push(line("PAD", pad_text, pad_tone));
             }
             if let Some(pt) = super::super::playtime::line() {
                 rows.push(line("Playtime", pt, Tone::Dim));

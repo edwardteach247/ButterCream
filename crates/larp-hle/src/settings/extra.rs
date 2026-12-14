@@ -197,6 +197,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             let mode = match value {
                 "xbox" => PromptMode::Fixed(Style::Xbox),
                 "playstation" => PromptMode::Fixed(Style::PlayStation),
+                "nintendo" => PromptMode::Fixed(Style::Nintendo),
                 "keys" => PromptMode::Fixed(Style::KeyCaps),
                 _ => PromptMode::Auto,
             };
@@ -210,26 +211,33 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 
 // ---------------------------------------------------------------- restart
 
-/// Starts larp again with the same command line and ends this run. The
-/// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// Starts larp again cleanly through `lifecycle::end_title` + `relaunch_without_env`
+/// (`27-cnf-kittygasm ae21fca`), flushing saves/playtime/pipeline cache and waiting for
+/// this process to exit before the new instance starts.
 pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(std::env::args_os().skip(1));
-    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        cmd.env_remove(var);
+    if std::env::current_exe().is_err() {
+        return false;
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            println!("settings       menu: restarting");
-            std::process::exit(0);
-        }
-        Err(e) => {
-            println!("settings       menu: restart not started ({e})");
-            false
-        }
-    }
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let removed: Vec<&'static str> = SET_BY_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    println!("settings       menu: restarting cleanly");
+    crate::modules::lifecycle::end_title(
+        "F10 menu restart",
+        Box::new(move || crate::modules::lifecycle::relaunch_without_env(args, removed)),
+    );
+    true
+}
+
+/// Ends the title cleanly from the F10 menu (`27-cnf-kittygasm ae21fca`).
+#[allow(dead_code)]
+pub(super) fn quit() {
+    println!("settings       menu: quitting cleanly");
+    crate::modules::lifecycle::end_title("F10 menu quit", Box::new(|| {}));
 }
 
 // ------------------------------------------------------------ shader heap

@@ -26,9 +26,11 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod taps;
+mod bt_haptics;
 // The PS5 build's haptics on a DualSense's actuators (LARP_DS_HAPTICS), ported from Darner.
 mod haptics;
 mod hidwatch;
+pub mod padcfg;
 mod playstation;
 // The PS5 build's trigger effects and their DualSense encodings, ported from Darner.
 mod ps5_trigger;
@@ -37,6 +39,8 @@ mod rawthread;
 mod script;
 mod sdl;
 mod stats;
+mod switch;
+mod touchpad;
 
 /// Live connected physical controller classification for automatic button prompt switching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +115,7 @@ pub fn last_input() -> LastInput {
         1 => LastInput::KeyboardMouse,
         2 => LastInput::Pad,
         3 => LastInput::PlayStationPad,
+        4 => LastInput::NintendoPad,
         _ => LastInput::None,
     }
 }
@@ -154,6 +159,63 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Whether a Nintendo Switch Pro / GameSir HID pad is connected (`27-cnf-kittygasm`).
+pub fn switch_pad_present() -> bool {
+    #[cfg(windows)]
+    {
+        switch::present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether PlayStation capacitive touchpad world-map navigation should keep `mapmouse` hooked.
+pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+    playstation::touchpad_map_enabled()
+}
+
+/// Lists connected controllers and optionally runs rumble/LED test (`larp pads [--test]`).
+pub fn list_pads(test: bool, say: &mut dyn FnMut(&str)) {
+    sdl::pads(test, say);
+}
+
+/// Pulses slot 0 rumble at 60% × configured vibration strength for 500 ms (`04-jaxe F10 > Pad`).
+pub fn test_rumble() {
+    let level = padcfg::scaled(0.60).clamp(0.0, 1.0);
+    let speed = (level * f32::from(u16::MAX)) as u16;
+    if speed == 0 {
+        return;
+    }
+    let hub = *HUB;
+    let wanted = u64::from(speed) | (u64::from(speed) << 16);
+    hub.rumble[0].store(wanted, Ordering::Relaxed);
+    hub.rumble_dirty.fetch_or(1, Ordering::Release);
+    {
+        let mut pending = lock(&hub.rumble_pending);
+        *pending = true;
+        hub.rumble_wake.notify_one();
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        hub.rumble[0].store(0, Ordering::Relaxed);
+        hub.rumble_dirty.fetch_or(1, Ordering::Release);
+        let mut pending = lock(&hub.rumble_pending);
+        *pending = true;
+        hub.rumble_wake.notify_one();
+    });
+}
+
+/// Stops active controller vibration and DualSense haptics cleanly before exit.
+pub fn shutdown() {
+    haptics::shutdown();
+    #[cfg(windows)]
+    {
+        let _ = playstation::stop_rumble();
+    }
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
@@ -211,6 +273,10 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+/// Host-only F10 toggle button (Xbox Guide / PS / Switch Home); always masked
+/// out with `TITLE_BUTTONS` before title `Reading`s are published (`27-cnf-kittygasm ae21fca`).
+pub(super) const GUIDE: u32 = 0x4000;
+const TITLE_BUTTONS: u32 = 0x3FFF;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -1287,11 +1353,12 @@ fn menu_input(
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
+        // Controller toggle for the F10 settings menu:
+        // Xbox Guide / PS / Switch Home (`ae21fca`), View+Menu, or LB+RB+View.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+        if (pad.buttons & GUIDE) != 0
+            || (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
             || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
         {
             held |= menu::TOGGLE;
@@ -1718,9 +1785,14 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
-        // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
+        // Feed raw pre-remap buttons to `padcfg` (for live F10 > Pad rebinding) and `menu_input`,
+        // then apply button swap permutation + deadzone + mask host-only `GUIDE` ONLY for the title!
+        padcfg::set_menu_raw(pads.iter().flatten().fold(0u32, |b, p| b | p.buttons));
         let (menu_taken, pads, keys) = menu_input(pads, keys);
+        let mut pads = padcfg::apply(pads);
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= TITLE_BUTTONS;
+        }
         let blocked = menu_taken || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
@@ -1858,23 +1930,15 @@ impl State {
     }
 }
 
-/// The host's input: pads from XInput and the native PlayStation HID reader
-/// when a DualSense / DualShock 4 is connected at start, else from SDL when
-/// it starts, else from XInput; the keyboard either way.
-///
-/// SDL's path sends a PlayStation pad plain rumble only: the title's PS5
-/// trigger effects, light bar, R2 vehicle notch and haptics reach the pad only
-/// through the HID reader. `LARP_DUALSENSE=0` turns the HID reader off, and
-/// with it this choice, so SDL reads the pad as before.
+/// The host's input: tries SDL3 first (which now coexists with native PlayStation
+/// and Switch HID readers via `SDL_JOYSTICK_HIDAPI_PS4/PS5/SWITCH=0` + empty-slot
+/// merging), falling back to XInput + native PlayStation/Switch HID when `SDL3.dll`
+/// is unavailable.
 fn host() -> Box<dyn Source> {
-    if playstation::present() {
-        tracing::info!("host pads: a PlayStation pad is connected: from XInput and HID, not SDL");
-        return Box::new(host::Host::default());
-    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::info!("host pads: XInput + native HID ({why})");
             Box::new(host::Host::default())
         }
     }
@@ -2307,6 +2371,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    let low = padcfg::scaled(low);
+    let high = padcfg::scaled(high);
+    let left_trigger = padcfg::scaled(left_trigger);
+    let right_trigger = padcfg::scaled(right_trigger);
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
@@ -2521,7 +2589,45 @@ mod host {
         }
     }
 
-    const BUTTONS: [(u16, u32); 14] = [
+    /// Undocumented XInput Guide button bit exposed by `XInputGetStateEx` (ordinal 100).
+    const XINPUT_GAMEPAD_GUIDE: u16 = 0x0400;
+
+    /// Calls `XInputGetStateEx` (ordinal 100, exposes Guide bit) when available, else `XInputGetState`.
+    fn xinput_get_state(slot: u32, state: &mut XINPUT_STATE) -> u32 {
+        type GetStateEx = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+        static FN: std::sync::OnceLock<Option<GetStateEx>> = std::sync::OnceLock::new();
+        let ex = *FN.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            for dll in [windows_sys::core::w!("xinput1_4.dll"), windows_sys::core::w!("xinput1_3.dll")] {
+                // SAFETY: NUL-terminated system DLL name; ordinal 100 is `XInputGetStateEx`.
+                let h = unsafe { LoadLibraryW(dll) };
+                if !h.is_null()
+                    && let Some(p) = unsafe { GetProcAddress(h, 100usize as *const u8) }
+                {
+                    return Some(unsafe { std::mem::transmute::<_, GetStateEx>(p) });
+                }
+            }
+            None
+        });
+        // SAFETY: `state` is a valid mutable `XINPUT_STATE`.
+        unsafe {
+            match ex {
+                Some(f) => f(slot, state),
+                None => XInputGetState(slot, state),
+            }
+        }
+    }
+
+    pub(super) fn xinput_slots() -> Vec<u32> {
+        (0..PADS as u32)
+            .filter(|&slot| {
+                let mut state = XINPUT_STATE::default();
+                xinput_get_state(slot, &mut state) == 0
+            })
+            .collect()
+    }
+
+    const BUTTONS: [(u16, u32); 15] = [
         (XINPUT_GAMEPAD_START, MENU),
         (XINPUT_GAMEPAD_BACK, VIEW),
         (XINPUT_GAMEPAD_A, A),
@@ -2536,6 +2642,7 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_SHOULDER, RIGHT_SHOULDER),
         (XINPUT_GAMEPAD_LEFT_THUMB, LEFT_STICK),
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
+        (XINPUT_GAMEPAD_GUIDE, GUIDE),
     ];
 
     /// Raw values, no dead zone: titles apply their own.
@@ -2555,9 +2662,12 @@ mod host {
         }
     }
 
-    /// Our button bits as XInput's.
+    /// Our console button bits as XInput's (excludes host-only `GUIDE`).
     pub(super) fn xinput_buttons(buttons: u32) -> u16 {
-        BUTTONS.iter().filter(|(_, bit)| buttons & bit != 0).fold(0, |all, (host, _)| all | host)
+        BUTTONS
+            .iter()
+            .filter(|(_, bit)| *bit != GUIDE && buttons & bit != 0)
+            .fold(0, |all, (host, _)| all | host)
     }
 
     /// Native PlayStation HID pad IDs currently assigned to each slot.
@@ -2592,17 +2702,17 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
+                if super::playstation::mode() == super::playstation::Mode::Off {
+                    self.ps_cache.clear();
                 } else {
-                    super::playstation::pads()
-                };
+                    super::playstation::pads_into(&mut self.ps_cache);
+                }
+                self.ps_cache.extend(super::switch::pads());
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
                 let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+                let failed = xinput_get_state(slot as u32, &mut state) != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
@@ -2636,6 +2746,9 @@ mod host {
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, [low, high, _lt, _rt]| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+                if ps_id >= super::switch::ID_BASE && ps_id != u64::MAX {
+                    return;
+                }
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
                     return;
@@ -2652,12 +2765,24 @@ mod host {
         }
 
         fn connected_pad(&self) -> ConnectedPad {
-            if !self.ps_cache.is_empty()
+            if self.ps_cache.iter().any(|(id, _)| *id < super::switch::ID_BASE)
                 || PS_SLOT_IDS
                     .iter()
-                    .any(|id| id.load(Ordering::Relaxed) != u64::MAX)
+                    .any(|id| {
+                        let v = id.load(Ordering::Relaxed);
+                        v != u64::MAX && v < super::switch::ID_BASE
+                    })
             {
                 ConnectedPad::PlayStation
+            } else if self.ps_cache.iter().any(|(id, _)| *id >= super::switch::ID_BASE)
+                || PS_SLOT_IDS
+                    .iter()
+                    .any(|id| {
+                        let v = id.load(Ordering::Relaxed);
+                        v != u64::MAX && v >= super::switch::ID_BASE
+                    })
+            {
+                ConnectedPad::Nintendo
             } else if CONNECTED.iter().any(|c| c.load(Ordering::Relaxed)) {
                 ConnectedPad::Xbox
             } else {
