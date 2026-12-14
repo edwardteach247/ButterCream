@@ -165,6 +165,10 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     larp_shader::emit::set_host_nvidia(desc.VendorId == NVIDIA);
     larp_shader::emit::set_host_amd(desc.VendorId == AMD);
     larp_shader::emit::set_host_native_16bit(caps.native_16bit);
+    larp_shader::emit::set_host_shader_model(caps.shader_model);
+    larp_shader::emit::set_host_rt_tier(caps.rt_tier);
+    larp_shader::emit::set_host_work_graphs_tier(caps.work_graphs_tier);
+    crate::shader_replace::set_dxr12_ser(caps.shader_model >= 0x69 && caps.rt_tier >= 12);
     let ps_keep_waterfall_default = crate::host::ps_keep_waterfall_default_for(
         desc.VendorId == AMD,
         larp_shader::emit::on_wine(),

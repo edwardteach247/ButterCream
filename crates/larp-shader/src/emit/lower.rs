@@ -5638,6 +5638,58 @@ pub fn host_native_16bit() -> bool {
     HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Highest D3D12 shader model reported by the host GPU (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
+static HOST_SHADER_MODEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0x66);
+/// D3D12 raytracing tier reported by the host GPU (`11` = 1.1, `12` = 1.2 SER/OMM).
+static HOST_RT_TIER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(11);
+/// D3D12 work graphs tier reported by the host GPU (`0` = unsupported, `10` = 1.0).
+static HOST_WORK_GRAPHS_TIER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Records the host GPU's highest supported D3D shader model (`0x66`..`0x6a`).
+pub fn set_host_shader_model(sm: i32) {
+    HOST_SHADER_MODEL.store(sm, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Highest D3D shader model reported by the host GPU.
+pub fn host_shader_model() -> i32 {
+    HOST_SHADER_MODEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records the host GPU's D3D12 raytracing tier (`10` = 1.0, `11` = 1.1, `12` = 1.2).
+pub fn set_host_rt_tier(tier: i32) {
+    HOST_RT_TIER.store(tier, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// D3D12 raytracing tier reported by the host GPU.
+pub fn host_rt_tier() -> i32 {
+    HOST_RT_TIER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records the host GPU's D3D12 work graphs tier (`0` = none, `10` = 1.0).
+pub fn set_host_work_graphs_tier(tier: i32) {
+    HOST_WORK_GRAPHS_TIER.store(tier, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// D3D12 work graphs tier reported by the host GPU.
+pub fn host_work_graphs_tier() -> i32 {
+    HOST_WORK_GRAPHS_TIER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when the host GPU supports SM 6.9 + DXR 1.2 (Shader Execution Reordering / OMM).
+pub fn host_supports_dxr12() -> bool {
+    host_shader_model() >= 0x69 && host_rt_tier() >= 12
+}
+
+/// True when the host GPU supports SM 6.10 (Triangle Position Fetch).
+pub fn host_supports_sm610() -> bool {
+    host_shader_model() >= 0x6a
+}
+
+/// True when the host GPU supports D3D12 Work Graphs Tier 1.0+.
+pub fn host_supports_work_graphs() -> bool {
+    host_work_graphs_tier() >= 10
+}
+
 /// Whether native SM 6.2/6.6 `half` lowering is enabled (`LARP_NATIVE_HALF`,
 /// default ON when `host_native_16bit()` is true; `0`/`off` disables).
 pub(crate) fn native_half_enabled() -> bool {

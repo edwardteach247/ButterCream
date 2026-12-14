@@ -51,12 +51,21 @@ pub(crate) fn mode() -> u8 {
 }
 
 fn default_cache_mb(adapter_vram: u64) -> u64 {
-    // Keep 48 MiB on <=12 GB GPUs (saves 144 MiB VRAM vs 192 MiB) and 128 MiB on 16+ GB GPUs.
+    // Tier by dedicated VRAM so 12 GB cards stay tight while 16/24/32 GB GPUs
+    // (RTX 4080/4090/5090) retain the Vice City BLAS working set across districts.
     if adapter_vram > 0 && adapter_vram <= (13 << 30) {
         48
+    } else if adapter_vram == 0 || adapter_vram <= (18 << 30) {
+        256
+    } else if adapter_vram <= (26 << 30) {
+        512
     } else {
-        128
+        1024
     }
+}
+
+fn default_cache_secs(adapter_vram: u64) -> u64 {
+    if adapter_vram > (18 << 30) { 180 } else { 60 }
 }
 
 fn bound() -> u64 {
@@ -78,7 +87,10 @@ fn age() -> std::time::Duration {
         std::env::var("LARP_RT_STRUCT_CACHE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(60)
+            .unwrap_or_else(|| {
+                let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+                default_cache_secs(vram)
+            })
     }))
 }
 
@@ -492,15 +504,20 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::default_cache_mb;
+    use super::{default_cache_mb, default_cache_secs};
 
     #[test]
-    fn rt_struct_cache_default_is_48mb_on_12gb_and_128mb_on_16gb() {
+    fn rt_struct_cache_default_scales_across_vram_tiers() {
         assert_eq!(default_cache_mb(8 << 30), 48);
         assert_eq!(default_cache_mb(12 << 30), 48);
         assert_eq!(default_cache_mb(13 << 30), 48);
-        assert_eq!(default_cache_mb(16 << 30), 128);
-        assert_eq!(default_cache_mb(24 << 30), 128);
-        assert_eq!(default_cache_mb(0), 128);
+        assert_eq!(default_cache_mb(16 << 30), 256);
+        assert_eq!(default_cache_mb(24 << 30), 512);
+        assert_eq!(default_cache_mb(32 << 30), 1024);
+        assert_eq!(default_cache_mb(0), 256);
+        assert_eq!(default_cache_secs(12 << 30), 60);
+        assert_eq!(default_cache_secs(16 << 30), 60);
+        assert_eq!(default_cache_secs(24 << 30), 180);
+        assert_eq!(default_cache_secs(32 << 30), 180);
     }
 }

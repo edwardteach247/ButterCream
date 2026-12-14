@@ -1373,14 +1373,49 @@ impl Structure {
     /// that is larger than that range refuses the copy, counted ([`placed`]); one the card
     /// writes after the copy's recording is not seen here, and the card's copy takes that size:
     /// whether updates change it at all is counted ([`Structure::resized`]).
-    fn compacted_size(&self) -> Option<u64> {
-        let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
-        (n <= self.size).then_some(n)
+    /// Non-blocking compacted size query for [`copied`]: returns `Ok(size)` when
+    /// no in-flight async-compute build is pending (or a size is already written),
+    /// or `Err([updated, compacted])` so the caller can drop `MAP.read()` BEFORE
+    /// waiting on `buildq::wait_pending`.
+    fn compacted_size_nowait(
+        &self,
+    ) -> Result<Option<u64>, [Option<(Arc<PostBuild>, u32)>; 2]> {
+        let mut has_pending = false;
+        for slot in [&self.updated, &self.compacted].into_iter().flatten() {
+            if let Some(p) = &slot.0.pending
+                && !buildq::is_pending_done(p)
+            {
+                has_pending = true;
+                continue;
+            }
+            // SAFETY: completed post-build buffer mapping of at least `slot.1 + 1` qwords.
+            let n = unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) };
+            if n != 0 {
+                return Ok((n <= self.size).then_some(n));
+            }
+        }
+        if has_pending {
+            Err([self.updated.clone(), self.compacted.clone()])
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Blocking fallback called strictly AFTER releasing `MAP.read()`.
+    fn resolve_compacted_size(
+        orig_size: u64,
+        slots: &[Option<(Arc<PostBuild>, u32)>; 2],
+    ) -> Option<u64> {
+        let n = slots.iter().flatten().map(Self::qword).find(|&n| n != 0)?;
+        (n <= orig_size).then_some(n)
     }
 
     /// Its newest update's compacted size, written, is not its full build's.
+    /// Non-blocking (`qword_nowait`): never stalls under `MAP.write()` for a telemetry counter.
     fn resized(&self) -> bool {
-        let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
+        let written = |slot: &Option<(Arc<PostBuild>, u32)>| {
+            slot.as_ref().map(Self::qword_nowait).filter(|&n| n != 0)
+        };
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
 }
@@ -1778,8 +1813,15 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
     (offsets_at, total)
 }
 
-/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
-const LIVE_SLAB_MIN: u64 = 2 << 20;
+/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots:
+/// 2 MiB on <=13 GiB cards, scaling to 8 MiB on >=16 GiB / RTX 5090 cards to cut slab churn 4x.
+fn live_slab_min(adapter_vram: u64) -> u64 {
+    if adapter_vram > (13 << 30) {
+        8 << 20
+    } else {
+        2 << 20
+    }
+}
 
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (`#1444`).
 /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
@@ -2025,7 +2067,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         Some(pair) => pair,
         None => {
             let host = host()?;
-            let cap = total.max(LIVE_SLAB_MIN);
+            let cap = total.max(live_slab_min(host.adapter_memory()));
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -3874,22 +3916,38 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     }
     // The compacted size when this copy compacts, read once (the card writes it), and the
-    // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
-        let compact = (mode == COMPACT)
-            .then(|| {
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                let n = from.compacted_size();
-                if n.is_none() {
-                    C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
-                }
-                n
-            })
-            .flatten();
-        (compact, compact.unwrap_or(from.size), from.top)
+    // bytes the copy needs: never block on `buildq::wait_pending` while holding `MAP.read()`.
+    enum CompactQuery {
+        Ready(Option<u64>, u64, bool),
+        Wait([Option<(Arc<PostBuild>, u32)>; 2], u64, bool),
+    }
+    let query = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
+        if mode != COMPACT {
+            return CompactQuery::Ready(None, from.size, from.top);
+        }
+        if !from.compactable {
+            C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+            return CompactQuery::Ready(None, from.size, from.top);
+        }
+        match from.compacted_size_nowait() {
+            Ok(n) => CompactQuery::Ready(n, from.size, from.top),
+            Err(slots) => CompactQuery::Wait(slots, from.size, from.top),
+        }
+    });
+    let sized = query.map(|q| match q {
+        CompactQuery::Ready(compact, orig_size, is_top) => {
+            if mode == COMPACT && compact.is_none() {
+                C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
+            }
+            (compact, compact.unwrap_or(orig_size), is_top)
+        }
+        CompactQuery::Wait(slots, orig_size, is_top) => {
+            let compact = Structure::resolve_compacted_size(orig_size, &slots);
+            if compact.is_none() {
+                C[C_COMPACT_UNREAD].fetch_add(1, Ordering::Relaxed);
+            }
+            (compact, compact.unwrap_or(orig_size), is_top)
+        }
     });
     let Some((compact, size, is_top)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -4028,24 +4086,51 @@ fn record_copy(
     unsafe {
         if enhanced {
             if !settled {
-                rt_global_barrier(
-                    l,
+                let mut buf_barriers = [RawBufferBarrier::ZERO; 3];
+                let mut n = 0usize;
+                buf_barriers[n] = RawBufferBarrier::new(
+                    &from_resource,
                     [
                         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                            | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                            | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                     ],
                     [
-                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
-                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
-                            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                     ],
                 );
+                n += 1;
+                if resource.as_raw() != from_resource.as_raw() {
+                    buf_barriers[n] = RawBufferBarrier::new(
+                        &resource,
+                        [
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        ],
+                    );
+                    n += 1;
+                }
+                if copy_positions {
+                    buf_barriers[n] = RawBufferBarrier::new(
+                        &ready.copies._pool,
+                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        ],
+                    );
+                    n += 1;
+                }
+                rt_buffer_barriers(l, &buf_barriers[..n]);
             }
         } else {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
@@ -4080,25 +4165,37 @@ fn record_copy(
             } else {
                 D3D12_BARRIER_SYNC_ALL_SHADING
             };
-            rt_global_barrier(
-                l,
+            let mut buf_barriers = [RawBufferBarrier::ZERO; 2];
+            let mut n = 0usize;
+            buf_barriers[n] = RawBufferBarrier::new(
+                &resource,
                 [
-                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                        | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                     shading
                         | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                        | D3D12_BARRIER_SYNC_COPY,
+                        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                 ],
                 [
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                 ],
             );
+            n += 1;
+            if copy_positions {
+                buf_barriers[n] = RawBufferBarrier::new(
+                    &ready.copies._pool,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ],
+                );
+                n += 1;
+            }
+            rt_buffer_barriers(l, &buf_barriers[..n]);
         } else if copy_positions {
             l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
         } else {
@@ -5430,13 +5527,17 @@ fn record_jobs(
             // so distinct TLAS instance passes can overlap on the GPU.
             if !pool_barriered || seen_arrays.contains(&array.at) {
                 if enhanced_barriers() {
-                    rt_global_barrier(
+                    rt_buffer_barriers(
                         l,
-                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                        [
-                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        ],
+                        &[RawBufferBarrier::new(
+                            &ready.copies._pool,
+                            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                            [
+                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            ],
+                        )],
                     );
                 } else {
                     l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
@@ -6122,18 +6223,56 @@ fn record_jobs(
             let syncs = post_build_syncs(post_build_sync(), is_compute_list).map(|s| s.0 as u32);
             crate::barriers::rt_defer(l, &ranges, top, syncs);
         } else if enhanced {
-            rt_global_barrier(
-                l,
-                post_build_syncs(post_build_sync(), is_compute_list),
-                [
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
-                        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                        | D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                ],
+            let shading = if is_compute_list || !post_build_sync() {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            } else {
+                D3D12_BARRIER_SYNC_ALL_SHADING
+            };
+            let as_after = shading
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+            let mut buf_barriers: Vec<RawBufferBarrier> = Vec::with_capacity(
+                built_resources.len() + usize::from(!writes.is_empty()) + usize::from(post.is_some()),
             );
+            for res in &built_resources {
+                buf_barriers.push(RawBufferBarrier::new(
+                    res,
+                    [D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, as_after],
+                    [
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    ],
+                ));
+            }
+            if !writes.is_empty() {
+                buf_barriers.push(RawBufferBarrier::new(
+                    &ready.copies._pool,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ],
+                ));
+            }
+            if let Some(p) = &post {
+                buf_barriers.push(RawBufferBarrier::new(
+                    &p.resource,
+                    [
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE
+                            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
+                ));
+            }
+            rt_buffer_barriers(l, &buf_barriers);
         } else {
             let mut after: Vec<D3D12_RESOURCE_BARRIER> =
                 Vec::with_capacity(built_resources.len() + usize::from(!writes.is_empty()));
@@ -6263,19 +6402,25 @@ fn give_sizes(
         // SAFETY: an open list and live shadow buffers kept by `refresh`.
         unsafe {
             if enhanced_barriers() {
-                rt_global_barrier(
-                    l,
-                    [
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
-                    ],
-                    [
-                        D3D12_BARRIER_ACCESS_COPY_DEST,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                            | D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    ],
-                );
+                let buf_barriers: Vec<RawBufferBarrier> = seen_copies
+                    .iter()
+                    .map(|&raw| {
+                        RawBufferBarrier::from_raw(
+                            raw,
+                            [
+                                D3D12_BARRIER_SYNC_COPY,
+                                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            ],
+                            [
+                                D3D12_BARRIER_ACCESS_COPY_DEST,
+                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            ],
+                        )
+                    })
+                    .collect();
+                rt_buffer_barriers(l, &buf_barriers);
             } else {
                 l.list.ResourceBarrier(&written_copies);
             }
@@ -6325,6 +6470,66 @@ fn post_build_syncs(fixed: bool, compute_list: bool) -> [D3D12_BARRIER_SYNC; 2] 
         D3D12_BARRIER_SYNC_ALL_SHADING
     };
     [build | D3D12_BARRIER_SYNC_COMPUTE_SHADING, after | shading]
+}
+
+/// Layout-identical to `D3D12_BUFFER_BARRIER`, borrowing raw COM pointers without AddRef/Release.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct RawBufferBarrier {
+    sync: [D3D12_BARRIER_SYNC; 2],
+    access: [D3D12_BARRIER_ACCESS; 2],
+    resource: *mut std::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+
+const _: () = assert!(size_of::<RawBufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
+
+impl RawBufferBarrier {
+    pub(super) const ZERO: Self = Self {
+        sync: [D3D12_BARRIER_SYNC(0), D3D12_BARRIER_SYNC(0)],
+        access: [D3D12_BARRIER_ACCESS(0), D3D12_BARRIER_ACCESS(0)],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    };
+
+    #[inline]
+    pub(super) fn new(
+        resource: &ID3D12Resource,
+        sync: [D3D12_BARRIER_SYNC; 2],
+        access: [D3D12_BARRIER_ACCESS; 2],
+    ) -> Self {
+        Self::from_raw(resource.as_raw(), sync, access)
+    }
+
+    #[inline]
+    pub(super) fn from_raw(
+        resource: *mut std::ffi::c_void,
+        sync: [D3D12_BARRIER_SYNC; 2],
+        access: [D3D12_BARRIER_ACCESS; 2],
+    ) -> Self {
+        Self { sync, access, resource, offset: 0, size: u64::MAX }
+    }
+}
+
+/// Emits one resource-scoped `D3D12_BARRIER_TYPE_BUFFER` group on `l`.
+///
+/// # Safety
+/// `l` must be open and every referenced buffer must live until list retire.
+pub(super) unsafe fn rt_buffer_barriers(l: &HostList, barriers: &[RawBufferBarrier]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+        },
+    };
+    // SAFETY: an open list; `RawBufferBarrier` is layout-identical to `D3D12_BUFFER_BARRIER`.
+    unsafe { l.list7.Barrier(&[group]) };
 }
 
 /// Emits one global enhanced barrier on `l`.

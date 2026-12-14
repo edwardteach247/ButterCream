@@ -173,14 +173,21 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Same program compiled at shader model 6.9 (`6_9/` subdir), used where
+    /// the host device runs SM 6.9 + DXR 1.2 (Shader Execution Reordering).
+    at_6_9: Option<Box<File>>,
     /// Same program compiled at shader model 6.10 (`6_10/` subdir), used where
     /// the host device runs that model with `CommittedTriangleObjectPositions()`.
     at_6_10: Option<Box<File>>,
 }
 
+/// The folder of containers compiled at shader model 6.9 (DXR 1.2 SER).
+const AT_6_9: &str = "6_9";
 /// The folder of containers compiled at shader model 6.10.
 const AT_6_10: &str = "6_10";
 
+/// Whether the host device supports SM 6.9 + DXR 1.2 Shader Execution Reordering.
+static DXR12_SER: OnceLock<bool> = OnceLock::new();
 /// Whether the host device runs shader model 6.10 triangle position fetch.
 static TRIANGLE_POSITIONS: OnceLock<bool> = OnceLock::new();
 
@@ -224,17 +231,24 @@ struct Interface {
 }
 
 /// Selects the active variant of `file`: wide-heap (`heap-2097152/`) on 2M-slot
-/// heaps, then SM 6.10 (`6_10/`) when the host device supports triangle position fetch.
+/// heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/` DXR 1.2 SER), else base (SM 6.6).
 fn select_variant(file: &File) -> Option<&File> {
     let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         file.wide.as_deref()?
     } else {
         file
     };
-    match &base.at_6_10 {
-        Some(at) if TRIANGLE_POSITIONS.get().copied().unwrap_or(false) => Some(&**at),
-        _ => Some(base),
+    if let Some(at) = &base.at_6_10
+        && TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
+    {
+        return Some(&**at);
     }
+    if let Some(at) = &base.at_6_9
+        && DXR12_SER.get().copied().unwrap_or(false)
+    {
+        return Some(&**at);
+    }
+    Some(base)
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -255,6 +269,20 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
     ReplacementHash::parse(hash)
         .and_then(|h| file(h, stage))
         .is_some_and(|f| f.bindings.iter().any(|b| b.kind == 1 && b.space == SAMPLER_SPACE))
+}
+
+/// Said once by the host when its device is made (`crate::vendor::at_device`).
+pub(crate) fn set_dxr12_ser(supported: bool) {
+    let set = *DXR12_SER.get_or_init(|| supported);
+    let at_6_9 = FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map_or(0, |f| f.values().filter(|f| f.at_6_9.is_some()).count());
+    tracing::info!(
+        supported = set,
+        replacements_at_6_9 = at_6_9,
+        "host device: shader model 6.9 / DXR 1.2 (Shader Execution Reordering)"
+    );
 }
 
 /// Said once by the host when its device is made (`crate::posfetch::after_device`).
@@ -308,7 +336,7 @@ pub(crate) fn identity() -> [u8; 32] {
 fn folder_identity(dir: &Path) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"shader-replace-v1");
-    for sub in ["", AT_6_10, "heap-2097152", "heap-2097152/6_10"] {
+    for sub in ["", AT_6_9, AT_6_10, "heap-2097152", "heap-2097152/6_9", "heap-2097152/6_10"] {
         let sub_dir = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         hash.update(&(sub.len() as u64).to_le_bytes());
         hash.update(sub.as_bytes());
@@ -505,7 +533,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
-    let attach_6_10 = |parent: &mut File, sub: &Path, refused: &mut u64| {
+    let attach_model = |parent: &mut File, sub: &Path, label: &str, is_6_10: bool, refused: &mut u64| {
         let Some(fname) = parent.path.file_name() else { return };
         let path = sub.join(fname);
         if path.is_file() {
@@ -514,23 +542,30 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     at.views.clone_from(&parent.views);
                     at.interface.clone_from(&parent.interface);
                     at.heap = parent.heap;
-                    parent.at_6_10 = Some(Box::new(at));
+                    if is_6_10 {
+                        parent.at_6_10 = Some(Box::new(at));
+                    } else {
+                        parent.at_6_9 = Some(Box::new(at));
+                    }
                 }
                 Err(why) => {
                     *refused += 1;
                     tracing::warn!(
                         file = %path.display(),
-                        "shader replacement at shader model 6.10 refused: {why}; the 6.6 file is used"
+                        "shader replacement at shader model {label} refused: {why}; the 6.6 file is used"
                     );
                 }
             }
         }
     };
+    let dir_6_9 = dir.join(AT_6_9);
     let dir_6_10 = dir.join(AT_6_10);
     let wide_dir = dir.join("heap-2097152");
+    let wide_6_9 = wide_dir.join(AT_6_9);
     let wide_6_10 = wide_dir.join(AT_6_10);
     for file in files.values_mut() {
-        attach_6_10(file, &dir_6_10, &mut refused);
+        attach_model(file, &dir_6_9, "6.9", false, &mut refused);
+        attach_model(file, &dir_6_10, "6.10", true, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
             match load(&path) {
@@ -538,7 +573,8 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
                     wide.heap = file.heap;
-                    attach_6_10(&mut wide, &wide_6_10, &mut refused);
+                    attach_model(&mut wide, &wide_6_9, "6.9", false, &mut refused);
+                    attach_model(&mut wide, &wide_6_10, "6.10", true, &mut refused);
                     file.wide = Some(Box::new(wide));
                 }
                 Err(why) => {
@@ -713,6 +749,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         heap: false,
         interface: None,
         wide: None,
+        at_6_9: None,
         at_6_10: None,
     };
     Ok(((hash, stage), file))

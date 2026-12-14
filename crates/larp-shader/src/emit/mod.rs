@@ -138,10 +138,12 @@ pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on, host_amd,
     host_float_bits, host_max_wave, host_native_16bit, host_native_amd, host_nvidia,
-    host_ultra_gi_reflections, host_uses_wave32, nan_guard_on, packed_t252_enabled,
-    pingpong_exchange_enabled, ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views,
-    rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd, set_host_max_wave,
-    set_host_native_16bit, set_host_nvidia, set_host_ultra_gi_reflections,
+    host_rt_tier, host_shader_model, host_supports_dxr12, host_supports_sm610,
+    host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32, host_work_graphs_tier,
+    nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled, ps_keep_waterfall_enabled,
+    raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd,
+    set_host_max_wave, set_host_native_16bit, set_host_nvidia, set_host_rt_tier,
+    set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
     set_ps_keep_waterfall_default, shader_specialize, with_space0_samplers,
 };
 pub use rect::rect_list_gs;
