@@ -340,6 +340,35 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Whether the title is currently showing a frontend, pause screen, or shop menu
+/// (not gameplay and not the world map). Used by `keyhold` and `menumouse`.
+pub fn menu_or_paused() -> bool {
+    let base = {
+        let b = BASE.load(Ordering::Acquire);
+        if b != 0 { b } else { crate::vehicle::image_base() }
+    };
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `base` is validated as build 1.0.2.1; RVAs lie in `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base)
+            && (hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {

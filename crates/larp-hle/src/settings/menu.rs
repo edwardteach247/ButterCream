@@ -1,4 +1,4 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+﻿//! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::{mouse, padcfg};
 
+use super::handback::HandBack;
 use super::{Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
@@ -61,15 +62,18 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
-const TAB_UNTESTED: usize = 2;
+const TAB_PAD: usize = 2;
+const TAB_UNTESTED: usize = 3;
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];
+const SMOOTH_STEER_STEPS: &[Option<f32>] = &[None, Some(80.0), Some(120.0), Some(180.0), Some(250.0)];
+const SOFT_TRIGGER_STEPS: &[f32] = &[0.25, 0.35, 0.45, 0.55, 0.65, 0.75];
 
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +82,10 @@ enum ControlRow {
     Sensitivity,
     InvertY,
     WheelInvert,
+    ScopeZoom,
+    KeyboardLayout,
+    SmoothSteering,
+    SoftTriggerScale,
     VehicleAutoCenter,
     Bind(usize),
     ResetDefaults,
@@ -89,6 +97,10 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
+        ControlRow::ScopeZoom,
+        ControlRow::KeyboardLayout,
+        ControlRow::SmoothSteering,
+        ControlRow::SoftTriggerScale,
         ControlRow::VehicleAutoCenter,
     ];
     for i in 0..mouse::CONTROLS.len() {
@@ -96,6 +108,24 @@ fn control_rows() -> Vec<ControlRow> {
     }
     rows.push(ControlRow::ResetDefaults);
     rows
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PadRow {
+    Info,
+    Layout,
+    Vibration,
+    TestVibration,
+    DeadZone,
+    Bind(usize),
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PadBind {
+    target: usize,
+    wait_release: bool,
+    since: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,14 +147,16 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// While waiting for the user to press a controller button in `F10 -> Pad`.
+    pad_bind: Option<PadBind>,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
     rebind_swallow: bool,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating, when it repeats next, and when the hold began (for slider acceleration).
     repeat: Option<(u32, Instant, Instant)>,
-    /// Closed, and the title gets nothing until released or the deadline elapses.
-    swallow_until: Option<Instant>,
+    /// Closed: holds input only while a menu action stays held (immune to stuck OS keys / drifting sticks).
+    handback: HandBack,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
@@ -288,6 +320,51 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // Sync native 1P/3P prompt toggles back into the menu state without rewriting settings.ini.
+    if let Some(native_on) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        let pick = Some(usize::from(native_on));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
+        }
+    }
+    // While listening for a physical controller button press in `F10 -> Pad`.
+    if s.menu.open
+        && let Some(mut pb) = s.menu.pad_bind
+    {
+        let raw = padcfg::menu_raw();
+        if raw_vks.contains(&0x1B) || pb.since.elapsed() >= Duration::from_secs(10) {
+            s.menu.pad_bind = None;
+            s.menu.rebind_swallow = true;
+            s.menu.held = held;
+            s.menu.note = Some(larp_core::i18n::text("menu.pad.bind.cancelled").to_owned());
+            show(s);
+            return true;
+        }
+        if pb.wait_release {
+            if raw == 0 {
+                pb.wait_release = false;
+                s.menu.pad_bind = Some(pb);
+            }
+            s.menu.held = held;
+            return true;
+        }
+        if let Some(source) = padcfg::button_in(raw) {
+            padcfg::bind(pb.target, source);
+            s.menu.pad_bind = None;
+            s.menu.rebind_swallow = true;
+            s.menu.held = held;
+            let what = padcfg::name(pb.target);
+            let on = padcfg::name(source);
+            s.menu.note = Some(pad_note(what, on));
+            tracing::info!(game = what, pad = on, "F10 > Pad: bound");
+            show(s);
+        }
+        return true;
+    }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -390,20 +467,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
-            s.menu.swallow_until = None;
+            s.menu.handback.cancel();
+            crate::modules::gameinput::on_settings_opened();
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if let Some(until) = s.menu.swallow_until
-            && anything
-            && Instant::now() < until
-        {
-            return true;
-        }
-        s.menu.swallow_until = None;
-        return false;
+        let _ = anything;
+        let menu_action_held = held != 0;
+        return match s.menu.handback.poll(menu_action_held, Instant::now()) {
+            Ok(still_held) => still_held,
+            Err(_) => false,
+        };
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -436,11 +512,12 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.pad_bind = None;
     s.menu.rebind_swallow = false;
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow_until = Some(Instant::now() + Duration::from_millis(400));
+    s.menu.handback.start(Instant::now());
     overlay::hide();
 }
 
@@ -496,6 +573,10 @@ fn act_on(s: &mut State, act: u32, repeat_for: Duration) {
         act_on_controls(s, act);
         return;
     }
+    if page == TAB_PAD {
+        act_on_pad(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -543,8 +624,14 @@ fn act_on(s: &mut State, act: u32, repeat_for: Duration) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::ScopeZoom => 2,
         ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::KeyboardLayout => 4,
+        ControlRow::SmoothSteering => SMOOTH_STEER_STEPS.len(),
+        ControlRow::SoftTriggerScale => SOFT_TRIGGER_STEPS.len(),
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -556,6 +643,29 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
+        ControlRow::ScopeZoom => usize::from(mouse::scope_zoom()),
+        ControlRow::KeyboardLayout => mouse::keyboard_layout() as usize,
+        ControlRow::SmoothSteering => match mouse::smooth_steering_display() {
+            None => 0,
+            Some(ms) => SMOOTH_STEER_STEPS
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.map(|v| (i, (v - ms).abs())))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map_or(2, |(i, _)| i),
+        },
+        ControlRow::SoftTriggerScale => {
+            let cur = mouse::soft_trigger_scale();
+            SOFT_TRIGGER_STEPS
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    ((*a - cur).abs())
+                        .partial_cmp(&((*b - cur).abs()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map_or(2, |(i, _)| i)
+        }
         ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
             mouse::AutoCenterMode::Off => 0,
             mouse::AutoCenterMode::Auto => 1,
@@ -568,12 +678,24 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::ScopeZoom => {
             if idx == 0 {
                 "off".to_owned()
             } else {
                 "on".to_owned()
             }
+        }
+        ControlRow::KeyboardLayout => mouse::KeyboardLayout::from_u8(idx as u8).as_str().to_owned(),
+        ControlRow::SmoothSteering => match SMOOTH_STEER_STEPS[idx.min(SMOOTH_STEER_STEPS.len() - 1)] {
+            None => "off".to_owned(),
+            Some(ms) => format!("{}ms", ms.round() as u32),
+        },
+        ControlRow::SoftTriggerScale => {
+            let s = SOFT_TRIGGER_STEPS[idx.min(SOFT_TRIGGER_STEPS.len() - 1)];
+            format!("{}%", (s * 100.0).round() as u32)
         }
         ControlRow::VehicleAutoCenter => match idx {
             0 => "off".to_owned(),
@@ -627,6 +749,46 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 format!(
                     "Invert wheel scroll -> {} ({})",
                     if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::ScopeZoom => {
+            let on = idx != 0;
+            mouse::set_scope_zoom(on).map(|p| {
+                format!(
+                    "Sniper scope scroll zoom -> {} ({})",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::KeyboardLayout => {
+            let layout = mouse::KeyboardLayout::from_u8(idx as u8);
+            mouse::set_keyboard_layout(layout).map(|p| {
+                format!(
+                    "Keyboard layout -> {} ({})",
+                    layout.as_str(),
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::SmoothSteering => {
+            let ms = SMOOTH_STEER_STEPS[idx.min(SMOOTH_STEER_STEPS.len() - 1)];
+            let label = ms.map_or_else(|| "off".to_owned(), |v| format!("{}ms", v.round() as u32));
+            mouse::set_smooth_steering_setting(ms).map(|p| {
+                format!(
+                    "Smooth keyboard steering -> {label} ({})",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::SoftTriggerScale => {
+            let scale = SOFT_TRIGGER_STEPS[idx.min(SOFT_TRIGGER_STEPS.len() - 1)];
+            mouse::set_soft_trigger_scale(scale).map(|p| {
+                format!(
+                    "Soft trigger scale -> {}% ({})",
+                    (scale * 100.0).round() as u32,
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -886,6 +1048,7 @@ fn title_row(page: usize) -> Row {
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        larp_core::i18n::lookup("menu.page.pad").unwrap_or("Pad"),
         larp_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
@@ -937,6 +1100,31 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             on_off(mouse::wheel_invert()),
             "now",
             "Reverse scroll wheel direction for weapon/radio cycling.",
+        ),
+        ControlRow::ScopeZoom => (
+            "Scope wheel zoom",
+            on_off(mouse::scope_zoom()),
+            "now",
+            "Scroll wheel zooms sniper rifle scopes in/out while aiming (#3931).",
+        ),
+        ControlRow::KeyboardLayout => (
+            "Keyboard layout",
+            mouse::keyboard_layout().as_str().to_owned(),
+            "now",
+            "Physical scancode layout: auto (WASD across QWERTY/AZERTY/QWERTZ), qwerty, azerty, or qwertz.",
+        ),
+        ControlRow::SmoothSteering => (
+            "Smooth steering",
+            mouse::smooth_steering_display()
+                .map_or_else(|| "off".to_owned(), |v| format!("{}ms", v.round() as u32)),
+            "now",
+            "Exponential steering ramp time for keyboard driving (A/D) to avoid twitchy lane changes (#4329).",
+        ),
+        ControlRow::SoftTriggerScale => (
+            "Soft trigger scale",
+            format!("{}%", (mouse::soft_trigger_scale() * 100.0).round() as u32),
+            "now",
+            "Partial trigger multiplier while holding the soft_trigger key (vault cracking & precision triggers, #5553).",
         ),
         ControlRow::VehicleAutoCenter => (
             "Vehicle auto-center",
@@ -1094,6 +1282,238 @@ fn show_controls(s: &State) {
     });
 }
 
+fn pad_rows() -> Vec<PadRow> {
+    let mut rows = vec![
+        PadRow::Info,
+        PadRow::Layout,
+        PadRow::Vibration,
+        PadRow::TestVibration,
+        PadRow::DeadZone,
+    ];
+    rows.extend((0..padcfg::BUTTONS.len()).map(PadRow::Bind));
+    rows.push(PadRow::Reset);
+    rows
+}
+
+const PAD_LAYOUT_KEYS: [&str; 3] = [
+    "menu.pad.layout.auto",
+    "menu.pad.layout.xbox",
+    "menu.pad.layout.playstation",
+];
+
+fn pad_choices(row: PadRow) -> usize {
+    match row {
+        PadRow::Layout => padcfg::LAYOUTS.len(),
+        PadRow::Vibration => padcfg::VIBRATIONS.len(),
+        PadRow::DeadZone => padcfg::DEAD_ZONES.len(),
+        _ => 0,
+    }
+}
+
+fn pad_choice_text(row: PadRow, i: usize) -> String {
+    match row {
+        PadRow::Layout => larp_core::i18n::text(PAD_LAYOUT_KEYS[i % PAD_LAYOUT_KEYS.len()]).to_owned(),
+        PadRow::Vibration => format!("{}%", padcfg::VIBRATIONS[i % padcfg::VIBRATIONS.len()]),
+        PadRow::DeadZone => match padcfg::DEAD_ZONES[i % padcfg::DEAD_ZONES.len()] {
+            0 => larp_core::i18n::text("menu.choice.off").to_owned(),
+            v => format!("{v}%"),
+        },
+        _ => String::new(),
+    }
+}
+
+fn pad_choice_now(row: PadRow) -> usize {
+    match row {
+        PadRow::Layout => padcfg::layout(),
+        PadRow::Vibration => padcfg::VIBRATIONS.iter().position(|&v| v == padcfg::vibration()).unwrap_or(4),
+        PadRow::DeadZone => padcfg::DEAD_ZONES.iter().position(|&v| v == padcfg::dead_zone()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn pad_note(name: &str, value: &str) -> String {
+    match padcfg::save() {
+        Ok(file) => larp_core::i18n::format("menu.hud.note.saved", &[&name, &value, &file]),
+        Err(why) => larp_core::i18n::format("menu.hud.note.not_saved", &[&name, &value, &why]),
+    }
+}
+
+fn pad_label(row: PadRow) -> String {
+    let t = |k: &str| larp_core::i18n::text(k).to_owned();
+    match row {
+        PadRow::Info => t("menu.pad.info.label"),
+        PadRow::Layout => t("menu.pad.layout.label"),
+        PadRow::Vibration => t("menu.pad.vibration.label"),
+        PadRow::TestVibration => t("menu.pad.test.label"),
+        PadRow::DeadZone => t("menu.pad.dead_zone.label"),
+        PadRow::Bind(i) => larp_core::i18n::format("menu.pad.bind.label", &[&padcfg::name(i)]),
+        PadRow::Reset => t("menu.pad.reset.label"),
+    }
+}
+
+fn act_on_pad(s: &mut State, act: u32) {
+    let rows = pad_rows();
+    let at = s.menu.cursor[TAB_PAD].min(rows.len() - 1);
+    let cur = rows[at];
+    s.menu.note = None;
+    if let Some(e) = s.menu.edit {
+        let n = pad_choices(cur).max(1);
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            let i = e % n;
+            match cur {
+                PadRow::Layout => padcfg::set_layout(i),
+                PadRow::Vibration => padcfg::set_vibration(padcfg::VIBRATIONS[i]),
+                PadRow::DeadZone => padcfg::set_dead_zone(padcfg::DEAD_ZONES[i]),
+                _ => {}
+            }
+            s.menu.note = Some(pad_note(&pad_label(cur), &pad_choice_text(cur, i)));
+            println!("settings       menu: pad {cur:?} -> {}", pad_choice_text(cur, i));
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.cursor[TAB_PAD] = (at + rows.len() - 1) % rows.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[TAB_PAD] = (at + 1) % rows.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (TAB_PAD + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (TAB_PAD + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        match cur {
+            PadRow::Info => {}
+            PadRow::Layout | PadRow::Vibration | PadRow::DeadZone => s.menu.edit = Some(pad_choice_now(cur)),
+            PadRow::TestVibration => {
+                crate::modules::gameinput::test_rumble();
+                s.menu.note = Some(larp_core::i18n::format("menu.pad.test.note", &[&padcfg::vibration()]));
+            }
+            PadRow::Bind(i) => {
+                s.menu.pad_bind = Some(PadBind {
+                    target: i,
+                    wait_release: true,
+                    since: Instant::now(),
+                });
+            }
+            PadRow::Reset => {
+                padcfg::reset();
+                s.menu.note = Some(pad_note(&pad_label(cur), larp_core::i18n::text("menu.pad.reset.done")));
+                println!("settings       menu: pad back to its defaults");
+            }
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+fn show_pad(s: &State) {
+    let list = pad_rows();
+    let at = s.menu.cursor[TAB_PAD].min(list.len() - 1);
+    let top = s.menu.top[TAB_PAD];
+    let mut rows = vec![title_row(TAB_PAD)];
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("menu.pad.about_page"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    let info = padcfg::info();
+    for slot in 0..VISIBLE {
+        let Some(&item) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, pad_label(item), label_tone)];
+        match item {
+            PadRow::Info => {
+                let low = info.percent.is_some_and(|p| p <= 20) && info.power == padcfg::Power::Battery;
+                spans.push(span(
+                    VALUE_AT,
+                    padcfg::describe(&info),
+                    if low { Tone::Later } else { Tone::Value },
+                ));
+            }
+            PadRow::Layout | PadRow::Vibration | PadRow::DeadZone => {
+                let value = match s.menu.edit.filter(|_| selected) {
+                    Some(e) => format!("< {} >", pad_choice_text(item, e)),
+                    None => pad_choice_text(item, pad_choice_now(item)),
+                };
+                spans.push(span(VALUE_AT, value, Tone::Value));
+                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now));
+            }
+            PadRow::TestVibration | PadRow::Reset => {
+                spans.push(span(VALUE_AT, larp_core::i18n::text("menu.hud.show_all.value"), Tone::Value));
+            }
+            PadRow::Bind(i) => {
+                let (value, tone) = match s.menu.pad_bind {
+                    Some(pb) if pb.target == i => {
+                        (larp_core::i18n::text("menu.pad.bind.waiting").to_owned(), Tone::Later)
+                    }
+                    _ => {
+                        let source = padcfg::bound(i);
+                        (
+                            padcfg::name(source).to_owned(),
+                            if source == i { Tone::Dim } else { Tone::Value },
+                        )
+                    }
+                };
+                spans.push(span(VALUE_AT, value, tone));
+            }
+        }
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            spans,
+        ));
+    }
+    rows.push(rule());
+    let about_text = match list[at] {
+        PadRow::Info => larp_core::i18n::text("menu.pad.info.about"),
+        PadRow::Layout => larp_core::i18n::text("menu.pad.layout.about"),
+        PadRow::Vibration => larp_core::i18n::text("menu.pad.vibration.about"),
+        PadRow::TestVibration => larp_core::i18n::text("menu.pad.test.about"),
+        PadRow::DeadZone => larp_core::i18n::text("menu.pad.dead_zone.about"),
+        PadRow::Bind(_) => larp_core::i18n::text("menu.pad.bind.about"),
+        PadRow::Reset => larp_core::i18n::text("menu.pad.reset.about"),
+    };
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let mut effect = wrap(larp_core::i18n::text("menu.pad.effect"), (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
+    }
+    let status = s.menu.note.clone().unwrap_or_default();
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.pad_bind.is_some() {
+        larp_core::i18n::text("menu.pad.bind.hints")
+    } else if s.menu.edit.is_some() {
+        larp_core::i18n::text("menu.hints.edit")
+    } else {
+        larp_core::i18n::text("menu.pad.hints")
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
@@ -1108,6 +1528,10 @@ fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         show_controls(s);
+        return;
+    }
+    if page == TAB_PAD {
+        show_pad(s);
         return;
     }
     let list = on_page(s, page);

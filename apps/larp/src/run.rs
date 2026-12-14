@@ -317,7 +317,9 @@ pub fn run(
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
-    crate::hooks::camera_fov(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
+    larp_hle::modules::gameinput::install_minigame(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);

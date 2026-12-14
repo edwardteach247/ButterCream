@@ -30,12 +30,18 @@ mod bt_haptics;
 // The PS5 build's haptics on a DualSense's actuators (LARP_DS_HAPTICS), ported from Darner.
 mod haptics;
 mod hidwatch;
+mod keyhold;
+mod menumouse;
+mod minigame;
+#[cfg(windows)]
+mod pad_cursor;
 pub mod padcfg;
 mod playstation;
 // The PS5 build's trigger effects and their DualSense encodings, ported from Darner.
 mod ps5_trigger;
 #[cfg(windows)]
 mod rawthread;
+mod scopezoom;
 mod script;
 mod sdl;
 mod stats;
@@ -176,6 +182,17 @@ pub fn switch_pad_present() -> bool {
 /// Whether PlayStation capacitive touchpad world-map navigation should keep `mapmouse` hooked.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()
+}
+
+/// Records the mapped build 1.0.2.1 base for read-only minigame auto-pointing (`LARP_NATIVE_MINIGAME_POINTING`).
+pub fn install_minigame(blake3_hex: &str, base: usize) {
+    minigame::install(blake3_hex, base);
+}
+
+/// Restores the OS cursor on the window thread when the F10 settings overlay opens.
+pub(crate) fn on_settings_opened() {
+    #[cfg(windows)]
+    pad_cursor::on_settings_opened();
 }
 
 /// Lists connected controllers and optionally runs rumble/LED test (`larp pads [--test]`).
@@ -1376,7 +1393,7 @@ fn menu_input(
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let raw_vks: Vec<u8> = keys.iter().map(mouse::canonical_rebind_vk).collect();
     let anything = !keys.is_empty() || pad_buttons;
     let was_open = menu::is_open();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
@@ -1778,10 +1795,14 @@ impl Hub {
         });
         if pad_active {
             note_pad_input(pad_kind);
+            #[cfg(windows)]
+            pad_cursor::on_controller_gesture();
+            menumouse::on_pad_activity();
         } else if !keys.is_empty() {
             note_kb_mouse();
         }
         sync_live_prompts(pad_kind);
+        let keys = keyhold::filter(keys);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);

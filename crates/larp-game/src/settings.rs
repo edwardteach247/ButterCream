@@ -91,8 +91,6 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// First-person horizontal 16:9 FOV in degrees (70..=120; 0 = title default).
-    FirstPersonFov,
     /// Pause menu Exit Game clean shutdown (`larp_hle::exitgame`): 0 off, 1 on.
     ExitGame,
     /// DualSense adaptive trigger strength percentage (`25..=100`, default `100`).
@@ -103,8 +101,9 @@ pub enum Target {
     FramePacing,
     /// Target monitor index (`larp_gpu::monitor`): 0 primary, 1..=4 monitor number.
     Monitor,
-    /// Global vertical field-of-view scale (`larp_hle::fov`, `LARP_FOV`): 50% to 150%.
-    Fov,
+    /// The gameplay camera's horizontal field of view at 16:9 in one view,
+    /// degrees (`larp_hle::fov`).
+    Fov(FovView),
     /// Live draw-distance scale (`LARP_DRAW_SCALE`): scales `lod_scale`, `grass_lod`,
     /// and inverse `small_cull_threshold` live.
     DrawScale,
@@ -159,8 +158,7 @@ impl Target {
             Target::MfgUnlocker => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov => Some("title"),
-            Target::Fov => Some("100%"),
+            Target::Fov(_) => Some("title"),
             Target::DrawScale => Some("100%"),
             Target::CrowdDensity => Some("100%"),
             Target::TrafficDensity => Some("100%"),
@@ -205,8 +203,7 @@ impl Target {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::Fov
+            | Target::Fov(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -218,6 +215,15 @@ impl Target {
             | Target::Language => false,
         }
     }
+}
+
+/// The gameplay views that each have a field of view of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FovView {
+    ThirdOnFoot,
+    ThirdVehicle,
+    FirstOnFoot,
+    FirstVehicle,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -340,17 +346,32 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-const FOV_SCALE: &[Choice] = &[
-    c("70%", 0.70),
-    c("80%", 0.80),
-    c("90%", 0.90),
-    c("100%", 1.0),
-    c("110%", 1.10),
-    c("120%", 1.20),
-    c("130%", 1.30),
-    c("140%", 1.40),
-    c("150%", 1.50),
+/// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
+/// narrowest.
+const FOV: &[Choice] = &[
+    c("80", 80.0),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
+    c("110", 110.0),
+    c("115", 115.0),
+    c("120", 120.0),
 ];
+
+const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
+    Setting {
+        key,
+        page: Page::Picture,
+        label,
+        about,
+        target: Target::Fov(view),
+        choices: FOV,
+        when: When::Now,
+        env: None,
+    }
+}
 
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -928,34 +949,36 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving (native view_state transition + 1P blink fix). F7 switches it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
     },
-    Setting {
-        key: "first_person_fov",
-        page: Page::Picture,
-        label: "First-person FOV",
-        about: "Horizontal 16:9 field of view (70-120 deg, Hor+) for first-person view, preserving ADS zoom and sprint widening. Takes effect live.",
-        target: Target::FirstPersonFov,
-        choices: &[
-            c("70", 70.0),
-            c("75", 75.0),
-            c("80", 80.0),
-            c("85", 85.0),
-            c("90", 90.0),
-            c("95", 95.0),
-            c("100", 100.0),
-            c("105", 105.0),
-            c("110", 110.0),
-            c("115", 115.0),
-            c("120", 120.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_FIRST_PERSON_FOV"),
-    },
+    fov(
+        "fov_third_on_foot",
+        "FOV: third person, on foot",
+        "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Supported build only. Eased between views; scopes stay untouched.",
+        FovView::ThirdOnFoot,
+    ),
+    fov(
+        "fov_third_vehicle",
+        "FOV: third person, vehicle",
+        "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Supported build only.",
+        FovView::ThirdVehicle,
+    ),
+    fov(
+        "fov_first_on_foot",
+        "FOV: first person, on foot",
+        "Width of the first-person view on foot, in horizontal degrees at 16:9. Default is the title's own. Supported build only.",
+        FovView::FirstOnFoot,
+    ),
+    fov(
+        "fov_first_vehicle",
+        "FOV: first person, vehicle",
+        "Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Supported build only.",
+        FovView::FirstVehicle,
+    ),
     Setting {
         key: "exit_game",
         page: Page::Picture,
@@ -1004,16 +1027,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("cap", 0.0), c("smooth", 1.0)],
         when: When::Start("frame pacing mode is read before the first present"),
         env: Some("LARP_FRAME_PACING"),
-    },
-    Setting {
-        key: "fov",
-        page: Page::Picture,
-        label: "Camera FOV scale",
-        about: "Scales the global camera vertical field of view live (70% to 150%; bypassed when first_person_fov is active in 1st-person).",
-        target: Target::Fov,
-        choices: FOV_SCALE,
-        when: When::Now,
-        env: Some("LARP_FOV"),
     },
     Setting {
         key: "draw_scale",

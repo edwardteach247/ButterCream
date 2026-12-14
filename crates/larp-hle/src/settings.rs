@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod handback;
 mod look;
 mod menu;
 pub mod pause;
@@ -343,18 +344,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 _ => None,
             }
         }
-        Target::FirstPersonFov => text.trim().parse::<f64>().ok().filter(|v| (70.0..=120.0).contains(v)),
-        Target::Fov => {
-            let trimmed = text.trim();
-            if let Some(pct) = trimmed.strip_suffix('%') {
-                pct.trim().parse::<f64>().ok().map(|v| v / 100.0).filter(|v| (0.1..=3.0).contains(v))
-            } else {
-                trimmed.parse::<f64>().ok().and_then(|v| {
-                    let s = if v > 10.0 { v / 100.0 } else { v };
-                    (0.1..=3.0).contains(&s).then_some(s)
-                })
-            }
-        }
+        Target::Fov(_) => text.trim().parse::<f64>().ok().filter(|v| (80.0..=120.0).contains(v)),
         Target::DrawScale => {
             let trimmed = text.trim();
             if let Some(pct) = trimmed.strip_suffix('%') {
@@ -656,8 +646,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::FirstPersonFov => crate::firstperson::set_fov(value.map(|v| v as f32)),
-        Target::Fov => crate::fov::set(value.unwrap_or(1.0) as f32),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::DrawScale => {}
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -741,8 +730,7 @@ fn ours_status(target: Target) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language
         | Target::FirstPerson
-        | Target::FirstPersonFov
-        | Target::Fov
+        | Target::Fov(_)
         | Target::DrawScale
         | Target::ExitGame
         | Target::DsTriggerStrength
@@ -1167,8 +1155,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::Fov
+            | Target::Fov(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1247,8 +1234,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlock
             | Target::MfgUnlocker
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::Fov
+            | Target::Fov(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity

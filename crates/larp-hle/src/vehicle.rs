@@ -60,17 +60,23 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
+/// 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BIKE_MASK: u32 = (1 << 2) | (1 << 7) | (1 << 8);
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
 const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 /// The ped pool, and the entity pools' ped entry.
 const PED_POOL: usize = 0x0abb_6918;
@@ -165,6 +171,8 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BikeDriver,
+    BoatDriver,
     AircraftPilot,
     Passenger,
 }
@@ -191,17 +199,19 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
-    if !driving && !hook_auto_center {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
     BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
+    if !driving && !hook_auto_center {
+        return;
+    }
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
@@ -346,8 +356,29 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// Returns the mapped build 1.0.2.1 base address, or `0` if unknown.
+pub(crate) fn image_base() -> usize {
+    BASE.load(Ordering::Acquire)
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
 /// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
@@ -365,11 +396,7 @@ pub fn seat() -> Seat {
                 match vehicle_ped_is_in(base, player, handle) {
                     None => Seat::None,
                     Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
+                        classify_driver_seat(vehicle_model_type(veh))
                     }
                     Some(_) => Seat::Passenger,
                 }
@@ -438,13 +465,13 @@ pub fn is_cinematic_camera_active() -> bool {
 
 /// # Safety
 /// `map` and `pools` may be any values.
-unsafe fn ecs_slot_ptr(
+unsafe fn ecs_slot_ptr_with_size(
     ent_idx: usize,
     stride: usize,
     map: u64,
     pools: u64,
     comp_id: usize,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     if ent_idx == INVALID_HANDLE_IDX as usize
         || !(1..=512).contains(&stride)
         || comp_id >= stride
@@ -467,13 +494,26 @@ unsafe fn ecs_slot_ptr(
             return None;
         }
         let comp = pool_base.checked_add(u64::from(slot).checked_mul(elem_size)?)?;
-        ptr_ok(comp).then_some(comp)
+        ptr_ok(comp).then_some((comp, elem_size))
     }
 }
 
 /// # Safety
+/// `map` and `pools` may be any values.
+unsafe fn ecs_slot_ptr(
+    ent_idx: usize,
+    stride: usize,
+    map: u64,
+    pools: u64,
+    comp_id: usize,
+) -> Option<u64> {
+    // SAFETY: forwarded to `ecs_slot_ptr_with_size`.
+    unsafe { ecs_slot_ptr_with_size(ent_idx, stride, map, pools, comp_id).map(|(ptr, _)| ptr) }
+}
+
+/// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
@@ -482,7 +522,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
         let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr(
+        ecs_slot_ptr_with_size(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
             map,
@@ -490,6 +530,13 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
             comp_id,
         )
     }
+}
+
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+    // SAFETY: forwarded to `ped_comp_with_size`.
+    unsafe { ped_comp_with_size(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
 }
 
 /// # Safety
@@ -599,12 +646,21 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        Some(t) if t <= 31 && (VEH_TYPE_BIKE_MASK >> t) & 1 != 0 => Seat::BikeDriver,
+        _ => Seat::Driver,
+    }
+}
+
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -612,11 +668,70 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
+}
+
+/// # Safety
+/// `base` must point to a validated build 1.0.2.1 image (or synthetic test arena
+/// covering `.data` slots `LOCAL_PLAYER` and `PED_COMP_*`).
+unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
+    // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
+    // pointers pass `ptr_ok`, entity type, and `elem_size` bounds checks.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
+        if elem_size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Returns the local player's currently equipped weapon hash from ECS component
+/// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
+pub fn equipped_weapon_hash() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
+    unsafe { equipped_weapon_hash_in(base) }
+}
+
+/// The rifles whose scope has a zoom of its own, by name hash: the sniper
+/// rifle, the heavy sniper and its Mk II, the marksman rifle and its Mk II,
+/// and `0x26ce0483`, a scoped rifle of build 1.0.2.1 whose scope zooms
+/// from 18 to under 9 degrees.
+const SCOPED_RIFLES: [u32; 6] =
+    [0x05fc_3c11, 0x0c47_2fe2, 0x0a91_4799, 0xc734_385a, 0x6a6c_02e0, 0x26ce_0483];
+
+/// Whether `weapon` ([`equipped_weapon_hash`]) is one of [`SCOPED_RIFLES`].
+pub fn is_scoped_rifle(weapon: u32) -> bool {
+    SCOPED_RIFLES.contains(&weapon)
+}
+
+/// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
+/// `Some(false)` when holding a weapon, or `None` when unknown / out of play.
+#[allow(dead_code)]
+pub fn is_unarmed() -> Option<bool> {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let unarmed = equipped_weapon_hash().map(|h| h == WEAPON_UNARMED_HASH);
+    let code = match unarmed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::debug!(?unarmed, "vehicle controls: local player unarmed state changed");
+    }
+    unarmed
 }
 
 #[cfg(test)]
@@ -698,6 +813,87 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_boats_bikes_and_cars() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for boat in [9, 10, 11] {
+            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+        }
+        for bike in [2, 7, 8] {
+            assert_eq!(classify_driver_seat(Some(bike)), Seat::BikeDriver);
+        }
+        for land in [0, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+    }
+
+    #[test]
+    fn scoped_rifles_are_the_named_weapons() {
+        let joaat = |name: &str| {
+            let mut h = 0u32;
+            for c in name.bytes() {
+                h = h.wrapping_add(u32::from(c.to_ascii_lowercase()));
+                h = h.wrapping_add(h << 10);
+                h ^= h >> 6;
+            }
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        };
+        for name in [
+            "WEAPON_SNIPERRIFLE",
+            "WEAPON_HEAVYSNIPER",
+            "WEAPON_HEAVYSNIPER_MK2",
+            "WEAPON_MARKSMANRIFLE",
+            "WEAPON_MARKSMANRIFLE_MK2",
+        ] {
+            assert!(is_scoped_rifle(joaat(name)), "{name}");
+        }
+        assert!(is_scoped_rifle(0x26ce_0483));
+        for name in ["WEAPON_UNARMED", "WEAPON_PISTOL", "WEAPON_CARBINERIFLE", "WEAPON_PRECISIONRIFLE"] {
+            assert!(!is_scoped_rifle(joaat(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn equipped_weapon_hash_detects_unarmed_and_pistol() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        let ped_idx = 1usize;
+        let ped_handle = 0x0046_0000 | ped_idx as u32;
+        write_u32(&mut player, 0x9c, ped_handle);
+
+        let stride = PED_COMP_WEAPON + 2;
+        let mut comp_map = vec![0xffffu16; (ped_idx + 1) * stride];
+        comp_map[ped_idx * stride + PED_COMP_WEAPON] = 0;
+
+        let elem_size = 0x1930usize;
+        let mut comp_pool = vec![0u8; elem_size];
+        write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_WEAPON * 2] = comp_pool.as_ptr() as u64;
+        pools[PED_COMP_WEAPON * 2 + 1] = elem_size as u64;
+
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` covers all `.data` globals read by `equipped_weapon_hash_in`.
+        unsafe {
+            assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
+            write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
+            assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
     }
 }

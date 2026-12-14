@@ -3106,101 +3106,17 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
-/// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
-/// (`larp_game::hooks::FirstPerson`).
-static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
-
-/// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
-/// (`larp_hle::firstperson`).
-extern "C" fn first_person_selecting() {
-    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
-    // as the title calls it.
-    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
-    }
-}
-
-/// In place of the camera selector, whose arguments are not known: the
-/// flags and every register a caller may pass something in are kept over
-/// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0xE8",
-        "vmovdqu [rsp + 0x20], ymm0",
-        "vmovdqu [rsp + 0x40], ymm1",
-        "vmovdqu [rsp + 0x60], ymm2",
-        "vmovdqu [rsp + 0x80], ymm3",
-        "vmovdqu [rsp + 0xA0], ymm4",
-        "vmovdqu [rsp + 0xC0], ymm5",
-        "call {selecting}",
-        "vmovdqu ymm0, [rsp + 0x20]",
-        "vmovdqu ymm1, [rsp + 0x40]",
-        "vmovdqu ymm2, [rsp + 0x60]",
-        "vmovdqu ymm3, [rsp + 0x80]",
-        "vmovdqu ymm4, [rsp + 0xA0]",
-        "vmovdqu ymm5, [rsp + 0xC0]",
-        "add rsp, 0xE8",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
-}
-
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Installs the title's native first-person view hooks (`view_state::Update`
+/// transition + native 1P/3P prompt + 1P blink suppression) if the image is
+/// a build we have offsets for (`larp_game::hooks::FirstPerson`).
+/// Call before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
-    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
-    let f = &p.select;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the hook keeps the selector's registers and stack.
-    match unsafe {
-        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
-    } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
-    }
-    // SAFETY: mapped title image, no title thread runs yet.
-    unsafe {
-        larp_hle::firstperson::install_fov(
-            base,
-            p.finalize.rva,
-            p.finalize.entry,
-            p.vfov_at,
-            p.fov_mult_at,
-            p.zoom_x_at,
-        );
-    }
+    // SAFETY: mapped title image for this exact BLAKE3 hash; no title thread runs yet.
+    unsafe { larp_hle::firstperson::install_view_state(base, p) };
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts
@@ -3837,45 +3753,6 @@ pub fn population(blake3_hex: &str, base: usize) {
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
-}
-
-static CAMERA_FRAME_SET: AtomicUsize = AtomicUsize::new(0);
-static CAMERA_FRAME_FOV: AtomicUsize = AtomicUsize::new(0);
-
-extern "system" fn camera_frame_set(viewport: usize, frame: usize) -> usize {
-    // SAFETY: stored trampoline with matching signature.
-    let original: extern "system" fn(usize, usize) -> usize =
-        unsafe { std::mem::transmute(CAMERA_FRAME_SET.load(Ordering::Acquire)) };
-    if frame == 0 {
-        return original(viewport, frame);
-    }
-    let at = (frame + CAMERA_FRAME_FOV.load(Ordering::Relaxed)) as *mut f32;
-    // SAFETY: live camera frame struct with verified FOV offset.
-    let was = unsafe { at.read_unaligned() };
-    let Some(now) = larp_hle::fov::scaled(was) else {
-        return original(viewport, frame);
-    };
-    // SAFETY: temporarily scales FOV during viewport setup and restores original.
-    unsafe { at.write_unaligned(now) };
-    let result = original(viewport, frame);
-    // SAFETY: restores original FOV so nothing accumulates frame to frame.
-    unsafe { at.write_unaligned(was) };
-    result
-}
-
-/// Detours viewport camera-frame setup for global `fov` (`LARP_FOV`, `GimzzyLarp`).
-pub fn camera_fov(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.camera_frame) else {
-        tracing::warn!("hook: none for this build (camera frame): fov option does nothing");
-        return;
-    };
-    CAMERA_FRAME_FOV.store(p.fov, Ordering::Release);
-    let f = &p.set;
-    // SAFETY: verified prologue in mapped image `base` before title runs.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_frame_set as *const () as usize, &CAMERA_FRAME_SET) } {
-        Ok(()) => tracing::debug!("hook: camera frame at title+{:#x} (LARP_FOV)", f.rva),
-        Err(e) => tracing::warn!("hook: camera frame at title+{:#x} not placed: {e}", f.rva),
-    }
 }
 
 /// Installs the spatial audio virtual-device fallback detour (`DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).

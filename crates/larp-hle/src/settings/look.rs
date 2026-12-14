@@ -51,6 +51,8 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Closes the game cleanly (two presses).
+    Quit,
 }
 
 struct Section {
@@ -73,14 +75,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*restart", "*quit"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "fov", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "+vehicle_auto_center"]),
             ("look.section.pad", &["+prompts", "key_icons", "+ds_triggers"]),
         ],
     ),
@@ -160,6 +162,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*quit" {
+                                return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -269,7 +274,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::Restart | Item::Quit => {}
     }
 }
 
@@ -282,7 +287,8 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
-    let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_restart = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_quit = s.menu.note.as_deref() == Some(t("look.quit.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -357,10 +363,19 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
         match list.get(at) {
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
-                    if !armed {
+                    if !armed_restart {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::Quit) => {
+                if act & CONFIRM != 0 {
+                    if !armed_quit {
+                        s.menu.note = Some(t("look.quit.again").to_owned());
+                    } else {
+                        super::extra::quit();
                     }
                 }
             }
@@ -545,6 +560,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -646,6 +669,12 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::Quit) => (
+            t("look.quit.label").to_owned(),
+            t("look.quit.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),
