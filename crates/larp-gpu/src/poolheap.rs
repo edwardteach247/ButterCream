@@ -62,11 +62,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
     ID3D12Resource,
 };
+
+/// Opt-in `LARP_POOLHEAP_NOT_ZEROED=1` adds `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`
+/// to main alias-pool heaps; default OFF (depth-twin heaps always use NOT_ZEROED
+/// since our blit/copy pass unconditionally initializes them before read).
+fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
+    static FLAG: std::sync::OnceLock<D3D12_HEAP_FLAGS> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        let opt_in = matches!(
+            std::env::var("LARP_POOLHEAP_NOT_ZEROED").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+        );
+        if opt_in {
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        } else {
+            D3D12_HEAP_FLAG_NONE
+        }
+    })
+}
 
 const PAGE: usize = 64 << 10;
 
@@ -843,10 +862,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    let nz = poolheap_not_zeroed_flag();
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
-        [D3D12_HEAP_FLAG_NONE; 3]
+        [nz; 3]
     } else {
-        [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
+        [
+            D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | nz,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | nz,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | nz,
+        ]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
@@ -959,7 +983,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             SizeInBytes: top.next_multiple_of(talign),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: talign,
-            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES },
+            Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
+                | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
         };
         let mut theap: Option<ID3D12Heap> = None;
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -1617,7 +1642,8 @@ pub(crate) mod shared_depth {
             SizeInBytes: depth_total,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: depth_align,
-            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES },
+            Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES })
+                | poolheap_not_zeroed_flag(),
         };
         let mut depth_heap: Option<ID3D12Heap> = None;
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -1645,7 +1671,8 @@ pub(crate) mod shared_depth {
             SizeInBytes: twin_total,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: twin_align,
-            Flags: if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES },
+            Flags: (if one_heap { D3D12_HEAP_FLAG_NONE } else { D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES })
+                | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
         };
         let mut twin_heap_opt: Option<ID3D12Heap> = None;
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);

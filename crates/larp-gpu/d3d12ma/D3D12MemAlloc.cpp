@@ -5479,6 +5479,8 @@ public:
     UINT64 GetSize() const { return m_Size; }
     UINT GetId() const { return m_Id; }
     ID3D12Heap* GetHeap() const { return m_Heap; }
+    /// Lock-free atomic sum of live suballocation bytes in this block (Stage 2.2, Wall 16).
+    std::atomic<UINT64> m_LarpTakenBytes{0};
 
 protected:
     AllocatorPimpl* const m_Allocator;
@@ -5586,6 +5588,7 @@ public:
     
     void AddStatistics(Statistics& inoutStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
+    void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
     // Writes JSON array with the list of allocations.
     void BuildStatsString(JsonWriter& json);
 
@@ -5855,6 +5858,7 @@ public:
 
     void AddStatistics(Statistics& inoutStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
+    void CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx);
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
@@ -8792,6 +8796,7 @@ void BlockVector::Free(Allocation* hAllocation)
         NormalBlock* pBlock = hAllocation->m_Placed.block;
 
         pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+        pBlock->m_LarpTakenBytes.fetch_sub(hAllocation->GetSize(), std::memory_order_relaxed);
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
@@ -8889,6 +8894,22 @@ void BlockVector::AddStatistics(Statistics& inoutStats)
         D3D12MA_ASSERT(pBlock);
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
         pBlock->m_pMetadata->AddStatistics(inoutStats);
+    }
+}
+
+void BlockVector::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx)
+{
+    if (!cb) return;
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pBlock);
+        ID3D12Heap* const heap = pBlock->GetHeap();
+        if (heap)
+        {
+            cb(heap, pBlock->m_LarpTakenBytes.load(std::memory_order_relaxed), pBlock->GetSize(), ctx);
+        }
     }
 }
 
@@ -9159,6 +9180,7 @@ HRESULT BlockVector::CommitAllocationRequest(
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
+    pBlock->m_LarpTakenBytes.fetch_add(size, std::memory_order_relaxed);
 
     (*pAllocation)->InitPlaced(allocRequest.allocHandle, pBlock);
     (*pAllocation)->SetPrivateData(pPrivateData);
@@ -10104,6 +10126,24 @@ ID3D12Heap* Allocation::GetHeap() const
     }
 }
 
+UINT64 Allocation::GetBlockTakenBytes() const
+{
+    if (m_PackedData.GetType() == TYPE_PLACED && m_Placed.block != NULL)
+    {
+        return m_Placed.block->m_LarpTakenBytes.load(std::memory_order_relaxed);
+    }
+    return 0;
+}
+
+UINT64 Allocation::GetBlockSize() const
+{
+    if (m_PackedData.GetType() == TYPE_PLACED && m_Placed.block != NULL)
+    {
+        return m_Placed.block->GetSize();
+    }
+    return 0;
+}
+
 void Allocation::SetName(LPCWSTR Name)
 {
     FreeName();
@@ -10294,6 +10334,14 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+void Pool::CollectBlockUsage(void (*cb)(ID3D12Heap*, UINT64 taken, UINT64 size, void* ctx), void* ctx)
+{
+    if (m_Pimpl && m_Pimpl->GetBlockVector())
+    {
+        m_Pimpl->GetBlockVector()->CollectBlockUsage(cb, ctx);
+    }
 }
 
 void Pool::SetName(LPCWSTR Name)

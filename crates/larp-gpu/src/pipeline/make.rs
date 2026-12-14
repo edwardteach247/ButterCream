@@ -2324,11 +2324,15 @@ enum PrebindMode {
 }
 
 fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
-    // Stage 2.1 (Wall 20): `All` on >= 24 GiB RAM so cached Downtown/Explosion/Rain
-    // PSOs prebind in background right after world entry; `Compact` (4,096) on >= 16 GiB.
+    // Profiled Stage 2.2: with mmap `blobs.pack` + eager compute + P-core urgent
+    // lanes + non-blocking `is_async_geometry()`, cached graphics PSOs load in
+    // <1 ms on demand with ZERO `PipelineWait` stalls. Eagerly prebinding ALL
+    // unused world graphics PSOs on 32 GiB hosts burned +860 MB RAM and 4-7 CPU
+    // cores during gameplay (`vice_downtown_explosion_chaos` -6.5 FPS!). Keep
+    // `All` only on >= 64 GiB workstations; `Off` by default below 64 GiB
+    // (explicit `LARP_PSO_PREBIND=compact|all` overrides).
     match ram_gib {
-        Some(gib) if gib >= 24 => PrebindMode::All,
-        Some(gib) if gib >= 16 => PrebindMode::Compact,
+        Some(gib) if gib >= 64 => PrebindMode::All,
         _ => PrebindMode::Off,
     }
 }
@@ -5275,10 +5279,9 @@ mod tests {
     #[test]
     fn stage2_1_prebind_defaults_and_in_flight_ring() {
         assert_eq!(default_prebind_mode(None), PrebindMode::Off);
-        assert_eq!(default_prebind_mode(Some(12)), PrebindMode::Off);
-        assert_eq!(default_prebind_mode(Some(16)), PrebindMode::Compact);
-        assert_eq!(default_prebind_mode(Some(24)), PrebindMode::All);
-        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::All);
+        assert_eq!(default_prebind_mode(Some(16)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
 
         // Cached-on-disk InFlight acquires an atomic ring slot with zero disk file.
         let guard = InFlight::begin("0123456789abcdef0123456789abcdef", &[], true);

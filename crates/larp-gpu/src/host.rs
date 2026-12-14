@@ -4019,6 +4019,7 @@ fn host_init() -> Option<&'static Host> {
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
             crate::heaps::prewarm_boot();
+            crate::texheap::prewarm_boot();
             // Prewarm 4 closed COPY + 4 closed DIRECT small command lists so burst
             // copy/readback submissions never stall mid-frame creating fresh lists.
             let mut pre = Vec::with_capacity(4);
@@ -17482,6 +17483,17 @@ impl Host {
     pub(crate) fn wait_graphics_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: our graphics queue and caller's live fence.
         unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) }
+    }
+
+    /// Orders both host graphics and compute queues behind an external init fence
+    /// without stalling any CPU thread (Stage 2.2 async `placedrt` init).
+    pub(crate) fn wait_all_queues_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our graphics and compute queues and caller's live fence.
+        unsafe {
+            self.queues[crate::queues::GRAPHICS].Wait(fence, value)?;
+            self.queues[crate::queues::COMPUTE].Wait(fence, value)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
