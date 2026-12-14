@@ -2363,9 +2363,9 @@ pub(crate) fn total_physical_ram() -> Option<u64> {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
+    const NORMAL_MS: u64 = 2_500;
+    const MODERATE_MS: u64 = 1_500;
+    const HIGH_MS: u64 = 1_000;
     let Some(avail) = avail_phys else {
         return NORMAL_MS;
     };
@@ -3068,10 +3068,10 @@ pub(crate) fn retire_buckets_line() {
 const UPLOAD_POOL_MIN: u64 = 64 << 10;
 const UPLOAD_POOL_MAX: u64 = 32 << 20;
 const UPLOAD_POOL_BUCKETS: usize = 10;
-const UPLOAD_POOL_CAP_BYTES: u64 = 256 << 20;
-const UPLOAD_POOL_SOFT_BYTES: u64 = 128 << 20;
+const UPLOAD_POOL_CAP_BYTES: u64 = 192 << 20;
+const UPLOAD_POOL_SOFT_BYTES: u64 = 96 << 20;
 const UPLOAD_POOL_MAX_PER_BUCKET: usize = 16;
-const UPLOAD_POOL_IDLE_FRAMES: u64 = 600;
+const UPLOAD_POOL_IDLE_FRAMES: u64 = 180;
 
 struct UploadPoolEntry {
     buffer: ID3D12Resource,

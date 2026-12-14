@@ -1690,8 +1690,11 @@ fn wake_decoder() {
                         voice_log(&xma());
                         self::lock::tick();
                         xma().pump_with(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // Stage 3.5: Adaptive event-driven parking — `xma_command`
+                        // (`ENABLE_XMA`/`ADVANCE_XMA_READ`) unparks immediately; when no
+                        // voices are actively decoding, park 25 ms instead of waking 500x/s!
+                        let wait_ms = if busy.is_empty() { 25 } else { 4 };
+                        std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

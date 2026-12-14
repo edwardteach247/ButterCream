@@ -421,7 +421,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
-const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 3072 << 20;
+const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 4096 << 20;
 
 /// Effective ReBAR `GPU_UPLOAD` budget for loose windows (`LARP_WINDOWS_BAR_MB`
 /// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`, and
@@ -9894,8 +9894,24 @@ fn missed<M: std::ops::Deref<Target = BuffersTable>>(map: M, address: u64, end: 
 /// MB copied per frame against 120 MB, 7,087 write-watch askings against
 /// 2,600, and 5,263 windows (4.5 GB) let go in two minutes against 393 in
 /// a whole run.
-const WINDOW: u64 = 4 << 20;
+/// Stage 3.5: Default loose window grid shrunk from `4 MiB` -> `1 MiB` (matching
+/// battle-tested `WINDOW_LOW_VRAM`, cutting per-window over-allocation 4x without
+/// 256 KiB overlap thrash; override via `LARP_LOOSE_WINDOW_KB`, `256..=4096`).
+const WINDOW: u64 = 1 << 20;
 const WINDOW_LOW_VRAM: u64 = 1 << 20;
+
+fn loose_window_grid() -> u64 {
+    static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRID.get_or_init(|| {
+        if let Some(kb) = std::env::var("LARP_LOOSE_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return (kb.clamp(256, 4096).next_power_of_two()) << 10;
+        }
+        if crate::cardmem::low_vram() { WINDOW_LOW_VRAM } else { WINDOW }
+    })
+}
 
 /// The window (start, bytes) of title memory for an ask of `[address,
 /// end)` on a grid of `grid` bytes.
@@ -9949,7 +9965,7 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let grid = if crate::cardmem::low_vram() { WINDOW_LOW_VRAM } else { WINDOW };
+    let grid = loose_window_grid();
     let (start, len) = window_of(address, end, grid);
     // Clamped clear of taken buffers, and whether it is still over one,
     // from one read of the region map (`window_clear_of_taken`, `#392`).
@@ -10219,12 +10235,13 @@ mod tests {
     /// entry: it grows only with the memory the title's asks reach.
     #[test]
     fn asks_in_one_window_share_its_key() {
-        let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
-        assert_eq!(first, (0x4000_0000, WINDOW));
-        assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
+        let base = 0x4000_0000u64;
+        let first = window_of(base + 0x1000, base + 0x1001, WINDOW);
+        assert_eq!(first, (base, WINDOW));
+        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW, WINDOW), first);
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
-        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+        assert_eq!(window_of(base + WINDOW - 0x100, base + WINDOW + 1, WINDOW), (base, 2 * WINDOW));
     }
 
     #[test]
@@ -10365,12 +10382,13 @@ mod slab {
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-    pub(super) const SLAB_BYTES: u64 = 4 << 20;
+    pub(super) const SLAB_BYTES: u64 = 8 << 20;
     /// `3 * 512 = 1536`: divisible by 1, 2, 4, 8, 12 (`R32G32B32`), 16 (`raw_window`),
     /// 256 (CBV), and 512 (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`).
     pub(super) const ALIGN: u64 = 1536;
-    /// Exact multiple of `ALIGN` (`32 * 1536 = 49,152 = 48 KiB`).
-    pub(super) const MAX_LEN: u64 = 48 << 10;
+    /// Stage 3.5: Exact multiple of `ALIGN` (`64 * 1536 = 98,304 = 96 KiB`), doubling
+    /// ReBAR direct-write slab coverage for title buffer objects with zero 64 KiB rounding waste.
+    pub(super) const MAX_LEN: u64 = 96 << 10;
 
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
