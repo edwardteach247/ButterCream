@@ -9868,7 +9868,7 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let grid = if crate::cardmem::low_vram() { WINDOW_LOW_VRAM } else { WINDOW };
     let (start, len) = window_of(address, end, grid);
     // Clamped clear of taken buffers, and whether it is still over one,
@@ -9902,6 +9902,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // Fast check under `LOOSE`: if already cached, return immediately; otherwise
+    // DROP `LOOSE` BEFORE allocating D3D12 buffers/windows so other threads never
+    // stall behind `CreateCommittedResource`/`CreatePlacedResource`!
     if let Some(shadow) = map.get(&(start, len)) {
         // Every ask is checked here as when a window is made: a buffer
         // taken since the window was made may lie in its reach (an ask
@@ -9920,19 +9923,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         note(shadow);
         return Some(shadow.clone());
     }
+    drop(map);
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true, false)?);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
+        let fresh = Arc::new(Shadow::owned_copy(start, len, true, false)?);
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&(start, len)) {
+            let winner = existing.clone();
+            note(&winner);
+            drop(map);
+            drop(fresh);
+            return Some(winner);
+        }
+        note(&fresh);
+        map.insert((start, len), fresh.clone());
         LOOSE_COUNT.store(map.len(), Ordering::Release);
         LOOSE_GEN.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::changed(start, start + len);
-        return Some(shadow);
+        return Some(fresh);
     }
     // Partly over a taken buffer (`crate::wcheap`): reached only when the
     // ask `[address, end)` itself meets it, so the window could not be
@@ -9985,15 +9997,23 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     if !is_mapped {
         shadow.place.refused(len);
     }
-    let shadow = Arc::new(shadow);
-    note(&shadow);
-    crate::cardmem::placeline::note(&shadow);
-    map.insert((start, len), shadow.clone());
+    let fresh = Arc::new(shadow);
+    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(&(start, len)) {
+        let winner = existing.clone();
+        note(&winner);
+        drop(map);
+        drop(fresh);
+        return Some(winner);
+    }
+    note(&fresh);
+    crate::cardmem::placeline::note(&fresh);
+    map.insert((start, len), fresh.clone());
     LOOSE_COUNT.store(map.len(), Ordering::Release);
     LOOSE_GEN.fetch_add(1, Ordering::Release);
     crate::descriptor::stage::changed(start, start + len);
     crate::bufahead::note_created();
-    Some(shadow)
+    Some(fresh)
 }
 
 /// Opt-in `LARP_PLACE_MOVE`: whether `copy` still has room under the card caps.

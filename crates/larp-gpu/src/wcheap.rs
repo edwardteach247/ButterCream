@@ -759,9 +759,12 @@ pub fn unlocking(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
-    // A readback object: a CPU write found at the close goes up whole.
+    // A readback object: read-only unlocks (`mode == 1`) never write CPU bytes,
+    // so skip the full-buffer `title_hash()` scan on read-only `tex_unlock`.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        crate::copyback::readbacks::closing(&rb);
+        if lock.mode != 1 {
+            crate::copyback::readbacks::closing(&rb);
+        }
         return;
     }
     // Read locks never open an entry in `OPEN` (`locked` returns early for

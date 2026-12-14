@@ -289,6 +289,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
+    #[allow(dead_code)]
     null_shape: super::host::NullShape,
     resource: Option<ID3D12Resource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
@@ -308,7 +309,6 @@ unsafe impl Sync for Staged {}
 struct RetiredStaged {
     slot: u32,
     index: u32,
-    null_shape: super::host::NullShape,
     resource: Option<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -317,7 +317,10 @@ unsafe impl Send for RetiredStaged {}
 impl Drop for RetiredStaged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            super::host::null_for_shape(self.null_shape, cpu(heap, self.slot));
+            // Private free-listed staging slots are only returned after in-flight
+            // GPU submissions land and are ALWAYS overwritten with a fresh
+            // `Create*View` before any shader can reference them again — skip
+            // redundant driver `Create*View(NULL)` churn on `larp-reaper`.
             super::host::write_shift(heap.shifts.as_deref(), self.index, 0);
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
@@ -332,7 +335,6 @@ impl Drop for Staged {
             RetiredStaged {
                 slot: self.slot,
                 index: self.index,
-                null_shape: self.null_shape,
                 resource: self.resource.take(),
             },
         );
@@ -446,6 +448,7 @@ impl Drop for FrameSet {
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
     view: View,
+    #[allow(dead_code)]
     null_shape: super::host::NullShape,
     /// Its staging slot and the slot's index in its heap.
     slot: u32,
@@ -632,7 +635,7 @@ unsafe impl Send for Ended {}
 /// view kind and raw-view shift cleared before returning to `heap.free` on
 /// `larp-reaper` after in-flight GPU submissions finish.
 struct RetiredSet {
-    entries: Vec<(u32, u32, super::host::NullShape)>,
+    entries: Vec<(u32, u32)>,
     resources: Vec<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -643,14 +646,16 @@ impl Drop for RetiredSet {
         if let Some(heap) = heap()
             && !self.entries.is_empty()
         {
-            for &(slot, index, null_shape) in &self.entries {
-                super::host::null_for_shape(null_shape, cpu(heap, slot));
+            for &(slot, index) in &self.entries {
+                // Lazy overwrite on reuse (see `RetiredStaged`): skip driver
+                // `Create*View(NULL)` on retired per-frame staging slots.
                 super::host::write_shift(heap.shifts.as_deref(), index, 0);
+                let _ = slot;
             }
             heap.free
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .extend(self.entries.drain(..).map(|(slot, _, _)| slot));
+                .extend(self.entries.drain(..).map(|(slot, _)| slot));
         }
         self.resources.clear();
     }
@@ -669,8 +674,7 @@ impl Drop for Ended {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
         }
-        let entries: Vec<(u32, u32, super::host::NullShape)> =
-            framed.iter().map(|f| (f.slot, f.index, f.null_shape)).collect();
+        let entries: Vec<(u32, u32)> = framed.iter().map(|f| (f.slot, f.index)).collect();
         drop(framed);
         // A running submission may still read these descriptors and resources;
         // null descriptors and return slots + resources together on `larp-reaper`.
@@ -3370,7 +3374,8 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let new = u64::from(generation | kept.flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let needs_ranged = kept.range.is_some() || held.as_ref().is_some_and(|o| o.range.is_some());
+    let old = if needs_ranged {
         let mut ranged = RANGED.write().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -3389,6 +3394,12 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
+        let old = put_kept(e, &mut held, &kept, new, now, false);
+        TABLE.mark_active(i);
+        old
+    } else {
+        // Non-ranged view replacing non-ranged (or empty) entry: skip the global
+        // `RANGED.write()` lock completely!
         let old = put_kept(e, &mut held, &kept, new, now, false);
         TABLE.mark_active(i);
         old
@@ -3467,7 +3478,8 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
         Err(got) => return got,
     };
     let new = u64::from(generation | kept.flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let needs_ranged = kept.range.is_some() || held.as_ref().is_some_and(|o| o.range.is_some());
+    let old = if needs_ranged {
         let mut ranged = RANGED_ENTRIES.write().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -3486,6 +3498,12 @@ fn take_entry_slow(r: &Record, i: u32, generation: u32, e: &Entry, words: u64) -
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
+        let old = put_kept(e, &mut held, &kept, new, now, true);
+        PLACED_TABLE.mark_active(i);
+        old
+    } else {
+        // Non-ranged view replacing non-ranged (or empty) entry: skip the global
+        // `RANGED_ENTRIES.write()` lock completely!
         let old = put_kept(e, &mut held, &kept, new, now, true);
         PLACED_TABLE.mark_active(i);
         old

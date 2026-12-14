@@ -8294,6 +8294,9 @@ pub(crate) struct HeapPassSpans {
     pub(crate) refresh: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Pointer set of `only_held` shadows for O(1) `Touch::names` / `meet` queries.
     pub(crate) only_held_ptrs: FastSet<usize>,
+    /// Underlying `ID3D12Resource` raw pointers of any `is_slab()` shadow in `all`,
+    /// for exact cross-queue slab-resource overlap detection without global stalls.
+    pub(crate) slab_buffers: FastSet<usize>,
     /// Pointer set of all shadows for O(1) diagnostic `HostList::holds_copy`.
     #[cfg(feature = "diagnostics")]
     pub(crate) all_ptrs: FastSet<usize>,
@@ -8325,6 +8328,9 @@ struct Touch {
     /// Shared `HeapPassSpans` snapshots holding precomputed `only_held_ptrs`
     /// in O(1) without cloning/hashing ~5,900 keys per frame in `Touch::of`.
     held_spans: Vec<std::sync::Arc<HeapPassSpans>>,
+    /// Underlying `ID3D12Resource` raw pointers of `is_slab()` shadows touched directly
+    /// (outside `held_spans`) by this flight.
+    slab_buffers: FastSet<usize>,
     /// The host copies the compare in the card's memory reads (resolved to `end_fence`).
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes (resolved to `end_fence`).
@@ -8454,20 +8460,29 @@ impl Touch {
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                            if shadow.is_slab() {
+                                t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                            }
                             add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len, g)
                         }
                         Step::GpuWrite(shadow, address, len) => {
+                            if shadow.is_slab() {
+                                t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                            }
                             add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g)
                         }
                         _ => {}
                     }
                 }
                 t.held.reserve(deferred.copies_held.len());
-                for &key in deferred.copies_held.keys() {
+                for (&key, shadow) in &deferred.copies_held {
                     t.held.insert(key);
+                    if shadow.is_slab() {
+                        t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                    }
                 }
                 for spans in &deferred.held_spans {
-                    if !spans.only_held_ptrs.is_empty()
+                    if (!spans.only_held_ptrs.is_empty() || !spans.slab_buffers.is_empty())
                         && !t.held_spans.iter().any(|s| Arc::ptr_eq(s, spans))
                     {
                         t.held_spans.push(Arc::clone(spans));
@@ -8476,11 +8491,20 @@ impl Touch {
             }
             if list.has_card_declared.load(Ordering::Relaxed) {
                 for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if shadow.is_slab() {
+                        t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                    }
                     add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g);
                 }
             }
             if list.has_card_closed.load(Ordering::Relaxed) {
                 for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    if shadow.is_slab() {
+                        t.slab_buffers.insert(shadow.buffer.as_raw() as usize);
+                    }
+                    if from.is_slab() {
+                        t.slab_buffers.insert(from.buffer.as_raw() as usize);
+                    }
                     add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len, g);
                     add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len, g);
                 }
@@ -8688,6 +8712,12 @@ impl Touch {
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+
+    /// Whether the submission names slab backing `ID3D12Resource` pointer `buf_raw`.
+    fn names_slab_buffer(&self, buf_raw: usize) -> bool {
+        self.slab_buffers.contains(&buf_raw)
+            || self.held_spans.iter().any(|s| s.slab_buffers.contains(&buf_raw))
     }
 
     /// Iterates every `only_held` host copy key named directly or via `held_spans`.
@@ -11669,10 +11699,7 @@ impl Host {
                     let mut read = Vec::new();
                     // SAFETY: the title lists keep the source and scratch buffers alive through the submission.
                     unsafe {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        scoped_uav_barriers(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -12550,25 +12577,20 @@ impl Host {
             return;
         }
         self.graphics_send_mode(crate::queues::SEND_READBACK, pre.is_some(), |t| {
-            owned
-                .iter()
-                .any(|send| send.copy.is_slab() || t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
+            owned.iter().any(|send| {
+                t.names(std::sync::Arc::as_ptr(&send.copy) as usize)
+                    || (send.copy.is_slab() && t.names_slab_buffer(send.copy.buffer.as_raw() as usize))
+            })
         });
         let record_owned = |list: &ID3D12GraphicsCommandList| unsafe {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            scoped_uav_barriers(list, owned.iter().map(|send| &send.copy.buffer));
             let mut seen_copies = FastSet::default();
             let mut seen_dsts = FastSet::default();
             let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
             for send in &owned {
                 let copy_key = std::sync::Arc::as_ptr(&send.copy) as usize;
                 if !seen_copies.insert(copy_key) {
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    }]);
+                    scoped_uav_barriers(list, std::iter::once(&send.copy.buffer));
                 }
                 list.CopyBufferRegion(
                     &send.copy.buffer,
@@ -12712,8 +12734,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                cmd.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // What shaders of submissions before wrote, first (scoped strictly to target buffers).
+                scoped_uav_barriers(&cmd.list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + send.at, &send.upload, send.offset, send.len);
@@ -26220,6 +26242,41 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// Emits a single deduplicated batch of resource-scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV`
+/// barriers for `resources`, eliminating global NULL-resource GPU pipeline flushes.
+///
+/// # Safety
+/// `list` must be open and every `ID3D12Resource` yielded by `resources` must stay
+/// live through `ResourceBarrier` and command list execution.
+pub(crate) unsafe fn scoped_uav_barriers<'a>(
+    list: &ID3D12GraphicsCommandList,
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    for res in resources {
+        let key = res.as_raw() as usize;
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: borrowed COM pointer valid through `ResourceBarrier`;
+                    // `ManuallyDrop` ensures no `Release()` is called on drop.
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                }),
+            },
+        });
+    }
+    if !barriers.is_empty() {
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
 }
 
 pub(crate) fn transition(

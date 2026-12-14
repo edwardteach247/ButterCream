@@ -1273,6 +1273,9 @@ fn drain_held(forcing: DrainForce) {
                         if !force && enqueue_signal(fence.as_this(), value, Some(host_queue)) {
                             // Ordered behind queued SubmitJob::Runs on `larp-submit`.
                         } else if !crate::host::late_signal(fence.addr(), value) {
+                            if ahead::on() {
+                                ahead::fence_set(fence.addr(), value);
+                            }
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
