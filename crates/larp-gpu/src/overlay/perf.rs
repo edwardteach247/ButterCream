@@ -18,7 +18,104 @@
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Size of the F9 performance panel (`Off`, `Small` sleek/simple bar, `Medium` full panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Size {
+    Off,
+    Small,
+    Medium,
+}
+
+/// Visual style of the Simple/Small F9 bar (`LARP_PANEL_STYLE=sleek|classic`).
+/// `Sleek` renders the GDI dark-glass 1-line telemetry pill (`overlay/painted`);
+/// `Classic` uses the monospace panel.
+static PANEL_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+const STYLE_SLEEK: u8 = 0;
+const STYLE_CLASSIC: u8 = 1;
+
+fn sleek_bar_enabled() -> bool {
+    let mut s = PANEL_STYLE.load(Ordering::Relaxed);
+    if s == u8::MAX {
+        s = match std::env::var("LARP_PANEL_STYLE").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("classic") || v.eq_ignore_ascii_case("text") => STYLE_CLASSIC,
+            _ => STYLE_SLEEK,
+        };
+        PANEL_STYLE.store(s, Ordering::Relaxed);
+    }
+    s == STYLE_SLEEK
+}
+
+/// Switches the F9 Simple/Small bar between `"sleek"` (painted dark-glass pill) and `"classic"`.
+pub fn set_panel_style(style: &str) {
+    let next = if style.trim().eq_ignore_ascii_case("classic") || style.trim().eq_ignore_ascii_case("text") {
+        STYLE_CLASSIC
+    } else {
+        STYLE_SLEEK
+    };
+    PANEL_STYLE.store(next, Ordering::Relaxed);
+    super::painted::sized(size());
+}
+
+pub fn panel_style() -> &'static str {
+    if sleek_bar_enabled() { "sleek" } else { "classic" }
+}
+
+/// Latest GPU edge and hotspot temperatures in °C (`i32::MIN` = unavailable).
+static GPU_EDGE_C: AtomicI32 = AtomicI32::new(i32::MIN);
+static GPU_HOTSPOT_C: AtomicI32 = AtomicI32::new(i32::MIN);
+
+pub(crate) fn set_gpu_temps(edge: Option<i32>, hotspot: Option<i32>) {
+    GPU_EDGE_C.store(edge.unwrap_or(i32::MIN), Ordering::Relaxed);
+    GPU_HOTSPOT_C.store(hotspot.unwrap_or(i32::MIN), Ordering::Relaxed);
+}
+
+pub(crate) fn gpu_temps() -> (Option<i32>, Option<i32>) {
+    let read = |a: &AtomicI32| {
+        let v = a.load(Ordering::Relaxed);
+        (v != i32::MIN).then_some(v)
+    };
+    (read(&GPU_EDGE_C), read(&GPU_HOTSPOT_C))
+}
+
+/// Returns `(multiplier, unused, amd_fg, streamline)` for the painted sleek F9 bar.
+pub(crate) fn generation() -> (u32, bool, bool, bool) {
+    let sl = crate::slfg::live();
+    let sl_mult = if sl {
+        crate::slfg::shown_per_frame().max(crate::slfg::asked_per_frame())
+    } else {
+        1
+    };
+    let each = crate::dlssfg::generated_each();
+    let times = if sl && sl_mult > 1 {
+        sl_mult
+    } else if each > 0 {
+        each + 1
+    } else if crate::xefg::on() {
+        2
+    } else {
+        1
+    };
+    let amd = crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+    (times, false, amd, sl)
+}
+
+/// Computes `[1% low ms, 0.1% low ms, longest ms]` from a frame-time iterator (needs >= 100 samples).
+pub(crate) fn frame_lows(iter: impl Iterator<Item = f32>) -> Option<[f32; 3]> {
+    let mut times: Vec<f32> = iter.collect();
+    if times.len() < 100 {
+        return None;
+    }
+    let k1 = ((times.len() as f32 * 0.01).ceil() as usize).max(1).min(times.len());
+    let k01 = ((times.len() as f32 * 0.001).ceil() as usize).max(1).min(k1);
+    times.select_nth_unstable_by(k1 - 1, |a, b| b.total_cmp(a));
+    let l1 = times[..k1].iter().sum::<f32>() / k1 as f32;
+    times[..k1].select_nth_unstable_by(k01 - 1, |a, b| b.total_cmp(a));
+    let l01 = times[..k01].iter().sum::<f32>() / k01 as f32;
+    let longest = times[..k01].iter().copied().fold(0.0f32, f32::max);
+    Some([l1, l01, longest])
+}
 
 /// Mode of the F9 panel: 0 = Off, 1 = Simple, 2 = Full.
 /// Stored as `toggles`, where `toggles % 3` is the current mode.
@@ -51,6 +148,15 @@ fn mode() -> u32 {
     toggles() % 3
 }
 
+/// Active painted-bar size (`Small` only when Simple mode is active, sleek style is on, and F2 Advisor is off).
+pub(crate) fn size() -> Size {
+    match mode() {
+        0 => Size::Off,
+        1 if sleek_bar_enabled() && !ADVISOR.load(Ordering::Acquire) => Size::Small,
+        _ => Size::Medium,
+    }
+}
+
 /// Whether the corner overlay (F9 Simple/Full or F2 Advisor) is visible.
 #[inline]
 pub(crate) fn visible() -> bool {
@@ -67,6 +173,7 @@ pub fn toggle() {
     toggles();
     let _sampler = sampler::lock();
     let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 3;
+    super::painted::sized(size());
     if next == 0 && !ADVISOR.load(Ordering::Acquire) {
         super::hide_corner();
     }
@@ -77,6 +184,7 @@ pub fn toggle_advisor() {
     toggles();
     let _sampler = sampler::lock();
     let now = !ADVISOR.fetch_xor(true, Ordering::AcqRel);
+    super::painted::sized(size());
     if !now && mode() == 0 {
         super::hide_corner();
     }
@@ -85,16 +193,30 @@ pub fn toggle_advisor() {
 /// Resets the 1% / 0.1% low and worst frame-time history (`F9+R`).
 pub fn reset_lows() {
     RESET_EPOCH.fetch_add(1, Ordering::Release);
+    if size() == Size::Small {
+        super::painted::sized(Size::Off);
+        super::painted::sized(Size::Small);
+    }
 }
 
 /// Sets the F9 overlay corner (`F9+Arrows`: tl/tr/bl/br).
 pub fn set_corner(right: bool, bottom: bool) {
     super::copy::set_corner(right, bottom);
+    let corner = match (right, bottom) {
+        (false, false) => "top-left",
+        (true, false) => "top-right",
+        (false, true) => "bottom-left",
+        (true, true) => "bottom-right",
+    };
+    super::panels::set("panel_corner", corner);
 }
 
 /// Steps the F9 overlay scale up or down (`F9+Plus` / `F9+Minus`).
 pub fn step_scale(delta: i32) {
     super::copy::step_scale(delta);
+    let cur = (super::panels::scale() * 100.0).round() as i32;
+    let next = (cur + delta * 10).clamp(50, 200);
+    super::panels::set("panel_scale", &next.to_string());
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -247,6 +369,11 @@ mod sampler {
     /// path).
     pub(crate) fn frame() {
         if !visible() {
+            return;
+        }
+        if super::size() == super::Size::Small {
+            crate::gpustats::poll_temps();
+            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
@@ -601,8 +728,22 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/f"), Tone::Value));
             }
-            for (lbl, val) in crate::gpustats::lines() {
-                rows.push(line(lbl, val, Tone::Value));
+            let gpu_lines = crate::gpustats::lines();
+            if !gpu_lines.is_empty() {
+                for (lbl, val) in gpu_lines {
+                    rows.push(line(lbl, val, Tone::Value));
+                }
+            } else {
+                let (edge, hot) = super::gpu_temps();
+                let temp_text = match (edge, hot) {
+                    (Some(e), Some(h)) => Some(format!("{e} C  hot {h} C")),
+                    (Some(e), None) => Some(format!("{e} C")),
+                    (None, Some(h)) => Some(format!("hot {h} C")),
+                    (None, None) => None,
+                };
+                if let Some(t) = temp_text {
+                    rows.push(line("GPU temp", t, Tone::Value));
+                }
             }
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));

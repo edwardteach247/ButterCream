@@ -15,6 +15,8 @@
 //! on the recording threads.
 
 mod font;
+mod painted;
+pub mod panels;
 pub mod perf;
 pub mod playtime;
 pub(crate) mod threads;
@@ -169,6 +171,11 @@ pub fn hide() {
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows a painted RGBA picture in the active corner (sleek F9 telemetry pill).
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -1409,9 +1416,20 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
+                    let mut sc = corner_scale(height);
+                    let mut look = Look::corner(sc);
                     let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    // Height/width clamping (`09-darner`): shrink cleanly to fit the output
+                    // instead of returning `None` and vanishing on tall Full panels or narrow windows.
+                    let need_w = w + 2 * CORNER_INSET;
+                    let need_h = h + 2 * CORNER_INSET;
+                    if look.px(need_w) > width || look.px(need_h) > height {
+                        let fit_w = width as f32 / need_w.max(1) as f32;
+                        let fit_h = height as f32 / need_h.max(1) as f32;
+                        sc = sc.min(fit_w).min(fit_h).max(0.25);
+                        look = Look::corner(sc);
+                    }
+                    (look.px(need_w) <= width && look.px(need_h) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
             };
@@ -1423,7 +1441,7 @@ mod copy {
                 let need = pitch * u64::from(picture.height);
                 let Some(slot) = d.take_slot(host, need) else {
                     return if d.blend {
-                        blended(host, list, back, format, width, height, d)
+                        blended(host, list, back, format, width, height, d, place)
                     } else {
                         copied(list, back, width, height, d, place)
                     };
@@ -1444,14 +1462,14 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, d, place);
             }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let need = pitch * u64::from(picture.height);
             let Some(slot) = d.take_slot(host, need) else {
                 return if d.blend {
-                    blended(host, list, back, format, width, height, d)
+                    blended(host, list, back, format, width, height, d, place)
                 } else {
                     copied(list, back, width, height, d, place)
                 };
@@ -1474,7 +1492,7 @@ mod copy {
             d.blend = false;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, d, place);
         }
         copied(list, back, width, height, d, place)
     }
@@ -1530,7 +1548,7 @@ mod copy {
         Some(Held(Arc::clone(slot)))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over the middle or corner of the output.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1539,13 +1557,17 @@ mod copy {
         width: u32,
         height: u32,
         d: &Drawn,
+        place: Place,
     ) -> Option<Held> {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
