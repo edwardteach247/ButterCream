@@ -3732,6 +3732,262 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     wave_local_with(p, st, lds_counter)
 }
 
+/// Static bit-31-clear (`< 2^31`, non-negative as `i32`) proof for `wave_local` unsigned
+/// min/max wave reductions feeding signed `smax`/`smin` atomics (`ptfx_CS_PreRenderSprite`
+/// `c9da71da40af2e28` & `ptfx_CS_PreRenderTrail` `77095215a4b360e5`).
+fn is_nonneg_u32(v: Value, defs: &HashMap<Value, &Inst>, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(&inst) = defs.get(&v) else {
+        return false;
+    };
+    let const_u32 = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    let op_nonneg = |op: &Operand| -> bool {
+        if let Some(k) = const_u32(op) {
+            return k < 0x8000_0000;
+        }
+        match *op {
+            Operand::Vector { reg, dwords: 1 } => {
+                inst.read(Reg::V(reg)).is_some_and(|s| is_nonneg_u32(s, defs, depth - 1))
+            }
+            Operand::Scalar { code, dwords: 1 } if code != NULL => {
+                inst.read(Reg::S(code)).is_some_and(|s| is_nonneg_u32(s, defs, depth - 1))
+            }
+            _ => false,
+        }
+    };
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(val)
+            if val.dpp.is_none()
+                && val.sdwa.is_none()
+                && val.abs == 0
+                && val.neg == 0
+                && !val.clamp
+                && val.omod == 0 =>
+        {
+            match (name, &val.src[..]) {
+                ("v_mov_b32", [a]) => op_nonneg(a),
+                ("v_and_b32" | "v_min_u32", [a, b]) => op_nonneg(a) || op_nonneg(b),
+                ("v_max_u32", [a, b]) => op_nonneg(a) && op_nonneg(b),
+                ("v_cndmask_b32", [a, b, _]) => op_nonneg(a) && op_nonneg(b),
+                ("v_lshrrev_b32", [sh, _]) => const_u32(sh).is_some_and(|s| (1..32).contains(&s)),
+                ("v_bfe_u32", [_, _, w]) => const_u32(w).is_some_and(|bits| bits <= 31),
+                ("v_med3_u32", [a, b, c]) => {
+                    usize::from(op_nonneg(a))
+                        + usize::from(op_nonneg(b))
+                        + usize::from(op_nonneg(c))
+                        >= 2
+                }
+                // `log2(f32)` is `<= 128.0` for all finite floats (`<= 128 < 2^31`).
+                ("v_cvt_u32_f32", [Operand::Vector { reg, dwords: 1 }]) => {
+                    let Some(mut cur) = inst.read(Reg::V(*reg)) else {
+                        return false;
+                    };
+                    for _ in 0..3 {
+                        let Some(&src_inst) = defs.get(&cur) else {
+                            return false;
+                        };
+                        let Fields::Valu(sv) = &src_inst.fields else {
+                            return false;
+                        };
+                        if sv.dpp.is_some() || sv.sdwa.is_some() {
+                            return false;
+                        }
+                        match (src_inst.name(), &sv.src[..]) {
+                            ("v_log_f32", [_]) => return true,
+                            (
+                                "v_rndne_f32" | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32"
+                                | "v_mov_b32",
+                                [Operand::Vector { reg: r2, dwords: 1 }],
+                            ) => {
+                                let Some(next) = src_inst.read(Reg::V(*r2)) else {
+                                    return false;
+                                };
+                                cur = next;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        Fields::Sop { src, .. } => match (name, &src[..]) {
+            ("s_mov_b32", [a]) => op_nonneg(a),
+            ("s_and_b32" | "s_min_u32", [a, b]) => op_nonneg(a) || op_nonneg(b),
+            ("s_max_u32", [a, b]) => op_nonneg(a) && op_nonneg(b),
+            ("s_lshr_b32", [_, sh]) => const_u32(sh).is_some_and(|s| (1..32).contains(&s)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Proves that an `s_cbranch_scc1` on `s_bcnt1`'s `Scc` is the back-edge of a pure wave-local
+/// waterfall loop (`while (WaveActiveAnyTrue(pending != 0))`), where the loop has zero
+/// `s_barrier` / LDS instructions and the loop header immediately masks `EXEC` to `pending != 0`
+/// (with `s_cbranch_execz -> latch`), so lanes with `pending == 0` are strict identity no-ops.
+fn is_waterfall_loop_latch(
+    p: &Program,
+    st: &Structured,
+    b: usize,
+    scc: Value,
+    used_vals: &HashSet<Value>,
+) -> bool {
+    let block = &p.blocks[b];
+    let Some(last) = block.insts.last() else {
+        return false;
+    };
+    if last.name() != "s_cbranch_scc1" {
+        return false;
+    }
+    let LaneExit::Branch { taken: hdr, .. } = st.exits[b] else {
+        return false;
+    };
+    if hdr >= p.blocks.len() || hdr == b {
+        return false;
+    }
+    let is_zero = |op: &Operand| {
+        matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(0))
+            || matches!(*op, Operand::Literal(0))
+    };
+    let cmp_ne_zero_reg = |inst: &Inst| -> Option<(u8, Value)> {
+        if !matches!(inst.name(), "v_cmp_ne_u32" | "v_cmp_lg_u32" | "v_cmp_ne_i32" | "v_cmp_lg_i32")
+        {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        if v.dpp.is_some() || v.sdwa.is_some() {
+            return None;
+        }
+        let reg = match &v.src[..] {
+            [a, Operand::Vector { reg, dwords: 1 }] if is_zero(a) => *reg,
+            [Operand::Vector { reg, dwords: 1 }, b_op] if is_zero(b_op) => *reg,
+            _ => return None,
+        };
+        let mask_val = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))?.1;
+        Some((reg, mask_val))
+    };
+    // 1. Find the `s_bcnt1` writing `scc` in block `b`; its scalar int dst must be unused.
+    let Some(bcnt) = block
+        .insts
+        .iter()
+        .find(|i| i.name().starts_with("s_bcnt1_i32_") && i.writes.iter().any(|w| w.0 == Reg::Scc && w.1 == scc))
+    else {
+        return false;
+    };
+    if bcnt
+        .writes
+        .iter()
+        .any(|&(r, w)| matches!(r, Reg::S(_)) && used_vals.contains(&w))
+    {
+        return false;
+    }
+    let Fields::Sop { src, .. } = &bcnt.fields else {
+        return false;
+    };
+    let Some(&Operand::Scalar { code: mask_code, .. }) = src.first() else {
+        return false;
+    };
+    let Some(mask_val) = bcnt.read(Reg::S(mask_code)) else {
+        return false;
+    };
+    // 2. That mask must come from `v_cmp_ne_u32(0, V(flag_reg))` in block `b`.
+    let Some((flag_reg, _)) = block
+        .insts
+        .iter()
+        .find_map(|i| cmp_ne_zero_reg(i).filter(|&(_, mv)| mv == mask_val))
+    else {
+        return false;
+    };
+    // 3. Collect the natural loop body backward from `b` to `hdr`, verify `hdr` is reached
+    //    and is the unique entry, and verify zero `s_barrier` or LDS ops in the loop.
+    let mut body = HashSet::from([hdr, b]);
+    let mut work = vec![b];
+    let mut reached_hdr = false;
+    while let Some(u) = work.pop() {
+        for &pred in &p.blocks[u].preds {
+            if pred == hdr {
+                reached_hdr = true;
+            } else if body.insert(pred) {
+                work.push(pred);
+            }
+        }
+    }
+    if !reached_hdr {
+        return false;
+    }
+    for &u in &body {
+        if u != hdr && p.blocks[u].preds.iter().any(|pred| !body.contains(pred)) {
+            return false;
+        }
+        if p.blocks[u]
+            .insts
+            .iter()
+            .any(|i| !matches!(lds_use(i), LdsUse::None))
+        {
+            return false;
+        }
+    }
+    // 4. Verify `hdr` masks EXEC by `V(flag_reg) != 0` with `s_cbranch_execz -> b` and executes
+    //    only idempotent/non-effect ops (`v_cmp_ne_u32`, `v_mov_b32 V(flag_reg), 0`,
+    //    `s_and_saveexec`, `s_cbranch_execz`) before the mask!
+    let hdr_blk = &p.blocks[hdr];
+    let LaneExit::Branch { taken: hdr_skip, .. } = st.exits[hdr] else {
+        return false;
+    };
+    if hdr_skip != b {
+        return false;
+    }
+    let mut hdr_mask: Option<Value> = None;
+    let mut saw_saveexec = false;
+    let mut saw_execz = false;
+    for inst in &hdr_blk.insts {
+        let name = inst.name();
+        if let Some((r, mv)) = cmp_ne_zero_reg(inst)
+            && r == flag_reg
+        {
+            hdr_mask = Some(mv);
+            continue;
+        }
+        if name == "v_mov_b32"
+            && let Fields::Valu(v) = &inst.fields
+            && v.dpp.is_none()
+            && v.sdwa.is_none()
+            && matches!(v.dst, Some(Operand::Vector { reg, dwords: 1 }) if reg == flag_reg)
+            && v.src.first().is_some_and(is_zero)
+        {
+            continue;
+        }
+        if matches!(name, "s_and_saveexec_b64" | "s_and_saveexec_b32")
+            && let Fields::Sop { src, .. } = &inst.fields
+            && let Some(&Operand::Scalar { code, .. }) = src.first()
+            && hdr_mask.is_some()
+            && inst.read(Reg::S(code)) == hdr_mask
+        {
+            saw_saveexec = true;
+            continue;
+        }
+        if name == "s_cbranch_execz" && saw_saveexec {
+            saw_execz = true;
+            continue;
+        }
+        return false;
+    }
+    saw_saveexec && saw_execz
+}
+
 fn wave_local_with(
     p: &Program,
     st: &Structured,
@@ -3743,6 +3999,21 @@ fn wave_local_with(
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    let mut used_vals: HashSet<Value> = HashSet::new();
+    for blk in &p.blocks {
+        for phi in &blk.phis {
+            used_vals.extend(phi.args.iter().copied());
+        }
+        for inst in &blk.insts {
+            for &(_, v) in &inst.reads {
+                used_vals.insert(v);
+            }
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
     fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
@@ -3771,7 +4042,11 @@ fn wave_local_with(
     };
     // One instruction outside a section: the kind of what it writes, and whether it is a
     // first lane's reservation.
-    let step = |inst: &Inst, kind: &HashMap<Value, Wave>, firsts: &mut HashSet<Value>| -> Result<(Wave, bool), Why> {
+    let step = |inst: &Inst,
+                kind: &HashMap<Value, Wave>,
+                firsts: &mut HashSet<Value>,
+                nonneg_totals: &HashSet<Value>|
+     -> Result<(Wave, bool, bool), Why> {
         let name = inst.name();
         let val = |op: &Operand| match *op {
             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
@@ -3829,6 +4104,11 @@ fn wave_local_with(
             val(o).is_some_and(|v| st.masks.contains_key(&v) || st.highs.contains_key(&v))
         };
         let mut reserved = false;
+        let mut keep_nonneg = false;
+        let data_nonneg = ops
+            .first()
+            .and_then(&val)
+            .is_some_and(|v| nonneg_totals.contains(&v));
         let out = match (name, &kinds[..]) {
             ("s_ff1_i32_b64" | "s_ff1_i32_b32", _) if ops.first().is_some_and(is_mask) => Wave::First,
             ("s_bcnt1_i32_b64" | "s_bcnt1_i32_b32", _) if ops.first().is_some_and(is_mask) => {
@@ -3847,7 +4127,10 @@ fn wave_local_with(
                 let derives = matches!(inst.fields, Fields::Valu(_) | Fields::Sop { .. });
                 if derives && kinds.contains(&Wave::Base) { Wave::Base } else { Wave::Plain }
             }
-            ("v_mov_b32" | "s_mov_b32", [k]) => *k,
+            ("v_mov_b32" | "s_mov_b32", [k]) => {
+                keep_nonneg = data_nonneg;
+                *k
+            }
             ("v_cmp_eq_i32" | "v_cmp_eq_u32" | "v_cmpx_eq_i32" | "v_cmpx_eq_u32", [a, b]) => {
                 // the lane whose own number is the first lane's
                 let lane = match (*a, *b) {
@@ -3949,18 +4232,18 @@ fn wave_local_with(
                 | "ds_max_i32" | "ds_min_u32" | "ds_max_u32",
                 [Wave::Total(op)],
             ) => {
-                let want = match op {
-                    Op::AddU => "ds_add_u32",
-                    Op::Or => "ds_or_b32",
-                    Op::And => "ds_and_b32",
-                    Op::Xor => "ds_xor_b32",
-                    Op::MinI => "ds_min_i32",
-                    Op::MaxI => "ds_max_i32",
-                    Op::MinU => "ds_min_u32",
-                    Op::MaxU => "ds_max_u32",
-                    _ => "",
+                let ok_op = match op {
+                    Op::AddU => name == "ds_add_u32",
+                    Op::Or => name == "ds_or_b32",
+                    Op::And => name == "ds_and_b32",
+                    Op::Xor => name == "ds_xor_b32",
+                    Op::MinI => name == "ds_min_i32",
+                    Op::MaxI => name == "ds_max_i32",
+                    Op::MinU => name == "ds_min_u32" || (data_nonneg && name == "ds_min_i32"),
+                    Op::MaxU => name == "ds_max_u32" || (data_nonneg && name == "ds_max_i32"),
+                    _ => false,
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if !ok_op || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -3976,18 +4259,24 @@ fn wave_local_with(
             }
             // the reservation: the first lane adds its wave's total to a shared counter
             (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
-                let want = match op {
-                    Op::AddU => "buffer_atomic_add",
-                    Op::MinU => "buffer_atomic_umin",
-                    Op::MaxU => "buffer_atomic_umax",
-                    Op::MinI => "buffer_atomic_smin",
-                    Op::MaxI => "buffer_atomic_smax",
-                    Op::Or => "buffer_atomic_or",
-                    Op::And => "buffer_atomic_and",
-                    Op::Xor => "buffer_atomic_xor",
-                    _ => "",
+                let ok_op = match op {
+                    Op::AddU => name == "buffer_atomic_add",
+                    Op::MinU => {
+                        name == "buffer_atomic_umin"
+                            || (data_nonneg && name == "buffer_atomic_smin")
+                    }
+                    Op::MaxU => {
+                        name == "buffer_atomic_umax"
+                            || (data_nonneg && name == "buffer_atomic_smax")
+                    }
+                    Op::MinI => name == "buffer_atomic_smin",
+                    Op::MaxI => name == "buffer_atomic_smax",
+                    Op::Or => name == "buffer_atomic_or",
+                    Op::And => name == "buffer_atomic_and",
+                    Op::Xor => name == "buffer_atomic_xor",
+                    _ => false,
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if !ok_op || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -3995,11 +4284,15 @@ fn wave_local_with(
             }
             _ => return Err(why(w)),
         };
-        Ok((out, reserved))
+        Ok((out, reserved, keep_nonneg))
     };
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+    let pass = |kind: &mut HashMap<Value, Wave>,
+                firsts: &mut HashSet<Value>,
+                nonneg_totals: &mut HashSet<Value>,
+                check: bool|
+     -> Result<(), (usize, Why)> {
         // Values a guarded write made plain in its own lanes only, with the block and the
         // guard: the lanes outside the guard keep a wave-dependent old value.
         let mut own: HashMap<Value, (usize, Bool)> = HashMap::new();
@@ -4023,25 +4316,40 @@ fn wave_local_with(
                 // inside a whole-wave section: what the simulation found each value to be
                 if let Some((_, sec)) = sections[b].iter().find(|(s, sec)| i > **s && i < sec.end) {
                     for &(_, w) in &inst.writes {
-                        let k = match sec.shapes.get(&w) {
-                            None => Wave::Mixed,
-                            Some(&Shape::K(_)) => Wave::Plain,
-                            Some(&Shape::Value(v)) => of(kind, Some(v)),
-                            Some(&Shape::Masked(src, _, _)) => of(kind, Some(src)),
+                        let (k, is_nn) = match sec.shapes.get(&w) {
+                            None => (Wave::Mixed, false),
+                            Some(&Shape::K(_)) => (Wave::Plain, false),
+                            Some(&Shape::Value(v)) => (of(kind, Some(v)), nonneg_totals.contains(&v)),
+                            Some(&Shape::Masked(src, _, _)) => {
+                                (of(kind, Some(src)), nonneg_totals.contains(&src))
+                            }
                             Some(&Shape::Active(op, src, mask, _)) => match of(kind, Some(src)) {
-                                Wave::Plain | Wave::Base => Wave::Total(op),
+                                Wave::Plain | Wave::Base => {
+                                    let nn = matches!(op, Op::MaxU | Op::MinU)
+                                        && is_nonneg_u32(src, &defs, 12);
+                                    (Wave::Total(op), nn)
+                                }
                                 // the first lane's own sum of a total is that total
-                                Wave::Total(o) if o == op && first_mask(firsts, Some(mask)) => Wave::Total(op),
-                                _ => Wave::Mixed,
+                                Wave::Total(o) if o == op && first_mask(firsts, Some(mask)) => {
+                                    (Wave::Total(op), nonneg_totals.contains(&src))
+                                }
+                                _ => (Wave::Mixed, false),
                             },
                             Some(&Shape::Prefix(Op::AddU, src, mask, _, _)) => match of(kind, Some(src)) {
-                                Wave::Plain | Wave::Base => Wave::Prefix,
-                                Wave::Total(Op::AddU) if first_mask(firsts, Some(mask)) => Wave::Prefix,
-                                _ => Wave::Mixed,
+                                Wave::Plain | Wave::Base => (Wave::Prefix, false),
+                                Wave::Total(Op::AddU) if first_mask(firsts, Some(mask)) => {
+                                    (Wave::Prefix, false)
+                                }
+                                _ => (Wave::Mixed, false),
                             },
-                            Some(_) => Wave::Mixed,
+                            Some(_) => (Wave::Mixed, false),
                         };
                         put(kind, w, k);
+                        if is_nn {
+                            nonneg_totals.insert(w);
+                        } else {
+                            nonneg_totals.remove(&w);
+                        }
                     }
                     continue;
                 }
@@ -4066,14 +4374,14 @@ fn wave_local_with(
                 for v in &held {
                     kind.remove(v);
                 }
-                let stepped = step(inst, kind, firsts);
+                let stepped = step(inst, kind, firsts, nonneg_totals);
                 for &v in &held {
                     kind.insert(v, Wave::Mixed);
                 }
-                let (k, reserved) = match stepped {
+                let (k, reserved, keep_nonneg) = match stepped {
                     Ok(r) => r,
                     Err(why) if check => return Err((inst.machine.offset, why)),
-                    Err(_) => (Wave::Mixed, false),
+                    Err(_) => (Wave::Mixed, false, false),
                 };
                 // the same test as `Lower::inst`'s `effect`
                 let effect = matches!(inst.fields, Fields::Exp { .. })
@@ -4116,10 +4424,16 @@ fn wave_local_with(
                         }
                     }
                     put(kind, w, kw);
+                    if keep_nonneg && matches!(kw, Wave::Total(Op::MaxU | Op::MinU)) {
+                        nonneg_totals.insert(w);
+                    } else {
+                        nonneg_totals.remove(&w);
+                    }
                 }
             }
             // a branch on "some lane is counted": fine where the structure made it the lane's
-            // own bit (the mask is EXEC under a scalar condition)
+            // own bit (the mask is EXEC under a scalar condition), or where it is the back-edge
+            // of a barrier-free waterfall loop whose header immediately masks EXEC to `flag != 0`.
             if check
                 && let Some(last) = block.insts.last()
                 && last.name().starts_with("s_cbranch_scc")
@@ -4128,7 +4442,7 @@ fn wave_local_with(
             {
                 let own = matches!(st.exits[b], LaneExit::Branch { when, .. }
                     if !st.bools.support(when).iter().any(|a| matches!(a, Atom::Uniform(v) if *v == scc)));
-                if !own {
+                if !own && !is_waterfall_loop_latch(p, st, b, scc, &used_vals) {
                     return Err((last.machine.offset, TOTAL));
                 }
             }
@@ -4137,12 +4451,13 @@ fn wave_local_with(
     };
     let mut kind: HashMap<Value, Wave> = HashMap::new();
     let mut firsts: HashSet<Value> = HashSet::new();
+    let mut nonneg_totals: HashSet<Value> = HashSet::new();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
-        let before = (kind.clone(), firsts.len());
-        pass(&mut kind, &mut firsts, false)?;
-        if (&before.0, before.1) == (&kind, firsts.len()) {
+        let before = (kind.clone(), firsts.len(), nonneg_totals.len());
+        pass(&mut kind, &mut firsts, &mut nonneg_totals, false)?;
+        if (&before.0, before.1, before.2) == (&kind, firsts.len(), nonneg_totals.len()) {
             settled = true;
             break;
         }
@@ -4150,7 +4465,7 @@ fn wave_local_with(
     if !settled {
         return Err((0, MIXED));
     }
-    pass(&mut kind, &mut firsts, true)
+    pass(&mut kind, &mut firsts, &mut nonneg_totals, true)
 }
 
 /// The mode of a group barrier the translation adds (host waves meeting):
@@ -4327,7 +4642,7 @@ fn lds_meetings(
     st: &Structured,
     all: &[bool],
     lane: Option<Value>,
-) -> Option<Vec<Meetings>> {
+) -> Result<Vec<Meetings>, Vec<usize>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -4335,6 +4650,10 @@ fn lds_meetings(
             LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
+    };
+    let is_lds = |i: &Inst| {
+        matches!(i.fields, Fields::Ds { .. })
+            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
     };
     // regions: blocks not every lane runs, joined by the edges between them
     let mut region: Vec<usize> = (0..n).collect();
@@ -4362,11 +4681,10 @@ fn lds_meetings(
         }
         let r = find(&mut region, b);
         for i in &block.insts {
-            let name = i.name();
-            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
+            if !is_lds(i) {
                 continue;
             }
-            if name.starts_with("ds_read") {
+            if i.name().starts_with("ds_read") {
                 reads[r] = true;
             } else {
                 writes[r] = true;
@@ -4376,6 +4694,7 @@ fn lds_meetings(
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
     let mut consts_cache: Option<HashMap<Value, (u32, Option<(usize, Bool)>)>> = None;
+    let mut bad_blocks: Vec<usize> = Vec::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
@@ -4396,9 +4715,16 @@ fn lds_meetings(
         if !one_half {
             let consts = consts_cache.get_or_insert_with(|| constant_word_values(p, st));
             if !disjoint_read_atomic_region(p, st, &blocks, consts) {
-                return None;
+                for &b in &blocks {
+                    if p.blocks[b].insts.iter().any(is_lds) {
+                        bad_blocks.push(b);
+                    }
+                }
             }
         }
+    }
+    if !bad_blocks.is_empty() {
+        return Err(bad_blocks);
     }
     let mut meet = vec![Meetings::default(); n];
     for b in 0..n {
@@ -4413,7 +4739,7 @@ fn lds_meetings(
             }
         }
     }
-    Some(meet)
+    Ok(meet)
 }
 
 /// [`lds_meetings`] for one IR block that every lane runs.
@@ -4561,6 +4887,172 @@ fn compute_in_loop_blocks(p: &Program) -> Vec<bool> {
     in_loop
 }
 
+#[derive(Clone, Copy)]
+struct LinearTid {
+    sx: u32,
+    sy: u32,
+    off: u32,
+}
+
+fn eval_tid_expr(
+    v: Value,
+    tid_x: Value,
+    tid_y: Option<Value>,
+    threads: [u32; 3],
+    defs: &HashMap<Value, &Inst>,
+    depth: u32,
+) -> Option<LinearTid> {
+    if v == tid_x {
+        return Some(LinearTid { sx: 1, sy: 0, off: 0 });
+    }
+    if tid_y == Some(v) {
+        return Some(LinearTid { sx: 0, sy: 1, off: 0 });
+    }
+    if depth == 0 {
+        return None;
+    }
+    let inst = *defs.get(&v)?;
+    let Fields::Valu(val) = &inst.fields else {
+        return None;
+    };
+    if val.dpp.is_some() || val.sdwa.is_some() || val.clamp || val.omod != 0 {
+        return None;
+    }
+    let eval_op = |op: &Operand| -> Option<LinearTid> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c).map(|off| LinearTid { sx: 0, sy: 0, off }),
+            Operand::Literal(off) => Some(LinearTid { sx: 0, sy: 0, off }),
+            Operand::Vector { reg, .. } => {
+                let src = inst.read(Reg::V(reg))?;
+                eval_tid_expr(src, tid_x, tid_y, threads, defs, depth - 1)
+            }
+            _ => None,
+        }
+    };
+    let add_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+        Some(LinearTid {
+            sx: a.sx.checked_add(b.sx)?,
+            sy: a.sy.checked_add(b.sy)?,
+            off: a.off.checked_add(b.off)?,
+        })
+    };
+    let sub_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+        Some(LinearTid {
+            sx: a.sx.checked_sub(b.sx)?,
+            sy: a.sy.checked_sub(b.sy)?,
+            off: a.off.checked_sub(b.off)?,
+        })
+    };
+    let scale_lin = |a: LinearTid, k: u32| -> Option<LinearTid> {
+        Some(LinearTid {
+            sx: a.sx.checked_mul(k)?,
+            sy: a.sy.checked_mul(k)?,
+            off: a.off.checked_mul(k)?,
+        })
+    };
+    let or_disjoint = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+        let is_const = |x: LinearTid| x.sx == 0 && x.sy == 0;
+        let (var, cst) = if is_const(b) {
+            (a, b.off)
+        } else if is_const(a) {
+            (b, a.off)
+        } else {
+            if a.sy == 0 && b.sx == 0 && a.off == 0 && b.off == 0 && b.sy.is_power_of_two() {
+                let max_a = threads[0].checked_mul(a.sx)?;
+                if max_a <= b.sy {
+                    return add_lin(a, b);
+                }
+            }
+            if b.sy == 0 && a.sx == 0 && a.off == 0 && b.off == 0 && a.sy.is_power_of_two() {
+                let max_b = threads[0].checked_mul(b.sx)?;
+                if max_b <= a.sy {
+                    return add_lin(a, b);
+                }
+            }
+            return None;
+        };
+        if cst == 0 {
+            return Some(var);
+        }
+        let align = cst.checked_add(1)?.next_power_of_two();
+        if var.sx % align == 0 && var.sy % align == 0 && var.off % align == 0 {
+            add_lin(var, LinearTid { sx: 0, sy: 0, off: cst })
+        } else {
+            None
+        }
+    };
+    match (inst.name(), &val.src[..]) {
+        ("v_mov_b32", [a]) => eval_op(a),
+        ("v_add_nc_u32" | "v_add_u32", [a, b]) => add_lin(eval_op(a)?, eval_op(b)?),
+        ("v_sub_nc_u32" | "v_sub_u32", [a, b]) => sub_lin(eval_op(a)?, eval_op(b)?),
+        ("v_subrev_nc_u32" | "v_subrev_u32", [a, b]) => sub_lin(eval_op(b)?, eval_op(a)?),
+        ("v_lshlrev_b32", [sh, a]) => {
+            let s = eval_op(sh)?;
+            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                return None;
+            }
+            scale_lin(eval_op(a)?, 1u32 << s.off)
+        }
+        ("v_mul_lo_u32" | "v_mul_u32_u24", [a, b]) => {
+            let (la, lb) = (eval_op(a)?, eval_op(b)?);
+            if la.sx == 0 && la.sy == 0 {
+                scale_lin(lb, la.off)
+            } else if lb.sx == 0 && lb.sy == 0 {
+                scale_lin(la, lb.off)
+            } else {
+                None
+            }
+        }
+        ("v_lshl_add_u32", [a, sh, b]) => {
+            let s = eval_op(sh)?;
+            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                return None;
+            }
+            add_lin(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
+        }
+        ("v_lshl_or_b32", [a, sh, b]) => {
+            let s = eval_op(sh)?;
+            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+                return None;
+            }
+            or_disjoint(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
+        }
+        ("v_mad_u32_u24", [a, b, c]) => {
+            let (la, lb, lc) = (eval_op(a)?, eval_op(b)?, eval_op(c)?);
+            let prod = if la.sx == 0 && la.sy == 0 {
+                scale_lin(lb, la.off)?
+            } else if lb.sx == 0 && lb.sy == 0 {
+                scale_lin(la, lb.off)?
+            } else {
+                return None;
+            };
+            add_lin(prod, lc)
+        }
+        ("v_or_b32", [a, b]) => or_disjoint(eval_op(a)?, eval_op(b)?),
+        _ => None,
+    }
+}
+
+fn ds_write_offset_spans(inst: &Inst) -> Option<[(u32, u32); 2]> {
+    let Fields::Ds { offset0, offset1, gds: false, .. } = &inst.fields else {
+        return None;
+    };
+    let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+    match inst.name() {
+        "ds_write_b8" => Some([(single_off, 1), (0, 0)]),
+        "ds_write_b16" | "ds_write_b16_d16_hi" => Some([(single_off, 2), (0, 0)]),
+        "ds_write_b32" => Some([(single_off, 4), (0, 0)]),
+        "ds_write_b64" => Some([(single_off, 8), (0, 0)]),
+        "ds_write_b96" => Some([(single_off, 12), (0, 0)]),
+        "ds_write_b128" => Some([(single_off, 16), (0, 0)]),
+        "ds_write2_b32" => Some([(u32::from(*offset0) * 4, 4), (u32::from(*offset1) * 4, 4)]),
+        "ds_write2_b64" => Some([(u32::from(*offset0) * 8, 8), (u32::from(*offset1) * 8, 8)]),
+        "ds_write2st64_b32" => Some([(u32::from(*offset0) * 256, 4), (u32::from(*offset1) * 256, 4)]),
+        "ds_write2st64_b64" => Some([(u32::from(*offset0) * 512, 8), (u32::from(*offset1) * 512, 8)]),
+        _ => None,
+    }
+}
+
 /// Static CFG phase analysis proving a console wave64 compute program needs only its own
 /// `s_barrier`s under `LOCAL_WAVES` (`OceanDrive` `8fcedac`, hardened with per-op `CommAtomic(u8)`
 /// bitmask and Phase 20C proven-injective lane-private `WriteOnly(u64)` stride partitioning).
@@ -4642,171 +5134,17 @@ pub(super) fn auto_own_barriers(
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct LinearTid {
-        sx: u32,
-        sy: u32,
-        off: u32,
-    }
-    fn eval_tid_expr(
-        v: Value,
-        tid_x: Value,
-        tid_y: Option<Value>,
-        threads: [u32; 3],
-        defs: &HashMap<Value, &Inst>,
-        depth: u32,
-    ) -> Option<LinearTid> {
-        if v == tid_x {
-            return Some(LinearTid { sx: 1, sy: 0, off: 0 });
-        }
-        if tid_y == Some(v) {
-            return Some(LinearTid { sx: 0, sy: 1, off: 0 });
-        }
-        if depth == 0 {
-            return None;
-        }
-        let inst = *defs.get(&v)?;
-        let Fields::Valu(val) = &inst.fields else {
-            return None;
-        };
-        if val.dpp.is_some() || val.sdwa.is_some() || val.clamp || val.omod != 0 {
-            return None;
-        }
-        let eval_op = |op: &Operand| -> Option<LinearTid> {
-            match *op {
-                Operand::Const(c) => crate::resource::inline(c).map(|off| LinearTid { sx: 0, sy: 0, off }),
-                Operand::Literal(off) => Some(LinearTid { sx: 0, sy: 0, off }),
-                Operand::Vector { reg, .. } => {
-                    let src = inst.read(Reg::V(reg))?;
-                    eval_tid_expr(src, tid_x, tid_y, threads, defs, depth - 1)
-                }
-                _ => None,
-            }
-        };
-        let add_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
-            Some(LinearTid {
-                sx: a.sx.checked_add(b.sx)?,
-                sy: a.sy.checked_add(b.sy)?,
-                off: a.off.checked_add(b.off)?,
-            })
-        };
-        let scale_lin = |a: LinearTid, k: u32| -> Option<LinearTid> {
-            Some(LinearTid {
-                sx: a.sx.checked_mul(k)?,
-                sy: a.sy.checked_mul(k)?,
-                off: a.off.checked_mul(k)?,
-            })
-        };
-        let or_disjoint = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
-            // Sound OR == ADD when one side is constant `k` strictly below the alignment of the
-            // other, OR when `a = tid_x * s` and `b = tid_y * sy` with `threads[0] * s <= sy`
-            // and `sy` is a power-of-two alignment.
-            let is_const = |x: LinearTid| x.sx == 0 && x.sy == 0;
-            let (var, cst) = if is_const(b) {
-                (a, b.off)
-            } else if is_const(a) {
-                (b, a.off)
-            } else {
-                // Check non-overlapping bitfields `tid_x << s0 | tid_y << s1`.
-                if a.sy == 0 && b.sx == 0 && a.off == 0 && b.off == 0 && b.sy.is_power_of_two() {
-                    let max_a = threads[0].checked_mul(a.sx)?;
-                    if max_a <= b.sy {
-                        return add_lin(a, b);
-                    }
-                }
-                if b.sy == 0 && a.sx == 0 && a.off == 0 && b.off == 0 && a.sy.is_power_of_two() {
-                    let max_b = threads[0].checked_mul(b.sx)?;
-                    if max_b <= a.sy {
-                        return add_lin(a, b);
-                    }
-                }
-                return None;
-            };
-            if cst == 0 {
-                return Some(var);
-            }
-            let align = cst.checked_add(1)?.next_power_of_two();
-            if var.sx % align == 0 && var.sy % align == 0 && var.off % align == 0 {
-                add_lin(var, LinearTid { sx: 0, sy: 0, off: cst })
-            } else {
-                None
-            }
-        };
-        match (inst.name(), &val.src[..]) {
-            ("v_mov_b32", [a]) => eval_op(a),
-            ("v_add_nc_u32" | "v_add_u32", [a, b]) => add_lin(eval_op(a)?, eval_op(b)?),
-            ("v_lshlrev_b32", [sh, a]) => {
-                let s = eval_op(sh)?;
-                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
-                    return None;
-                }
-                scale_lin(eval_op(a)?, 1u32 << s.off)
-            }
-            ("v_mul_lo_u32" | "v_mul_u32_u24", [a, b]) => {
-                let (la, lb) = (eval_op(a)?, eval_op(b)?);
-                if la.sx == 0 && la.sy == 0 {
-                    scale_lin(lb, la.off)
-                } else if lb.sx == 0 && lb.sy == 0 {
-                    scale_lin(la, lb.off)
-                } else {
-                    None
-                }
-            }
-            ("v_lshl_add_u32", [a, sh, b]) => {
-                let s = eval_op(sh)?;
-                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
-                    return None;
-                }
-                add_lin(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
-            }
-            ("v_lshl_or_b32", [a, sh, b]) => {
-                let s = eval_op(sh)?;
-                if s.sx != 0 || s.sy != 0 || s.off >= 16 {
-                    return None;
-                }
-                or_disjoint(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
-            }
-            ("v_mad_u32_u24", [a, b, c]) => {
-                let (la, lb, lc) = (eval_op(a)?, eval_op(b)?, eval_op(c)?);
-                let prod = if la.sx == 0 && la.sy == 0 {
-                    scale_lin(lb, la.off)?
-                } else if lb.sx == 0 && lb.sy == 0 {
-                    scale_lin(la, lb.off)?
-                } else {
-                    return None;
-                };
-                add_lin(prod, lc)
-            }
-            ("v_or_b32", [a, b]) => or_disjoint(eval_op(a)?, eval_op(b)?),
-            _ => None,
-        }
-    }
-
     let lane_private_write_key = |inst: &Inst| -> Option<u64> {
         let tx = tid_x?;
-        let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+        let Fields::Ds { addr, gds: false, .. } = &inst.fields else {
             return None;
         };
-        if *gds {
-            return None;
-        }
         let Operand::Vector { reg, .. } = (*addr)? else {
             return None;
         };
         let addr_val = inst.read(Reg::V(reg))?;
         let lin = eval_tid_expr(addr_val, tx, tid_y, threads, &defs, 10)?;
-        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
-        let spans: [(u32, u32); 2] = match inst.name() {
-            "ds_write_b8" => [(single_off, 1), (0, 0)],
-            "ds_write_b16" => [(single_off, 2), (0, 0)],
-            "ds_write_b32" => [(single_off, 4), (0, 0)],
-            "ds_write_b64" => [(single_off, 8), (0, 0)],
-            "ds_write_b96" => [(single_off, 12), (0, 0)],
-            "ds_write_b128" => [(single_off, 16), (0, 0)],
-            "ds_write2_b32" => [(u32::from(*offset0) * 4, 4), (u32::from(*offset1) * 4, 4)],
-            "ds_write2_b64" => [(u32::from(*offset0) * 8, 8), (u32::from(*offset1) * 8, 8)],
-            _ => return None,
-        };
+        let spans = ds_write_offset_spans(inst)?;
         // Prove strict disjointness across all `(tid_x, tid_y)` in the threadgroup within 32 KiB
         // LDS (no 16-bit address wrap), keyed by `(sx, sy)` so every write in the same phase
         // shares one universal partition of `[0, 32768)`.
@@ -5225,20 +5563,123 @@ fn holds_only_when(
     r
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceOrigin {
+    Const,
+    Tid1D,
+    Tid2D,
+    UniqueRtn(Value),
+}
+
+/// Static LDS byte-footprint slice for proving two consecutive LDS writes/atomics in an
+/// `all` block cannot touch the same LDS byte from two distinct threads (`t1 != t2`).
+#[derive(Clone, Copy)]
+struct WriteSlice {
+    origin: SliceOrigin,
+    /// Minimum byte offset across all threads (`idx == 0`).
+    lo: u32,
+    /// Exclusive upper byte bound across all threads (`hi <= 32_768`, no address wrap).
+    hi: u32,
+    /// Per-thread stride for 1D injective origins (`Tid1D` / `UniqueRtn`).
+    stride: u32,
+    /// Single-thread byte width (1..=16).
+    width: u32,
+    /// `(sx << 32) | sy` partition key for `Tid2D`.
+    key_2d: u64,
+}
+
+/// Returns true iff `inst` is a non-GDS `ds_write*` whose data operand(s) covering the
+/// byte range `[lo, hi)` are all statically proven to be constant `0` (allowing e.g.
+/// `ds_write2_b32` where only one of the two dwords initializes the counter to `0`).
+fn ds_write_spans_zero_on(
+    block: usize,
+    inst_idx: usize,
+    inst: &Inst,
+    st: &Structured,
+    consts: &HashMap<Value, (u32, Option<(usize, Bool)>)>,
+    spans: &[(u32, u32); 2],
+    lo: u32,
+    hi: u32,
+) -> bool {
+    let Fields::Ds { gds: false, ref data, .. } = inst.fields else {
+        return false;
+    };
+    let use_req = st.guards[block][inst_idx].map(|g| (block, g));
+    let reg_is_zero = |reg: u8, dwords: u8| -> bool {
+        (0..dwords).all(|k| {
+            inst.read(Reg::V(reg + k))
+                .and_then(|v| consts.get(&v).copied())
+                .is_some_and(|(val, def_req)| val == 0 && (def_req.is_none() || def_req == use_req))
+        })
+    };
+    match inst.name() {
+        "ds_write2_b32" | "ds_write2st64_b32" | "ds_write2_b64" | "ds_write2st64_b64" => {
+            if data.len() < 2 {
+                return false;
+            }
+            let mut matched = false;
+            for (idx, &(wlo, whi)) in spans.iter().enumerate() {
+                if whi <= wlo || !(wlo < hi && lo < whi) {
+                    continue;
+                }
+                let Operand::Vector { reg, dwords } = data[idx] else {
+                    return false;
+                };
+                if dwords == 0 || !reg_is_zero(reg, dwords) {
+                    return false;
+                }
+                matched = true;
+            }
+            matched
+        }
+        "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" => {
+            same_const_full_ds_write(block, inst, st.guards[block][inst_idx], consts) == Some(0)
+        }
+        _ => false,
+    }
+}
+
+fn slices_cross_thread_disjoint(a: &WriteSlice, b: &WriteSlice) -> bool {
+    // 1. Disjoint whole-group byte footprints (works across any combination of origins/strides).
+    if a.hi <= b.lo || b.hi <= a.lo {
+        return true;
+    }
+    // 2. Same 1D injective origin (`tid_x` or same non-loop `ds_add_rtn_u32` slot) with
+    //    identical stride `s` where both fields fit within one `s`-byte record per thread.
+    if a.origin == b.origin
+        && matches!(a.origin, SliceOrigin::Tid1D | SliceOrigin::UniqueRtn(_))
+        && a.stride > 0
+        && a.stride == b.stride
+    {
+        let min_lo = a.lo.min(b.lo);
+        let max_end = (a.lo + a.width).max(b.lo + b.width);
+        if max_end - min_lo <= a.stride {
+            return true;
+        }
+    }
+    // 3. Same 2D injective partition key (each slice already verified `off % block + w <= slot`).
+    if a.origin == SliceOrigin::Tid2D && b.origin == SliceOrigin::Tid2D && a.key_2d == b.key_2d {
+        return true;
+    }
+    false
+}
+
 /// The LDS meetings of a split program left out:
 /// - before a read where no write/atomic lies since the last meeting (no RAW hazard);
 /// - with `LARP_WAVE32_NATIVE=1`: before the first write after entry/`s_barrier` where no
 ///   read/write/atomic lies since the last meeting (no WAR/WAW hazard), between consecutive
 ///   same-op non-returning commutative LDS atomics (`ds_add_u32`, `ds_or_b32`, etc.) with no
-///   intervening reads or plain writes, and between consecutive accesses proven to execute
-///   solely on the same single thread `tid == k` in a 1D thread group (e.g. `tid == 0` in
-///   `CS_Emit_Static_Sphere` `06cf47dbd76827cd`).
+///   intervening reads or plain writes, between consecutive accesses proven to execute
+///   solely on the same single thread `tid == k` in a 1D thread group, and between consecutive
+///   writes/atomics within a write-only burst whose byte footprints are statically proven
+///   cross-thread disjoint (constant spans, `tid`-indexed SoA/AoS arrays, or non-loop
+///   zero-initialized `ds_add_rtn_u32` unique-slot records).
 fn lds_left_out(
     p: &Program,
     st: &Structured,
     all: &[bool],
     meet: Option<&[Meetings]>,
-    lane_1d: Option<Value>,
+    threads: [u32; 3],
 ) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
@@ -5247,11 +5688,14 @@ fn lds_left_out(
     let own = |b: usize| meet.is_none() || all[b];
     let smart_writes = wave32_native();
     let w32_opt = super::w32_barrier_opt();
-    let consts = if w32_opt {
+    let consts = if w32_opt || smart_writes {
         constant_word_values(p, st)
     } else {
         HashMap::new()
     };
+    let lane_1d = (threads[1] == 1 && threads[2] == 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
+        .flatten();
     let single_atoms = if smart_writes {
         lane_1d.map(|v| single_lane_atoms(p, st, v)).unwrap_or_default()
     } else {
@@ -5291,6 +5735,323 @@ fn lds_left_out(
                 .collect()
         })
         .collect();
+    // Precompute proven cross-thread disjoint write/atomic footprints for write-burst batching.
+    let group = threads.iter().product::<u32>();
+    let tid_x = (smart_writes && threads[2] == 1 && group > 0)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
+        .flatten();
+    let tid_y = (smart_writes && threads[2] == 1 && threads[1] > 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(1)).map(|i| i.1))
+        .flatten();
+    let mut vdefs: HashMap<Value, &Inst> = HashMap::new();
+    if smart_writes && group > 0 {
+        for blk in p.blocks.iter().take(n) {
+            for inst in &blk.insts {
+                for &(reg, val) in &inst.writes {
+                    if matches!(reg, Reg::V(_)) {
+                        vdefs.insert(val, inst);
+                    }
+                }
+            }
+        }
+    }
+    let tid_slices_of = |inst: &Inst| -> Option<([WriteSlice; 2], usize)> {
+        let tx = tid_x?;
+        let Fields::Ds { addr, gds: false, .. } = &inst.fields else {
+            return None;
+        };
+        let Operand::Vector { reg, .. } = (*addr)? else {
+            return None;
+        };
+        let addr_val = inst.read(Reg::V(reg))?;
+        let lin = eval_tid_expr(addr_val, tx, tid_y, threads, &vdefs, 10)?;
+        let spans = ds_write_offset_spans(inst)?;
+        let mut out = [WriteSlice {
+            origin: SliceOrigin::Const,
+            lo: 0,
+            hi: 0,
+            stride: 0,
+            width: 0,
+            key_2d: 0,
+        }; 2];
+        let mut cnt = 0usize;
+        if threads[1] == 1 {
+            if lin.sy != 0 || lin.sx == 0 {
+                return None;
+            }
+            let max_tid_off = (threads[0] - 1).checked_mul(lin.sx)?;
+            for (extra, width) in spans {
+                if width == 0 {
+                    continue;
+                }
+                let lo = lin.off.checked_add(extra)?;
+                let hi = lo.checked_add(max_tid_off)?.checked_add(width)?;
+                if hi > 32_768 || width > lin.sx {
+                    return None;
+                }
+                out[cnt] = WriteSlice {
+                    origin: SliceOrigin::Tid1D,
+                    lo,
+                    hi,
+                    stride: lin.sx,
+                    width,
+                    key_2d: 0,
+                };
+                cnt += 1;
+            }
+        } else {
+            let (w, h) = (threads[0], threads[1]);
+            let (block_bytes, slot_width, max_tid_off) = if lin.sx > 0 && lin.sy >= w.checked_mul(lin.sx)? {
+                let bb = h.checked_mul(lin.sy)?;
+                let mt = (h - 1).checked_mul(lin.sy)?.checked_add((w - 1).checked_mul(lin.sx)?)?;
+                (bb, lin.sx, mt)
+            } else if lin.sy > 0 && lin.sx >= h.checked_mul(lin.sy)? {
+                let bb = w.checked_mul(lin.sx)?;
+                let mt = (w - 1).checked_mul(lin.sx)?.checked_add((h - 1).checked_mul(lin.sy)?)?;
+                (bb, lin.sy, mt)
+            } else {
+                return None;
+            };
+            if block_bytes == 0 || block_bytes > 32_768 {
+                return None;
+            }
+            let key_2d = (u64::from(lin.sx) << 32) | u64::from(lin.sy);
+            for (extra, width) in spans {
+                if width == 0 {
+                    continue;
+                }
+                let lo = lin.off.checked_add(extra)?;
+                let hi = lo.checked_add(max_tid_off)?.checked_add(width)?;
+                if hi > 32_768 || (lo % block_bytes).checked_add(width)? > slot_width {
+                    return None;
+                }
+                out[cnt] = WriteSlice {
+                    origin: SliceOrigin::Tid2D,
+                    lo,
+                    hi,
+                    stride: 0,
+                    width,
+                    key_2d,
+                };
+                cnt += 1;
+            }
+        }
+        (cnt > 0).then_some((out, cnt))
+    };
+    let rtn_slices_of = |inst: &Inst, rtn_val: Value, max_slots: u32| -> Option<([WriteSlice; 2], usize)> {
+        if max_slots == 0 {
+            return None;
+        }
+        let Fields::Ds { addr, gds: false, .. } = &inst.fields else {
+            return None;
+        };
+        let Operand::Vector { reg, .. } = (*addr)? else {
+            return None;
+        };
+        let addr_val = inst.read(Reg::V(reg))?;
+        let lin = eval_tid_expr(addr_val, rtn_val, None, [max_slots, 1, 1], &vdefs, 10)?;
+        if lin.sy != 0 || lin.sx == 0 {
+            return None;
+        }
+        let spans = ds_write_offset_spans(inst)?;
+        let max_off = (max_slots - 1).checked_mul(lin.sx)?;
+        let mut out = [WriteSlice {
+            origin: SliceOrigin::Const,
+            lo: 0,
+            hi: 0,
+            stride: 0,
+            width: 0,
+            key_2d: 0,
+        }; 2];
+        let mut cnt = 0usize;
+        for (extra, width) in spans {
+            if width == 0 {
+                continue;
+            }
+            let lo = lin.off.checked_add(extra)?;
+            let hi = lo.checked_add(max_off)?.checked_add(width)?;
+            if hi > 32_768 || width > lin.sx {
+                return None;
+            }
+            out[cnt] = WriteSlice {
+                origin: SliceOrigin::UniqueRtn(rtn_val),
+                lo,
+                hi,
+                stride: lin.sx,
+                width,
+                key_2d: 0,
+            };
+            cnt += 1;
+        }
+        (cnt > 0).then_some((out, cnt))
+    };
+    // Identify zero-initialized constant LDS dword counters incremented solely by `+1` in
+    // non-loop `ds_add_rtn_u32` sites, giving each active lane a unique slot in `0..max_slots`.
+    let mut unique_rtns: Vec<(Value, u32)> = Vec::new();
+    if smart_writes && group > 0 {
+        let in_loop = compute_in_loop_blocks(p);
+        let mut cand_by_addr: HashMap<(u32, u32), Vec<(usize, usize, Value)>> = HashMap::new();
+        for (b, blk) in p.blocks.iter().enumerate().take(n) {
+            if in_loop[b] {
+                continue;
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                if inst.name() != "ds_add_rtn_u32" {
+                    continue;
+                }
+                let Some([(lo, hi), _]) = ds_const_byte_spans(b, i, inst, st, &consts) else {
+                    continue;
+                };
+                if hi != lo + 4 || hi > 32_768 {
+                    continue;
+                }
+                let Fields::Ds { data, .. } = &inst.fields else {
+                    continue;
+                };
+                let Some(&Operand::Vector { reg: dreg, dwords: 1 }) = data.first() else {
+                    continue;
+                };
+                let Some(dval) = inst.read(Reg::V(dreg)) else {
+                    continue;
+                };
+                let use_req = st.guards[b][i].map(|g| (b, g));
+                let Some(&(inc, def_req)) = consts.get(&dval) else {
+                    continue;
+                };
+                if inc != 1 || (def_req.is_some() && def_req != use_req) {
+                    continue;
+                }
+                let Some(&(_, rtn_val)) = inst.writes.iter().find(|w| matches!(w.0, Reg::V(_))) else {
+                    continue;
+                };
+                cand_by_addr.entry((lo, hi)).or_default().push((b, i, rtn_val));
+            }
+        }
+        for ((lo, hi), sites) in cand_by_addr {
+            // Compute blocks that can reach ANY of these `ds_add_rtn_u32` sites (so writes
+            // strictly after all sites cannot affect the counter before the increments).
+            let mut can_reach = vec![false; n];
+            let mut stack: Vec<usize> = sites.iter().map(|&(b, _, _)| b).collect();
+            for &b in &stack {
+                can_reach[b] = true;
+            }
+            while let Some(u) = stack.pop() {
+                for &pred in &p.blocks[u].preds {
+                    if pred < n && !can_reach[pred] {
+                        can_reach[pred] = true;
+                        stack.push(pred);
+                    }
+                }
+            }
+            let Some(max_slots) = (sites.len() as u32).checked_mul(group) else {
+                continue;
+            };
+            let site_set: HashSet<(usize, usize)> = sites.iter().map(|&(b, i, _)| (b, i)).collect();
+            let mut saw_zero_init = false;
+            let mut ok = true;
+            'check: for (u, blk) in p.blocks.iter().enumerate().take(n) {
+                if !can_reach[u] {
+                    continue;
+                }
+                for (j, inst) in blk.insts.iter().enumerate() {
+                    if !matches!(lds_use(inst), LdsUse::Write | LdsUse::CommAtomic(_))
+                        || site_set.contains(&(u, j))
+                    {
+                        continue;
+                    }
+                    if let Some(spans) = ds_const_byte_spans(u, j, inst, st, &consts) {
+                        let overlaps = spans
+                            .iter()
+                            .any(|&(wlo, whi)| whi > wlo && wlo < hi && lo < whi);
+                        if !overlaps {
+                            continue;
+                        }
+                        if !in_loop[u]
+                            && ds_write_spans_zero_on(u, j, inst, st, &consts, &spans, lo, hi)
+                        {
+                            saw_zero_init = true;
+                            continue;
+                        }
+                        ok = false;
+                        break 'check;
+                    }
+                    if let Some((sl, cnt)) = tid_slices_of(inst)
+                        && sl[..cnt].iter().all(|s| s.hi <= lo || hi <= s.lo)
+                    {
+                        continue;
+                    }
+                    // Inductive check: writes using this counter's own `rtn_val` stay disjoint from `[lo, hi)`.
+                    if sites.iter().any(|&(_, _, rv)| {
+                        rtn_slices_of(inst, rv, max_slots)
+                            .is_some_and(|(sl, cnt)| sl[..cnt].iter().all(|s| s.hi <= lo || hi <= s.lo))
+                    }) {
+                        continue;
+                    }
+                    ok = false;
+                    break 'check;
+                }
+            }
+            if ok && saw_zero_init {
+                for &(_, _, rv) in &sites {
+                    unique_rtns.push((rv, max_slots));
+                }
+            }
+        }
+    }
+    let write_slices: Vec<Vec<Option<([WriteSlice; 2], usize)>>> = if smart_writes {
+        (0..n)
+            .map(|b| {
+                p.blocks[b]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, inst)| {
+                        if !matches!(lds_use(inst), LdsUse::Write | LdsUse::CommAtomic(_)) {
+                            return None;
+                        }
+                        if let Some(spans) = ds_const_byte_spans(b, i, inst, st, &consts) {
+                            let mut out = [WriteSlice {
+                                origin: SliceOrigin::Const,
+                                lo: 0,
+                                hi: 0,
+                                stride: 0,
+                                width: 0,
+                                key_2d: 0,
+                            }; 2];
+                            let mut cnt = 0usize;
+                            for (lo, hi) in spans {
+                                if hi > lo && hi <= 32_768 {
+                                    out[cnt] = WriteSlice {
+                                        origin: SliceOrigin::Const,
+                                        lo,
+                                        hi,
+                                        stride: 0,
+                                        width: hi - lo,
+                                        key_2d: 0,
+                                    };
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                return Some((out, cnt));
+                            }
+                        }
+                        if let Some(sl) = tid_slices_of(inst) {
+                            return Some(sl);
+                        }
+                        for &(rv, max_slots) in &unique_rtns {
+                            if let Some(sl) = rtn_slices_of(inst, rv, max_slots) {
+                                return Some(sl);
+                            }
+                        }
+                        None
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // the instructions of a whole-wave section past its first, which `Lower::inst` does not
     // lower (no meeting is made for them)
     let inside: Vec<HashSet<usize>> = (0..n)
@@ -5349,10 +6110,28 @@ fn lds_left_out(
             }
         }
         let mut last_const_write: Option<u32> = None;
+        let mut burst: Option<Vec<WriteSlice>> = if !s.any() { Some(Vec::new()) } else { None };
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             let act = actors[b][i];
             let same_single = matches!((s.actor, act), (LdsActor::Single(a), LdsActor::Single(c)) if a == c);
+            let my_slices = if smart_writes {
+                write_slices.get(b).and_then(|row| row.get(i).copied()).flatten()
+            } else {
+                None
+            };
+            let disjoint_from_burst = if smart_writes
+                && !s.read
+                && let Some(prev) = burst.as_ref()
+                && !prev.is_empty()
+                && let Some((sl, cnt)) = my_slices
+            {
+                sl[..cnt]
+                    .iter()
+                    .all(|a| prev.iter().all(|p_sl| slices_cross_thread_disjoint(a, p_sl)))
+            } else {
+                false
+            };
             match lds_use(inst) {
                 LdsUse::Write => {
                     let const_word = if w32_opt && lowered && own(b) {
@@ -5361,19 +6140,30 @@ fn lds_left_out(
                         None
                     };
                     let same_const = const_word.is_some() && last_const_write == const_word;
-                    if lowered && own(b) && ((smart_writes && (!s.any() || same_single)) || same_const) {
+                    if lowered
+                        && own(b)
+                        && ((smart_writes && (!s.any() || same_single || disjoint_from_burst))
+                            || same_const)
+                    {
                         if let Some(l) = left.as_deref_mut() {
                             l.reads.insert((b, i));
                         }
                         s.write = true;
                         s.actor = if s.actor == LdsActor::None { act } else { s.actor.join(act) };
+                        if let (Some(vec), Some((sl, cnt))) = (burst.as_mut(), my_slices) {
+                            vec.extend_from_slice(&sl[..cnt]);
+                        } else {
+                            burst = None;
+                        }
                     } else if lowered && own(b) {
                         // A barrier is emitted immediately before this write, so all prior
                         // reads/writes are ordered before it and only this write is live after.
                         s = LdsState { read: false, write: true, atomics: 0, actor: act };
+                        burst = my_slices.map(|(sl, cnt)| sl[..cnt].to_vec());
                     } else {
                         s.write = true;
                         s.actor = s.actor.join(act);
+                        burst = None;
                     }
                     last_const_write = const_word;
                 }
@@ -5382,7 +6172,8 @@ fn lds_left_out(
                     let bit = 1u8 << k;
                     let can_omit = smart_writes
                         && (same_single
-                            || (!s.read && !s.write && (s.atomics == 0 || s.atomics == bit)));
+                            || (!s.read && !s.write && (s.atomics == 0 || s.atomics == bit))
+                            || disjoint_from_burst);
                     if lowered && own(b) {
                         if can_omit {
                             if let Some(l) = left.as_deref_mut() {
@@ -5390,16 +6181,24 @@ fn lds_left_out(
                             }
                             s.atomics |= bit;
                             s.actor = if s.actor == LdsActor::None { act } else { s.actor.join(act) };
+                            if let (Some(vec), Some((sl, cnt))) = (burst.as_mut(), my_slices) {
+                                vec.extend_from_slice(&sl[..cnt]);
+                            } else {
+                                burst = None;
+                            }
                         } else {
                             s = LdsState { read: false, write: false, atomics: bit, actor: act };
+                            burst = my_slices.map(|(sl, cnt)| sl[..cnt].to_vec());
                         }
                     } else {
                         s.atomics |= bit;
                         s.actor = s.actor.join(act);
+                        burst = None;
                     }
                 }
                 LdsUse::Read if lowered && own(b) => {
                     last_const_write = None;
+                    burst = None;
                     // For a guarded single-thread read, inactive lanes either clamp to dword 0
                     // (`IDLE_LDS_READS`) or discard via `select`, while the single thread reads
                     // its own earlier writes in strict program order with zero barriers.
@@ -5416,15 +6215,18 @@ fn lds_left_out(
                 }
                 LdsUse::Read => {
                     last_const_write = None;
+                    burst = None;
                     s.read = true;
                     s.actor = s.actor.join(act);
                 }
                 LdsUse::Barrier if lowered && all[b] => {
                     last_const_write = None;
                     s = LdsState::default();
+                    burst = Some(Vec::new());
                 }
                 LdsUse::Barrier => {
                     last_const_write = None;
+                    burst = None;
                 }
                 LdsUse::None => {}
             }
@@ -6694,24 +7496,44 @@ impl<'a> Lower<'a> {
                             .enumerate()
                             .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
                             .collect();
+                        let mut lds_bad: Option<Vec<usize>> = None;
                         if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
-                            if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
-                                lds_ok = true;
-                            } else if !lds_ok
-                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
-                            {
-                                lds_meet = Some((all.clone(), meet));
-                                lds_ok = true;
+                            match lds_meetings(p, x.st, &once, lane) {
+                                Ok(meet) => {
+                                    lds_meet = Some((once, meet));
+                                    lds_ok = true;
+                                }
+                                Err(bad_once) => {
+                                    if !lds_ok {
+                                        match lds_meetings(p, x.st, &all, lane) {
+                                            Ok(meet) => {
+                                                lds_meet = Some((all.clone(), meet));
+                                                lds_ok = true;
+                                            }
+                                            Err(bad_all) => {
+                                                lds_bad = Some(bad_all);
+                                            }
+                                        }
+                                    } else {
+                                        lds_bad = Some(bad_once);
+                                    }
+                                }
                             }
                         }
                         if !lds_ok && !own_barriers {
-                            // (the blocks whose LDS accesses not every lane runs: with the
-                            // branches around them taken wave-wide they get their barriers)
-                            for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                            // Only request wave-wide stripping for blocks inside conflicting `!all`
+                            // regions (reads + writes without an all-lane meeting), keeping clean
+                            // read-only / write-only `!all` regions unstripped!
+                            if let Some(bad) = lds_bad {
+                                for b in bad {
                                     need(b);
+                                }
+                            } else {
+                                for (b, blk) in p.blocks.iter().enumerate() {
+                                    if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                        need(b);
+                                    }
                                 }
                             }
                         }
@@ -6726,10 +7548,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                let lane_1d = (cs.threads[1] == 1 && cs.threads[2] == 1)
-                                    .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
-                                    .flatten();
-                                lds_left = lds_left_out(p, x.st, blocks, meet, lane_1d);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, cs.threads);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -23028,7 +23847,7 @@ mod user_zero_tests {
         };
         let st = crate::structure::structure(&p).expect("structure");
         let prev = TEST_WAVE32_NATIVE.replace(Some(true));
-        let left = lds_left_out(&p, &st, &[true], None, None);
+        let left = lds_left_out(&p, &st, &[true], None, [64, 1, 1]);
         TEST_WAVE32_NATIVE.set(prev);
         assert!(left.reads.contains(&(0, 0)), "first atomic should omit barrier");
         assert!(left.reads.contains(&(0, 1)), "consecutive same-op atomic should omit barrier");
@@ -23323,6 +24142,125 @@ mod user_zero_tests {
         let (p_wr, st_wr) = make_prog(vec![mov0, rd20, wr_dyn]);
         let c_wr = constant_word_values(&p_wr, &st_wr);
         assert!(!disjoint_read_atomic_region(&p_wr, &st_wr, &[0], &c_wr));
+    }
+
+    #[test]
+    fn is_nonneg_u32_proves_bounded_and_rejects_unbounded() {
+        use crate::ir::{Inst, Reg, Value};
+        use std::collections::HashMap;
+
+        // v_log_f32 v1, v0 -> v_rndne_f32 v1, v1 -> v_cvt_u32_f32 v2, v1
+        let mut v_log = mk_inst(&[0x7E02_4F00]); // v_log_f32 v1, v0 (VOP1 op 0x27)
+        assert_eq!(v_log.name(), "v_log_f32");
+        v_log.reads = vec![(Reg::V(0), Value(1))];
+        v_log.writes = vec![(Reg::V(1), Value(2))];
+
+        let mut v_rnd = mk_inst(&[0x7E02_4701]); // v_rndne_f32 v1, v1 (VOP1 op 0x23)
+        assert_eq!(v_rnd.name(), "v_rndne_f32");
+        v_rnd.reads = vec![(Reg::V(1), Value(2))];
+        v_rnd.writes = vec![(Reg::V(1), Value(3))];
+
+        let mut v_cvt = mk_inst(&[0x7E04_0F01]); // v_cvt_u32_f32 v2, v1 (VOP1 op 0x07)
+        assert_eq!(v_cvt.name(), "v_cvt_u32_f32");
+        v_cvt.reads = vec![(Reg::V(1), Value(3))];
+        v_cvt.writes = vec![(Reg::V(2), Value(4))];
+
+        // v_min_u32 v3, s8, v2 (VOP2 op 0x13: 0x2600_0000 | dst<<17 | vsrc1<<9 | src0)
+        let mut v_min = mk_inst(&[0x2606_0408]);
+        assert_eq!(v_min.name(), "v_min_u32");
+        v_min.reads = vec![(Reg::S(8), Value(99)), (Reg::V(2), Value(4))];
+        v_min.writes = vec![(Reg::V(3), Value(5))];
+
+        // v_and_b32 v4, 0x7fffffff, v0 (VOP2 op 0x1B with literal)
+        let mut v_and_pos = mk_inst(&[0x3608_00FF, 0x7FFF_FFFF]);
+        assert_eq!(v_and_pos.name(), "v_and_b32");
+        v_and_pos.reads = vec![(Reg::V(0), Value(1))];
+        v_and_pos.writes = vec![(Reg::V(4), Value(6))];
+
+        // v_add_nc_u32 v5, 0x80000000, v0 (VOP2 op 0x25 with literal -> unbounded!)
+        let mut v_add_unk = mk_inst(&[0x4A0A_00FF, 0x8000_0000]);
+        assert_eq!(v_add_unk.name(), "v_add_nc_u32");
+        v_add_unk.reads = vec![(Reg::V(0), Value(1))];
+        v_add_unk.writes = vec![(Reg::V(5), Value(7))];
+
+        let mut defs: HashMap<Value, &Inst> = HashMap::new();
+        for inst in [&v_log, &v_rnd, &v_cvt, &v_min, &v_and_pos, &v_add_unk] {
+            for &(_, w) in &inst.writes {
+                defs.insert(w, inst);
+            }
+        }
+        assert!(super::is_nonneg_u32(Value(4), &defs, 12));
+        assert!(super::is_nonneg_u32(Value(5), &defs, 12));
+        assert!(super::is_nonneg_u32(Value(6), &defs, 12));
+        assert!(!super::is_nonneg_u32(Value(7), &defs, 12));
+        assert!(!super::is_nonneg_u32(Value(99), &defs, 12));
+    }
+
+    #[test]
+    fn lds_left_out_batches_disjoint_tid_writes_and_keeps_overlapping() {
+        use super::{lds_left_out, TEST_WAVE32_NATIVE};
+        use crate::ir::{Reg, Value};
+
+        let tid_val = Value(100);
+        // v_lshlrev_b32 v1, 4, v0 -> stride 16 ([0..1024))
+        // VOP2 op 0x1A: (0x1A << 25) | (dst << 17) | (vsrc1 << 9) | src0 (Const(132)=4 -> 0x84)
+        let mut shl = mk_inst(&[0x3402_0084]);
+        assert_eq!(shl.name(), "v_lshlrev_b32");
+        shl.reads = vec![(Reg::V(0), tid_val)];
+        shl.writes = vec![(Reg::V(1), Value(101))];
+
+        // v_add_nc_u32 v2, 1024, v1 -> [1024..2048)
+        let mut add = mk_inst(&[0x4A04_02FF, 1024]);
+        assert_eq!(add.name(), "v_add_nc_u32");
+        add.reads = vec![(Reg::V(1), Value(101))];
+        add.writes = vec![(Reg::V(2), Value(102))];
+
+        // ds_write2_b32 v1, v9, v10 offset0:0 offset1:1 -> [0+tid*16, 4+tid*16]
+        let mut w0 = mk_inst(&[0xD838_0100, 0x000A_0901]);
+        assert_eq!(w0.name(), "ds_write2_b32");
+        w0.reads = vec![(Reg::V(1), Value(101)), (Reg::V(9), Value(200)), (Reg::V(10), Value(201))];
+
+        // ds_write2_b32 v1, v9, v10 offset0:2 offset1:3 -> [8+tid*16, 12+tid*16] (same stride-16 slot!)
+        let mut w1 = mk_inst(&[0xD838_0302, 0x000A_0901]);
+        assert_eq!(w1.name(), "ds_write2_b32");
+        w1.reads = vec![(Reg::V(1), Value(101)), (Reg::V(9), Value(200)), (Reg::V(10), Value(201))];
+
+        // ds_write2_b32 v2, v9, v10 offset0:0 offset1:1 -> [1024+tid*16, 1028+tid*16] (disjoint array!)
+        let mut w2 = mk_inst(&[0xD838_0100, 0x000A_0902]);
+        assert_eq!(w2.name(), "ds_write2_b32");
+        w2.reads = vec![(Reg::V(2), Value(102)), (Reg::V(9), Value(200)), (Reg::V(10), Value(201))];
+
+        // ds_write_b32 v8, v9 -> unproven dynamic address (must NOT omit barrier!)
+        let mut w3_unknown = mk_inst(&[0xD834_0000, 0x0000_0908]);
+        assert_eq!(w3_unknown.name(), "ds_write_b32");
+        w3_unknown.reads = vec![(Reg::V(8), Value(999)), (Reg::V(9), Value(200))];
+
+        let p = Program {
+            wave64: true,
+            vgprs: 12,
+            inputs: vec![
+                (Reg::V(0), tid_val),
+                (Reg::V(8), Value(999)),
+                (Reg::V(9), Value(200)),
+                (Reg::V(10), Value(201)),
+            ],
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![shl, add, w0, w1, w2, w3_unknown],
+                exit: Exit::End,
+            }],
+        };
+        let st = crate::structure::structure(&p).expect("structure");
+        let prev = TEST_WAVE32_NATIVE.replace(Some(true));
+        let left = lds_left_out(&p, &st, &[true], None, [64, 1, 1]);
+        TEST_WAVE32_NATIVE.set(prev);
+
+        assert!(left.reads.contains(&(0, 2)), "first write should omit barrier");
+        assert!(left.reads.contains(&(0, 3)), "same-stride tid-private write should omit barrier");
+        assert!(left.reads.contains(&(0, 4)), "disjoint tid-private array write should omit barrier");
+        assert!(!left.reads.contains(&(0, 5)), "unproven dynamic write must keep barrier");
     }
 }
 
