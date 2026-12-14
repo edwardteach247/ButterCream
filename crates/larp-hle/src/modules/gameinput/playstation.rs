@@ -2077,7 +2077,7 @@ mod tests {
         // SAFETY: this test runs by itself; no other thread reads the environment.
         unsafe { std::env::set_var("LARP_DS_TRIGGERS", "2") };
         let found = Instant::now();
-        while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
+        while host::pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
         eprintln!("sending the fixed trigger effect for 8 seconds");
@@ -2092,10 +2092,10 @@ mod tests {
     fn connected_playstation_pads() {
         use std::time::{Duration, Instant};
         let found = Instant::now();
-        while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
+        while host::pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
+        let ids: Vec<u64> = host::pads().iter().map(|&(id, _)| id).collect();
         eprintln!("PlayStation pads: {ids:?}");
         for &id in &ids {
             rumble(id, 0xFFFF, 0x8000);
@@ -2111,7 +2111,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut last = Vec::new();
         while Instant::now() < end {
-            let now = pads();
+            let now = host::pads();
             if now != last {
                 for (id, pad) in &now {
                     eprintln!(
