@@ -233,12 +233,42 @@ static WAITING_NONEMPTY: AtomicBool = AtomicBool::new(false);
 /// Signalled whenever a value wait or held queue may have become ready so
 /// `release_held_at_present` wakes immediately without Windows `sleep()` overshoot.
 static VALUE_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Win32 auto-reset event woken alongside `VALUE_WAKE` ONLY when `watch_values`
+/// is actually sleeping in `WaitForMultipleObjects` (`VALUE_WAIT_SLEEPING`),
+/// eliminating both Windows 15.6 ms `Condvar` quantization AND wasted `SetEvent`
+/// kernel syscalls on submit/relay threads!
+static VALUE_WAKE_EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static VALUE_WAIT_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn value_wake_event() -> usize {
+    *VALUE_WAKE_EVENT.get_or_init(|| {
+        // SAFETY: anonymous auto-reset event living for the process.
+        unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            ) as usize
+        }
+    })
+}
 
 fn notify_value_wake() {
     let mut g = lock(&VALUE_WAKE.0);
     *g = g.wrapping_add(1);
     drop(g);
     VALUE_WAKE.1.notify_all();
+    if VALUE_WAIT_SLEEPING.load(Ordering::SeqCst) {
+        let evt = value_wake_event();
+        if evt != 0 {
+            // SAFETY: live process-lifetime Win32 event handle.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(evt as *mut std::ffi::c_void);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1003,19 @@ fn watch_values() {
     let cpu_spin_us = value_watch_cpu_spin_us();
     let mut spun_us = 0u64;
     let mut last_addr = 0usize;
+    // Create a high-resolution Windows waitable timer once for this thread so
+    // the 100 us poll interval never quantizes to 0.5-15.6 ms OS timer ticks.
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    let hr_timer: *mut std::ffi::c_void = unsafe {
+        windows_sys::Win32::System::Threading::CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    let wake_evt = value_wake_event() as *mut std::ffi::c_void;
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
@@ -1016,9 +1059,39 @@ fn watch_values() {
             // Re-check after capturing `wake_epoch` so a concurrent submit wake is not missed.
             met = check_value_waits_met();
             if !met {
-                let g = lock(&VALUE_WAKE.0);
-                if *g == wake_epoch {
-                    let _ = VALUE_WAKE.1.wait_timeout(g, VALUE_WATCH);
+                if !hr_timer.is_null() && !wake_evt.is_null() {
+                    VALUE_WAIT_SLEEPING.store(true, Ordering::SeqCst);
+                    let still_same = *lock(&VALUE_WAKE.0) == wake_epoch;
+                    if still_same {
+                        // 500 us high-res fallback timer (30x tighter than Windows 15.6 ms tick,
+                        // 5x fewer kernel timer wakes than 100 us; GPU write/signal wakes immediately
+                        // via `VALUE_WAKE_EVENT`).
+                        const FALLBACK_POLL_100NS: i64 = -5_000;
+                        let handles = [wake_evt, hr_timer];
+                        // SAFETY: valid high-res timer + process-lifetime event handle.
+                        unsafe {
+                            let _ = windows_sys::Win32::System::Threading::SetWaitableTimer(
+                                hr_timer,
+                                &FALLBACK_POLL_100NS,
+                                0,
+                                None,
+                                std::ptr::null(),
+                                0,
+                            );
+                            windows_sys::Win32::System::Threading::WaitForMultipleObjects(
+                                2,
+                                handles.as_ptr(),
+                                0,
+                                windows_sys::Win32::System::Threading::INFINITE,
+                            );
+                        }
+                    }
+                    VALUE_WAIT_SLEEPING.store(false, Ordering::Release);
+                } else {
+                    let g = lock(&VALUE_WAKE.0);
+                    if *g == wake_epoch {
+                        let _ = VALUE_WAKE.1.wait_timeout(g, VALUE_WATCH);
+                    }
                 }
                 // Without a wait for a lock a looker holds: it looks itself.
                 met = check_value_waits_met();
@@ -1275,7 +1348,7 @@ fn drain_held(forcing: DrainForce) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, after) => {
                         // Mark queue as dispatching and drop `held` lock so concurrent
                         // `submit_cut`/`signal`/`wait` never block during submission
                         // while strict FIFO ordering is preserved via `queue_ref.running`.
@@ -1306,6 +1379,7 @@ fn drain_held(forcing: DrainForce) {
                             }
                         } else {
                             let _ = after;
+                            crate::list::resolve_detached(&mut lists, &mut order);
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();

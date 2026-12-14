@@ -92,34 +92,31 @@ impl<T> Home<T> {
     }
 }
 
+/// Bit 31 of `Pooled::leases_and_taken`: set while this allocator is held in a
+/// thread's [`Taken`] frame cache so new lists may still be opened on it.
+/// Bits 0..31 hold the active lease count. Combining both in ONE atomic makes
+/// `claim` / `Lease::closed` / `Lease::drop` / `Taken::let_go` 100% lock-free!
+const TAKEN_BIT: u32 = 1u32 << 31;
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
-    state: Mutex<State>,
+    /// True while a command list is actively open/recording on this allocator.
+    recording: AtomicBool,
+    /// Packed `(taken << 31) | active_leases` — zero mutexes on open/close/drop!
+    leases_and_taken: std::sync::atomic::AtomicU32,
+    /// Last frame a list was opened on it, for diagnostics/debug counts.
+    last_frame: AtomicU64,
 }
 
-// SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// SAFETY: D3D12 allocators may be used from any thread; every recording use is
+// claimed atomically via `recording` CAS (`Acquire`/`Release`) and reset runs
+// only once `leases_and_taken` reaches exact 0 (`AcqRel`).
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
-
-#[derive(Default)]
-struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
-}
 
 impl Drop for Pooled {
     fn drop(&mut self) {
@@ -136,30 +133,31 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    /// The list was closed: the allocator may take another list.
+    /// The list was closed: the allocator may take another list (lock-free!).
+    #[inline]
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.recording.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            self.pooled.recording.store(false, std::sync::atomic::Ordering::Release);
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
+        // `prev == 1` means `TAKEN_BIT == 0` AND active leases just dropped 1 -> 0:
+        // we are the unique last owner and must reset/return it now.
+        if self
+            .pooled
+            .leases_and_taken
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
             free(self.pooled.clone());
         }
     }
-}
-
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Total reset-and-free allocators currently parked across all live thread homes.
@@ -325,21 +323,25 @@ pub(crate) fn drop_leases_batch(leases: Vec<Lease>) {
     }
     let mut to_free: Vec<Arc<Pooled>> = Vec::with_capacity(leases.len());
     for mut lease in leases {
-        let mut state = lock(&lease.pooled);
         if *lease.recording.get_mut() {
-            state.recording = false;
+            lease
+                .pooled
+                .recording
+                .store(false, std::sync::atomic::Ordering::Release);
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            to_free.push(Arc::clone(&lease.pooled));
-        } else {
-            drop(state);
-        }
-        // Prevent `Lease::drop` from decrementing `state.leases` a second time.
+        let freed_now = lease
+            .pooled
+            .leases_and_taken
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1;
+        // Prevent `Lease::drop` from decrementing `leases_and_taken` a second time.
         let pooled = unsafe { std::ptr::read(&lease.pooled) };
         std::mem::forget(lease);
-        drop(pooled);
+        if freed_now {
+            to_free.push(pooled);
+        } else {
+            drop(pooled);
+        }
     }
     if !to_free.is_empty() {
         free_batch(to_free);
@@ -368,10 +370,10 @@ impl Taken {
         let mut to_free = Vec::new();
         for kind in &mut self.by_kind {
             for pooled in kind.drain(..) {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
+                let prev = pooled
+                    .leases_and_taken
+                    .fetch_and(!TAKEN_BIT, std::sync::atomic::Ordering::AcqRel);
+                if (prev & !TAKEN_BIT) == 0 {
                     to_free.push(pooled);
                 }
             }
@@ -446,19 +448,26 @@ fn open_with<T>(
     Ok((lease, made))
 }
 
-/// Claims `pooled` for a list to record on, if none is recording on it.
+/// Claims `pooled` for a list to record on, if none is recording on it (lock-free!).
+#[inline]
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if pooled
+        .recording
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::Acquire,
+            Relaxed,
+        )
+        .is_err()
+    {
         return false;
     }
-    state.recording = true;
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
-        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
-            COUNTS[USED].fetch_add(1, Relaxed);
-        }
+    pooled.leases_and_taken.fetch_add(1, Relaxed);
+    if (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+        && pooled.last_frame.swap(frame, Relaxed) != frame
+    {
+        COUNTS[USED].fetch_add(1, Relaxed);
     }
     true
 }
@@ -503,11 +512,16 @@ fn take(
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
-                state: Mutex::default(),
+                recording: AtomicBool::new(false),
+                leases_and_taken: std::sync::atomic::AtomicU32::new(0),
+                last_frame: AtomicU64::new(0),
             })
         }
     };
-    lock(&pooled).taken = taken;
+    pooled.leases_and_taken.store(
+        if taken { TAKEN_BIT } else { 0 },
+        std::sync::atomic::Ordering::Release,
+    );
     Ok(pooled)
 }
 
@@ -639,5 +653,21 @@ mod tests {
         let dropped = home.trim_to(2, &count);
         assert_eq!(dropped.len(), 4);
         assert_eq!(count.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn packed_leases_and_taken_frees_exactly_once_in_both_orders() {
+        use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
+        // Order A: lease dropped before `let_go`.
+        let word = AtomicU32::new(TAKEN_BIT);
+        word.fetch_add(1, Relaxed);
+        assert_ne!(word.fetch_sub(1, AcqRel), 1); // taken still set
+        assert_eq!(word.fetch_and(!TAKEN_BIT, AcqRel) & !TAKEN_BIT, 0); // freed here!
+
+        // Order B: `let_go` before lease dropped.
+        let word2 = AtomicU32::new(TAKEN_BIT);
+        word2.fetch_add(1, Relaxed);
+        assert_ne!(word2.fetch_and(!TAKEN_BIT, AcqRel) & !TAKEN_BIT, 0); // lease still out
+        assert_eq!(word2.fetch_sub(1, AcqRel), 1); // freed here!
     }
 }
