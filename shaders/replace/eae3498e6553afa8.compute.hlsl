@@ -54,10 +54,11 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     // Table 1 +0x0: the floats at bytes 68 and 72, the picture's size.
     uint se = list_word(table1, 0u);
-    uint ss = view_shift(se);
-    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se, NULL_SLOT)];
-    float edge_x = asfloat(sv.Load(68u + ss));
-    float edge_y = asfloat(sv.Load(72u + ss));
+    bool se_heap = (se >> 31u) != 0u;
+    uint ss = se_heap ? (se << 4u) : view_shift(se);
+    ByteAddressBuffer sv = ResourceDescriptorHeap[min(se_heap ? HEAP_VIEW_SLOT : se, NULL_SLOT)];
+    float edge_x = asfloat(sv.Load(min(68u + ss, MAX_BYTE)));
+    float edge_y = asfloat(sv.Load(min(72u + ss, MAX_BYTE)));
 
     uint gid = (group << 10u) + t;
     bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) && gid < count;

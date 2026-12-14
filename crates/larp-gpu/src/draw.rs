@@ -10222,6 +10222,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        #[cfg(feature = "diagnostics")]
+        self.draw_bytes(list, None);
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
@@ -10673,11 +10675,7 @@ impl State {
                 continue;
             }
             let follows: Vec<&crate::capture::Follow> = entries.flat_map(|w| &w.follows).collect();
-            let (notes, mut views) = if p.compute {
-                (vec!["a dispatch: only its arguments are read".to_owned()], Vec::new())
-            } else {
-                self.bytes_of(stage, &follows)
-            };
+            let (notes, mut views) = self.bytes_of(stage, &follows, p.compute);
             if let Some(arguments) = arguments.take() {
                 views.insert(0, arguments);
             }
@@ -10696,6 +10694,7 @@ impl State {
         &self,
         stage: &crate::pipeline::host::Stage,
         follows: &[&crate::capture::Follow],
+        compute: bool,
     ) -> (Vec<String>, Vec<crate::capture::ByteView>) {
         use crate::capture::ByteView;
         // The host buffer, the offset in it, what it is, and the bytes of
@@ -10735,7 +10734,7 @@ impl State {
                     continue;
                 }
                 let name = format!("root{slot} {what}");
-                let Some(&Root::View(address, size)) = self.roots_ref(false).get(usize::from(slot)) else {
+                let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
                     notes.push(format!("{name}: not set"));
                     continue;
                 };
@@ -10777,7 +10776,7 @@ impl State {
         for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
             let kind = format!("{:?}", u.kind).to_ascii_lowercase();
             let name = format!("s{}+{} {kind}", u.slot, u.table_offset_dwords);
-            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+            let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 notes.push(format!("{name}: table not set"));
                 continue;
             };
@@ -10815,7 +10814,7 @@ impl State {
             if let RootType::Other(_) = u.root {
                 continue;
             }
-            let v = self.user_value(false, u.slot, u.root, u.dword);
+            let v = self.user_value(compute, u.slot, u.root, u.dword);
             let index = if u.root == RootType::Table { v / 32 } else { v };
             let Some(view) = heap.and_then(|h| h.handle(index)).and_then(crate::descriptor::view) else {
                 continue;

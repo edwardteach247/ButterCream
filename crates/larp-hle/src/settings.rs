@@ -1713,9 +1713,7 @@ fn ultra(def: &Setting) -> Option<f64> {
     (top.text == "ultra" || (def.key.starts_with("rt_") && top.text == "on")).then_some(top.value)
 }
 
-/// Applies the ray-tracing mode override, sun-shadow minimum floor, and
-/// `rt_dynamic_shadows = 0` default (clears blocky 16x16 shadow tiles while
-/// keeping RT sun/local shadows intact).
+/// Applies the ray-tracing mode override and sun-shadow minimum floor.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     match RT_MODE.load(Ordering::Relaxed) {
@@ -1725,9 +1723,6 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     }
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
-    }
-    if key == "rt_dynamic_shadows" && written.is_none() {
-        return Some(0.0);
     }
     written
 }
@@ -1745,8 +1740,9 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
-        assert_eq!(floor("rt_dynamic_shadows", None, 1.0), Some(0.0));
+        assert_eq!(floor("rt_dynamic_shadows", None, 1.0), None);
         assert_eq!(floor("rt_dynamic_shadows", Some(1.0), 0.0), Some(1.0));
+        assert_eq!(floor("rt_dynamic_shadows", Some(0.0), 1.0), Some(0.0));
         RT_MODE.store(1, Ordering::Relaxed);
         assert_eq!(floor("rt_directional_shadows", None, 2.0), Some(0.0));
         assert_eq!(floor("rt_local_shadows", None, 2.0), Some(0.0));

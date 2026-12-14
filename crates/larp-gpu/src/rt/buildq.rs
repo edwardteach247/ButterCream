@@ -342,6 +342,9 @@ struct PendingMeta {
     /// Direct handles to destination `Structure::ready_fence` atomics so
     /// `launch()` stamps them without acquiring `rt::MAP` or `rt::TOP_CACHE`.
     dest_fences: Vec<Arc<AtomicU64>>,
+    /// Per-structure abandonment flags marked `true` only if this `Pending`
+    /// drops without ever launching on the compute queue.
+    dest_abandoned: Vec<Arc<AtomicBool>>,
     writes_positions: bool,
     writes_any_blas: bool,
 }
@@ -362,6 +365,10 @@ impl Drop for Pending {
     fn drop(&mut self) {
         if !*self.launched.get_mut() {
             self.fence.store(u64::MAX, Ordering::Release);
+            let meta = self.meta.get_mut().unwrap_or_else(|e| e.into_inner());
+            for flag in meta.dest_abandoned.drain(..) {
+                flag.store(true, Ordering::Release);
+            }
             PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -373,11 +380,13 @@ pub(super) fn note_build(
     p: &Pending,
     _dest: u64,
     ready_fence: Arc<AtomicU64>,
+    abandoned: Arc<AtomicBool>,
     is_blas: bool,
     writes_positions: bool,
 ) {
     let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
     meta.dest_fences.push(ready_fence);
+    meta.dest_abandoned.push(abandoned);
     meta.writes_any_blas |= is_blas;
     meta.writes_positions |= writes_positions;
 }
@@ -385,7 +394,7 @@ pub(super) fn note_build(
 /// Batch variant of [`note_build`]: locks `p.meta` once per `record_jobs` call.
 pub(super) fn note_builds(
     p: &Pending,
-    notes: impl IntoIterator<Item = (u64, Arc<AtomicU64>, bool, bool)>,
+    notes: impl IntoIterator<Item = (u64, Arc<AtomicU64>, Arc<AtomicBool>, bool, bool)>,
 ) {
     let mut iter = notes.into_iter().peekable();
     if iter.peek().is_none() {
@@ -395,9 +404,11 @@ pub(super) fn note_builds(
     let (hint, _) = iter.size_hint();
     if hint > 0 {
         meta.dest_fences.reserve(hint);
+        meta.dest_abandoned.reserve(hint);
     }
-    for (_dest, ready_fence, is_blas, writes_positions) in iter {
+    for (_dest, ready_fence, abandoned, is_blas, writes_positions) in iter {
         meta.dest_fences.push(ready_fence);
+        meta.dest_abandoned.push(abandoned);
         meta.writes_any_blas |= is_blas;
         meta.writes_positions |= writes_positions;
     }
@@ -736,7 +747,8 @@ fn launch(
     // Stamp per-AS `ready_fence`s and BLAS/positions watermarks BEFORE
     // publishing `q.signaled` so readers observe a consistent snapshot.
     {
-        let meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.dest_abandoned.clear();
         for rf in &meta.dest_fences {
             rf.store(sig, Ordering::Release);
         }

@@ -7342,9 +7342,10 @@ struct Deferred {
     /// that has not yet been stamped in `Host::submit` (counted in
     /// `shadow::HEAP_PASS_UNSUBMITTED`).
     heap_pass_unsubmitted: bool,
-    /// Per-structure RT build submission flags marked `true` (`Release`) once this
-    /// command list is submitted in `Host::submit` (prevents `PERFORM_UPDATE` refits
-    /// against an acceleration structure whose initial build was never submitted).
+    /// Per-structure RT build abandonment flags marked `true` (`Release`) if this
+    /// command list is reset/dropped without reaching `Host::submit` (prevents
+    /// `PERFORM_UPDATE` refits against an acceleration structure whose initial
+    /// build was discarded, while keeping valid in-flight cross-list refits).
     rt_built: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
@@ -7600,6 +7601,11 @@ impl Deferred {
         if *heap_pass_unsubmitted {
             *heap_pass_unsubmitted = false;
             crate::shadow::note_heap_pass_submitted();
+        }
+        if !rt_built.is_empty() {
+            for flag in rt_built.drain(..) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         rt_built.reuse();
         if !held_spans.is_empty() {
@@ -22478,8 +22484,9 @@ impl HostList {
         &self.queries
     }
 
-    /// Records per-RT-structure submission flags to be marked `true` once this
-    /// list reaches `Host::submit` (unsubmitted/reset lists leave them `false`).
+    /// Records per-RT-structure abandonment flags that remain `false` when this
+    /// list reaches `Host::submit` and are marked `true` only if the list is
+    /// reset/dropped without submission.
     pub(crate) fn note_rt_builds(&self, flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         if !flags.is_empty() {
             self.deferred().rt_built.extend(flags);
@@ -22599,9 +22606,7 @@ impl HostList {
                 crate::shadow::note_heap_pass_submitted();
             }
             if !deferred.rt_built.is_empty() {
-                for flag in deferred.rt_built.drain(..) {
-                    flag.store(true, Ordering::Release);
-                }
+                deferred.rt_built.clear();
             }
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.

@@ -1357,36 +1357,37 @@ fn bytes_in_heap_replace_enabled() -> bool {
 /// Verified HLSL replacement shaders that unpack bit-31 `BYTES_IN_HEAP`
 /// (`(w >> 31) != 0 ? (HEAP_VIEW_SLOT, w << 4) : (w, shifts[w])`) on every raw
 /// `ByteAddressBuffer` SRV loaded from `t252`.
+const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
+    // Hand-written high-draw-count pixel / mesh / vertex replacements:
+    0x2d0c_ace6_5bc0_5bb2, // hair pixel
+    0x43e2_4028_d4a1_faef, // prop/foliage g-buffer pixel
+    0x43fc_2af1_f709_20f1, // prop/foliage g-buffer pixel
+    0x456f_02b5_2910_aabc, // DoF bokeh pixel
+    0x5bd9_5fde_c765_c0d6, // ped mesh (ped_mesh_common.hlsli)
+    0x6318_f669_e4f1_7d65, // pixel
+    0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
+    0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
+    0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
+    0xa6a6_702e_5c2a_8ba9, // grass mesh
+    0xadc5_c689_b055_2cc2, // foliage mesh (foliage_mesh_common.hlsli)
+    0xb0e2_93b1_b8fa_5a77, // pixel
+    0xb7a8_1f5b_96f4_ca93, // PBR meshlet
+    0xc3f6_5a5e_b6b8_cbb3, // pixel
+    0xd9fc_b8a4_425f_c59b, // pixel
+    0xe732_a8b4_bea4_c0dd, // DoF vertex
+    0xf841_ad74_ec6e_7367, // ped mesh (ped_mesh_common.hlsli)
+    // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
+    0x27ed_a70a_9b51_b1b7, // DDGI probe octahedral filter
+    0x2809_db6c_31de_483d, // wave-coalesced atomic compute
+    0x488b_12f5_81b3_7bfc, // disocclusion depth dilation
+    0x8dd8_d739_047f_e557, // wave-coalesced atomic compute
+    0xa25e_d0e3_d4d5_21ba, // compute
+    0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
+    0xfd46_5200_3220_8bed, // auto-exposure histogram
+];
+
 fn is_bytes_in_heap_safe_replacement(hash: ReplacementHash) -> bool {
-    matches!(
-        hash.0,
-        // Hand-written high-draw-count pixel / mesh / vertex replacements:
-        0x2d0c_ace6_5bc0_5bb2 // hair pixel
-        | 0x43e2_4028_d4a1_faef // prop/foliage g-buffer pixel
-        | 0x43fc_2af1_f709_20f1 // prop/foliage g-buffer pixel
-        | 0x456f_02b5_2910_aabc // DoF bokeh pixel
-        | 0x5bd9_5fde_c765_c0d6 // ped mesh (ped_mesh_common.hlsli)
-        | 0x6318_f669_e4f1_7d65 // pixel
-        | 0x64ea_0f34_28db_6a24 // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
-        | 0x6539_386a_badf_88c7 // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
-        | 0x89a6_2261_7919_c92a // foliage mesh (foliage_mesh_common.hlsli)
-        | 0xa6a6_702e_5c2a_8ba9 // grass mesh
-        | 0xadc5_c689_b055_2cc2 // foliage mesh (foliage_mesh_common.hlsli)
-        | 0xb0e2_93b1_b8fa_5a77 // pixel
-        | 0xb7a8_1f5b_96f4_ca93 // PBR meshlet
-        | 0xc3f6_5a5e_b6b8_cbb3 // pixel
-        | 0xd9fc_b8a4_425f_c59b // pixel
-        | 0xe732_a8b4_bea4_c0dd // DoF vertex
-        | 0xf841_ad74_ec6e_7367 // ped mesh (ped_mesh_common.hlsli)
-        // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
-        | 0x27ed_a70a_9b51_b1b7 // DDGI probe octahedral filter
-        | 0x2809_db6c_31de_483d // wave-coalesced atomic compute
-        | 0x488b_12f5_81b3_7bfc // disocclusion depth dilation
-        | 0x8dd8_d739_047f_e557 // wave-coalesced atomic compute
-        | 0xa25e_d0e3_d4d5_21ba // compute
-        | 0xeae3_498e_6553_afa8 // compute
-        | 0xfd46_5200_3220_8bed // auto-exposure histogram
-    )
+    BYTES_IN_HEAP_SAFE_REPLACEMENTS.contains(&hash.0)
 }
 
 /// Whether the replacement in use for program `hash` picks structures from
@@ -1442,5 +1443,53 @@ mod tests {
         assert!(key("0000023456789abC.compute.dxil", ".dxil").is_none());
         assert!(key("23456789abc.compute.dxil", ".dxil").is_none());
         assert!(key("0000023456789abc.Compute.dxil", ".dxil").is_none());
+    }
+
+    #[test]
+    fn bytes_in_heap_allowlisted_shaders_unpack_bit31() {
+        // Guards against overwriting an allowlisted BYTES_IN_HEAP-safe HLSL replacement
+        // (such as eae3498e6553afa8, CS_CalcRasterClassificationListCounts) with a version
+        // that feeds raw t252 SRV slots straight into `ResourceDescriptorHeap[min(se, NULL_SLOT)]`
+        // without unpacking bit 31 (`HEAP_VIEW_SLOT` + `se << 4u`).
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("shaders/replace readable")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        for &raw in BYTES_IN_HEAP_SAFE_REPLACEMENTS {
+            let prefix = format!("{raw:016x}.");
+            let path = entries
+                .iter()
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".hlsl"))
+                })
+                .unwrap_or_else(|| panic!("missing HLSL source for allowlisted {raw:016x}"));
+            let src = std::fs::read_to_string(path).expect("read HLSL");
+            let lines: Vec<&str> = src.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.contains("ByteAddressBuffer")
+                    && !line.contains("RWByteAddressBuffer")
+                    && line.contains("ResourceDescriptorHeap[")
+                    && !line.contains("heap_bab(")
+                {
+                    let start = idx.saturating_sub(5);
+                    let window = lines[start..=idx].join("\n");
+                    assert!(
+                        window.contains("HEAP_VIEW_SLOT")
+                            && (window.contains(">> 31") || window.contains("0x80000000")),
+                        "{}:{} binds ByteAddressBuffer from ResourceDescriptorHeap without unpacking bit-31 BYTES_IN_HEAP:\n{window}",
+                        path.display(),
+                        idx + 1,
+                    );
+                }
+            }
+        }
     }
 }
