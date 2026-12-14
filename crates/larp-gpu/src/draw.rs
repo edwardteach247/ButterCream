@@ -1164,8 +1164,7 @@ impl MdeiRun {
         for i in 0..usize::from(cap.const_len) {
             let cs = &cap.consts[i];
             let off = self.const_words.len() as u32;
-            self.const_words
-                .extend_from_slice(&cs.words[..usize::from(cs.len)]);
+            crate::tablefill::extend_u32_fast(&mut self.const_words, &cs.words[..usize::from(cs.len)]);
             consts[i] = MdeiConstRef {
                 param: cs.param,
                 len: cs.len,
@@ -6502,7 +6501,7 @@ impl Sent {
             let had_words = self.words_mut(compute, param);
             had_words.clear();
             if prev_len > 0 {
-                had_words.extend_from_slice(&migrated[..prev_len]);
+                crate::tablefill::extend_u32_fast(had_words, &migrated[..prev_len]);
             }
         }
         let had_words = self.words_mut(compute, param);
@@ -6541,12 +6540,12 @@ impl Sent {
                 }
             } else {
                 had_words.clear();
-                had_words.extend_from_slice(values);
+                crate::tablefill::extend_u32_fast(had_words, values);
                 Some((0, values.len()))
             }
         } else {
             had_words.clear();
-            had_words.extend_from_slice(values);
+            crate::tablefill::extend_u32_fast(had_words, values);
             Some((0, values.len()))
         }
     }
@@ -12091,7 +12090,7 @@ impl State {
                     );
                 }
                 let start = words.len();
-                words.extend_from_slice(built.word_slice());
+                crate::tablefill::extend_u32_fast(words, built.word_slice());
                 words.resize(start + len.max(reach as usize), host.title_null());
                 if needs_strip {
                     for w in &mut words[start..start + len] {
@@ -12139,7 +12138,7 @@ impl State {
                     let (chunk, offset) = self.put(list, heap_key, host, &words[start..start + len])?;
                     let b = self.built_existing_mut(compute, at);
                     b.slot_words.clear();
-                    b.slot_words.extend_from_slice(&words[start..start + len]);
+                    crate::tablefill::extend_u32_fast(&mut b.slot_words, &words[start..start + len]);
                     b.slot_chunk = chunk;
                     b.slot_offset = offset;
                     b.slot_mask = viewed_mask;
@@ -12374,7 +12373,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
-            let stage_ctx = stage_ctx_for(stage_ctx_cache, now.moved);
+            let mut stage_ctx_local: Option<crate::descriptor::stage::StageLookupCtx> = None;
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -12506,6 +12505,8 @@ impl State {
                     let bytes_word = if crate::descriptor::stage::is_carried_bytes_raw(record)
                         && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
                     {
+                        let stage_ctx =
+                            *stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, now.moved));
                         bytes_word_from_range_ctx(
                             list,
                             list_id,
@@ -12579,6 +12580,8 @@ impl State {
                             if let Some(e) = inline_const {
                                 e
                             } else {
+                                let stage_ctx =
+                                    *stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, now.moved));
                                 let mut entry_touched = false;
                                 let e = self.list_entry(
                                     list,
@@ -12724,6 +12727,8 @@ impl State {
                     let bytes_word = if crate::descriptor::stage::is_carried_bytes_raw(record)
                         && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
                     {
+                        let stage_ctx =
+                            *stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, now.moved));
                         bytes_word_from_range_ctx(
                             list,
                             list_id,
@@ -12796,6 +12801,8 @@ impl State {
                             if let Some(e) = inline_const {
                                 e
                             } else {
+                                let stage_ctx =
+                                    *stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, now.moved));
                                 self.list_entry(
                                     list,
                                     in_range,
@@ -16479,11 +16486,17 @@ impl State {
         let pad_dw = stride_dw.saturating_sub(prefix_dw + args_dw);
         self.mdei_run.prefix_scratch.clear();
         let per_draw_dw = if direct { stride_dw as usize } else { prefix_dw as usize };
-        self.mdei_run.prefix_scratch.reserve(n * per_draw_dw);
+        let total_dw = n * per_draw_dw;
+        self.mdei_run.prefix_scratch.reserve(total_dw);
         if !direct {
             self.mdei_run.entry_scratch.clear();
             self.mdei_run.entry_scratch.reserve(n);
         }
+        // SAFETY: `prefix_scratch` has capacity >= `total_dw`, and each draw writes
+        // exactly `per_draw_dw` dwords (`prefix_dw`, plus `args_dw + pad_dw` when `direct`).
+        let start_dst = self.mdei_run.prefix_scratch.as_mut_ptr();
+        let mut dst = start_dst;
+        let adw = args_dw as usize;
         for d in &self.mdei_run.draws {
             if !direct {
                 self.mdei_run.entry_scratch.push((d.src_buf_idx, d.src_at));
@@ -16495,8 +16508,11 @@ impl State {
                         let val = (0..usize::from(d.srv_len))
                             .find(|&i| d.srv_params[i] == param)
                             .map_or(base_srvs[si], |i| d.srv_addrs[i]);
-                        self.mdei_run.prefix_scratch.push(val as u32);
-                        self.mdei_run.prefix_scratch.push((val >> 32) as u32);
+                        unsafe {
+                            dst.write(val as u32);
+                            dst.add(1).write((val >> 32) as u32);
+                            dst = dst.add(2);
+                        }
                     }
                     crate::indirect::MdeiMergedArg::Const(ci) => {
                         let param = const_params[ci];
@@ -16509,19 +16525,28 @@ impl State {
                                 let woff = c.words_off as usize + off;
                                 &self.mdei_run.const_words[woff..woff + len]
                             });
-                        self.mdei_run.prefix_scratch.extend_from_slice(src);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
+                            dst = dst.add(len);
+                        }
                     }
                 }
             }
             if direct {
-                self.mdei_run
-                    .prefix_scratch
-                    .extend_from_slice(&d.direct_args[..args_dw as usize]);
-                if pad_dw != 0 {
-                    self.mdei_run.prefix_scratch.push(0);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(d.direct_args.as_ptr(), dst, adw);
+                    dst = dst.add(adw);
+                    if pad_dw != 0 {
+                        dst.write(0);
+                        dst = dst.add(1);
+                    }
                 }
             }
         }
+        // SAFETY: `written == total_dw <= capacity`, all `written` dwords initialized above.
+        let written = unsafe { dst.offset_from(start_dst) as usize };
+        debug_assert_eq!(written, total_dw);
+        unsafe { self.mdei_run.prefix_scratch.set_len(written) };
 
         let (exec_buf, exec_off) = if direct {
             let Some((upload_buf, upload_off)) =

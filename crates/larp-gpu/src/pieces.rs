@@ -910,9 +910,7 @@ fn finish_released(items: &[(u64, u64, u64)]) {
     if items.is_empty() {
         return;
     }
-    for &(address, end, _) in items {
-        crate::descriptor::stage::left(address, end);
-    }
+    crate::descriptor::stage::left_batch(items);
     if !HAS_COPIES.load(Ordering::Acquire) {
         return;
     }

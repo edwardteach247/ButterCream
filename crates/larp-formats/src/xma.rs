@@ -2726,7 +2726,6 @@ fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
             }
         }
         debug_assert_eq!(i, n);
-        return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     for c in coeffs {
@@ -2792,7 +2791,6 @@ fn stereo_butterfly_aligned4(a: &mut [f32], b: &mut [f32]) {
             let (l, r) = (a[y], b[y]);
             (a[y], b[y]) = (l - r, l + r);
         }
-        return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     for y in 0..n {
