@@ -1737,7 +1737,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             // ranges of an earlier one are free addresses by now.
             let gone: Vec<(usize, usize)> =
                 owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-            for (b, e) in gone {
+            for &(b, e) in &gone {
                 owned.remove(&b);
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
@@ -1751,6 +1751,14 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 len = format_args!("{len:#x}"),
                 "alias pool: its reservation (its memory is the GPU's)"
             );
+            owned_publish_pools(&owned);
+            ANY_OWNED.store(!owned.is_empty(), Release);
+            OWNED_GEN.fetch_add(1, Release);
+            drop(owned);
+            if !gone.is_empty() {
+                crate::poolheap::given_back(&gone);
+            }
+            return;
         }
     } else {
         let cut: Vec<(usize, usize)> =

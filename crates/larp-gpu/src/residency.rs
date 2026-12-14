@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
     D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
-    D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12Fence,
-    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device, ID3D12Device1,
+    ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -33,6 +33,7 @@ pub(crate) enum Priority {
     Critical,
     Elevated,
     Low,
+    Minimum,
 }
 
 impl Priority {
@@ -41,6 +42,7 @@ impl Priority {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+            Self::Minimum => D3D12_RESIDENCY_PRIORITY_MINIMUM,
         }
     }
 }

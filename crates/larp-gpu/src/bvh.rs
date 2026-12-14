@@ -57,9 +57,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
-/// header cannot be read. The bytes are read from the system copy of a
-/// piece's address.
+/// The end is taken from all block records (falling back to 0x1FFFF if
+/// reading fails); 0 if the header cannot be read. The bytes are read from
+/// the system copy of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -74,7 +74,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let rec_len = (blocks.min(4096) * 16) as usize;
+    let rec_len = (blocks * 16) as usize;
     if rec_len > 0 {
         thread_local! {
             static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -1203,6 +1203,31 @@ struct Structure {
     /// `buildq::READY_PENDING` = async compute build recorded but not launched,
     /// `1..READY_PENDING` = signaled `buildq` fence value).
     ready_fence: Arc<AtomicU64>,
+    /// Set `true` (`Release`) once the command list carrying this structure's
+    /// build/copy reaches `Host::submit`, preventing cross-list `PERFORM_UPDATE`
+    /// refits against an unsubmitted acceleration structure.
+    submitted: Arc<AtomicBool>,
+    /// `HostList::id()` on which an inline build/copy was recorded (`0` for
+    /// cached or async `buildq` builds) so back-to-back build+refit on the
+    /// same list remains valid before submission.
+    recorded_list_id: u64,
+}
+
+#[inline]
+fn structure_refit_ready(
+    submitted: &AtomicBool,
+    recorded_list_id: u64,
+    ready_fence: &AtomicU64,
+    current_list_id: u64,
+) -> bool {
+    if submitted.load(Ordering::Acquire) {
+        return true;
+    }
+    if current_list_id != 0 && recorded_list_id == current_list_id {
+        return true;
+    }
+    let f = ready_fence.load(Ordering::Acquire);
+    f != 0 && f != buildq::READY_PENDING
 }
 
 /// Lightweight descriptor + memory-epoch fingerprint of a static rehydrated BLAS (`P6A`).
@@ -2317,6 +2342,38 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
+/// Hold back the first N RT-tracing frames after a 30-frame gap without tracing
+/// (`30-port-gellhorn 08c5d70`, GPL-3.0-or-later): defaults to 60 frames on AMD
+/// (prevents world-entry `0x887A0006` hangs) and 0 on NVIDIA/Intel.
+const HOLD_GAP: u64 = 30;
+
+fn rt_held_back() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = std::env::var("LARP_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        let n = asked.unwrap_or(if amd { 60 } else { 0 });
+        if n > 0 {
+            tracing::info!(
+                frames = n,
+                "host ray tracing: holding back first frames after gap (LARP_RT_HOLD_FRAMES)"
+            );
+        }
+        n
+    });
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = crate::frame::current();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if last == u64::MAX || now > last.saturating_add(HOLD_GAP) {
+        START.store(now, Ordering::Relaxed);
+    }
+    now < START.load(Ordering::Relaxed).saturating_add(frames)
+}
+
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
@@ -2325,6 +2382,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
+    if ready.is_some() && rt_held_back() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2373,10 +2434,19 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+/// Smaller prebuilt-BLAS slab size on `< 9 GiB` GPUs (`35-shadder e138276`) to reduce fragmentation.
+const SLAB_SMALL: u64 = 2 << 20;
+
+#[inline]
+fn small_vram_gpu() -> bool {
+    let mem = crate::host::host().map_or(0, |h| h.adapter_memory());
+    mem > 0 && mem < (9 << 30)
+}
+
+#[inline]
+fn slab_size() -> u64 {
+    if small_vram_gpu() { SLAB_SMALL } else { SLAB }
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -2442,11 +2512,13 @@ impl Lease {
     }
 
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over half a slab bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take_once(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
+        let slab_sz = slab_size();
+        let slab_own = slab_sz / 2;
         let try_existing = |s: &mut Slabs| -> Option<Lease> {
-            let (id, at) = if len > SLAB_OWN {
+            let (id, at) = if len > slab_own {
                 return None;
             } else {
                 s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?
@@ -2463,7 +2535,7 @@ impl Lease {
         }
         // Allocate the new D3D12 slab buffer outside `SLABS` so other recording
         // threads never stall on driver heap/resource creation.
-        let whole = if len > SLAB_OWN { len } else { SLAB };
+        let whole = if len > slab_own { len } else { slab_sz };
         let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
         crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
         // SAFETY: a live buffer.
@@ -2508,7 +2580,8 @@ impl Drop for Lease {
 #[cfg(feature = "diagnostics")]
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
+    let slab_sz = slab_size();
+    let own = s.by_id.values().filter(|b| b.len != slab_sz).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
 }
 
@@ -3185,7 +3258,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || rt_held_back() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -3769,6 +3842,8 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 decoded: None,
                 rehydrate_fp,
                 ready_fence: Arc::new(AtomicU64::new(0)),
+                submitted: Arc::new(AtomicBool::new(true)),
+                recorded_list_id: 0,
             },
         )
     };
@@ -4038,6 +4113,8 @@ fn record_copy(
         l.hold(Box::new(lease));
     }
     let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
+    let submitted = Arc::new(AtomicBool::new(false));
+    let recorded_list_id = if compute { 0 } else { l.id() };
     let old = put(
         m,
         dest,
@@ -4060,12 +4137,16 @@ fn record_copy(
             decoded,
             rehydrate_fp: None,
             ready_fence: Arc::clone(&ready_fence),
+            submitted: Arc::clone(&submitted),
+            recorded_list_id,
         },
     );
     drop(map_guard);
     drop(old);
     if let Some(p) = compute_pending {
         buildq::note_build(p, dest, ready_fence, !top, copy_positions);
+    } else {
+        l.note_rt_builds(vec![submitted]);
     }
     C[C_COPIES].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -4580,17 +4661,42 @@ fn rt_fast_trace_mode() -> u8 {
 }
 
 #[inline]
+fn rt_minimize_memory() -> bool {
+    static MIN: OnceLock<bool> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        let on = match std::env::var("LARP_RT_MINIMIZE_MEMORY")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => small_vram_gpu(),
+        };
+        if on {
+            tracing::info!("host ray tracing: MINIMIZE_MEMORY enabled on non-TLAS BLASes (LARP_RT_MINIMIZE_MEMORY)");
+        }
+        on
+    })
+}
+
+#[inline]
 fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
     const ALLOW_UPDATE: u32 = 0x1;
     const PREFER_FAST_TRACE: u32 = 0x4;
     const PREFER_FAST_BUILD: u32 = 0x8;
+    const MINIMIZE_MEMORY: u32 = 0x10;
     let on = match mode {
         1 => !top && flags & ALLOW_UPDATE == 0,
         2 => top || flags & ALLOW_UPDATE == 0,
         3 => true,
         _ => false,
     };
-    if on { (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE } else { flags }
+    let mut out = if on { (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE } else { flags };
+    if rt_minimize_memory() && !top && mode != 3 {
+        out |= MINIMIZE_MEMORY;
+    }
+    out
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -5424,6 +5530,8 @@ fn record_jobs(
     // Per-AS `ready_fence` registrations for `compute_pending`, flushed once
     // outside `MAP.write()` after scratch allocation succeeds.
     let mut pending_notes: Vec<(u64, Arc<AtomicU64>, bool, bool)> = Vec::new();
+    let mut submitted_flags: Vec<Arc<AtomicBool>> = Vec::new();
+    let current_list_id = if compute { 0 } else { l.id() };
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
     let prealloc_ranges: Vec<Option<Arc<Range>>> = if crate::shader_replace::positions_read()
         && !crate::posfetch::skip_copies()
@@ -5506,10 +5614,12 @@ fn record_jobs(
                     let can_update = if let Some(bm) = batch_map.as_ref() {
                         bm.as_ref().and_then(|m| m.get(&job.dest)).is_some_and(|s| {
                             update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+                                && structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id)
                         })
                     } else {
                         map_read().as_ref().and_then(|m| m.get(&job.dest)).is_some_and(|s| {
                             update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+                                && structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id)
                         })
                     };
                     if !can_update {
@@ -5532,6 +5642,7 @@ fn record_jobs(
                         s.lease.clone(),
                         s.build_flags,
                         s.geom_sig,
+                        structure_refit_ready(&s.submitted, s.recorded_list_id, &s.ready_fence, current_list_id),
                     )
                 });
                 let mut flags = job.flags;
@@ -5539,7 +5650,7 @@ fn record_jobs(
                 if update
                     && !mapped
                         .as_ref()
-                        .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+                        .is_some_and(|s| s.8 && update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
                 {
                     C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                     flags &= !0x20;
@@ -5722,9 +5833,12 @@ fn record_jobs(
                 None
             };
             let ready_fence = Arc::new(AtomicU64::new(if compute { buildq::READY_PENDING } else { 0 }));
+            let submitted = Arc::new(AtomicBool::new(false));
             if compute {
                 let writes_pos = if job.top { instances.is_some() } else { range.is_some() };
                 pending_notes.push((job.dest, Arc::clone(&ready_fence), !job.top, writes_pos));
+            } else {
+                submitted_flags.push(Arc::clone(&submitted));
             }
             if let Some(old) = put(
                 m,
@@ -5748,6 +5862,8 @@ fn record_jobs(
                     decoded,
                     rehydrate_fp: job.rehydrate_fp.take(),
                     ready_fence,
+                    submitted,
+                    recorded_list_id: current_list_id,
                 },
             ) {
                 dropped_structures.push(old);
@@ -5838,6 +5954,8 @@ fn record_jobs(
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
         buildq::note_builds(p, pending_notes);
+    } else if !submitted_flags.is_empty() {
+        l.note_rt_builds(submitted_flags);
     }
     // `LARP_RT_PARALLEL_BUILDS` (Atlas Loom C50A/C65A/C66/C67A + LarpCeption a521335):
     // a pure-BLAS or pure-TLAS call whose post-build sizes are not copied on the card holds

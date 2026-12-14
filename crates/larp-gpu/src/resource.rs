@@ -1550,8 +1550,10 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once before Drop, lock-free reads).
-    made: std::sync::OnceLock<Made>,
+    /// The host copy (and twin) once made (`Box<Made>` owned via `AtomicPtr` for
+    /// 100% lock-free zero-clone reads; `drop_host_copy` swaps to null and defers
+    /// freeing via `host::retire` so live borrows remain valid through in-flight frames).
+    made: std::sync::atomic::AtomicPtr<Made>,
     /// Serializes first-time creation + `texevents::object_made` publication.
     made_lock: std::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
@@ -1833,11 +1835,12 @@ pub(crate) fn cast_at(
     ) -> bool {
         let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
         let Some(&at) = targets.get(&address) else { return false };
-        resource(at as This)
+        let p = resource(at as This)
             .host
             .made
-            .get()
-            .is_some_and(|(copy, _)| copy.texture == *texture)
+            .load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: non-null `made` points to a live `Box<Made>` retired only after in-flight frames.
+        (!p.is_null()).then(|| unsafe { &*p }).is_some_and(|(copy, _)| copy.texture == *texture)
     }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -1910,7 +1913,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.get().is_none()
+        && r.host.made.load(std::sync::atomic::Ordering::Acquire).is_null()
 }
 
 /// The host side of title texture `this` by reference (lock-free after creation):
@@ -1922,8 +1925,11 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m);
+    let p = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: `p` points to a heap-allocated `Box<Made>` kept alive until `Drop` or
+        // deferred `host::retire` after all in-flight frames finish.
+        return Some(unsafe { &*p });
     }
     if !make || r.host.refused.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1933,10 +1939,12 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
 
 #[cold]
 fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m);
+    let p = r.host.made.load(Acquire);
+    if !p.is_null() {
+        // SAFETY: `p` points to a live `Box<Made>`.
+        return Some(unsafe { &*p });
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -2005,11 +2013,13 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
-    let _ = r.host.made.set((host, twin));
+    let raw = Box::into_raw(Box::new((host, twin)));
+    r.host.made.store(raw, Release);
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
-    r.host.made.get()
+    // SAFETY: `raw` was just stored and remains live until `Drop` or deferred `host::retire`.
+    Some(unsafe { &*raw })
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -2133,7 +2143,9 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.get();
+        let made_ptr = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: live `Box<Made>` if non-null.
+        let made = (!made_ptr.is_null()).then(|| unsafe { &*made_ptr });
         if place == 1
             && matches!(r.backing, Backing::Address(_))
             && !r.host.placed.load(Relaxed)
@@ -2626,6 +2638,29 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted_ref(this, true).map(|(host, _)| host.clone())
 }
 
+/// Drops and retires the host copy of an orphaned old alias-pool texture
+/// (`03-gimzzy 70206f3`, `LARP_OLD_POOL`) without destroying the title COM
+/// object itself. Deferred retirement keeps `Box<Made>` alive through all
+/// in-flight frames so lock-free `hosted_ref` borrows stay sound.
+pub(crate) fn drop_host_copy(object: usize) -> bool {
+    let Some(held) = held_texture(object) else {
+        return false;
+    };
+    let r = resource(held.get());
+    let ptr = {
+        let _guard = r.host.made_lock.lock().unwrap_or_else(|e| e.into_inner());
+        r.host.made.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel)
+    };
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: we exclusively took ownership of the `Box<Made>` pointer from `r.host.made`.
+    let made = unsafe { Box::from_raw(ptr) };
+    crate::descriptor::forget(object);
+    crate::host::retire(made);
+    true
+}
+
 /// Keeps a title texture referenced until dropped.
 pub(crate) struct Held(This);
 
@@ -2694,7 +2729,8 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    let p = resource(this).host.made.load(std::sync::atomic::Ordering::Acquire);
+    (!p.is_null()).then(|| unsafe { &*p }.0.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -3099,7 +3135,7 @@ fn new_resource(
         heap_flags,
         backing,
         host: Hosted {
-            made: std::sync::OnceLock::new(),
+            made: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             made_lock: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
@@ -3147,7 +3183,9 @@ impl Drop for Resource {
                 }
             }
         }
-        let made = self.host.made.take();
+        let ptr = *self.host.made.get_mut();
+        // SAFETY: `Drop` has exclusive access to `self`, so owning and freeing `Box<Made>` is sound.
+        let made = (!ptr.is_null()).then(|| unsafe { *Box::from_raw(ptr) });
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3456,7 +3494,10 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest, hosted_tex));
-    let _ = resource.host.made.set((host, None));
+    resource
+        .host
+        .made
+        .store(Box::into_raw(Box::new((host, None))), std::sync::atomic::Ordering::Release);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3494,7 +3535,8 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let p = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+        let host = (!p.is_null()).then(|| unsafe { &*p }.0.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3542,7 +3584,8 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let p = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+        let fed = (!p.is_null()).then(|| unsafe { &*p }.0.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",

@@ -527,6 +527,61 @@ struct Mips {
     prewarm_hosted: Vec<Arc<Hosted>>,
 }
 
+fn kept_over_drop_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_KEPT_OVER_DROP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn reset_room_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RESET_ROOM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn room_to_make(used: u64, room: u64, target: u64, kept: u64) -> u64 {
+    used.saturating_add(room).saturating_sub(target).min(kept)
+}
+
+/// Pre-evicts kept mips right before a title frame reset (`03-gimzzy 70206f3`,
+/// `LARP_RESET_ROOM`) so rebuilding render targets + alias pool does not spike
+/// over WDDM VRAM budget and OOM.
+pub(crate) fn frame_reset() {
+    if !reset_room_on() {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return;
+    };
+    let now = crate::hostmem::now();
+    let room = now.card_bytes(crate::hostmem::Pool::AliasPool)
+        .saturating_add(now.card_bytes(crate::hostmem::Pool::Textures));
+    if room == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let freed = with_mips(|m| {
+        let need = room_to_make(f.used, room, f.target(), m.store.kept_bytes);
+        if need == 0 {
+            return 0;
+        }
+        m.store.drop_for(need, frame)
+    });
+    if freed > 0 {
+        tracing::info!(
+            freed_mb = freed >> 20,
+            used_mb = f.used >> 20,
+            target_mb = f.target() >> 20,
+            "streamed mips: pre-evicted kept textures ahead of frame reset (LARP_RESET_ROOM)"
+        );
+    }
+}
+
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
@@ -2220,6 +2275,14 @@ impl Store {
             .saturating_add(room_asked);
         if asked == 0 {
             return;
+        }
+        // `LARP_KEPT_OVER_DROP` (`03-gimzzy 70206f3`): when VRAM exceeds target,
+        // proactively drop up to 64 MiB/frame of kept mips so fragmented texheap
+        // holes can drain and free.
+        const OVER_STEP: u64 = 64 << 20;
+        let over = f.used.saturating_sub(f.target());
+        if over > 0 && kept_over_drop_on() {
+            self.drop_for(over.min(OVER_STEP), frame);
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;

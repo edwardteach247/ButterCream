@@ -638,16 +638,19 @@ impl Pending {
             notify_done();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            let _in_flight = InFlight::begin(&self.key, &self.shaders);
+            match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
             }
         };
         // A graphics pipeline nothing has asked for is made only for its
@@ -2472,11 +2475,14 @@ fn waits() -> bool {
     *WAITS.get_or_init(|| std::env::var_os("LARP_PIPELINE_WAIT").is_none_or(|v| v != "0"))
 }
 
-/// Stuck-compile safety valve (from gimzzy-larp-src): if `<= STUCK_LEFT` pipelines
-/// remain and zero finish for `STUCK_AFTER`, release the hold so a wedged driver
-/// compile never hangs startup indefinitely.
+/// Stuck-compile safety valves:
+/// - Fast valve (`STUCK_AFTER = 90s`): releases when `<= STUCK_LEFT` pipelines remain.
+/// - Unconditional valve (`HOLD_STUCK = 180s`, `17-revive 15e0e1b`): releases for ANY
+///   `waiting > 0` with zero progress so a wedged batch never hangs startup indefinitely.
 const STUCK_LEFT: u64 = 16;
 const STUCK_AFTER: Duration = Duration::from_secs(90);
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+static STUCK: AtomicBool = AtomicBool::new(false);
 
 /// Commit + physical RAM OOM guard (`01-vodka` `901ec6c` / `03-gimzzy` `159e75f`):
 /// workers `0..2` always keep making progress, while workers `>= 2` pause with
@@ -2703,14 +2709,19 @@ pub fn wait_until_all_made() {
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
         let now = FINISHED.load(Ordering::Relaxed);
+        let left = WAITING.load(Ordering::Relaxed);
         if now != last.0 {
             last = (now, Instant::now());
-        } else if WAITING.load(Ordering::Relaxed) <= STUCK_LEFT && last.1.elapsed() >= STUCK_AFTER {
+        } else if (left <= STUCK_LEFT && last.1.elapsed() >= STUCK_AFTER) || last.1.elapsed() >= HOLD_STUCK {
+            STUCK.store(true, Ordering::Relaxed);
             tracing::warn!(
-                left = WAITING.load(Ordering::Relaxed),
+                left,
+                elapsed_s = last.1.elapsed().as_secs(),
+                workers_busy = BUSY.load(Ordering::Relaxed),
+                title_threads_making = HERE_NOW.load(Ordering::Relaxed),
                 "pipelines: stuck at render phases, releasing hold without them"
             );
             break;
@@ -3075,16 +3086,23 @@ fn progress() {
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished_now = FINISHED.load(Ordering::Relaxed);
-            if finished_now != last.0 {
+            if finished_now != last.0 || waiting == 0 {
                 last = (finished_now, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
             } else if HOLD.load(Ordering::Relaxed)
                 && LISTED_QUEUED.load(Ordering::Relaxed)
-                && (1..=STUCK_LEFT).contains(&waiting)
-                && last.1.elapsed() >= STUCK_AFTER
+                && !STUCK.load(Ordering::Relaxed)
+                && (((1..=STUCK_LEFT).contains(&waiting) && last.1.elapsed() >= STUCK_AFTER)
+                    || last.1.elapsed() >= HOLD_STUCK)
             {
+                STUCK.store(true, Ordering::Relaxed);
                 finish_warm_hold();
+                crate::overlay::hide_top();
                 tracing::warn!(
                     left = waiting,
+                    elapsed_s = last.1.elapsed().as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
                     "pipelines: stuck during prewarm, releasing title input without them"
                 );
             }
@@ -4035,8 +4053,9 @@ fn say_drained() {
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// shader compiler on RX 9060 XT / 9070 XT (RDNA 4) and unknown AMD GPUs.
+/// RDNA 2 (RX 6000) and RDNA 3 (RX 7000) compile it cleanly (`17-revive 15e0e1b`).
+/// Override via `LARP_AMD_GLASS_PREPASS=1|0`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
@@ -4053,13 +4072,37 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    static SKIP_GLASS: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP_GLASS.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        if !host.is_amd() {
+            return false;
+        }
+        let asked = match std::env::var("LARP_AMD_GLASS_PREPASS")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        };
+        let glass_safe = matches!(
+            host.amd_generation(),
+            Some(crate::amdgen::AmdGen::Rdna2 | crate::amdgen::AmdGen::Rdna3)
+        );
+        let keep = asked.unwrap_or(glass_safe);
+        if keep && glass_safe {
+            tracing::info!(
+                gen = ?host.amd_generation(),
+                "pipeline: keeping car-glass prepass shader on AMD RDNA 2/3 (LARP_AMD_GLASS_PREPASS)"
+            );
+        }
+        !keep
+    });
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -4262,19 +4305,115 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     keys
 }
 
+/// Lightweight pre-compile crash marker (`in-flight/<key>`, no fsync; `32-tequesta 911f5f7`):
+/// catches uncatchable driver crashes (stack overflow, heap corruption, `0xC0000409`) that
+/// bypass `seh_guard.c` and terminates the process before `HostPipeline::new` returns.
+struct InFlight(Option<std::path::PathBuf>);
+
+fn in_flight_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if warm_bad_disabled() || crate::host::host().is_none() {
+            return None;
+        }
+        let dir = super::blobs::dir()?.join("in-flight");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn marker_text(fingerprint: &str, shaders: &[Arc<Shader>]) -> String {
+    let mut text = format!("fingerprint {fingerprint}\n");
+    for shader in shaders {
+        text.push_str(&shader.hash);
+        text.push('\n');
+    }
+    text
+}
+
+impl InFlight {
+    fn begin(key: &str, shaders: &[Arc<Shader>]) -> Self {
+        let Some(dir) = in_flight_dir() else {
+            return Self(None);
+        };
+        let path = dir.join(key);
+        if std::fs::write(&path, marker_text(&warm_fingerprint(), shaders)).is_err() {
+            return Self(None);
+        }
+        Self(Some(path))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Scans `<blobs_dir>/in-flight/` for markers left behind by a prior uncatchable
+/// driver crash. Surviving markers whose fingerprint matches `fingerprint` are
+/// promoted into `BAD_KEYS` (and recorded in `warm-bad.txt`); all markers are cleaned.
+fn recover_in_flight_markers(dir: &std::path::Path, fingerprint: &str) -> Vec<String> {
+    let in_flight = dir.join("in-flight");
+    let Ok(entries) = std::fs::read_dir(&in_flight) else {
+        return Vec::new();
+    };
+    let mut promoted = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let key = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && text.lines().next().and_then(|l| l.strip_prefix("fingerprint ")) == Some(fingerprint)
+            && !key.is_empty()
+        {
+            tracing::warn!(
+                pipeline = %key,
+                fingerprint,
+                "pipeline: recovered surviving in-flight crash marker; quarantining in BAD_KEYS"
+            );
+            promoted.push(key);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    promoted
+}
+
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
         if warm_bad_disabled() {
             return Default::default();
         }
-        let listed = super::blobs::dir()
+        let fp = warm_fingerprint();
+        let mut set = super::blobs::dir()
             .and_then(|d| std::fs::read_to_string(d.join(WARM_BAD_FILE)).ok())
+            .map(|listed| parse_bad_keys(&listed, &fp))
             .unwrap_or_default();
-        if listed.is_empty() {
-            return Default::default();
+        if let Some(dir) = super::blobs::dir() {
+            let recovered = recover_in_flight_markers(&dir, &fp);
+            if !recovered.is_empty() {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join(WARM_BAD_FILE))
+                {
+                    for key in &recovered {
+                        let _ = writeln!(file, "{}", format_bad_entry(key, &fp, "in-flight-crash"));
+                    }
+                }
+                for key in recovered {
+                    set.insert(key);
+                }
+            }
         }
-        parse_bad_keys(&listed, &warm_fingerprint())
+        set
     });
     f(keys)
 }

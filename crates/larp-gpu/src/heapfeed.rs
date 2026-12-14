@@ -335,6 +335,12 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
 static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether the fed graphics heap is backed by direct CPU-visible `GPU_UPLOAD` memory.
+#[inline]
+pub(crate) fn is_direct() -> bool {
+    DIRECT_PTR.load(Ordering::Relaxed) != 0
+}
+
 /// Copy-fence domain bitmask (`17E-1` split copy fences):
 /// - `COPY_MASK_FH`: verified 3-buffered Frame Heaps 1–3 (`WriteBack` / `Flip`).
 /// - `COPY_MASK_OTHER`: `TransientPool`, `Material`, `RecordPool`, `InstanceLists`,

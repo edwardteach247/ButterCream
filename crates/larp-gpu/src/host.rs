@@ -65,14 +65,14 @@ pub(crate) fn is_intel_windows() -> bool {
     crate::vendor::vendor() == crate::vendor::INTEL && !on_wine()
 }
 
-/// AMD RDNA 2 device IDs (RX 6000): Navi 21/22/23 (`0x73xx`) and Navi 24 (`0x7420..=0x7422`, `0x743F`).
+/// AMD RDNA 2 device IDs (RX 6000): Navi 21/22/23 (`0x73A0..=0x73FF`) and Navi 24 (`0x7420..=0x743F`).
 pub(crate) fn is_rdna2_device(id: u32) -> bool {
-    id & 0xFF00 == 0x7300 || matches!(id, 0x7420..=0x7422 | 0x743F)
+    crate::amdgen::generation(id) == Some(crate::amdgen::AmdGen::Rdna2)
 }
 
-/// AMD RDNA 4 device IDs (RX 9000): Navi 44/48 (`0x75xx`).
+/// AMD RDNA 4 device IDs (RX 9000): Navi 44/48 (`0x7500..=0x75FF`).
 pub(crate) fn is_rdna4_device(id: u32) -> bool {
-    id & 0xFF00 == 0x7500
+    crate::amdgen::generation(id) == Some(crate::amdgen::AmdGen::Rdna4)
 }
 
 fn parse_env_override(val: Option<&str>, default: bool) -> bool {
@@ -122,31 +122,36 @@ fn tiles_after_copies_enabled(is_amd: bool) -> bool {
 }
 
 /// Whether non-`CopyClass::Heap` COPY-queue uploads wait behind in-flight host queue
-/// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD RDNA 3/4).
-/// Default ON on AMD, OFF on NVIDIA/Intel (`LARP_PIECES_COPY_ORDERED` /
-/// `LARP_PIECES_COPY_UNORDERED=1`).
+/// writes via dedicated fences (`04-jaxe 251ce4f` error 1047 fix for AMD without ReBAR).
+/// When direct `GPU_UPLOAD` fed-heap writes (`heapfeed::is_direct()`) are active on AMD,
+/// defaults unordered (`17-revive d64150f`: +8–12% FPS & 6x lower hitch time on RX 9070 XT).
+/// Override via `LARP_PIECES_COPY_ORDERED=1|0` or `LARP_PIECES_COPY_UNORDERED=1`.
 fn pieces_copy_ordered_enabled(is_amd: bool) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         let unordered = std::env::var("LARP_PIECES_COPY_UNORDERED")
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "TRUE" | "yes"));
         let env = std::env::var("LARP_PIECES_COPY_ORDERED").ok();
-        let on = if env.is_some() {
-            parse_env_override(env.as_deref(), is_amd)
+        let explicit = if env.is_some() {
+            Some(parse_env_override(env.as_deref(), is_amd))
         } else if unordered {
-            false
+            Some(false)
         } else {
-            is_amd
+            None
         };
-        if env.is_some() || unordered || on {
+        if let Some(on) = explicit {
             tracing::info!(
                 on,
                 is_amd,
                 "pieces/upload copies ordered behind host queues (LARP_PIECES_COPY_ORDERED)"
             );
         }
-        on
-    })
+        explicit
+    });
+    match asked {
+        Some(on) => on,
+        None => is_amd && !crate::heapfeed::is_direct(),
+    }
 }
 
 /// Resource states without the console's own bits (compression hints from
@@ -4982,6 +4987,34 @@ fn compute_card_check_enabled() -> bool {
     })
 }
 
+/// Opt-in (`LARP_QUEUE_LOCK=1`, default OFF): serializes DXGI `Present`
+/// against `queues[GRAPHICS]` `ExecuteCommandLists` / `Signal` for NVIDIA
+/// driver crash triage. Zero lock overhead when OFF.
+#[inline]
+fn queue_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUEUE_LOCK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!(
+                "host queues: serializing Present vs GRAPHICS queue submissions (LARP_QUEUE_LOCK=1)"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn lock_graphics_queue() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if !queue_lock_enabled() {
+        return None;
+    }
+    static LOCK: Mutex<()> = Mutex::new(());
+    Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Default ON (`LARP_FAST_PRESENT_SUBMIT=0` disables): submit the back-buffer
 /// present copy list directly on `GRAPHICS` via [`Host::execute_present_copy`]
 /// instead of running full `Host::submit` preparation.
@@ -7087,6 +7120,10 @@ struct Deferred {
     /// that has not yet been stamped in `Host::submit` (counted in
     /// `shadow::HEAP_PASS_UNSUBMITTED`).
     heap_pass_unsubmitted: bool,
+    /// Per-structure RT build submission flags marked `true` (`Release`) once this
+    /// command list is submitted in `Host::submit` (prevents `PERFORM_UPDATE` refits
+    /// against an acceleration structure whose initial build was never submitted).
+    rt_built: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -7286,6 +7323,7 @@ impl Deferred {
             copies_held,
             held_spans,
             heap_pass_unsubmitted,
+            rt_built,
             held,
             staged_directories,
             refreshed,
@@ -7341,6 +7379,7 @@ impl Deferred {
             *heap_pass_unsubmitted = false;
             crate::shadow::note_heap_pass_submitted();
         }
+        rt_built.reuse();
         if !held_spans.is_empty() {
             for span in held_spans.drain(..) {
                 if std::sync::Arc::strong_count(&span) == 1 {
@@ -16331,6 +16370,7 @@ impl Host {
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
+        let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
@@ -16391,6 +16431,7 @@ impl Host {
     ) -> windows::core::Result<()> {
         use crate::queues::{COMPUTE, GRAPHICS};
         if queue != COMPUTE || !crate::queues::compute_queue() {
+            let _qlock = if queue == GRAPHICS { lock_graphics_queue() } else { None };
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
             return Ok(());
@@ -16437,6 +16478,7 @@ impl Host {
                 _ => {}
             }
             let slice = &lists[start..end];
+            let _qlock = if to == GRAPHICS { lock_graphics_queue() } else { None };
             if slice.iter().all(Option::is_some) {
                 // SAFETY: closed lists matching `to`'s D3D12 command list type.
                 unsafe { self.queues[to].ExecuteCommandLists(slice) };
@@ -21790,6 +21832,14 @@ impl HostList {
 
     /// The list's number since its last reset ([`HostList::id`]).
     #[inline(always)]
+    /// Records per-RT-structure submission flags to be marked `true` once this
+    /// list reaches `Host::submit` (unsubmitted/reset lists leave them `false`).
+    pub(crate) fn note_rt_builds(&self, flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        if !flags.is_empty() {
+            self.deferred().rt_built.extend(flags);
+        }
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
     }
@@ -21881,6 +21931,11 @@ impl HostList {
             if deferred.heap_pass_unsubmitted {
                 deferred.heap_pass_unsubmitted = false;
                 crate::shadow::note_heap_pass_submitted();
+            }
+            if !deferred.rt_built.is_empty() {
+                for flag in deferred.rt_built.drain(..) {
+                    flag.store(true, Ordering::Release);
+                }
             }
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
@@ -24306,7 +24361,10 @@ impl Host {
                 if xefg_live {
                     crate::xefg::before_present();
                 }
-                let result = p.swap_chain.Present(0, present_flags());
+                let result = {
+                    let _qlock = lock_graphics_queue();
+                    p.swap_chain.Present(0, present_flags())
+                };
                 presented(result);
                 if xefg_live {
                     crate::xefg::after_present();
@@ -24862,6 +24920,15 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+    }
+
+    /// AMD discrete RDNA generation (`None` for non-AMD or APUs/unknown PCI IDs).
+    pub(crate) fn amd_generation(&self) -> Option<crate::amdgen::AmdGen> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .filter(|d| d.VendorId == crate::vendor::AMD)
+            .and_then(|d| crate::amdgen::generation(d.DeviceId))
     }
 
     /// Whether the host GPU adapter is an AMD RX 6000 (RDNA 2) GPU.

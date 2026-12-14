@@ -263,24 +263,34 @@ fn auto_stream_budget_for_adapter(
 }
 
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    const SMALL_CARD_FLOOR: u64 = 1600 << 20;
     if asked != 0 {
         return asked;
     }
     if physical == 0 || physical >= (10 << 30) || process_budget < (3 << 16) {
         return 0;
     }
+    let floor = if physical < (7 << 30) { SMALL_CARD_FLOOR } else { AUTO_FLOOR };
     process_budget
         .min(physical)
         .saturating_sub(AUTO_RESERVE)
-        .max(AUTO_FLOOR)
+        .max(floor)
         & !0xFFFF
 }
 
-fn category_budget(cat: u64, asked: u64, own: u64) -> u64 {
+fn category_budget(index: usize, cat: u64, asked: u64, own: u64) -> u64 {
     if cat <= SMALL_CATEGORY {
         cat.min(asked)
     } else {
-        ((u128::from(cat) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+        let mut scaled = ((u128::from(cat) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+        // Protect non-texture categories (geometry/vehicles/buildings/map) at >= 62%
+        // native budget on small-VRAM cards (`35-shadder e138276`) so world geometry
+        // and the pause map don't pop out while category 0 (textures) thins first.
+        if index != 0 {
+            let floor_62 = ((u128::from(cat) * 62 / 100) as u64) & !0xFFFF;
+            scaled = scaled.max(floor_62).min(cat);
+        }
+        scaled
     }
 }
 
@@ -362,7 +372,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own);
+            c[1] = category_budget(i, c[0], asked, own);
             if c[1] != c[0] {
                 at.write_volatile(c[1]);
             }
@@ -1764,10 +1774,11 @@ mod tests {
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask on <10 GiB cards: leave 2560 MiB reserve with a 2500 MiB floor.
+        // No ask on <10 GiB cards: leave 2560 MiB reserve with 1600 MiB floor on <7 GiB (6 GB) and 2500 MiB on 8 GB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), (8192 - 2560) * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 8 << 30), 2500 * MIB);
         assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), (6144 - 2560) * MIB);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 2500 * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 1600 * MIB);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
@@ -1804,10 +1815,12 @@ mod tests {
             0
         );
 
-        // Categories <= 16 MiB are exempt from proportional downscaling.
-        assert_eq!(category_budget(12 * MIB, 2500 * MIB, 5000 * MIB), 12 * MIB);
-        assert_eq!(category_budget(16 * MIB, 2500 * MIB, 5000 * MIB), 16 * MIB);
-        assert_eq!(category_budget(100 * MIB, 2500 * MIB, 5000 * MIB), 50 * MIB);
+        // Categories <= 16 MiB are exempt from proportional downscaling;
+        // category 0 (textures) scales proportionally while non-texture categories stay >= 62%.
+        assert_eq!(category_budget(0, 12 * MIB, 2500 * MIB, 5000 * MIB), 12 * MIB);
+        assert_eq!(category_budget(0, 16 * MIB, 2500 * MIB, 5000 * MIB), 16 * MIB);
+        assert_eq!(category_budget(0, 100 * MIB, 2500 * MIB, 5000 * MIB), 50 * MIB);
+        assert_eq!(category_budget(1, 100 * MIB, 2500 * MIB, 5000 * MIB), 62 * MIB);
     }
 
     #[test]

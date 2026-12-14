@@ -14,6 +14,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+mod fixed_list;
+pub(crate) use fixed_list::FixedList;
+
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -850,6 +853,8 @@ pub(crate) struct Stage {
     pub(crate) layer_constants: Option<u32>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Root-SRV `t252` span for the 37-word NVIDIA hair-strand compute PSO (`03-gimzzy b64ac7a`).
+    pub(crate) fixed_list: Option<FixedList>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -1309,9 +1314,9 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
-        let made = Self::build(shaders, g, quad, dynamic, false, false);
+        let made = Self::build(shaders, g, quad, dynamic, false, false, true);
         if dynamic && made.is_none() && !super::blobs::passed_over() {
-            return Self::build(shaders, g, quad, false, false, false);
+            return Self::build(shaders, g, quad, false, false, false, true);
         }
         made
     }
@@ -1323,6 +1328,7 @@ impl HostPipeline {
         dynamic: bool,
         fallback: bool,
         lean: bool,
+        allow_fixed: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         let warming = super::blobs::is_warming();
@@ -1438,8 +1444,20 @@ impl HostPipeline {
             translation(s, quad, fallback, lean)
                 .is_some_and(|tr| !tr.host.static_samplers.is_empty() || tr.host.global_samplers_mask != 0)
         });
-        let (root, root_blob, stage_bindings, sampler_places) = if let Some(global) =
-            try_global_root_signature(host, compute.is_some(), mesh.is_some(), &stages, fallback, lean, translation)
+        let fixed_list = if allow_fixed
+            && crate::vendor::vendor() == crate::vendor::NVIDIA
+            && !crate::host::on_wine()
+        {
+            compute.and_then(|cs| {
+                let tr = translation(cs, false, fallback, lean)?;
+                FixedList::prove(cs, tr, &tr.plan().tables)
+            })
+        } else {
+            None
+        };
+        let (root, root_blob, stage_bindings, sampler_places) = if fixed_list.is_none()
+            && let Some(global) =
+                try_global_root_signature(host, compute.is_some(), mesh.is_some(), &stages, fallback, lean, translation)
         {
             global
         } else {
@@ -1503,7 +1521,8 @@ impl HostPipeline {
                                 || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                                 || crate::rt::is_positions_slot(slot))
                         } else {
-                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                            fixed_list.is_none()
+                                && kind == D3D12_ROOT_PARAMETER_TYPE_SRV
                                 && (slot == larp_shader::emit::SLOT_TABLES
                                     || slot == larp_shader::emit::SLOT_TABLES_PS)
                         };
@@ -1674,6 +1693,10 @@ impl HostPipeline {
                 });
             let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
                 Ok(root) => root,
+                Err(e) if fixed_list.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused with fixed-list root SRV, retrying tabled");
+                    return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
+                }
                 Err(e) if can_lean && !super::make::out_of_memory(&e) => {
                     tracing::debug!(
                         error = %e,
@@ -1681,7 +1704,7 @@ impl HostPipeline {
                         quad,
                         "host root signature: promoted direct views exceeded 64-dword budget, retrying lean"
                     );
-                    return Self::build(shaders, g, quad, dynamic, fallback, true);
+                    return Self::build(shaders, g, quad, dynamic, fallback, true, allow_fixed);
                 }
                 Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
                     tracing::warn!(
@@ -1689,7 +1712,7 @@ impl HostPipeline {
                         ?shaders,
                         "host root signature: refused with a shader replacement, retrying with the translation"
                     );
-                    return Self::build(shaders, g, quad, dynamic, true, lean);
+                    return Self::build(shaders, g, quad, dynamic, true, lean, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -1749,6 +1772,7 @@ impl HostPipeline {
                         fallback: stage_fallback,
                         layer_constants,
                         plan: translated.plan(),
+                        fixed_list,
                     }
                 })
                 .collect()
@@ -1794,6 +1818,11 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
+                Err(e) if fixed_list.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused with fixed-list root SRV, retrying tabled");
+                    host.log_messages();
+                    return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
+                }
                 Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
                     tracing::warn!(
                         error = %e,
@@ -1801,7 +1830,7 @@ impl HostPipeline {
                         "host pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, g, quad, dynamic, true, lean);
+                    return Self::build(shaders, g, quad, dynamic, true, lean, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -1942,7 +1971,7 @@ impl HostPipeline {
                         "host mesh pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, Some(g), quad, dynamic, true, lean);
+                    return Self::build(shaders, Some(g), quad, dynamic, true, lean, allow_fixed);
                 }
                 Err(e) => {
                     super::make::note_graphics_error(&e);
@@ -2136,7 +2165,7 @@ impl HostPipeline {
                     "host pipeline: refused with a shader replacement, retrying with the translation"
                 );
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, dynamic, true, lean);
+                return Self::build(shaders, Some(g), quad, dynamic, true, lean, allow_fixed);
             }
             Err(e) => {
                 super::make::note_graphics_error(&e);
