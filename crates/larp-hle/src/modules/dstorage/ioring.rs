@@ -23,7 +23,7 @@ const IORING_FEATURE_UM_EMULATION: u32 = 0x0000_0001;
 const IORING_REF_RAW: u32 = 0;
 const IORING_REF_REGISTERED: u32 = 1;
 const IOSQE_FLAGS_NONE: u32 = 0;
-const MAX_REGISTERED_FILES: usize = 64;
+const MAX_REGISTERED_FILES: usize = 128;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const S_OK: i32 = 0;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)` (`0x80070026`).
@@ -33,11 +33,13 @@ const NTSTATUS_EOF: i32 = 0xC000_0011_u32 as i32;
 /// `S_FALSE` (`1`) — returned by `PopIoRingCompletion` when the CQ is empty.
 const S_FALSE: i32 = 1;
 
-/// Split large reads into parallel 512 KiB SQEs submitted in one `SubmitIoRing`
-/// call (at most 16 concurrent SQEs per call, well inside the 64-entry SQ/CQ).
+/// Stage 3.5: QD=128 ring (`128` SQ/CQ entries, up to `32` concurrent 512 KiB
+/// SQEs per `SubmitIoRing` syscall) + optional 2 MiB per-worker kernel-registered
+/// bounce buffer (`BuildIoRingRegisterBuffers`) avoiding per-SQE MDL lock/unlock.
 const PIPELINE_CHUNK: usize = 512 * 1024;
-const MAX_BATCH_SQES: usize = 16;
-const RING_ENTRIES: u32 = 64;
+const MAX_BATCH_SQES: usize = 32;
+const RING_ENTRIES: u32 = 128;
+const REG_BOUNCE_BYTES: usize = 2 * 1024 * 1024;
 
 type HIoRing = *mut c_void;
 
@@ -74,6 +76,14 @@ struct IoRingBufferRef {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct IoRingBufferInfo {
+    address: *mut c_void,
+    length: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct IoRingCqe {
     user_data: usize,
@@ -87,6 +97,8 @@ type BuildReadFn =
     unsafe extern "system" fn(HIoRing, IoRingHandleRef, IoRingBufferRef, u32, u64, usize, u32) -> i32;
 type BuildRegisterFilesFn =
     unsafe extern "system" fn(HIoRing, u32, *const *mut c_void, usize) -> i32;
+type BuildRegisterBuffersFn =
+    unsafe extern "system" fn(HIoRing, u32, *const IoRingBufferInfo, usize) -> i32;
 type SubmitFn = unsafe extern "system" fn(HIoRing, u32, u32, *mut u32) -> i32;
 type PopFn = unsafe extern "system" fn(HIoRing, *mut IoRingCqe) -> i32;
 type CloseFn = unsafe extern "system" fn(HIoRing) -> i32;
@@ -102,6 +114,7 @@ struct Api {
     create: CreateFn,
     build_read: BuildReadFn,
     build_register_files: Option<BuildRegisterFilesFn>,
+    build_register_buffers: Option<BuildRegisterBuffersFn>,
     submit: SubmitFn,
     pop: PopFn,
     close: CloseFn,
@@ -110,6 +123,7 @@ struct Api {
 
 static READS_OK: AtomicU64 = AtomicU64::new(0);
 static REG_READS_OK: AtomicU64 = AtomicU64::new(0);
+static REG_BUF_READS_OK: AtomicU64 = AtomicU64::new(0);
 static BYTES_OK: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static FILE_CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -157,6 +171,16 @@ fn register_handles_on() -> bool {
     })
 }
 
+fn register_buffers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DSTORAGE_IORING_REG_BUFS").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        )
+    })
+}
+
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
@@ -178,6 +202,7 @@ fn api() -> Option<&'static Api> {
         let create = unsafe { GetProcAddress(lib, c"CreateIoRing".as_ptr()) };
         let build_read = unsafe { GetProcAddress(lib, c"BuildIoRingReadFile".as_ptr()) };
         let build_reg_files = unsafe { GetProcAddress(lib, c"BuildIoRingRegisterFileHandles".as_ptr()) };
+        let build_reg_bufs = unsafe { GetProcAddress(lib, c"BuildIoRingRegisterBuffers".as_ptr()) };
         let submit = unsafe { GetProcAddress(lib, c"SubmitIoRing".as_ptr()) };
         let pop = unsafe { GetProcAddress(lib, c"PopIoRingCompletion".as_ptr()) };
         let close = unsafe { GetProcAddress(lib, c"CloseIoRing".as_ptr()) };
@@ -202,12 +227,18 @@ fn api() -> Option<&'static Api> {
             // SAFETY: non-null export matching ioringapi.h `BuildIoRingRegisterFileHandles`.
             unsafe { std::mem::transmute::<*const c_void, BuildRegisterFilesFn>(build_reg_files) }
         });
+        let build_register_buffers = (!build_reg_bufs.is_null()).then(|| {
+            // SAFETY: non-null export matching ioringapi.h `BuildIoRingRegisterBuffers`.
+            unsafe { std::mem::transmute::<*const c_void, BuildRegisterBuffersFn>(build_reg_bufs) }
+        });
         tracing::info!(
             max_version = caps.max_version,
             max_sq = caps.max_sq_size,
             max_cq = caps.max_cq_size,
+            qd = RING_ENTRIES,
             feature_flags = format_args!("{:#x}", caps.feature_flags),
             register_files = build_register_files.is_some() && register_handles_on(),
+            register_buffers = build_register_buffers.is_some() && register_buffers_on(),
             "dstorage: Win11 kernel IoRing v3 initialized (LARP_DSTORAGE_IORING)"
         );
         Some(Api {
@@ -215,6 +246,7 @@ fn api() -> Option<&'static Api> {
             create: unsafe { std::mem::transmute(create) },
             build_read: unsafe { std::mem::transmute(build_read) },
             build_register_files,
+            build_register_buffers,
             submit: unsafe { std::mem::transmute(submit) },
             pop: unsafe { std::mem::transmute(pop) },
             close: unsafe { std::mem::transmute(close) },
@@ -236,9 +268,50 @@ struct ThreadRing {
     registered_files: Vec<*mut c_void>,
     reg_epoch: u64,
     reg_disabled: bool,
+    /// Pre-registered kernel bounce buffer (`BufferIndex = 0`, 2 MiB) avoiding
+    /// per-SQE kernel MDL lock/unlock on reads `<= REG_BOUNCE_BYTES`.
+    reg_bounce: Option<Box<[u8]>>,
 }
 
 impl ThreadRing {
+    fn try_register_bounce(&mut self) {
+        if !register_buffers_on() {
+            return;
+        }
+        let Some(reg_bufs) = self.api.build_register_buffers else {
+            return;
+        };
+        let mut buf = vec![0u8; REG_BOUNCE_BYTES].into_boxed_slice();
+        let info = IoRingBufferInfo {
+            address: buf.as_mut_ptr().cast::<c_void>(),
+            length: REG_BOUNCE_BYTES as u32,
+            _pad: 0,
+        };
+        // SAFETY: `buf` stays allocated and immovable (boxed slice) for the entire ring lifetime.
+        let hr = unsafe { reg_bufs(self.handle, 1, &info, 0xFFFF_0003) };
+        if hr < 0 {
+            return;
+        }
+        let mut submitted = 0u32;
+        if unsafe { (self.api.submit)(self.handle, 1, INFINITE, &mut submitted) } < 0 {
+            return;
+        }
+        let mut cqe = IoRingCqe::default();
+        loop {
+            let phr = unsafe { (self.api.pop)(self.handle, &mut cqe) };
+            if phr == S_FALSE {
+                let mut dummy = 0u32;
+                if unsafe { (self.api.submit)(self.handle, 1, INFINITE, &mut dummy) } < 0 {
+                    return;
+                }
+                continue;
+            }
+            if phr >= 0 && cqe.result_code == S_OK {
+                self.reg_bounce = Some(buf);
+            }
+            return;
+        }
+    }
     /// Submits a single synchronous handle-registration update (unregistering prior
     /// table first if non-empty) and drains its CQE.
     fn sync_register(&mut self, reg_fn: BuildRegisterFilesFn, had_prev: bool) -> bool {
@@ -387,13 +460,16 @@ fn with_ring<R>(f: impl FnOnce(&mut ThreadRing) -> R) -> Option<R> {
                     )
                 };
                 if hr >= 0 && !handle.is_null() {
-                    Some(ThreadRing {
+                    let mut tr = ThreadRing {
                         handle,
                         api,
                         registered_files: Vec::new(),
                         reg_epoch: FILE_CLOSE_EPOCH.load(Ordering::Acquire),
                         reg_disabled: false,
-                    })
+                        reg_bounce: None,
+                    };
+                    tr.try_register_bounce();
+                    Some(tr)
                 } else {
                     static WARNED: AtomicBool = AtomicBool::new(false);
                     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -472,6 +548,11 @@ fn read_on_ring(
     let raw_handle = file.as_raw_handle().cast::<c_void>();
     let (file_ref, used_reg) = ring.handle_ref(raw_handle, use_reg);
 
+    // Stage 3.5: Use pre-registered 2 MiB kernel bounce buffer (`IORING_REF_REGISTERED`,
+    // BufferIndex=0) when the read fits (95%+ of archive reads) to eliminate per-SQE
+    // kernel `MmProbeAndLockPages` / MDL allocation & teardown!
+    let use_reg_buf = ring.reg_bounce.is_some() && out.len() <= REG_BOUNCE_BYTES;
+
     // Submit up to MAX_BATCH_SQES pipelined chunks per SubmitIoRing syscall.
     let mut done = 0usize;
     while done < out.len() {
@@ -480,11 +561,21 @@ fn read_on_ring(
         let mut cursor = done;
         while cursor < out.len() && count < MAX_BATCH_SQES {
             let chunk_len = (out.len() - cursor).min(PIPELINE_CHUNK);
-            let buf_ref = IoRingBufferRef {
-                kind: IORING_REF_RAW,
-                _pad: 0,
-                // SAFETY: `cursor < out.len()`, disjoint slice inside `out` kept alive until all CQEs pop.
-                address: unsafe { out.as_mut_ptr().add(cursor) }.cast::<c_void>(),
+            let buf_ref = if use_reg_buf {
+                // `IORING_REGISTERED_BUFFER { BufferIndex: 0, Offset: cursor as u32 }`
+                // packed in little-endian x64 union slot (low u32 = BufferIndex, high u32 = Offset).
+                IoRingBufferRef {
+                    kind: IORING_REF_REGISTERED,
+                    _pad: 0,
+                    address: ((cursor as usize) << 32) as *mut c_void,
+                }
+            } else {
+                IoRingBufferRef {
+                    kind: IORING_REF_RAW,
+                    _pad: 0,
+                    // SAFETY: `cursor < out.len()`, disjoint slice inside `out` kept alive until all CQEs pop.
+                    address: unsafe { out.as_mut_ptr().add(cursor) }.cast::<c_void>(),
+                }
             };
             let hr = unsafe {
                 (ring.api.build_read)(
@@ -570,9 +661,15 @@ fn read_on_ring(
         // Advance sequentially; stop at first short/EOF chunk.
         let mut eof = false;
         for i in 0..count {
-            let (_, expected) = batch_chunks[i];
-            done += got[i];
-            if got[i] < expected {
+            let (chunk_off, expected) = batch_chunks[i];
+            let n = got[i];
+            if use_reg_buf && n > 0 {
+                if let Some(bounce) = ring.reg_bounce.as_deref() {
+                    out[chunk_off..chunk_off + n].copy_from_slice(&bounce[chunk_off..chunk_off + n]);
+                }
+            }
+            done += n;
+            if n < expected {
                 eof = true;
                 break;
             }
@@ -580,6 +677,9 @@ fn read_on_ring(
         if eof {
             break;
         }
+    }
+    if use_reg_buf {
+        REG_BUF_READS_OK.fetch_add(1, Ordering::Relaxed);
     }
     Ok((done, used_reg))
 }

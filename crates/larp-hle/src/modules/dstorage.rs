@@ -926,13 +926,16 @@ fn burst_boost_enabled() -> bool {
     })
 }
 
-/// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read
-/// while decompressing the current one (`20-tequila`; `LARP_DSTORAGE_PREFETCH=0` disables).
+/// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
+/// Stage 3.5: default OFF (`LARP_DSTORAGE_PREFETCH=1` opts in) because
+/// `MapViewOfFile` + `UnmapViewOfFile` per read locks the process VAD tree and
+/// forces cross-core TLB shootdowns while Win11 IoRing already pipelines NVMe I/O.
 fn prefetch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_DSTORAGE_PREFETCH")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        std::env::var("LARP_DSTORAGE_PREFETCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
