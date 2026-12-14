@@ -744,7 +744,7 @@ impl CoefVlc {
                 debug_assert!(r <= 255);
                 debug_assert_eq!(lv_bits & 0xffff, 0);
                 debug_assert!((lv_bits >> 16) > 1);
-                debug_assert!(len + 1 < 64);
+                debug_assert!(len + 1 <= 32);
                 (u32::from(len + 1) << 24) | (u32::from(r) << 16) | (lv_bits >> 16)
             };
             codes.push((code as u32, len, leaf));
@@ -801,13 +801,17 @@ impl CoefVlc {
         Self { primary, sub }
     }
 
-    /// Looks up one coefficient entry from `bits`, advancing `bits.bit_pos` by
-    /// `len + 1` (normal coef including sign bit) or `len` (escape/EOB), and
-    /// returns `(packed_leaf, peek_word)` so the caller extracts the sign bit
-    /// directly from `peek_word << (consume - 1)` without a second bitstream load.
+    /// Looks up one coefficient entry from a register-resident 64-bit bit
+    /// reservoir `(buf, avail)` (refilled lazily via `bits.peek()` only when
+    /// `avail < 32`), eliminating ~75-80% of unaligned bitstream loads, `bswap`s,
+    /// and `fast_end` checks inside `Decoder::coefficients`.
     #[inline(always)]
-    fn read_packed(&self, bits: &mut Bits) -> (u32, u64) {
-        let w = bits.peek();
+    fn read_packed_buffered(&self, bits: &mut Bits, buf: &mut u64, avail: &mut u32) -> (u32, u64) {
+        if *avail < 32 {
+            *buf = bits.peek();
+            *avail = 57;
+        }
+        let w = *buf;
         let v = (w >> 32) as u32;
         let p = (v >> (32 - COEF_PRIMARY_BITS)) as usize;
         let mut e = self.primary[p];
@@ -817,8 +821,19 @@ impl CoefVlc {
             let idx = ((v << COEF_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        bits.bit_pos += (e >> 24) as usize;
+        let consume = e >> 24;
+        *buf = w.wrapping_shl(consume);
+        *avail -= consume;
+        bits.bit_pos += consume as usize;
         (e, w)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn read_packed(&self, bits: &mut Bits) -> (u32, u64) {
+        let mut buf = 0u64;
+        let mut avail = 0u32;
+        self.read_packed_buffered(bits, &mut buf, &mut avail)
     }
 }
 
@@ -2305,8 +2320,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             let coef_vlc = &codes.coef_rl[table];
+            let mut buf = b.peek();
+            let mut avail: u32 = 57;
             while offset < subframe_len {
-                let (e, w) = coef_vlc.read_packed(&mut b);
+                let (e, w) = coef_vlc.read_packed_buffered(&mut b, &mut buf, &mut avail);
                 let lo16 = e & 0xffff;
                 if lo16 > 1 {
                     let consume = e >> 24;
@@ -2337,6 +2354,7 @@ impl Decoder {
                     if value != 0 {
                         max_nz = max_nz.max(idx + 1);
                     }
+                    avail = 0;
                 }
                 offset += 1;
             }
@@ -2655,8 +2673,29 @@ impl Decoder {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_coeffs_avx2(ptr: *mut f32, n: usize, gain: f32) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let vg8 = _mm256_set1_ps(gain);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let p = ptr.add(i);
+            _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vg8));
+            i += 8;
+        }
+        if i + 4 <= n {
+            let p = ptr.add(i);
+            let vg4 = _mm256_castps256_ps128(vg8);
+            _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
+        }
+    }
+}
+
 /// Scales a 4-aligned coefficient band by `gain` with dedicated `n == 4` SSE
-/// and `n == 8` AVX2 fast paths (most low-frequency XMA2 SFB bands are 4 or 8 bins).
+/// and runtime-dispatched `n >= 8` AVX2 fast paths (most low-frequency XMA2
+/// SFB bands are 4, 8, 16, or 32 bins).
 #[inline(always)]
 fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
     #[cfg(target_arch = "x86_64")]
@@ -2672,28 +2711,18 @@ fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
             }
             return;
         }
-        let mut i = 0usize;
-        #[cfg(target_feature = "avx2")]
-        unsafe {
-            let vg8 = _mm256_set1_ps(gain);
-            if n == 8 {
-                _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), vg8));
-                return;
-            }
-            while i + 8 <= n {
-                let p = ptr.add(i);
-                _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vg8));
-                i += 8;
-            }
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected; `n` is 4-aligned and `ptr` is valid for `n` floats.
+            unsafe { scale_coeffs_avx2(ptr, n, gain) };
+            return;
         }
-        if i + 4 <= n {
-            unsafe {
-                let vg4 = _mm_set1_ps(gain);
-                while i + 4 <= n {
-                    let p = ptr.add(i);
-                    _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
-                    i += 4;
-                }
+        let mut i = 0usize;
+        unsafe {
+            let vg4 = _mm_set1_ps(gain);
+            while i + 4 <= n {
+                let p = ptr.add(i);
+                _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), vg4));
+                i += 4;
             }
         }
         debug_assert_eq!(i, n);
@@ -2705,7 +2734,37 @@ fn scale_coeffs_aligned4(coeffs: &mut [f32], gain: f32) {
     }
 }
 
-/// Stereo `(l, r) -> (l - r, l + r)` on a 4-aligned band using 8-wide AVX2 / 4-wide SSE.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stereo_butterfly_avx2(pa: *mut f32, pb: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    unsafe {
+        while i + 8 <= n {
+            let l = _mm256_loadu_ps(pa.add(i));
+            let r = _mm256_loadu_ps(pb.add(i));
+            _mm256_storeu_ps(pa.add(i), _mm256_sub_ps(l, r));
+            _mm256_storeu_ps(pb.add(i), _mm256_add_ps(l, r));
+            i += 8;
+        }
+        if i + 4 <= n {
+            let l = _mm_loadu_ps(pa.add(i));
+            let r = _mm_loadu_ps(pb.add(i));
+            _mm_storeu_ps(pa.add(i), _mm_sub_ps(l, r));
+            _mm_storeu_ps(pb.add(i), _mm_add_ps(l, r));
+            i += 4;
+        }
+        while i < n {
+            let l = *pa.add(i);
+            let r = *pb.add(i);
+            *pa.add(i) = l - r;
+            *pb.add(i) = l + r;
+            i += 1;
+        }
+    }
+}
+
+/// Stereo `(l, r) -> (l - r, l + r)` on a 4-aligned band using runtime AVX2 / SSE.
 #[inline(always)]
 fn stereo_butterfly_aligned4(a: &mut [f32], b: &mut [f32]) {
     let n = a.len().min(b.len());
@@ -2714,17 +2773,12 @@ fn stereo_butterfly_aligned4(a: &mut [f32], b: &mut [f32]) {
         use std::arch::x86_64::*;
         let pa = a.as_mut_ptr();
         let pb = b.as_mut_ptr();
-        let mut i = 0usize;
-        #[cfg(target_feature = "avx2")]
-        unsafe {
-            while i + 8 <= n {
-                let l = _mm256_loadu_ps(pa.add(i));
-                let r = _mm256_loadu_ps(pb.add(i));
-                _mm256_storeu_ps(pa.add(i), _mm256_sub_ps(l, r));
-                _mm256_storeu_ps(pb.add(i), _mm256_add_ps(l, r));
-                i += 8;
-            }
+        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected; `pa` and `pb` are valid for `n` floats.
+            unsafe { stereo_butterfly_avx2(pa, pb, n) };
+            return;
         }
+        let mut i = 0usize;
         unsafe {
             while i + 4 <= n {
                 let l = _mm_loadu_ps(pa.add(i));

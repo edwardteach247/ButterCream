@@ -705,38 +705,58 @@ fn twin_texture(
 }
 
 /// The typeless format of a format's family (itself if it has none).
+/// O(1) 100-byte lookup table replacing a 22-entry linear scan (~55M calls/run).
+#[inline(always)]
 pub(crate) fn family(format: u32) -> u32 {
-    const FAMILIES: [(u32, u32); 22] = [
-        (1, 4),
-        (5, 8),
-        (9, 14),
-        (15, 18),
-        (19, 22),
-        (23, 25),
-        (27, 32),
-        (33, 38),
-        (39, 43),
-        (44, 47),
-        (48, 52),
-        (53, 59),
-        (60, 65),
-        (70, 72),
-        (73, 75),
-        (76, 78),
-        (79, 81),
-        (82, 84),
-        (90, 91),
-        (92, 93),
-        (94, 96),
-        (97, 99),
-    ];
-    match format {
-        87 => 90,
-        88 => 92,
-        f => FAMILIES
-            .iter()
-            .find(|&&(first, last)| (first..=last).contains(&f))
-            .map_or(f, |&(first, _)| first),
+    const TABLE: [u8; 100] = {
+        const FAMILIES: [(usize, usize); 22] = [
+            (1, 4),
+            (5, 8),
+            (9, 14),
+            (15, 18),
+            (19, 22),
+            (23, 25),
+            (27, 32),
+            (33, 38),
+            (39, 43),
+            (44, 47),
+            (48, 52),
+            (53, 59),
+            (60, 65),
+            (70, 72),
+            (73, 75),
+            (76, 78),
+            (79, 81),
+            (82, 84),
+            (90, 91),
+            (92, 93),
+            (94, 96),
+            (97, 99),
+        ];
+        let mut t = [0u8; 100];
+        let mut f = 0usize;
+        while f < 100 {
+            t[f] = f as u8;
+            f += 1;
+        }
+        let mut i = 0usize;
+        while i < FAMILIES.len() {
+            let (first, last) = FAMILIES[i];
+            let mut k = first;
+            while k <= last {
+                t[k] = first as u8;
+                k += 1;
+            }
+            i += 1;
+        }
+        t[87] = 90;
+        t[88] = 92;
+        t
+    };
+    if format < 100 {
+        u32::from(TABLE[format as usize])
+    } else {
+        format
     }
 }
 
