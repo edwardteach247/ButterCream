@@ -376,30 +376,33 @@ impl Drop for Optimizer {
     }
 }
 
-/// Safe DXIL-preserving LLVM 3.7 pass list executed by `IDxcOptimizer`.
+/// Safe, Blackwell-tuned DXIL-preserving LLVM 3.7 pass list executed by `IDxcOptimizer`.
 /// Preserves DXIL metadata (`dx.entryPoints`, `dx.resources`, `dx.viewIdState`)
 /// and never introduces illegal DXIL types or calls.
+///
+/// Deliberately excludes `-loop-simplify`, `-licm`, `-gvn`, `-reassociate`, and `-bdce`:
+/// DXC loop rotation/LICM regresses NVIDIA Blackwell RT `Proceed` loops (+73%, 3.7 -> 6.4 ms;
+/// `funk-larp` `a0ccc41`), and `-gvn`/`-reassociate`/`-bdce` remove <0.1% instructions for
+/// 15–70% more compile time.
 const PASS_NAMES: &[&str] = &[
     "-opt-mod-passes",
     "-hlsl-dxilload",
+    "-simplifycfg",
     "-early-cse",
+    "-sccp",
     "-instcombine",
-    "-reassociate",
-    "-loop-simplify",
-    "-licm",
-    "-gvn",
-    "-simplifycfg",
-    "-instcombine",
-    "-dse",
     "-adce",
-    "-bdce",
-    "-dce",
     "-simplifycfg",
+    "-early-cse",
+    "-dse",
+    "-dce",
     "-globaldce",
-    "-loop-simplify",
     "-hlsl-dxilfinalize",
     "-hlsl-dxilemit",
 ];
+
+/// Fail-closed growth ceiling: reject optimized bitcode that grew by more than 1/`MAX_GROWTH` (25%).
+const MAX_GROWTH: usize = 4;
 
 struct EncodedPasses {
     _storage: Vec<Vec<u16>>,
@@ -474,14 +477,31 @@ fn load_create_instance() -> Option<CreateInstance> {
     })
 }
 
-/// Whether `LARP_DXC_OPT` is enabled (default ON; `0` / `off` / `false` disables).
+fn parse_explicit_switch(value: Option<&str>) -> Option<bool> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn enabled_for(explicit: Option<bool>, vendor: u32, wine: bool) -> bool {
+    match explicit {
+        Some(on) => on,
+        // On Windows AMD (`0x1002`) and Intel (`0x8086`), LLVM `-early-cse` undoes
+        // `#1723` `heap_index_kinds` guards in `amdxc64.dll` (`+0x861b9f`, `funk-larp` `bf274d2`).
+        // Under Wine, vkd3d-proton's `dxil-spirv` structurizer prefers our emitted CFG intact.
+        None => !wine && !matches!(vendor, 0x1002 | 0x8086),
+    }
+}
+
+/// Whether `LARP_DXC_OPT` is enabled: default ON on native Windows NVIDIA (and unknown/test host);
+/// auto-disabled on Windows AMD/Intel and Wine unless explicitly forced via `LARP_DXC_OPT=1|0`.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DXC_OPT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
-    })
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        parse_explicit_switch(std::env::var("LARP_DXC_OPT").ok().as_deref())
+    });
+    enabled_for(explicit, super::host_vendor(), super::on_wine())
 }
 
 /// Whether `IDxcOptimizer` is both enabled and backed by a loadable `dxcompiler.dll`.
@@ -515,6 +535,9 @@ pub(crate) fn optimize_with_sfi0(bitcode: &[u8], dxil_header: &[u8; 24]) -> Opti
         let out = opt.run(bitcode, &passes.ptrs)?;
         if !out.starts_with(b"BC\xC0\xDE") {
             return Err(-3);
+        }
+        if out.len() > bitcode.len().saturating_add(bitcode.len() / MAX_GROWTH) {
+            return Err(-4);
         }
         let mut dxil_part = Vec::with_capacity(24 + out.len());
         dxil_part.extend_from_slice(&dxil_header[..4]);
@@ -1004,5 +1027,22 @@ mod tests {
             eprintln!("  ERR: {err}");
         }
         assert_eq!(val_fail, 0, "IDxcOptimizer produced DXIL rejected by dxil.dll!");
+    }
+
+    #[test]
+    fn blackwell_pass_list_and_vendor_defaults() {
+        for forbidden in ["-licm", "-gvn", "-loop-simplify", "-reassociate", "-bdce"] {
+            assert!(
+                !PASS_NAMES.contains(&forbidden),
+                "PASS_NAMES must not contain Blackwell-regressing or high-cost pass {forbidden}"
+            );
+        }
+        assert!(enabled_for(None, 0x10DE, false), "NVIDIA native default ON");
+        assert!(enabled_for(None, 0, false), "unknown/test default ON");
+        assert!(!enabled_for(None, 0x1002, false), "AMD native default OFF (#1723)");
+        assert!(!enabled_for(None, 0x8086, false), "Intel native default OFF");
+        assert!(!enabled_for(None, 0x10DE, true), "Wine default OFF");
+        assert!(enabled_for(Some(true), 0x1002, false), "explicit override ON");
+        assert!(!enabled_for(Some(false), 0x10DE, false), "explicit override OFF");
     }
 }

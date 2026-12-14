@@ -243,6 +243,11 @@ pub fn set_host_vendor(id: u32) {
     HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The host GPU's PCI vendor id (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel; `0` unknown).
+pub(crate) fn host_vendor() -> u32 {
+    HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Default for a switch targeting AMD's Windows D3D12 compiler: explicit override, else
 /// ON on AMD under native Windows, OFF elsewhere (including under Wine/vkd3d-proton).
 fn amd_default(asked: Option<bool>, vendor: u32, wine: bool) -> bool {

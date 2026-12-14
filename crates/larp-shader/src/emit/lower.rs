@@ -2318,6 +2318,11 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// Cached `(lo_none, in_hi)` half-occupancy predicates per `(cur_ir, raw_guard)`
+    /// for `v_readfirstlane_b32` (avoids repeated half-occupancy exchanges in the same block).
+    first_lane_has: Option<(usize, Option<Bool>, V, V)>,
+    /// Raw IR guard of the VALU instruction currently being lowered (`None` with DPP).
+    cur_guard: Option<Option<Bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -6812,6 +6817,8 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
+            first_lane_has: None,
+            cur_guard: None,
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, &per_lane, super::w32_barrier_opt())
@@ -7578,8 +7585,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves2(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s
@@ -15663,7 +15669,9 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.cur_guard = v.dpp.is_none().then(|| self.x.st.guards[b][i]);
         let r = self.valu_op(inst, guard);
+        self.cur_guard = None;
         self.free_on = false;
         self.src0 = None;
         r
@@ -16809,12 +16817,24 @@ impl<'a> Lower<'a> {
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
                     } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine);
-                        let z = self.s.m.i32(0);
-                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
-                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+                        let ((lo_none, in_hi), (lo, hi)) = if let Some(raw_guard) = self.cur_guard
+                            && let Some((ir, g, lo_none, in_hi)) = self.first_lane_has
+                            && ir == self.cur_ir
+                            && g == raw_guard
+                        {
+                            ((lo_none, in_hi), self.exchange_halves(c, mine))
+                        } else {
+                            let i32t = self.s.t.i32;
+                            let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
+                            let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine);
+                            let z = self.s.m.i32(0);
+                            let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
+                            let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+                            if let Some(raw_guard) = self.cur_guard {
+                                self.first_lane_has = Some((self.cur_ir, raw_guard, lo_none, in_hi));
+                            }
+                            ((lo_none, in_hi), (lo, hi))
+                        };
                         // Single select (`in_hi && !in_lo ? hi : lo`, `larpcity/larp` #5912):
                         // avoids NVIDIA 610.88 miscompile returning `hi` when both halves are empty.
                         let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
@@ -19032,7 +19052,9 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.handle(site, src, false, props)?;
+            // Use `size_view_handle` so AMD `amdxc64` never merges `getDimensions`
+            // with a uniform load handle (`#1723`, `+0x861b9f`).
+            let h = self.size_view_handle(site, src, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -19136,6 +19158,12 @@ impl<'a> Lower<'a> {
             // A level query (`image_get_lod`, op 81) takes only spatial
             // coordinates — no array slice VGPR is passed by the shader (`#893`).
             let read_coords = if op == 81 { spatial } else { coords };
+            // Dedicated `getDimensions` handle when `*unorm` queries level 0 size (`#1723`).
+            let unorm_size_h = if *unorm {
+                Some(self.size_view_handle(site, src, load_props)?)
+            } else {
+                None
+            };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
                 for (k, slot) in cs.iter_mut().enumerate().take(read_coords) {
@@ -19152,12 +19180,12 @@ impl<'a> Lower<'a> {
                     let dir = l.cube_direction(cs[0], cs[1], cs[2]);
                     cs[..3].copy_from_slice(&dir);
                 }
-                if *unorm {
+                if let Some(sh_size) = unorm_size_h {
                     // Texel coordinates: divided by the size of level 0.
                     let i32t = l.s.t.i32;
                     let dims = l.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                     let z = l.s.m.i32(0);
-                    let d = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let d = l.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[sh_size, z]);
                     for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                         let n = l.s.m.extract(c, d, k as u32);
                         let n = l.s.m.cast(c, Cast::UiToFp, n, l.s.t.f32);
@@ -19256,6 +19284,7 @@ impl<'a> Lower<'a> {
                 && let [w0, w1, w2, w3, ..] = w[..]
                 && point_rounds(w0, w2)
             {
+                let size_h = self.size_view_handle(site, src, load_props)?;
                 let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                 let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                 let zero = self.s.m.i32(0);
@@ -19281,13 +19310,13 @@ impl<'a> Lower<'a> {
                     let half = self.s.m.f32(0.5f32.to_bits());
                     let lod = self.s.m.bin(c, Bin::Add, lod, half);
                     let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
-                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[size_h, zero]);
                     let levels = self.s.m.extract(c, base, 3);
                     let one = self.s.m.i32(1);
                     let last = self.s.m.bin(c, Bin::Sub, levels, one);
                     self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last])
                 };
-                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[size_h, mip]);
                 let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
                 for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                     let n = self.s.m.extract(c, d, k as u32);
@@ -19414,12 +19443,13 @@ impl<'a> Lower<'a> {
                         args.push(clamp);
                         Some(("sampleGrad.f32", 63))
                     } else {
+                        let size_h = self.size_view_handle(site, src, load_props)?;
                         let i32t = self.s.t.i32;
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let z = self.s.m.i32(0);
                         let d = self
                             .s
-                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[size_h, z]);
                         let width = self.s.m.extract(c, d, 0);
                         let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                         let texels = self.s.m.bin(c, Bin::Mul, longer, width);
@@ -19503,11 +19533,12 @@ impl<'a> Lower<'a> {
                         let zero = self.s.m.f32(0);
                         let lod = self.binary(35, lod, zero); // maximum
                         let lod = self.unary(26, lod); // round to nearest
+                        let size_h = self.size_view_handle(site, src, load_props)?;
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let d = self
                             .s
-                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[size_h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);

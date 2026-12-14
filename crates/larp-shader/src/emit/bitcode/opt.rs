@@ -867,9 +867,11 @@ pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
+        // A shader cannot write a constant buffer, resize a resource, or change its own lane index.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name == "waveGetLaneIndex"
+                || name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions") =>
         {
             Effect::Pure
         }
@@ -6549,12 +6551,18 @@ impl Module {
             }
             b
         };
+        let index_kinds = self.heap_index_kinds();
         let mut keys = HashMap::new();
         let mut values = Vec::<DescriptorValue>::new();
         let mut in_loop_uses = Vec::<u32>::new();
         let mut numbers = vec![None::<usize>; self.insts.len()];
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
+                // Keep dedicated non-uniform `getDimensions` heap indices (`index_kinds == 2`)
+                // separate from uniform load indices (`#1723` / `amdxc64 +0x861b9f`, `funk-larp` `f13bc22`).
+                if index_kinds.get(i as usize).copied().unwrap_or(0) == 2 {
+                    continue;
+                }
                 let Some((target, unused)) = self.descriptor_op(i) else {
                     continue;
                 };
