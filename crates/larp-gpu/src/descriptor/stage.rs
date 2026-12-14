@@ -1243,7 +1243,7 @@ pub(crate) struct Kept {
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
-struct Entry {
+pub(crate) struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
@@ -2070,6 +2070,21 @@ impl StageLookupCtx {
         if !self.tls.is_null() && self.domain_moved_matches(words) {
             // SAFETY: `self.tls` points to this thread's synced `StageTlsCache`; leaf method.
             unsafe { (&mut *self.tls).put_quick_synced(words, index, flags) };
+        }
+    }
+
+    /// Populates `STAGE_TLS` with a quick-only entry after an early return in
+    /// `draw::State::list_entry`, avoiding double TLS writes + double `MOVED_*`
+    /// Acquire loads when first-sight reads fall straight into `finish_take_ctx`.
+    #[inline(always)]
+    pub(crate) fn cache_quick_hint(&self, hint: QuickHint) {
+        match hint {
+            QuickHint::TableEntry { key, words, .. } | QuickHint::PlacedEntry { key, words, .. } => {
+                let index = key as u32;
+                let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+                self.tls_put_quick(words, index, flags);
+            }
+            QuickHint::None | QuickHint::Kept(_) => {}
         }
     }
 
@@ -3040,12 +3055,34 @@ fn read_staged_placed_entry_ctx<R>(
     ReadStaged::Miss
 }
 
+/// Carry-over handle from [`quick_lookup_ctx`] to [`finish_take_ctx`] so
+/// first-sight reads resolve `kept_answering` directly from the already-fetched
+/// `&'static Entry` + `key` without re-decoding `carried_entry`, re-walking
+/// `TABLE`/`PLACED_TABLE`, or jumping into `#[cold] finish_take_ctx_slow`.
+#[derive(Clone, Copy)]
+pub(crate) enum QuickHint {
+    None,
+    Kept(*const Kept),
+    TableEntry {
+        entry: &'static Entry,
+        key: u64,
+        words: u64,
+    },
+    PlacedEntry {
+        entry: &'static Entry,
+        key: u64,
+        generation: u32,
+        words: u64,
+    },
+}
+
 /// Result of inline [`quick_lookup_ctx`] for `draw::State::list_entry` (replaces
 /// the `on_quick` closure, eliminating out-of-line closure instantiations).
 pub(crate) enum QuickLookup {
-    /// Staged slot + flags resolved inline; `*const Kept` is non-null when the
-    /// `Kept` pointer was already cached in `STAGE_TLS`.
-    Hit(Quick, *const Kept),
+    /// Staged slot + flags resolved inline; [`QuickHint`] carries either the
+    /// TLS-cached `Kept` pointer or the already-resolved `TABLE`/`PLACED_TABLE`
+    /// entry so `finish_take_ctx` skips a second lookup.
+    Hit(Quick, QuickHint),
     /// Entry not in quick tables or TLS; caller falls back to [`finish_take_ctx`].
     Miss,
 }
@@ -3059,26 +3096,26 @@ pub(crate) fn quick_lookup_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
         0 => {
             if ctx.placed_active {
                 return match quick(r) {
-                    Some(q) => QuickLookup::Hit(q, std::ptr::null()),
+                    Some(q) => QuickLookup::Hit(q, QuickHint::None),
                     None => QuickLookup::Miss,
                 };
             }
             if let Some(q) = carried_kept_ctx(r) {
-                return QuickLookup::Hit(q, std::ptr::null());
+                return QuickLookup::Hit(q, QuickHint::None);
             }
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
             if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
-                return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_TABLE), kept);
+                let hint = if kept.is_null() { QuickHint::None } else { QuickHint::Kept(kept) };
+                return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_TABLE), hint);
             }
             if let Some(e) = entry_made(r.i) {
                 let key = e.key.load(Acquire);
                 if answers(key, r.generation) {
                     let index = key as u32;
                     let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
-                    ctx.tls_put_quick(words, index, flags);
                     return QuickLookup::Hit(
                         Quick::from_flags(index, flags, false, DOMAIN_TABLE),
-                        std::ptr::null(),
+                        QuickHint::TableEntry { entry: e, key, words },
                     );
                 }
             }
@@ -3091,7 +3128,7 @@ pub(crate) fn quick_lookup_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup {
             if let Some(c) = carried(r) {
                 return QuickLookup::Hit(
                     Quick::from_flags(c.index, 0, true, DOMAIN_SHARED_FRAMED),
-                    std::ptr::null(),
+                    QuickHint::None,
                 );
             }
             QuickLookup::Miss
@@ -3108,7 +3145,8 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup
     }
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some((hit_index, hit_flags, kept)) = ctx.tls_get(words) {
-        return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_PLACED), kept);
+        let hint = if kept.is_null() { QuickHint::None } else { QuickHint::Kept(kept) };
+        return QuickLookup::Hit(Quick::from_flags(hit_index, hit_flags, false, DOMAIN_PLACED), hint);
     }
     let Some((i, generation)) = carried_entry(r) else {
         return QuickLookup::Miss;
@@ -3120,10 +3158,9 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup
     if answers(key, generation) {
         let index = key as u32;
         let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
-        ctx.tls_put_quick(words, index, flags);
         return QuickLookup::Hit(
             Quick::from_flags(index, flags, false, DOMAIN_PLACED),
-            std::ptr::null(),
+            QuickHint::PlacedEntry { entry: e, key, generation, words },
         );
     }
     QuickLookup::Miss
@@ -3132,16 +3169,47 @@ fn quick_lookup_placed_entry_ctx(r: &Record, ctx: StageLookupCtx) -> QuickLookup
 /// Finishes resolving a staged view when [`quick_lookup_ctx`] missed or when
 /// `draw::State::list_entry` needs `readable()` on a first-sight / owed hit.
 #[inline]
-pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: StageLookupCtx, kept: *const Kept) -> Got {
+pub(crate) fn finish_take_ctx(r: &Record, live: &Live, ctx: StageLookupCtx, hint: QuickHint) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
-    if !kept.is_null() {
-        let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
-        return Got::Staged(Taken {
-            shows: Shows::Kept(kept),
-            found: Found::Table,
-            made: false,
-            domain,
-        });
+    match hint {
+        QuickHint::Kept(kept) => {
+            let domain = if r.generation >> KIND_SHIFT == 0 { DOMAIN_TABLE } else { DOMAIN_PLACED };
+            return Got::Staged(Taken {
+                shows: Shows::Kept(kept),
+                found: Found::Table,
+                made: false,
+                domain,
+            });
+        }
+        QuickHint::TableEntry { entry, key, words } => {
+            if let Some(kept) = kept_answering(entry, key, r.generation, None) {
+                let index = key as u32;
+                let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+                touch(&entry.used, ctx.frame_now);
+                ctx.tls_put_kept(words, index, flags, kept);
+                return Got::Staged(Taken {
+                    shows: Shows::Kept(kept),
+                    found: Found::Table,
+                    made: false,
+                    domain: DOMAIN_TABLE,
+                });
+            }
+        }
+        QuickHint::PlacedEntry { entry, key, generation, words } => {
+            if let Some(kept) = kept_answering(entry, key, generation, Some(words)) {
+                let index = key as u32;
+                let flags = (key >> 32) as u32 & KEY_FLAGS_MASK;
+                touch(&entry.used, ctx.frame_now);
+                ctx.tls_put_kept(words, index, flags, kept);
+                return Got::Staged(Taken {
+                    shows: Shows::Kept(kept),
+                    found: Found::Table,
+                    made: false,
+                    domain: DOMAIN_PLACED,
+                });
+            }
+        }
+        QuickHint::None => {}
     }
     finish_take_ctx_slow(r, live, ctx)
 }

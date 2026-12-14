@@ -577,25 +577,6 @@ impl Shader {
         })
     }
 
-    /// Fast path for host pipelines already built from a translated shader:
-    /// reads the initialized `OnceLock` directly without closure or timing overhead.
-    #[inline]
-    pub(crate) fn translated_ready(&self) -> &Translated {
-        self.translated
-            .get()
-            .and_then(Option::as_ref)
-            .expect("host pipelines are made from translated shaders")
-    }
-
-    /// Fast path for host pipelines built from the unreplaced fallback translation.
-    #[inline]
-    pub(crate) fn unreplaced_translated_ready(&self) -> &Translated {
-        self.unreplaced
-            .get()
-            .and_then(Option::as_ref)
-            .expect("host pipelines are made from translated shaders")
-    }
-
     /// Unpromoted (`with_lists`) translation when a promoted multi-stage root
     /// signature exceeds 64 DWORDs (`Whiskey` lean fallback).
     pub(crate) fn lists_translated(&self) -> Option<&Translated> {
@@ -653,31 +634,6 @@ impl Shader {
                 }
             }
         })
-    }
-
-    /// Fast path for host pipelines already built from a translated quad-mask variant.
-    #[inline]
-    pub(crate) fn quad_translated_ready(&self) -> &Translated {
-        self.quad
-            .get()
-            .and_then(Option::as_ref)
-            .expect("host pipelines are made from translated shaders")
-    }
-
-    #[inline]
-    pub(crate) fn lists_translated_ready(&self) -> &Translated {
-        self.lists
-            .get()
-            .and_then(Option::as_ref)
-            .expect("host pipelines are made from translated shaders")
-    }
-
-    #[inline]
-    pub(crate) fn quad_unpromoted_translated_ready(&self) -> &Translated {
-        self.quad_lean
-            .get()
-            .and_then(Option::as_ref)
-            .expect("host pipelines are made from translated shaders")
     }
 }
 
