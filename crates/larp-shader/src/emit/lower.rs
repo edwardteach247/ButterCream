@@ -4179,6 +4179,149 @@ const MEETING_MODE: u32 = 1 | 8;
 /// all-lane block's branch skips to the block the region ends in (`if (lane < 16) { ... }`):
 /// the lanes in it run the same instructions in the same order, and the other half goes
 /// straight from the meeting before the region to the meeting after it.
+/// Constant byte spans `(start, end)` touched by a non-GDS `ds_read*` / `ds_write*` /
+/// single-offset LDS atomic whose `addr` VGPR holds a compile-time constant in `consts`.
+fn ds_const_byte_spans(
+    b: usize,
+    i: usize,
+    inst: &Inst,
+    st: &Structured,
+    consts: &HashMap<Value, (u32, Option<(usize, Bool)>)>,
+) -> Option<[(u32, u32); 2]> {
+    let Fields::Ds { addr, offset0, offset1, gds: false, .. } = &inst.fields else {
+        return None;
+    };
+    let Operand::Vector { reg, .. } = (*addr)? else {
+        return None;
+    };
+    let addr_val = inst.read(Reg::V(reg))?;
+    let (base, def_req) = *consts.get(&addr_val)?;
+    let use_req = st.guards[b][i].map(|g| (b, g));
+    if def_req.is_some() && def_req != use_req {
+        return None;
+    }
+    let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+    let span = |off: u32, w: u32| -> Option<(u32, u32)> {
+        let lo = base.checked_add(off)?;
+        let hi = lo.checked_add(w)?;
+        Some((lo, hi))
+    };
+    let name = inst.name();
+    match name {
+        "ds_read_b8" | "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => Some([span(single_off, 1)?, (0, 0)]),
+        "ds_read_b16" | "ds_read_u16" | "ds_read_i16" | "ds_read_u16_d16" | "ds_read_i16_d16"
+        | "ds_read_u16_d16_hi" | "ds_read_i16_d16_hi" | "ds_write_b16" | "ds_write_b16_d16_hi" => {
+            Some([span(single_off, 2)?, (0, 0)])
+        }
+        "ds_read_b32" | "ds_write_b32" => Some([span(single_off, 4)?, (0, 0)]),
+        "ds_read_b64" | "ds_write_b64" => Some([span(single_off, 8)?, (0, 0)]),
+        "ds_read_b96" | "ds_write_b96" => Some([span(single_off, 12)?, (0, 0)]),
+        "ds_read_b128" | "ds_write_b128" => Some([span(single_off, 16)?, (0, 0)]),
+        "ds_read2_b32" | "ds_write2_b32" => {
+            Some([span(u32::from(*offset0) * 4, 4)?, span(u32::from(*offset1) * 4, 4)?])
+        }
+        "ds_read2_b64" | "ds_write2_b64" => {
+            Some([span(u32::from(*offset0) * 8, 8)?, span(u32::from(*offset1) * 8, 8)?])
+        }
+        "ds_read2st64_b32" | "ds_write2st64_b32" => {
+            Some([span(u32::from(*offset0) * 256, 4)?, span(u32::from(*offset1) * 256, 4)?])
+        }
+        "ds_read2st64_b64" | "ds_write2st64_b64" => {
+            Some([span(u32::from(*offset0) * 512, 8)?, span(u32::from(*offset1) * 512, 8)?])
+        }
+        _ if is_single_offset_ds_atomic(name) => {
+            let w = if name.ends_with("64") { 8 } else { 4 };
+            Some([span(single_off, w)?, (0, 0)])
+        }
+        _ => None,
+    }
+}
+
+/// Whether `name` is a single-offset LDS atomic RMW (`offset0 | (offset1 << 8)` byte offset).
+fn is_single_offset_ds_atomic(name: &str) -> bool {
+    name.starts_with("ds_add_")
+        || name.starts_with("ds_sub_")
+        || name.starts_with("ds_rsub_")
+        || name.starts_with("ds_inc_")
+        || name.starts_with("ds_dec_")
+        || name.starts_with("ds_or_")
+        || name.starts_with("ds_and_")
+        || name.starts_with("ds_xor_")
+        || name.starts_with("ds_min_")
+        || name.starts_with("ds_max_")
+        || name.starts_with("ds_cmpswap_")
+        || name.starts_with("ds_swp_")
+}
+
+/// Proves that every `ds_read*` inside a `!all` region `blocks` reads statically constant LDS
+/// byte span(s) disjoint from every `ds_write*` / LDS atomic in `blocks`, so no intra-region
+/// barrier is needed between them (eliminating divergent `BAR.SYNC` inside per-lane work-stealing
+/// loops like `5e3dd99e0f067aee` / `ae0deeafe219c15c` / `57f1b81de55c2842`).
+fn disjoint_read_atomic_region(
+    p: &crate::ir::Program,
+    st: &Structured,
+    blocks: &[usize],
+    consts: &HashMap<Value, (u32, Option<(usize, Bool)>)>,
+) -> bool {
+    let mut read_spans: Vec<(u32, u32)> = Vec::new();
+    let mut max_read_end = 0u32;
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            if !matches!(inst.fields, Fields::Ds { .. })
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute")
+            {
+                continue;
+            }
+            if name.starts_with("ds_read") {
+                let Some(spans) = ds_const_byte_spans(b, i, inst, st, consts) else {
+                    return false;
+                };
+                for (lo, hi) in spans {
+                    if hi > lo {
+                        read_spans.push((lo, hi));
+                        max_read_end = max_read_end.max(hi);
+                    }
+                }
+            }
+        }
+    }
+    if read_spans.is_empty() {
+        return false;
+    }
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            if !matches!(inst.fields, Fields::Ds { .. })
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute")
+                || name.starts_with("ds_read")
+            {
+                continue;
+            }
+            if let Some(wspans) = ds_const_byte_spans(b, i, inst, st, consts) {
+                for (wlo, whi) in wspans {
+                    if whi > wlo
+                        && read_spans.iter().any(|&(rlo, rhi)| wlo < rhi && rlo < whi)
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let Fields::Ds { offset0, offset1, gds: false, .. } = &inst.fields else {
+                return false;
+            };
+            let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+            if !(is_single_offset_ds_atomic(name) && single_off > 0 && single_off >= max_read_end) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
@@ -4232,6 +4375,7 @@ fn lds_meetings(
     }
     let halves = lane.map(|v| half_atoms(p, v));
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
+    let mut consts_cache: Option<HashMap<Value, (u32, Option<(usize, Bool)>)>> = None;
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
@@ -4250,7 +4394,10 @@ fn lds_meetings(
             _ => false,
         };
         if !one_half {
-            return None;
+            let consts = consts_cache.get_or_insert_with(|| constant_word_values(p, st));
+            if !disjoint_read_atomic_region(p, st, &blocks, consts) {
+                return None;
+            }
         }
     }
     let mut meet = vec![Meetings::default(); n];
@@ -23123,6 +23270,59 @@ mod user_zero_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lds_meetings_accepts_disjoint_const_read_and_atomic_and_rejects_overlap() {
+        use super::{constant_word_values, disjoint_read_atomic_region};
+        use crate::ir::{Reg, Value};
+
+        // v_mov_b32 v4, 0
+        let mut mov0 = mk_inst(&[0x7E08_0280]);
+        assert_eq!(mov0.name(), "v_mov_b32");
+        mov0.writes = vec![(Reg::V(4), Value(1))];
+        // ds_read_b32 v4, v4 offset:20  -> reads [20, 24)
+        let mut rd20 = mk_inst(&[0xD8D8_0014, 0x0400_0004]);
+        assert_eq!(rd20.name(), "ds_read_b32");
+        rd20.reads = vec![(Reg::V(4), Value(1))];
+        rd20.writes = vec![(Reg::V(4), Value(2))];
+        // ds_add_rtn_u32 v4, v5, v4 offset:1692 -> dynamic atomic at >= 1692 (disjoint!)
+        let mut add_hi = mk_inst(&[0xD880_069C, 0x0400_0405]);
+        assert_eq!(add_hi.name(), "ds_add_rtn_u32");
+        add_hi.reads = vec![(Reg::V(5), Value(3)), (Reg::V(4), Value(4))];
+        add_hi.writes = vec![(Reg::V(4), Value(5))];
+        // ds_add_rtn_u32 v4, v5, v4 offset:16 -> dynamic atomic at >= 16 (may overlap [20, 24)!)
+        let mut add_lo = mk_inst(&[0xD880_0010, 0x0400_0405]);
+        assert_eq!(add_lo.name(), "ds_add_rtn_u32");
+        add_lo.reads = vec![(Reg::V(5), Value(3)), (Reg::V(4), Value(4))];
+        add_lo.writes = vec![(Reg::V(4), Value(6))];
+        // ds_write_b32 v5, v4 offset:1692 -> plain dynamic write (must stay rejected!)
+        let mut wr_dyn = mk_inst(&[0xD834_069C, 0x0000_0405]);
+        assert_eq!(wr_dyn.name(), "ds_write_b32");
+        wr_dyn.reads = vec![(Reg::V(5), Value(3)), (Reg::V(4), Value(4))];
+
+        let make_prog = |insts: Vec<Inst>| {
+            let p = Program {
+                wave64: true,
+                vgprs: 8,
+                inputs: vec![],
+                blocks: vec![Block { offset: 0, insts, exit: Exit::End, preds: vec![], phis: vec![] }],
+            };
+            let st = crate::structure::structure(&p).expect("structure");
+            (p, st)
+        };
+
+        let (p_ok, st_ok) = make_prog(vec![mov0.clone(), rd20.clone(), add_hi]);
+        let c_ok = constant_word_values(&p_ok, &st_ok);
+        assert!(disjoint_read_atomic_region(&p_ok, &st_ok, &[0], &c_ok));
+
+        let (p_ov, st_ov) = make_prog(vec![mov0.clone(), rd20.clone(), add_lo]);
+        let c_ov = constant_word_values(&p_ov, &st_ov);
+        assert!(!disjoint_read_atomic_region(&p_ov, &st_ov, &[0], &c_ov));
+
+        let (p_wr, st_wr) = make_prog(vec![mov0, rd20, wr_dyn]);
+        let c_wr = constant_word_values(&p_wr, &st_wr);
+        assert!(!disjoint_read_atomic_region(&p_wr, &st_wr, &[0], &c_wr));
     }
 }
 
