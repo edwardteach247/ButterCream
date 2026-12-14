@@ -274,7 +274,9 @@ pub(crate) fn ram_trim_free(keep: usize) -> u64 {
         dropped.extend(home.trim_to(keep, &FREE_COUNT));
     }
     let n = dropped.len() as u64;
-    drop(dropped);
+    if !dropped.is_empty() {
+        crate::host::reap_now(0, dropped);
+    }
     n
 }
 
