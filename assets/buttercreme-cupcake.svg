@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ButterCreme Cupcake">
+  <defs>
+    <!-- Circular Espresso Badge Gradient -->
+    <radialGradient id="badgeBg" cx="44%" cy="34%" r="68%">
+      <stop offset="0%" stop-color="#2E231D" />
+      <stop offset="55%" stop-color="#1B1512" />
+      <stop offset="100%" stop-color="#120E0C" />
+    </radialGradient>
+
+    <!-- Warm halo behind frosting -->
+    <radialGradient id="warmGlow" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#F4C97A" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#F06E9C" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#120E0C" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Signature ButterCreme Gold -> Berry Rose Ring -->
+    <linearGradient id="ringGrad" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#FFDE9E" />
+      <stop offset="42%" stop-color="#F4C97A" />
+      <stop offset="100%" stop-color="#F06E9C" />
+    </linearGradient>
+
+    <!-- Cupcake Wrapper Gradient -->
+    <linearGradient id="cupGrad" x1="0%" y1="0%" x2="100%" y2="10%">
+      <stop offset="0%" stop-color="#4A3427" />
+      <stop offset="30%" stop-color="#785641" />
+      <stop offset="62%" stop-color="#5F4332" />
+      <stop offset="100%" stop-color="#3A281E" />
+    </linearGradient>
+
+    <!-- Lower Frosting Swirl (Whipped Buttercreme Gold) -->
+    <linearGradient id="frostTier1" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FCE1A8" />
+      <stop offset="52%" stop-color="#F4C97A" />
+      <stop offset="100%" stop-color="#D9A14A" />
+    </linearGradient>
+
+    <!-- Mid Frosting Swirl (Warm Vanilla Cream) -->
+    <linearGradient id="frostTier2" x1="22%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#FFF5E4" />
+      <stop offset="55%" stop-color="#FBE0A4" />
+      <stop offset="100%" stop-color="#E7B35D" />
+    </linearGradient>
+
+    <!-- Top Frosting Peak (Whipped Vanilla Frosting) -->
+    <linearGradient id="frostTier3" x1="28%" y1="0%" x2="78%" y2="100%">
+      <stop offset="0%" stop-color="#FFFBF2" />
+      <stop offset="60%" stop-color="#FFF2DA" />
+      <stop offset="100%" stop-color="#F4C97A" />
+    </linearGradient>
+
+    <!-- Glossy Berry Frosting Cherry -->
+    <radialGradient id="cherryGrad" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFA6C6" />
+      <stop offset="40%" stop-color="#F06E9C" />
+      <stop offset="82%" stop-color="#C84B7A" />
+      <stop offset="100%" stop-color="#8C2A52" />
+    </radialGradient>
+
+    <!-- Soft drop shadow under cupcake -->
+    <radialGradient id="groundShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#070504" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#070504" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Circular Badge Backdrop + Outer Gold->Berry Ring -->
+  <circle cx="128" cy="128" r="120" fill="url(#badgeBg)" />
+  <circle cx="128" cy="128" r="114" fill="url(#warmGlow)" />
+  <circle cx="128" cy="128" r="120" fill="none" stroke="url(#ringGrad)" stroke-width="5.5" />
+  <circle cx="128" cy="128" r="114" fill="none" stroke="#FFF5E4" stroke-opacity="0.09" stroke-width="1.2" />
+
+  <!-- Contact Shadow -->
+  <ellipse cx="128" cy="211" rx="58" ry="11" fill="url(#groundShadow)" />
+
+  <!-- Fluted Cocoa Wrapper Cup -->
+  <g id="wrapper">
+    <!-- Base trapezoid with soft rounded bottom -->
+    <path d="M 73 142 L 183 142 L 166 202 C 164 208 158 211 150 211 L 106 211 C 98 211 92 208 90 202 Z"
+          fill="url(#cupGrad)" stroke="#2A1C14" stroke-width="2.5" stroke-linejoin="round" />
+    <!-- Scalloped wrapper lip under frosting shadow -->
+    <path d="M 73 142 L 183 142 L 181 150 L 75 150 Z" fill="#2A1B13" fill-opacity="0.45" />
+    <!-- Tapered fluted pleat highlights and shadow grooves -->
+    <line x1="90" y1="145" x2="101" y2="207" stroke="#9B7255" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.72" />
+    <line x1="108" y1="145" x2="114" y2="208" stroke="#A67C5E" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.78" />
+    <line x1="128" y1="145" x2="128" y2="208" stroke="#9E7457" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.72" />
+    <line x1="148" y1="145" x2="142" y2="208" stroke="#8A634A" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.62" />
+    <line x1="166" y1="145" x2="155" y2="207" stroke="#7A563F" stroke-width="2.8" stroke-linecap="round" stroke-opacity="0.52" />
+
+    <line x1="99" y1="146" x2="107" y2="207" stroke="#2D1E16" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.68" />
+    <line x1="118" y1="146" x2="121" y2="208" stroke="#2D1E16" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.65" />
+    <line x1="138" y1="146" x2="135" y2="208" stroke="#2D1E16" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.68" />
+    <line x1="157" y1="146" x2="149" y2="207" stroke="#2D1E16" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.72" />
+  </g>
+
+  <!-- 3-Tier Swirled Whipped ButterCreme Frosting -->
+  <g id="frosting">
+    <!-- Tier 1: Lower ruffled Buttercreme swirl overhanging cup rim -->
+    <path d="M 65 137
+             C 62 121, 77 109, 95 110
+             C 106 105, 150 105, 161 110
+             C 179 109, 194 121, 191 137
+             C 189 147, 177 151, 167 148
+             C 159 152, 146 152, 138 148
+             C 132 152, 124 152, 118 148
+             C 110 152, 97 152, 89 148
+             C 79 151, 67 147, 65 137 Z"
+          fill="url(#frostTier1)" stroke="#2A1C14" stroke-width="2.4" stroke-linejoin="round" />
+    <!-- Subtle caramel fold line on Tier 1 -->
+    <path d="M 78 136 C 98 142, 158 142, 178 135" fill="none" stroke="#B87E2E" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.35" />
+
+    <!-- Tier 2: Middle whipped cream swirl -->
+    <path d="M 79 114
+             C 76 99, 92 86, 112 87
+             L 144 87
+             C 164 86, 180 99, 177 114
+             C 175 124, 162 128, 150 125
+             C 140 129, 116 129, 106 125
+             C 94 128, 81 124, 79 114 Z"
+          fill="url(#frostTier2)" stroke="#2A1C14" stroke-width="2.2" stroke-linejoin="round" />
+    <!-- Soft highlight arc on Tier 2 -->
+    <path d="M 92 103 C 106 96, 132 95, 148 99" fill="none" stroke="#FFFBF2" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.7" />
+
+    <!-- Tier 3: Top piped Vanilla Frosting crown -->
+    <path d="M 97 92
+             C 94 78, 107 65, 127 65
+             C 148 65, 162 78, 159 92
+             C 157 101, 145 104, 134 102
+             C 126 105, 118 104, 111 102
+             C 103 103, 98 99, 97 92 Z"
+          fill="url(#frostTier3)" stroke="#2A1C14" stroke-width="2.2" stroke-linejoin="round" />
+    <!-- Glossy cream highlight on Tier 3 -->
+    <path d="M 107 82 C 115 74, 128 72, 138 75" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-opacity="0.82" />
+  </g>
+
+  <!-- Berry Frosting Cherry & Stem -->
+  <g id="cherry">
+    <!-- Curved stem -->
+    <path d="M 131 46 C 134 34, 145 27, 156 29" fill="none" stroke="#8C664C" stroke-width="4" stroke-linecap="round" />
+    <path d="M 131 46 C 134 34, 145 27, 156 29" fill="none" stroke="#F4C97A" stroke-width="1.3" stroke-linecap="round" stroke-opacity="0.65" />
+    <!-- Cherry drop shadow onto cream -->
+    <ellipse cx="128" cy="72" rx="16" ry="5" fill="#B87A1E" fill-opacity="0.28" />
+    <!-- Glossy Berry Cherry -->
+    <circle cx="128" cy="58" r="17" fill="url(#cherryGrad)" stroke="#2A1C14" stroke-width="2.2" />
+    <!-- Specular highlights -->
+    <ellipse cx="121.5" cy="51.5" rx="5.2" ry="3.2" transform="rotate(-28 121.5 51.5)" fill="#FFF5E4" fill-opacity="0.88" />
+    <circle cx="117" cy="58" r="1.8" fill="#FFF5E4" fill-opacity="0.6" />
+  </g>
+
+  <!-- Crisp Pastel Sprinkles -->
+  <g id="sprinkles" stroke="#2A1C14" stroke-width="0.9">
+    <rect x="82" y="122" width="11" height="4.2" rx="2.1" transform="rotate(-24 87.5 124)" fill="#F06E9C" />
+    <rect x="116" y="131" width="11" height="4.2" rx="2.1" transform="rotate(14 121.5 133)" fill="#6EE7A8" />
+    <rect x="158" y="125" width="11" height="4.2" rx="2.1" transform="rotate(-18 163.5 127)" fill="#FFF5E4" />
+    <rect x="96" y="106" width="10" height="4" rx="2" transform="rotate(26 101 108)" fill="#6EE7A8" />
+    <rect x="142" y="108" width="10" height="4" rx="2" transform="rotate(-30 147 110)" fill="#F06E9C" />
+    <rect x="108" y="85" width="9" height="3.8" rx="1.9" transform="rotate(-15 112.5 87)" fill="#F4C97A" />
+    <rect x="140" y="84" width="9" height="3.8" rx="1.9" transform="rotate(24 144.5 86)" fill="#F06E9C" />
+  </g>
+</svg>
