@@ -363,6 +363,9 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// O(1) dedup for `resources` (replacing O(N) `iter().any(...)` scan on up to 32k views!).
+    last_resource_raw: usize,
+    resource_ptrs: crate::host::FastSet<usize>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -413,10 +416,12 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            let raw = resource.as_raw() as usize;
+            if raw != inner.last_resource_raw && inner.resource_ptrs.insert(raw) {
+                inner.last_resource_raw = raw;
+                inner.resources.push(resource);
+            }
         }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
@@ -664,7 +669,7 @@ impl Drop for RetiredSet {
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -3706,22 +3711,23 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
     // With the bytes its raw view begins early by, for the slot's entry in
-    // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    // the heap's table of shifts, PLUS the already-resolved shadow (killing the
+    // duplicate `shadow::find()` lookup in `buffer_copy_by`!).
+    let (resource, pre_resolved) = match super::host::make_with_resolved(&view, at) {
+        Some((resource, shift, pre_resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, pre_resolved)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -3746,20 +3752,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         let class = with_mine(|m| memory_class(&m.heap, range));
         count(N::PlacedClass + class);
     }
-    // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
-    #[cfg(feature = "diagnostics")]
-    if buffer {
-        use super::host::drawstat;
-        drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
-    }
-    // The copy the view reads, as `readable` would resolve it now (after
-    // `stamp`: a change it does not see comes after), if the memory it was
-    // found by lies in `range`, whose changes make the view again (not so
-    // for a view that begins past its buffer's end, found by its own
-    // range).
+    // Reuse the shadow resolved inside `make_with_resolved` (zero second `shadow::find()`!),
+    // falling back to `buffer_copy_by` only if `pre_resolved` was `None`.
     let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
+        Some((start, end)) if buffer => pre_resolved
+            .or_else(|| super::host::buffer_copy_by(&view))
             .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
             .map(|((copy, at, len), _)| (copy.shared(), at, len)),
         _ => None,
@@ -4121,7 +4118,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, pre_resolved)) = super::host::make_with_resolved(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -4131,13 +4128,9 @@ impl Mine {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            use super::host::drawstat;
-            drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
-        }
-        // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
+        // Reuse shadow resolved in `make_with_resolved` (zero duplicate `shadow::find()`!).
+        let resolved = pre_resolved
+            .or_else(|| super::host::buffer_copy_by(&view))
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let is_buffer = super::host::view_is_buffer(&view, resource.as_ref());

@@ -354,12 +354,12 @@ pub(crate) fn set_shading_rate_image(
     list: &HostList,
     image: Option<&Arc<HostTexture>>,
     rt_size: Option<(u32, u32)>,
-) -> (bool, Option<ID3D12Resource>) {
+) -> (bool, bool, Option<ID3D12Resource>) {
     if !vrs_enabled() {
-        return (false, None);
+        return (false, false, None);
     }
     let Some(host) = crate::host::host() else {
-        return (false, None);
+        return (false, false, None);
     };
     let caps = VrsCaps::from_host(host);
     if !caps.screen_space_active(downsample_enabled()) {
@@ -374,7 +374,7 @@ pub(crate) fn set_shading_rate_image(
                 );
             });
         }
-        return (false, None);
+        return (false, false, None);
     }
     let Some(tex) = image else {
         #[cfg(feature = "diagnostics")]
@@ -383,7 +383,7 @@ pub(crate) fn set_shading_rate_image(
         });
         // SAFETY: clearing the shading-rate image on an open Tier-2 list.
         unsafe { list.list7.RSSetShadingRateImage(None) };
-        return (false, None);
+        return (false, false, None);
     };
     // SAFETY: plain query on a live D3D12 resource.
     let desc = unsafe { tex.texture.GetDesc() };
@@ -405,14 +405,14 @@ pub(crate) fn set_shading_rate_image(
                 );
             });
             unsafe { list.list7.RSSetShadingRateImage(None) };
-            return (false, None);
+            return (false, false, None);
         }
     };
     let scale = tile_downsample_factor(CONSOLE_TILE_SIZE, caps.tile_size, img_w, img_h, rt_size);
     if scale == 1 {
         if desc.Format != DXGI_FORMAT_R8_UINT {
             unsafe { list.list7.RSSetShadingRateImage(None) };
-            return (false, None);
+            return (false, false, None);
         }
         list.keep(&tex.texture);
         #[cfg(feature = "diagnostics")]
@@ -421,7 +421,7 @@ pub(crate) fn set_shading_rate_image(
         });
         // SAFETY: validated `R8_UINT` 2D shading-rate image kept alive until list finishes.
         unsafe { list.list7.RSSetShadingRateImage(Some(&tex.texture)) };
-        return (false, Some(tex.texture.clone()));
+        return (false, false, Some(tex.texture.clone()));
     }
     if !shader_readable(&desc) {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -433,7 +433,7 @@ pub(crate) fn set_shading_rate_image(
             );
         });
         unsafe { list.list7.RSSetShadingRateImage(None) };
-        return (false, None);
+        return (false, false, None);
     }
 
     match downsample_rate_image(
@@ -445,10 +445,10 @@ pub(crate) fn set_shading_rate_image(
         scale,
         caps.additional_rates,
     ) {
-        Some((ran_dispatch, dst)) => (ran_dispatch, Some(dst)),
+        Some((ran_dispatch, kept_heaps, dst)) => (ran_dispatch, kept_heaps, Some(dst)),
         None => {
             unsafe { list.list7.RSSetShadingRateImage(None) };
-            (false, None)
+            (false, false, None)
         }
     }
 }
@@ -899,7 +899,7 @@ fn downsample_rate_image(
     src_h: u32,
     scale: u32,
     additional_rates: bool,
-) -> Option<(bool, ID3D12Resource)> {
+) -> Option<(bool, bool, ID3D12Resource)> {
     VRS_CACHE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     src.mark_vrs_watched();
     let pass = downsample_pass(host)?;
@@ -924,7 +924,7 @@ fn downsample_rate_image(
         // the exact same `write_epoch`, resting in `SHADING_RATE_SOURCE`.
         unsafe { list.list7.RSSetShadingRateImage(Some(&dst)) };
         list.keep(&dst);
-        return Some((false, dst));
+        return Some((false, true, dst));
     }
     VRS_CACHE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::barriers::loom_work(list);
@@ -962,18 +962,32 @@ fn downsample_rate_image(
         build_downsample_barriers(src.texture.as_raw(), src_layout, dst.as_raw());
 
     list.mark_gpu_work();
-    // SAFETY: live device, heap, and textures; descriptor indices lie within `DOWNSAMPLE_SLOTS * 2`.
+    // Reuse the list's already-bound title descriptor heap (`alloc_bound_heap_slots(2)`)
+    // whenever available to eliminate mid-frame `SetDescriptorHeaps` GPU pipeline flushes!
+    let bound_slots = list.alloc_bound_heap_slots(2);
+    let kept_heaps = bound_slots.is_some();
+    // SAFETY: live device, heap, and textures; descriptor indices lie within allocated slots.
     unsafe {
-        let cpu_start = pass.heap.GetCPUDescriptorHandleForHeapStart();
-        let gpu_start = pass.heap.GetGPUDescriptorHandleForHeapStart();
-        let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu_start.ptr + (base_idx * pass.inc) as usize,
-        };
-        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu_start.ptr + ((base_idx + 1) * pass.inc) as usize,
-        };
-        let table_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: gpu_start.ptr + u64::from(base_idx * pass.inc),
+        let (srv_cpu, uav_cpu, table_gpu) = if let Some((cpu0, gpu0, step)) = bound_slots {
+            (
+                cpu0,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step as usize },
+                gpu0,
+            )
+        } else {
+            let cpu_start = pass.heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu_start = pass.heap.GetGPUDescriptorHandleForHeapStart();
+            (
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu_start.ptr + (base_idx * pass.inc) as usize,
+                },
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: cpu_start.ptr + ((base_idx + 1) * pass.inc) as usize,
+                },
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu_start.ptr + u64::from(base_idx * pass.inc),
+                },
+            )
         };
         host.device
             .CreateShaderResourceView(&src.texture, Some(&srv_desc), srv_cpu);
@@ -997,7 +1011,10 @@ fn downsample_rate_image(
             scale,
             if additional_rates { 2 } else { 1 },
         ];
-        list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        if !kept_heaps {
+            list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.set_bound_view_heap(0);
+        }
         list.list.SetComputeRootSignature(&pass.root);
         list.list.SetPipelineState(&pass.pso);
         list.list
@@ -1022,7 +1039,7 @@ fn downsample_rate_image(
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("VRS IMAGE {src_w}x{src_h} -> {dst_w}x{dst_h} (conservative {scale}x downsample)")
     });
-    Some((true, dst))
+    Some((true, kept_heaps, dst))
 }
 
 #[cfg(test)]

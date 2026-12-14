@@ -311,23 +311,23 @@ impl ChangedSlots {
 
     #[inline]
     fn mark(&self, index: u32) {
-        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::atomic::Ordering::{Relaxed, Release};
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         let Some(slot_word) = self.bits.get(word) else {
             return;
         };
-        if slot_word.load(SeqCst) & bit == 0 {
-            slot_word.fetch_or(bit, SeqCst);
+        if slot_word.load(Relaxed) & bit == 0 {
+            slot_word.fetch_or(bit, Release);
         }
         let sw = word >> 6;
         let sbit = 1u64 << (word & 63);
         let summary_word = &self.summary[sw];
-        if summary_word.load(SeqCst) & sbit == 0 {
-            summary_word.fetch_or(sbit, SeqCst);
+        if summary_word.load(Relaxed) & sbit == 0 {
+            summary_word.fetch_or(sbit, Release);
         }
-        if !ANY_BUFFER_CHANGES.load(std::sync::atomic::Ordering::Relaxed) {
-            ANY_BUFFER_CHANGES.store(true, std::sync::atomic::Ordering::Release);
+        if !ANY_BUFFER_CHANGES.load(Relaxed) {
+            ANY_BUFFER_CHANGES.store(true, Release);
         }
     }
 
@@ -339,20 +339,21 @@ impl ChangedSlots {
     }
 
     fn drain(&self) -> Vec<u32> {
-        use std::sync::atomic::Ordering::SeqCst;
-        ANY_BUFFER_CHANGES.store(false, SeqCst);
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
+        ANY_BUFFER_CHANGES.store(false, Release);
+        std::sync::atomic::fence(SeqCst);
         let mut out = Vec::new();
         for (sw, summary_word) in self.summary.iter().enumerate() {
-            if summary_word.load(SeqCst) == 0 {
+            if summary_word.load(Acquire) == 0 {
                 continue;
             }
-            let mut smask = summary_word.swap(0, SeqCst);
+            let mut smask = summary_word.swap(0, AcqRel);
             let base_word = sw << 6;
             while smask != 0 {
                 let tz = smask.trailing_zeros() as usize;
                 smask &= smask - 1;
                 let word = base_word + tz;
-                let mut bits = self.bits[word].swap(0, SeqCst);
+                let mut bits = self.bits[word].swap(0, AcqRel);
                 let base_slot = (word as u32) << 6;
                 while bits != 0 {
                     let b = bits.trailing_zeros();
@@ -430,8 +431,8 @@ pub(crate) struct HostHeap {
     /// read there is a GPU page fault (the console reads stale memory).
     kept: KeptSlots,
     /// Where the search for free dynamic slots starts, which are taken
-    /// (by lists not yet reset), and an O(1) free stack of 16-slot runs.
-    next: Mutex<(u32, Vec<bool>, Vec<u32>)>,
+    /// (2-level 64-bit bitmap, L1-resident), and an O(1) free stack of 16-slot runs.
+    next: Mutex<(u32, SlotBitmap, Vec<u32>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -949,6 +950,7 @@ impl HostHeap {
                     sbuf.clone(),
                     *sdata as *mut u32,
                     std::sync::Arc::clone(&strides_held),
+                    count,
                 ),
                 None => Shifts::new(buffer, data as *mut u32),
             };
@@ -989,7 +991,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect(), Vec::new())),
+            next: Mutex::new((0, SlotBitmap::new(dynamic as usize, fixed as usize), Vec::new())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held,
@@ -1451,20 +1453,248 @@ pub(crate) mod drawstat {
     }
 }
 
-/// The slots a search for a free run of `n` looks at, in order: from `next` to
-/// the end of the ring, then from the start up to `n - 1` slots past `next`,
-/// so a free run that lies across `next` is found too (`#5930`). From
-/// `next == 0` the first part is the whole ring and there is nothing before
-/// `next` to come back for.
+/// 2-level 64-bit bitmap replacing `Vec<bool>` in `HostHeap::next`:
+/// `words` packs 64 slots per `u64` (16 KiB for 131,072 slots, L1-resident) and
+/// `free_summary` tracks which 64-slot words have at least one free slot (256 B),
+/// turning O(131,072) byte scans into O(1) single-slot lookups and 64x-faster run scans.
+struct SlotBitmap {
+    len: usize,
+    words: Box<[u64]>,
+    free_summary: Box<[u64]>,
+}
+
+impl SlotBitmap {
+    fn new(len: usize, fixed: usize) -> Self {
+        let num_words = len.div_ceil(64);
+        let num_sum = num_words.div_ceil(64);
+        let mut words = vec![0u64; num_words].into_boxed_slice();
+        let free_summary = vec![0u64; num_sum].into_boxed_slice();
+        // Permanently mark padding bits past `len` in the final word as taken.
+        let tail = len & 63;
+        if tail != 0 && let Some(last) = words.last_mut() {
+            *last = !((1u64 << tail) - 1);
+        }
+        let mut bm = Self { len, words, free_summary };
+        for w in 0..num_words {
+            if bm.words[w] != u64::MAX {
+                bm.free_summary[w >> 6] |= 1u64 << (w & 63);
+            }
+        }
+        if fixed > 0 {
+            bm.set_range(0, fixed.min(len));
+        }
+        bm
+    }
+
+    #[inline]
+    fn set_range(&mut self, first: usize, n: usize) {
+        let mut at = first;
+        let mut rem = n.min(self.len.saturating_sub(first));
+        while rem > 0 {
+            let w = at >> 6;
+            let bit = at & 63;
+            let take = (64 - bit).min(rem);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            self.words[w] |= mask;
+            if self.words[w] == u64::MAX {
+                self.free_summary[w >> 6] &= !(1u64 << (w & 63));
+            }
+            at += take;
+            rem -= take;
+        }
+    }
+
+    #[inline]
+    fn clear_range(&mut self, first: usize, n: usize) -> u32 {
+        let mut at = first;
+        let mut rem = n.min(self.len.saturating_sub(first));
+        let mut given = 0u32;
+        while rem > 0 {
+            let w = at >> 6;
+            let bit = at & 63;
+            let take = (64 - bit).min(rem);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            given += (self.words[w] & mask).count_ones();
+            self.words[w] &= !mask;
+            if self.words[w] != u64::MAX {
+                self.free_summary[w >> 6] |= 1u64 << (w & 63);
+            }
+            at += take;
+            rem -= take;
+        }
+        given
+    }
+
+    #[inline]
+    fn is_all_free(&self, first: usize, n: usize) -> bool {
+        if first.saturating_add(n) > self.len {
+            return false;
+        }
+        let mut at = first;
+        let mut rem = n;
+        while rem > 0 {
+            let w = at >> 6;
+            let bit = at & 63;
+            let take = (64 - bit).min(rem);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            if (self.words[w] & mask) != 0 {
+                return false;
+            }
+            at += take;
+            rem -= take;
+        }
+        true
+    }
+
+    #[inline]
+    fn next_word_with_free(&self, from_w: usize, limit_w: usize) -> Option<usize> {
+        if from_w >= limit_w {
+            return None;
+        }
+        let mut sw = from_w >> 6;
+        let first_bit = from_w & 63;
+        let end_sw = (limit_w - 1) >> 6;
+        while sw <= end_sw {
+            let mut smask = self.free_summary[sw];
+            if sw == (from_w >> 6) {
+                smask &= !0u64 << first_bit;
+            }
+            if smask != 0 {
+                let w = (sw << 6) | (smask.trailing_zeros() as usize);
+                if w < limit_w {
+                    return Some(w);
+                }
+                return None;
+            }
+            sw += 1;
+        }
+        None
+    }
+
+    fn scan_range(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        let end = end.min(self.len);
+        if n == 0 || start.saturating_add(n) > end {
+            return None;
+        }
+        let first_w = start >> 6;
+        let last_w = (end - 1) >> 6;
+        let limit_w = last_w + 1;
+        // O(1) single-slot fast path.
+        if n == 1 {
+            let w0 = first_w;
+            let lo_mask = !0u64 << (start & 63);
+            let hi_mask = if w0 == last_w && (end & 63) != 0 {
+                (1u64 << (end & 63)) - 1
+            } else {
+                u64::MAX
+            };
+            let free0 = (!self.words[w0]) & lo_mask & hi_mask;
+            if free0 != 0 {
+                return Some((w0 << 6) | (free0.trailing_zeros() as usize));
+            }
+            let w = self.next_word_with_free(w0 + 1, limit_w)?;
+            let hi_m = if w == last_w && (end & 63) != 0 {
+                (1u64 << (end & 63)) - 1
+            } else {
+                u64::MAX
+            };
+            let free = (!self.words[w]) & hi_m;
+            return (free != 0).then(|| (w << 6) | (free.trailing_zeros() as usize));
+        }
+        let mut run = 0usize;
+        let mut run_start = start;
+        let mut w = first_w;
+        while w <= last_w {
+            if run == 0 && w > first_w && self.words[w] == u64::MAX {
+                match self.next_word_with_free(w + 1, limit_w) {
+                    Some(nw) => {
+                        w = nw;
+                    }
+                    None => return None,
+                }
+            }
+            let mut taken = self.words[w];
+            let w_base = w << 6;
+            if w == first_w {
+                let sbit = start & 63;
+                if sbit != 0 {
+                    taken |= (1u64 << sbit) - 1;
+                }
+            }
+            if w == last_w {
+                let ebit = end & 63;
+                if ebit != 0 {
+                    taken |= !((1u64 << ebit) - 1);
+                }
+            }
+            if taken == 0 {
+                if run == 0 {
+                    run_start = w_base;
+                }
+                run += 64;
+                if run >= n {
+                    return Some(run_start);
+                }
+            } else if taken == u64::MAX {
+                run = 0;
+            } else {
+                let mut free = !taken;
+                while free != 0 {
+                    let b = free.trailing_zeros() as usize;
+                    let shifted = free >> b;
+                    let ones = (!shifted).trailing_zeros() as usize;
+                    let seg_start = w_base + b;
+                    if b == 0 && run > 0 {
+                        run += ones;
+                    } else {
+                        run = ones;
+                        run_start = seg_start;
+                    }
+                    if run >= n {
+                        return Some(run_start);
+                    }
+                    if b + ones == 64 {
+                        break;
+                    }
+                    run = 0;
+                    let clear_bits = b + ones;
+                    free &= !0u64 << clear_bits;
+                }
+                // If the final free segment did not reach bit 63, no run crosses into `w + 1`.
+                if (taken >> 63) != 0 {
+                    run = 0;
+                }
+            }
+            w += 1;
+        }
+        None
+    }
+
+    fn find_free_run(&self, next: usize, n: usize) -> Option<usize> {
+        if n == 0 || n > self.len {
+            return None;
+        }
+        let next = next.min(self.len);
+        if let Some(at) = self.scan_range(next, self.len, n) {
+            return Some(at);
+        }
+        if next > 0 {
+            let back = next.saturating_add(n - 1).min(self.len);
+            return self.scan_range(0, back, n);
+        }
+        None
+    }
+}
+
+/// Reference byte-slice implementation kept for unit-test verification against [`SlotBitmap`].
+#[cfg(test)]
 fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
     let next = next.min(len);
     let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
     (next..len).chain(0..back)
 }
 
-/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
-/// slots), searched from `next` ([`search_order`]). A run does not wrap past
-/// the end of the ring.
+#[cfg(test)]
 fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     let len = taken.len();
     if n == 0 || n > len {
@@ -1505,10 +1735,10 @@ impl HostHeap {
         if n == 16 && enough {
             while let Some(at) = free16.pop() {
                 let at = at as usize;
-                if at + 16 <= taken.len() && taken[at..at + 16].iter().all(|t| !*t) {
+                if taken.is_all_free(at, 16) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-                    taken[at..at + 16].fill(true);
+                    taken.set_range(at, 16);
                     self.free.fetch_sub(16, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
@@ -1516,9 +1746,8 @@ impl HostHeap {
                 }
             }
         }
-        // From `next` to the end, then back to `n - 1` slots past `next` (`#5930`):
-        // a free run lying across `next` is found too, and a run never wraps past the end.
-        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+        // 2-level 64-bit bitmap scan from `next` to end, then `0..(next + n - 1)`.
+        let found = if enough { taken.find_free_run(*next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1538,7 +1767,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set_range(first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
@@ -2131,11 +2360,11 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if (at as usize) < end {
+            let span = end - at as usize;
+            let given = guard.1.clear_range(at as usize, span);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
             if n == 16 && given == 16 && guard.2.len() < 4096 {
                 guard.2.push(at);
             }
@@ -2167,10 +2396,10 @@ impl HostHeap {
                     continue;
                 };
                 let end = (at + n).min(self.dynamic) as usize;
-                if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                    let given = slots.iter().filter(|taken| **taken).count() as u32;
+                if (at as usize) < end {
+                    let span = end - at as usize;
+                    let given = guard.1.clear_range(at as usize, span);
                     total_given += given;
-                    slots.fill(false);
                     if n == 16 && given == 16 && guard.2.len() < 4096 {
                         guard.2.push(at);
                     }
@@ -2435,6 +2664,11 @@ impl HostHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn step(&self) -> u32 {
+        self.step
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -3968,7 +4202,7 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     /// Phase 20B fused `SLOT_META` (`t255`) mirror: keeps `strides` buffer alive alongside
     /// `Shifts` so both `HostHeap::set_shift` and `stage::Heap` updates fuse bits 27..29
     /// (`VIEW_SHIFT_MASK | VIEW_STRUCTURE`) into `t255` atomically.
-    fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>)>,
+    fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>, u32)>,
 }
 // SAFETY: `buffer` (and `fused_strides.0`) own the mappings for as long as `Shifts` lives;
 // a slot's shift dword has one writer at a time and `fused_strides` uses atomic CAS.
@@ -3995,9 +4229,10 @@ impl<B> Shifts<B> {
         strides_buf: B,
         strides_card: *mut u32,
         strides_held: std::sync::Arc<[std::sync::atomic::AtomicU32]>,
+        title_count: u32,
     ) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, fused_strides: Some((strides_buf, strides_card, strides_held)) }
+        Self { buffer, card, held, fused_strides: Some((strides_buf, strides_card, strides_held, title_count)) }
     }
 }
 
@@ -4025,7 +4260,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
-    if let Some((_, strides_card, strides_held)) = &shifts.fused_strides
+    if let Some((_, strides_card, strides_held, title_count)) = &shifts.fused_strides
         && let Some(sh) = strides_held.get(index as usize)
     {
         let shift_bits = if shift == larp_shader::emit::SHIFT_STRUCTURE {
@@ -4033,6 +4268,17 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         } else {
             ((shift >> 2) & 3) << larp_shader::emit::VIEW_SHIFT_SHIFT
         };
+        if index >= *title_count {
+            // Dynamic/staged slots (`index >= title_count`) are single-writer and
+            // never written by `write_stride_lockfree`: skip `LOCK CMPXCHG` so we
+            // never serialize/flush CPU write-combining fill buffers!
+            if sh.load(Relaxed) != shift_bits {
+                sh.store(shift_bits, Relaxed);
+                // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
+                unsafe { strides_card.add(index as usize).write_volatile(shift_bits) };
+            }
+            return;
+        }
         let mut cur = sh.load(Relaxed);
         loop {
             let next = (cur & !SHIFT_META_MASK) | shift_bits;
@@ -5065,6 +5311,28 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     make_with_shadow(view, at, None, false)
 }
 
+/// Like [`make`], also returning the `((Found, view_addr, view_len), (base, width))`
+/// buffer-copy match (matching [`buffer_copy_by`]) already resolved during view creation,
+/// so callers (`descriptor::stage::make_kept` / `Mine::frame`) never run a second
+/// redundant `shadow::found()` lookup!
+#[allow(clippy::type_complexity)]
+pub(super) fn make_with_resolved(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32, Option<((crate::shadow::Found, u64, u64), (u64, u64))>)> {
+    let mut resolved = None;
+    let (mut kept, shift) = make_with_shadow(view, at, Some(&mut resolved), false)?;
+    if kept.is_none()
+        && let Some((ref found, _)) = resolved
+    {
+        kept = Some(found.buffer.clone());
+    }
+    let copy_by = resolved
+        .and_then(|hint| buffer_copy_watched_with_hint(view, Some(hint)))
+        .and_then(|(found, _)| found);
+    Some((kept, shift, copy_by))
+}
+
 fn make_with_shadow(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -5075,7 +5343,8 @@ fn make_with_shadow(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let len = u64::from(size);
+            let shadow = crate::shadow::found(address, len)?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
@@ -5091,7 +5360,15 @@ fn make_with_shadow(
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            let kept = if out_shadow.is_some() {
+                None
+            } else {
+                Some(shadow.buffer.clone())
+            };
+            if let Some(slot) = out_shadow {
+                *slot = Some((shadow, (address, len)));
+            }
+            Some((kept, 0))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -6209,7 +6486,7 @@ mod tests {
         held[5].store(initial_stride, Ordering::Relaxed);
         unsafe { stride_ptr.add(5).write_volatile(initial_stride) };
 
-        let shifts = Shifts::new_fused((), shift_ptr, (), stride_ptr, Arc::clone(&held));
+        let shifts = Shifts::new_fused((), shift_ptr, (), stride_ptr, Arc::clone(&held), 64);
         write_shift(Some(&shifts), 5, 12);
         let w = unsafe { stride_ptr.add(5).read_volatile() };
         assert_eq!(w & VIEW_STRIDE_BITS, 16);
@@ -6223,5 +6500,41 @@ mod tests {
         assert_eq!(w2 & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
         assert_eq!(w2 & VIEW_SHIFT_MASK, 0);
         assert_eq!(w2 & VIEW_STRUCTURE, VIEW_STRUCTURE);
+    }
+
+    #[test]
+    fn slot_bitmap_matches_reference_free_run_across_sizes_and_wrap() {
+        let len = 300;
+        let mut taken = vec![false; len];
+        let mut bm = SlotBitmap::new(len, 0);
+        // Deterministic pseudo-random pattern with boundary crossings & full words.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for step in 0..400 {
+            let first = (next_u64() as usize) % len;
+            let span = 1 + (next_u64() as usize) % 70;
+            let end = (first + span).min(len);
+            if step % 3 != 0 {
+                taken[first..end].fill(true);
+                bm.set_range(first, end - first);
+            } else {
+                let expected_given = taken[first..end].iter().filter(|&&t| t).count() as u32;
+                taken[first..end].fill(false);
+                assert_eq!(bm.clear_range(first, end - first), expected_given);
+            }
+            for &n in &[1usize, 2, 3, 15, 16, 17, 63, 64, 65, 128] {
+                let cursor = (next_u64() as usize) % len;
+                assert_eq!(
+                    bm.find_free_run(cursor, n),
+                    free_run(&taken, cursor, n),
+                    "step={step} cursor={cursor} n={n}"
+                );
+            }
+        }
     }
 }
