@@ -202,6 +202,12 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// List connected gamepads (SDL3, XInput, PlayStation HID, Switch HID) and optionally test rumble/LED.
+    Pads {
+        /// Run a short rumble & DualSense lightbar test on each detected pad.
+        #[arg(long)]
+        test: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -470,6 +476,10 @@ fn main() -> Result<()> {
             result
         }
         Command::Config => show_config(),
+        Command::Pads { test } => {
+            larp_hle::modules::gameinput::list_pads(test, &mut |line| println!("{line}"));
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]

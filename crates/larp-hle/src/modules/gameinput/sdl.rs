@@ -25,7 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,8 +36,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, ConnectedPad, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets,
-    PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, ConnectedPad, DOWN, GUIDE, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS,
+    Packets, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host,
+    lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -59,14 +60,16 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Guide (5) maps to host-only `GUIDE` (F10 toggle, masked out
+/// before title readings); touchpad click (20) maps to `VIEW`.
+const BUTTONS: [(c_int, u32); 16] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
     (3, Y), // north
     (4, VIEW),
-    (6, MENU), // start
+    (5, GUIDE), // Xbox Guide / PS / Home (host-only F10 toggle)
+    (6, MENU),  // start
     (7, LEFT_STICK),
     (8, RIGHT_STICK),
     (9, LEFT_SHOULDER),
@@ -75,6 +78,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -159,6 +163,10 @@ api! {
         get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
         get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
         get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+        get_gamepad_power_info: c"SDL_GetGamepadPowerInfo" => unsafe extern "C" fn(Gamepad, *mut c_int) -> c_int,
+        get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
+        get_gamepad_name_for_id: c"SDL_GetGamepadNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
+        get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
         send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
         set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
     }
@@ -264,35 +272,71 @@ struct Shared {
     rumble: Mutex<[Option<[u16; 4]>; PADS]>,
     /// Live connected physical controller kind ([`ConnectedPad as u8`]).
     pad_kind: AtomicU8,
+    /// Native PlayStation / Switch HID pad IDs filling empty SDL slots (`u64::MAX` = none).
+    ps_slot_ids: [AtomicU64; PADS],
 }
 
-/// The source: SDL's pads, the keyboard as with XInput.
+/// The source: SDL's pads plus native PlayStation & Switch HID pads filling empty slots.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    ps_cache: Vec<(u64, PadState)>,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
-            self.packets.gone(slot);
-            return None;
-        };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        if slot == 0 {
+            if super::playstation::mode() == super::playstation::Mode::Off {
+                self.ps_cache.clear();
+            } else {
+                super::playstation::pads_into(&mut self.ps_cache);
+            }
+            self.ps_cache.extend(super::switch::pads());
+        }
+        let pads = *lock(&self.shared.pads);
+        if let Some(pad) = pads[slot] {
+            self.shared.ps_slot_ids[slot].store(u64::MAX, Ordering::Relaxed);
+            self.packets.read(slot, pad.changes, pad.down, &pad.state);
+            return Some(pad.state);
+        }
+        let empty_before = (0..slot).filter(|&i| pads[i].is_none()).count();
+        if let Some(&(hid_id, hid_pad)) = self.ps_cache.get(empty_before) {
+            self.shared.ps_slot_ids[slot].store(hid_id, Ordering::Relaxed);
+            return Some(hid_pad);
+        }
+        self.shared.ps_slot_ids[slot].store(u64::MAX, Ordering::Relaxed);
+        self.packets.gone(slot);
+        None
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
 
-    /// Leaves the speeds for the thread, which owns SDL.
+    /// Routes rumble to native PlayStation HID for PS slots, ignores Switch HID slots,
+    /// and otherwise leaves speeds for the SDL thread.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, motors| lock(&shared.rumble)[slot] = Some(motors))
+        Box::new(move |slot, motors| {
+            let hid_id = shared.ps_slot_ids[slot].load(Ordering::Relaxed);
+            if hid_id >= super::switch::ID_BASE && hid_id != u64::MAX {
+                return;
+            }
+            if hid_id != u64::MAX {
+                super::playstation::rumble(hid_id, motors[0], motors[1]);
+                return;
+            }
+            lock(&shared.rumble)[slot] = Some(motors);
+        })
     }
 
     fn connected_pad(&self) -> ConnectedPad {
+        if self.ps_cache.iter().any(|(id, _)| *id < super::switch::ID_BASE) {
+            return ConnectedPad::PlayStation;
+        }
+        if self.ps_cache.iter().any(|(id, _)| *id >= super::switch::ID_BASE) {
+            return ConnectedPad::Nintendo;
+        }
         ConnectedPad::from_u8(self.shared.pad_kind.load(Ordering::Relaxed))
     }
 }
@@ -304,6 +348,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
         pad_kind: AtomicU8::new(ConnectedPad::None as u8),
+        ps_slot_ids: [const { AtomicU64::new(u64::MAX) }; PADS],
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -319,6 +364,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                ps_cache: Vec::new(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -340,6 +386,16 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        // When native PlayStation HID is active (`LARP_DS_HID != 0`), let our
+        // HID reader own PS4/PS5 so touchpad, adaptive triggers, lightbar and
+        // BT haptics work alongside SDL3 Xbox/Switch controllers.
+        if super::playstation::mode() != super::playstation::Mode::Off {
+            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_PS4".as_ptr(), c"0".as_ptr());
+            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_PS5".as_ptr(), c"0".as_ptr());
+        }
+        if super::switch::enabled() {
+            (api.set_hint)(c"SDL_JOYSTICK_HIDAPI_SWITCH".as_ptr(), c"0".as_ptr());
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -472,6 +528,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Last battery poll timestamp for `padcfg` HUD/F10 readout.
+    last_power_poll: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -491,6 +549,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        last_power_poll: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -512,6 +571,28 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.poll_power();
+    }
+
+    /// Publishes SDL gamepad battery info to `padcfg` every 5 s (`04-jaxe`).
+    fn poll_power(&mut self) {
+        if self.last_power_poll.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.last_power_poll = Some(Instant::now());
+        for (slot, pad) in self.pads.iter().enumerate() {
+            let info = pad.as_ref().map(|p| {
+                // SAFETY: open SDL gamepad on SDL's thread.
+                let kind = self.api.get_gamepad_type.map_or(0, |f| unsafe { f(p.gamepad) });
+                let mut pct: c_int = -1;
+                let state = self
+                    .api
+                    .get_gamepad_power_info
+                    .map_or(0, |f| unsafe { f(p.gamepad, &mut pct) });
+                (p.name.clone(), kind, state, pct)
+            });
+            super::padcfg::set_sdl_pad(slot, info);
+        }
     }
 
     /// Closes the pads that went, opens those that came.
@@ -801,6 +882,120 @@ fn pump() {
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+/// `larp pads [--test]` diagnostic listing (`05-larp-dilih`): reports SDL3 +
+/// XInput + native PlayStation/Switch HID controllers and optionally tests rumble/LED.
+pub(super) fn pads(test: bool, say: &mut dyn FnMut(&str)) {
+    const TYPE_PS4: c_int = 4;
+    const TYPE_PS5: c_int = 5;
+    let one_line = |s: &str| s.replace(['\r', '\n'], " ");
+    let type_word = |k: c_int| match k {
+        1 => "xbox360",
+        2 => "xboxone",
+        3 => "ps3",
+        4 => "ps4",
+        5 => "ps5",
+        6..=10 => "nintendo",
+        _ => "standard",
+    };
+    let settle = |api: &Api, time: Duration| {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            pump();
+            // SAFETY: SDL's call on this thread.
+            unsafe { (api.update_gamepads)() };
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+    match sdl() {
+        Ok((api, what)) => {
+            say(&format!("sdl {what}"));
+            settle(&api, Duration::from_millis(300));
+            let mut open = Vec::new();
+            for id in api.gamepads().unwrap_or_default() {
+                // SAFETY: id listed by SDL.
+                let gamepad = unsafe { (api.open_gamepad)(id) };
+                let name = if let Some(f) = api.get_gamepad_name_for_id {
+                    unsafe { text(f(id)) }
+                } else if !gamepad.is_null() {
+                    unsafe { text((api.get_gamepad_name)(gamepad)) }
+                } else {
+                    String::new()
+                };
+                let kind = if let Some(f) = api.get_gamepad_type_for_id {
+                    unsafe { f(id) }
+                } else if !gamepad.is_null() {
+                    api.get_gamepad_type.map_or(0, |f| unsafe { f(gamepad) })
+                } else {
+                    0
+                };
+                let link = match (!gamepad.is_null())
+                    .then(|| api.get_gamepad_connection_state.map(|f| unsafe { f(gamepad) }))
+                    .flatten()
+                {
+                    Some(1) => "sdl-usb",
+                    Some(2) => "sdl-bluetooth",
+                    _ => "sdl",
+                };
+                say(&format!("pad {} {link} {}", type_word(kind), one_line(&name)));
+                if !gamepad.is_null() {
+                    open.push((gamepad, kind, one_line(&name)));
+                }
+            }
+            if test {
+                for &(gamepad, kind, ref name) in &open {
+                    say(&format!("test {name}: rumble, heavy motor"));
+                    // SAFETY: open gamepad.
+                    unsafe { (api.rumble_gamepad)(gamepad, u16::MAX, 0, 600) };
+                    settle(&api, Duration::from_millis(500));
+                    say(&format!("test {name}: rumble, light motor"));
+                    unsafe { (api.rumble_gamepad)(gamepad, 0, u16::MAX, 600) };
+                    settle(&api, Duration::from_millis(500));
+                    unsafe { (api.rumble_gamepad)(gamepad, 0, 0, 0) };
+                    say(&format!("test {name}: rumble off"));
+                    if (kind == TYPE_PS4 || kind == TYPE_PS5)
+                        && let Some(set_led) = api.set_gamepad_led
+                    {
+                        for (cname, [r, g, b]) in [
+                            ("magenta", [0xF3, 0x30, 0xD9]),
+                            ("red", [0xFF, 0x00, 0x00]),
+                            ("blue", [0x00, 0x00, 0xFF]),
+                            ("white", [0xFF, 0xFF, 0xFF]),
+                        ] {
+                            say(&format!("test {name}: light bar {cname}"));
+                            unsafe { set_led(gamepad, r, g, b) };
+                            settle(&api, Duration::from_millis(500));
+                        }
+                        unsafe { set_led(gamepad, 0x00, 0x00, 0x40) };
+                    }
+                }
+            }
+            for (gamepad, _, _) in open {
+                // SAFETY: opened above.
+                unsafe { (api.close_gamepad)(gamepad) };
+            }
+            // SAFETY: initialized above.
+            unsafe { (api.quit)() };
+        }
+        Err(why) => {
+            say(&format!("sdl missing {}", one_line(&why)));
+            for slot in host::xinput_slots() {
+                say(&format!("pad xboxone xinput XInput controller {}", slot + 1));
+            }
+        }
+    }
+    #[cfg(windows)]
+    for path in super::playstation::hid_paths() {
+        let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+        let link = if lower.contains("{00001124-") { "hid-bluetooth" } else { "hid-usb" };
+        match super::playstation::in_path(&lower) {
+            Some(super::playstation::Sony::DualSense) => say(&format!("pad ps5 {link} DualSense")),
+            Some(super::playstation::Sony::DualShock4) => say(&format!("pad ps4 {link} DualShock 4")),
+            None if super::switch::in_path(&lower) => say(&format!("pad nintendo {link} Switch Pro")),
+            None => {}
         }
     }
 }

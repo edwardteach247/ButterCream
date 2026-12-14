@@ -204,8 +204,10 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The settings file and pad remapping config before the hooks that read them.
+    let settings_file = larp_hle::runtime::title().settings_file();
+    larp_hle::modules::gameinput::padcfg::load(&settings_file);
+    larp_hle::settings::load(settings_file);
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if !larp_game::settings::title_lists(res.0, res.1) {
@@ -702,11 +704,18 @@ impl LoaderLock {
 fn auto_prompt_style() -> larp_game::prompts::Style {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
+    let style = if mode != ControlsMode::Mnk
+        && !gameinput::playstation_pad_present()
+        && gameinput::switch_pad_present()
+    {
+        larp_game::prompts::Style::Nintendo
+    } else {
+        pick_prompt_style(
+            mode,
+            gameinput::playstation_pad_present,
+            gameinput::xinput_pad_present,
+        )
+    };
     tracing::info!(
         controls = match mode {
             ControlsMode::Mnk => "mnk",

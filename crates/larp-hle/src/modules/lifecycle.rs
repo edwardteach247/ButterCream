@@ -391,6 +391,15 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    relaunch_without_env(args, Vec::new());
+}
+
+/// Starts `larp` again with `args`, stripping `remove_env` variables so the
+/// relaunched run re-reads settings files (`27-cnf-kittygasm ae21fca`).
+pub(crate) fn relaunch_without_env(
+    args: Vec<std::ffi::OsString>,
+    remove_env: Vec<&'static str>,
+) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -408,6 +417,9 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        for var in &remove_env {
+            command.env_remove(var);
+        }
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
@@ -488,6 +500,8 @@ pub fn run_orderly_shutdown_hooks() {
 fn end() {
     // Clear Safe Mode crash markers and other cleanup hooks before TerminateProcess.
     run_orderly_shutdown_hooks();
+    // Stop pad rumble / haptics / adaptive triggers cleanly before terminating.
+    super::gameinput::shutdown();
     // Wait out accepted async game-save commits before terminating (`01-vodka`).
     super::xgamesave::shutdown();
     // Compiled host pipelines kept for the next run.

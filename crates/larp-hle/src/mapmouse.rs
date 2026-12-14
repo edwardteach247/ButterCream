@@ -99,8 +99,14 @@ fn var_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
+/// Touchpad pan pixel scale fallback when `RAYCAST_OK` is false (`27-cnf-kittygasm`).
+const TOUCHPAD_MAP_PX: f32 = 960.0;
+
+static ON: LazyLock<bool> = LazyLock::new(|| {
+    (crate::modules::gameinput::mouse::mnk_enabled()
+        || crate::modules::gameinput::playstation_touchpad_map_enabled())
+        && !var_is("LARP_MAP_MOUSE", "0")
+});
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -869,6 +875,60 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         _ => {}
+    }
+}
+
+fn accumulate_touchpad_drag(slot: &mut Option<DragStep>, dnx: f32, dny: f32) {
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    let dx_px = (dnx * TOUCHPAD_MAP_PX).round() as i32;
+    let dy_px = (dny * TOUCHPAD_MAP_PX).round() as i32;
+    match slot.as_mut() {
+        Some(s) => {
+            s.cur_norm[0] = (s.cur_norm[0] + dnx).clamp(0.05, 0.95);
+            s.cur_norm[1] = (s.cur_norm[1] + dny).clamp(0.15, 0.95);
+            s.dx_px = s.dx_px.saturating_add(dx_px);
+            s.dy_px = s.dy_px.saturating_add(dy_px);
+        }
+        None => {
+            *slot = Some(DragStep {
+                prev_norm: [0.5, 0.5],
+                cur_norm: [(0.5 + dnx).clamp(0.05, 0.95), (0.5 + dny).clamp(0.15, 0.95)],
+                dx_px,
+                dy_px,
+            });
+        }
+    }
+}
+
+/// Queues a PlayStation capacitive touchpad pan delta (normalized viewport units)
+/// for the active world map camera (`27-cnf-kittygasm`).
+pub(crate) fn on_touchpad_drag(dnx: f32, dny: f32) {
+    if BASE.load(Ordering::Acquire) == 0 || !is_map_active() {
+        return;
+    }
+    if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
+        return;
+    }
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    accumulate_touchpad_drag(&mut lock(&DRAG_STEP), dnx, dny);
+}
+
+/// Queues a PlayStation capacitive touchpad pinch-zoom delta (`WM_MOUSEWHEEL`
+/// units, 120 = 1 notch) pivoted around screen center on the active world map.
+pub(crate) fn on_touchpad_zoom(delta: i32) {
+    if BASE.load(Ordering::Acquire) == 0 || delta == 0 || !is_map_active() {
+        return;
+    }
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    if ZOOM_OK.load(Ordering::Relaxed) {
+        let delta = if *WHEEL_INVERT { -delta } else { delta };
+        WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
     }
 }
 
