@@ -586,10 +586,21 @@ fn collect_divergent_callback_ops(
     (divergent_first_lanes, divergent_desc_loads)
 }
 
-struct Shared {
+struct Shared<'a> {
     phi_at: FxHashMap<Value, (usize, usize)>,
     readers: Readers,
     def_block: FxHashMap<Value, usize>,
+    params: FxHashMap<Value, (usize, u32)>,
+    descriptors: HashMap<(Site, bool), &'a Source>,
+    scalar: HashMap<Site, Address>,
+    exports: HashMap<Site, &'a Export>,
+    interps: HashMap<Site, &'a Interp>,
+    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    writes_uavs: bool,
+    uav_fenced: Option<HashSet<(usize, usize)>>,
+    left: Vec<crate::ir::Left>,
+    in_loop: Vec<bool>,
+    has_class_check: bool,
     color_outputs: [Option<usize>; 8],
     float_modes: Vec<FloatMode>,
     ieee: IeeeUses,
@@ -599,8 +610,8 @@ struct Shared {
     uniform_joins: std::cell::OnceCell<Option<UniformJoins>>,
 }
 
-impl Shared {
-    fn of(x: &Parts) -> Self {
+impl<'a> Shared<'a> {
+    fn of(x: &'a Parts<'a>) -> Self {
         let p = x.p;
         let mut phi_at = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -618,6 +629,45 @@ impl Shared {
             }
             def_block.extend(block.phis.iter().map(|phi| (phi.value, b)));
         }
+        let params: FxHashMap<Value, (usize, u32)> =
+            x.res.params.iter().map(|&(v, param, d)| (v, (param, d))).collect();
+        let descriptors: HashMap<(Site, bool), &'a Source> = x
+            .res
+            .descriptors
+            .iter()
+            .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+            .collect();
+        let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+        let exports: HashMap<Site, &'a Export> = x.io.exports.iter().map(|e| (e.site, e)).collect();
+        let mut interps: HashMap<Site, &'a Interp> =
+            x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+        for (_, i) in &x.io.interps {
+            if let Interp::Interpolated { first, .. } = i {
+                for s in first {
+                    interps.entry(*s).or_insert(i);
+                }
+            }
+        }
+        let writes_uavs = p.blocks.iter().flat_map(|b| &b.insts).any(is_uav_write);
+        let uav_fenced = (writes_uavs && prune_uav_fences())
+            .then(|| analyze_barrier_uav_fences(p, &descriptors, &scalar, x.native));
+        let left = if crate::ir::gone_on() {
+            crate::ir::left(p)
+        } else {
+            Vec::new()
+        };
+        let in_loop = if matches!(x.native.io, StageIo::Cs(_)) && super::pingpong_exchange_enabled()
+        {
+            compute_in_loop_blocks(p)
+        } else {
+            vec![true; p.blocks.len()]
+        };
+        let has_class_check = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.name(),
+                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+            )
+        });
         let float_modes = float_modes(p);
         let ieee = if has_ieee_write {
             IeeeUses::find(p, &float_modes, &phi_at, &readers, true)
@@ -634,6 +684,17 @@ impl Shared {
             phi_at,
             readers,
             def_block,
+            params,
+            descriptors,
+            scalar,
+            exports,
+            interps,
+            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            writes_uavs,
+            uav_fenced,
+            left,
+            in_loop,
+            has_class_check,
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             float_modes,
             ieee,
@@ -1724,20 +1785,23 @@ fn direct_budget(stage: HwStage) -> u32 {
     }
 }
 
-fn lower_with_ieee(parts: &Parts, shared: &Shared, ieee: &IeeeUses) -> Result<Lowered, ShaderError> {
+fn lower_with_ieee<'a>(
+    parts: &'a Parts<'a>,
+    shared: &'a Shared<'a>,
+    ieee: &IeeeUses,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let need_rv = RV_ASKED.get();
     let want_direct = !LISTS.get() && direct_views();
     let mut candidates = if need_rv || want_direct {
-        let scalar: HashMap<Site, Address> = parts.res.scalar.iter().copied().collect();
         if need_rv {
-            let free = LISTS.get() || direct_candidates_of(parts, &scalar, true).is_empty();
+            let free = LISTS.get() || direct_candidates_of(parts, &shared.scalar, true).is_empty();
             RV_FREE.set(RV_FREE.get() && free);
             RV_LOWERED.set(true);
         }
         if want_direct {
-            direct_candidates_of(parts, &scalar, false)
+            direct_candidates_of(parts, &shared.scalar, false)
         } else {
             Vec::new()
         }
@@ -1931,6 +1995,11 @@ pub(super) struct Readers {
     pub(super) insts: FxHashMap<Value, Vec<Site>>,
     /// The descriptors built from what a load loads.
     taken: HashMap<Site, HashSet<Site>>,
+    /// Resource-descriptor `(use_site, first)` entries keyed by descriptor load site
+    /// (`30-port-gellhorn`, GPL-3.0; avoids linear scans over `res.descriptors`).
+    loaded_uses: FxHashMap<Site, Vec<(Site, u8)>>,
+    /// Descriptor load sites consumed by at least one `Role::Sampler` descriptor.
+    sampler_loads: HashSet<Site>,
 }
 
 impl Readers {
@@ -1943,6 +2012,8 @@ impl Readers {
             phis: FxHashMap::default(),
             insts: FxHashMap::default(),
             taken: HashMap::new(),
+            loaded_uses: FxHashMap::default(),
+            sampler_loads: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -1957,9 +2028,24 @@ impl Readers {
             }
         }
         for d in &res.descriptors {
+            let mut seen_res_loads: Vec<Site> = Vec::new();
             for leaf in d.source.leaves() {
-                if let Source::Loaded { load, .. } | Source::Fetched { load, .. } = leaf {
-                    r.taken.entry(*load).or_default().insert(d.site);
+                match *leaf {
+                    Source::Loaded { load, first } => {
+                        r.taken.entry(load).or_default().insert(d.site);
+                        if d.role == Role::Resource {
+                            if !seen_res_loads.contains(&load) {
+                                seen_res_loads.push(load);
+                                r.loaded_uses.entry(load).or_default().push((d.site, first));
+                            }
+                        } else if d.role == Role::Sampler {
+                            r.sampler_loads.insert(load);
+                        }
+                    }
+                    Source::Fetched { load, .. } => {
+                        r.taken.entry(load).or_default().insert(d.site);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1972,6 +2058,8 @@ impl Readers {
             phis: FxHashMap::default(),
             insts: FxHashMap::default(),
             taken: HashMap::new(),
+            loaded_uses: FxHashMap::default(),
+            sampler_loads: HashSet::new(),
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for phi in &block.phis {
@@ -2087,7 +2175,7 @@ struct PendingSlotWord {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
-    shared: &'a Shared,
+    shared: &'a Shared<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: FxHashMap<Value, Why>,
     vals: FxHashMap<Value, Val>,
@@ -2116,7 +2204,7 @@ struct Lower<'a> {
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
-    params: FxHashMap<Value, (usize, u32)>,
+    params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table places the code moves halves through
@@ -2139,10 +2227,10 @@ struct Lower<'a> {
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
-    scalar: HashMap<Site, Address>,
-    exports: HashMap<Site, &'a Export>,
-    interps: HashMap<Site, &'a Interp>,
+    descriptors: &'a HashMap<(Site, bool), &'a Source>,
+    scalar: &'a HashMap<Site, Address>,
+    exports: &'a HashMap<Site, &'a Export>,
+    interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -2175,7 +2263,7 @@ struct Lower<'a> {
     /// observe a prior UAV write AND have a reachable subsequent memory access
     /// (`LARP_PRUNE_UAV_FENCES`, default ON). `None` when disabled or when
     /// `!writes_uavs`.
-    uav_fenced: Option<HashSet<(usize, usize)>>,
+    uav_fenced: &'a Option<HashSet<(usize, usize)>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2254,7 +2342,7 @@ struct Lower<'a> {
     /// Per IR block: true iff the block lies on any CFG cycle (SCC size > 1 or self-loop),
     /// computed via exact Tarjan SCC so single-use ping-pong LDS banks are sound even on
     /// irreducible CFGs (`LARP_PINGPONG_EXCHANGE`).
-    in_loop: Vec<bool>,
+    in_loop: &'a [bool],
     /// Pre-reserved single-use non-loop ping-pong exchange banks past bank 0:
     /// `(next_bank, end_bank, bank_stride_dwords)`. Bank `k` (`1 <= k < end_bank`) sits at
     /// `pair + k * bank_stride_dwords` and needs only ONE `group_sync` (no trailing sync).
@@ -2271,7 +2359,7 @@ struct Lower<'a> {
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
-    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -2337,7 +2425,7 @@ struct Lower<'a> {
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
     /// here. See [`Self::gone`].
-    left: Vec<crate::ir::Left>,
+    left: &'a [crate::ir::Left],
     /// Per IR block: the innermost of `left` whose region holds it.
     inner: Vec<Option<usize>>,
     /// Per IR block: the way a wave with no lane left takes at its branch
@@ -2358,7 +2446,7 @@ struct Lower<'a> {
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
-    every: Option<Vec<bool>>,
+    every: Option<&'a [bool]>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
@@ -6246,7 +6334,7 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
-        shared: &'a Shared,
+        shared: &'a Shared<'a>,
         ieee: &'a IeeeUses,
         bad: &'a HashMap<Value, Why>,
         ask: &'a HashSet<usize>,
@@ -6282,16 +6370,7 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(is_uav_write);
-        let descriptors: HashMap<(Site, bool), &Source> = x
-            .res
-            .descriptors
-            .iter()
-            .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-            .collect();
-        let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
-        let uav_fenced = (writes_uavs && prune_uav_fences())
-            .then(|| analyze_barrier_uav_fences(p, &descriptors, &scalar, x.native));
+        let writes_uavs = shared.writes_uavs;
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -6312,12 +6391,7 @@ impl<'a> Lower<'a> {
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
         let mut gone_pp: (u32, u32, u32) = (1, 1, 0);
-        let in_loop = if matches!(x.native.io, StageIo::Cs(_)) && super::pingpong_exchange_enabled()
-        {
-            compute_in_loop_blocks(p)
-        } else {
-            vec![true; p.blocks.len()]
-        };
+        let in_loop = &shared.in_loop[..];
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes().max(super::by_hash::lds_bytes(&x.native.code).unwrap_or(0)) / 4;
@@ -6384,7 +6458,7 @@ impl<'a> Lower<'a> {
                     }
                     let every = match &alike {
                         Some(a) => Some(a.all.clone()),
-                        None => all_lane_blocks(x.st),
+                        None => shared.whole_blocks(x.st).map(<[bool]>::to_vec),
                     };
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
@@ -6564,7 +6638,7 @@ impl<'a> Lower<'a> {
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
-            let left_now = if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() };
+            let left_now = &shared.left;
             if group > 32 && !left_now.is_empty() {
                 let bank_stride = group.div_ceil(32);
                 gone_slot = Some(s.lds_dwords);
@@ -6680,12 +6754,7 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let has_class_check = shared.has_class_check;
         Lower {
             s,
             x,
@@ -6707,7 +6776,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            params: &shared.params,
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
@@ -6717,24 +6786,10 @@ impl<'a> Lower<'a> {
             direct,
             halves_only: Default::default(),
             samplers: Vec::new(),
-            descriptors,
-            scalar,
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                for (_, i) in &x.io.interps {
-                    if let Interp::Interpolated { first, .. } = i {
-                        for s in first {
-                            m.entry(*s).or_insert(i);
-                        }
-                    }
-                }
-                m
-            },
+            descriptors: &shared.descriptors,
+            scalar: &shared.scalar,
+            exports: &shared.exports,
+            interps: &shared.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
             composite_strides: HashMap::new(),
@@ -6747,7 +6802,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
-            uav_fenced,
+            uav_fenced: &shared.uav_fenced,
             src0: None,
             console_lanes,
             split_lds,
@@ -6787,7 +6842,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: &shared.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -6818,13 +6873,13 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
-            every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
+            every: if shared.left.is_empty() { None } else { shared.whole_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
-            left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
+            left: &shared.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
             gone: HashMap::new(),
@@ -10932,7 +10987,7 @@ impl<'a> Lower<'a> {
         }
         let p = self.x.p;
         let offset = |b: usize| p.blocks[b].insts.last().map_or(p.blocks[b].offset, |i| i.machine.offset);
-        for site in &self.left {
+        for site in self.left {
             // No lane wakes in the region that was not in EXEC at the branch (what a
             // whole-wave section does to every lane is not seen outside it), and the
             // region hands on no such lane.
@@ -13619,16 +13674,13 @@ impl<'a> Lower<'a> {
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
         let uses = |of: Site| {
-            x.res
-                .descriptors
+            self.readers
+                .loaded_uses
+                .get(&of)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
                 .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
+                .copied()
         };
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
@@ -13733,12 +13785,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
+            let sampler = self.readers.sampler_loads.contains(&site);
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
@@ -19339,8 +19386,7 @@ impl<'a> Lower<'a> {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
-                    // unit wide). The level they select is taken from the
-                    // longer of the two, in texels, and sampled directly.
+                    // unit wide).
                     // shortcut: no anisotropic filtering for these samples
                     // (the longer axis alone decides the level).
                     let mut len = [fu; 2];
@@ -19355,27 +19401,36 @@ impl<'a> Lower<'a> {
                         *slot = self.unary(24, sum); // square root
                     }
                     let longer = self.binary(35, len[0], len[1]); // maximum
-                    let i32t = self.s.t.i32;
-                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                    let z = self.s.m.i32(0);
-                    let d = self
-                        .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                    let width = self.s.m.extract(c, d, 0);
-                    let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
-                    let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
-                    // length of 0 gives minus infinity, which the sampler
-                    // clamps to level 0. Respect `_cl` mip clamp (`#3832`).
-                    let lod = self.unary(23, texels);
-                    let lod = if has_cl {
-                        self.binary(35, lod, clamp)
+                    if has_cl {
+                        // With `_cl` LOD clamp, emit `sampleGrad.f32` directly using
+                        // tangent-plane face gradients (`03-gimzzy` `b64ac7a` /
+                        // `fixafail/Legend`, GPL-3.0) so sampler LOD bias applies in
+                        // the exact hardware order relative to the clamp.
+                        let face_raw = addr_packed(self, coord_base, 2)?;
+                        let face = to_float(self, face_raw);
+                        let grads = self.cube_lod_gradients(face, longer);
+                        args.extend(&os);
+                        args.extend(grads);
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
                     } else {
-                        lod
-                    };
-                    args.extend(&os);
-                    args.push(lod);
-                    Some(("sampleLevel.f32", 62))
+                        let i32t = self.s.t.i32;
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let z = self.s.m.i32(0);
+                        let d = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                        let width = self.s.m.extract(c, d, 0);
+                        let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
+                        let texels = self.s.m.bin(c, Bin::Mul, longer, width);
+                        // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
+                        // length of 0 gives minus infinity, which the sampler
+                        // clamps to level 0.
+                        let lod = self.unary(23, texels);
+                        args.extend(&os);
+                        args.push(lod);
+                        Some(("sampleLevel.f32", 62))
+                    }
                 }
                 63 => {
                     let mut g = vec![fu; 6];
@@ -19673,6 +19728,29 @@ impl<'a> Lower<'a> {
             }
         }
         saw_int
+    }
+
+    /// Orthogonal 3D direction gradients on the cube face `face` (`0..=5`) whose
+    /// projected face-space gradient magnitude equals `length` (`03-gimzzy` `b64ac7a`
+    /// / `fixafail/Legend`, GPL-3.0). Since `cube_direction` maps `[1,2] -> [-1,1]`
+    /// (width 2), a face-space step `length` equals direction step `d = 2 * length`
+    /// along the two tangent axes of the face.
+    fn cube_lod_gradients(&mut self, face: V, length: V) -> [V; 6] {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let four = self.s.m.f32(4.0f32.to_bits());
+        let d = self.s.m.bin(c, Bin::Mul, length, two);
+        let is_x = self.s.m.cmp(c, pred::OLT, face, two);
+        let is_xy = self.s.m.cmp(c, pred::OLT, face, four);
+        [
+            self.s.m.select(c, is_x, zero, d),
+            self.s.m.select(c, is_x, d, zero),
+            zero,
+            zero,
+            self.s.m.select(c, is_xy, zero, d),
+            self.s.m.select(c, is_xy, d, zero),
+        ]
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -21075,24 +21153,59 @@ impl<'a> Lower<'a> {
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
         const MAX_KNOWN: usize = 4;
+        /// Stack-allocated subset-dominance visited set for `live_edges`
+        /// (`30-port-gellhorn`, GPL-3.0): checks all `2^n <= 16` subsets of
+        /// sorted deduplicated conditions in O(1) hash lookups instead of
+        /// linearly scanning `Vec<Vec<(Bool, bool)>>`.
+        struct Walked<C> {
+            seen: FxHashMap<(Value, [Option<C>; MAX_KNOWN]), ()>,
+        }
+        impl<C: Copy + Eq + Ord + std::hash::Hash> Walked<C> {
+            fn first(&mut self, v: Value, known: &[C]) -> bool {
+                let mut norm = [None; MAX_KNOWN];
+                let mut n = 0usize;
+                for &c in known {
+                    if !norm[..n].contains(&Some(c)) {
+                        norm[n] = Some(c);
+                        n += 1;
+                    }
+                }
+                norm[..n].sort_unstable();
+                for mask in 0u32..(1u32 << n) {
+                    let mut sub = [None; MAX_KNOWN];
+                    let mut k = 0usize;
+                    for (bit, &item) in norm[..n].iter().enumerate() {
+                        if (mask >> bit) & 1 != 0 {
+                            sub[k] = item;
+                            k += 1;
+                        }
+                    }
+                    if self.seen.contains_key(&(v, sub)) {
+                        return false;
+                    }
+                }
+                self.seen.insert((v, norm), ());
+                true
+            }
+        }
         let (p, st) = (self.x.p, self.x.st);
         let mut roots: Vec<Value> = self.read_phis.iter().copied().collect();
         roots.sort_unstable_by_key(|v| v.0);
         let mut work: std::collections::VecDeque<(Value, Vec<(Bool, bool)>)> =
             roots.into_iter().map(|v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut walked = Walked::<(Bool, bool)> {
+            seen: FxHashMap::default(),
+        };
         let mut meets = crate::structure::Meets::default();
         while let Some((v, known)) = work.pop_front() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            let done = seen.entry(v).or_default();
-            // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            // Known of fewer lanes than before (any subset already walked): nothing new is live.
+            if !walked.first(v, &known) {
                 continue;
             }
-            done.push(known.clone());
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;

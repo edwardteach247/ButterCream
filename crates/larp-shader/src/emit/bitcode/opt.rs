@@ -118,6 +118,9 @@ pub const JUMPS_ALL: u32 = 0x800_0000;
 /// Duplicate side-entered loop tail joins into predecessors with 1/8 size-budget rollback
 /// (`Module::tails`, `17-revive` / `Edynu`).
 pub const TAILS: u32 = 0x1000_0000;
+/// Loop-invariant code motion decoupled from [`REUSE`] with a cross-round per-loop hoist cap
+/// (`17-revive` `b38a8d5`, GPL-3.0; bit `0x2000_0000` to avoid colliding with `IDIOMS = 1024`).
+pub const LICM: u32 = 0x2000_0000;
 /// The passes over the module (default-enabled set).
 pub const MODULE: u32 = DEAD
     | FOLD
@@ -132,9 +135,43 @@ pub const MODULE: u32 = DEAD
     | DOM_LOADS
     | FINITE_MUL
     | JUMPS
-    | TAILS;
+    | TAILS
+    | LICM;
 /// Every default-enabled pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+/// True if `bits` encodes an IEEE-754 binary32 signaling NaN (`17-revive` `c443420`).
+#[inline]
+fn is_snan_f32(bits: u32) -> bool {
+    bits & 0x7fc0_0000 == 0x7f80_0000 && bits & 0x003f_ffff != 0
+}
+
+/// Evaluates an LLVM/DXIL float comparison predicate `p` on `x` and `y`,
+/// optionally flushing IEEE subnormals to signed zero (`17-revive` `c443420`).
+#[inline]
+fn float_cmp_holds(p: u8, x: u32, y: u32, flush: bool) -> bool {
+    let decode = |b: u32| {
+        let f = f32::from_bits(b);
+        if flush && f.is_subnormal() {
+            if b & 0x8000_0000 != 0 { -0.0 } else { 0.0 }
+        } else {
+            f
+        }
+    };
+    let (x, y) = (decode(x), decode(y));
+    if x.is_nan() || y.is_nan() {
+        p & 8 != 0
+    } else {
+        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+    }
+}
+
+/// Result of analyzing a `select(c, +0.0, x * y)` (`v_mul_legacy_f32`) guard.
+enum LegacyGuard {
+    Keep,
+    Product,
+    Only(V),
+}
 
 /// Structural metadata supplied by `Shader::finish` to D2 & profile module passes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -863,6 +900,7 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             // Keep the dominator tree across rounds until a pass changes the CFG.
             let mut tree = None;
+            let mut hoisted_per_loop: FxHashMap<usize, usize> = FxHashMap::default();
             for _ in 0..6 {
                 let mut changed = false;
                 let mut cfg_changed = false;
@@ -883,6 +921,10 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
+                    changed |= self.branch_on_plain_conditions();
+                    if passes & IDIOMS != 0 {
+                        changed |= self.retype_float_joins();
+                    }
                     let pruned = self.prune();
                     cfg_changed |= pruned;
                     changed |= pruned;
@@ -901,18 +943,16 @@ impl Module {
                     }
                     changed |= self.coalesce_raw_loads();
                 }
-                if passes & REUSE != 0 {
-                    if cfg.licm != LicmMode::None {
-                        let old_blocks = self.blocks.len();
-                        let hoisted = self.hoist_loop_invariant(cfg.licm);
-                        if self.blocks.len() != old_blocks {
-                            cfg_changed = true;
-                        }
-                        changed |= hoisted;
+                if passes & LICM != 0 && cfg.licm != LicmMode::None {
+                    let old_blocks = self.blocks.len();
+                    let hoisted = self.hoist_loop_invariant(cfg.licm, &mut hoisted_per_loop);
+                    if self.blocks.len() != old_blocks {
+                        cfg_changed = true;
                     }
-                    if cfg.hoist_heap_handles {
-                        changed |= self.hoist_heap_handles();
-                    }
+                    changed |= hoisted;
+                }
+                if passes & REUSE != 0 && cfg.hoist_heap_handles {
+                    changed |= self.hoist_heap_handles();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
@@ -954,7 +994,7 @@ impl Module {
             let _ = self.fold_simple_diamonds();
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            self.retype_float_joins();
+            let _ = self.retype_float_joins();
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
             }
@@ -3767,7 +3807,8 @@ impl Module {
         match self.consts[c as usize].1 {
             Const::Int(bits)
                 if self.types[to.0 as usize] == TypeDef::Float
-                    && self.int_bits(from) == Some(32) =>
+                    && self.int_bits(from) == Some(32)
+                    && !is_snan_f32(bits as u32) =>
             {
                 Some(self.f32(bits as u32))
             }
@@ -3783,6 +3824,83 @@ impl Module {
             return None;
         };
         (self.f32_value(zero) == Some(0.0)).then_some(x)
+    }
+
+    /// [`FOLD`]: rewrites `CondBr(xor c, true, t, f)` -> `CondBr(c, f, t)`
+    /// (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`, GPL-3.0).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            if let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term
+                && t != f
+            {
+                let mut flipped = false;
+                while let Some(inner) = self.bool_not(c) {
+                    c = inner;
+                    std::mem::swap(&mut t, &mut f);
+                    flipped = true;
+                }
+                if flipped {
+                    self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Returns the non-constant operand if `(a, b)` tests a float against `±0.0`.
+    fn zero_tested(&self, a: V, b: V) -> Option<V> {
+        if self.f32_value(b) == Some(0.0) {
+            Some(a)
+        } else if self.f32_value(a) == Some(0.0) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    /// Conservative D3D-ULP simplification of `select(c, +0.0, x * y)` (`v_mul_legacy_f32`
+    /// zero-guard, `17-revive` `6583831`, GPL-3.0). Preserves exact IEEE sign-of-zero
+    /// and `0 * Inf/NaN` semantics (strictly excludes unsound `host_fast` transforms).
+    fn legacy_mul_guard(&self, c: V, x: V, y: V) -> LegacyGuard {
+        let test_of = |cond: V| -> Option<V> {
+            let &Op::Cmp(pred::OEQ, a, b) = self.op_of(cond)? else {
+                return None;
+            };
+            self.zero_tested(a, b)
+        };
+        let both_nonneg_finite = || {
+            self.is_provably_finite_f32(x)
+                && self.is_strict_nonneg_f32(x)
+                && self.is_provably_finite_f32(y)
+                && self.is_strict_nonneg_f32(y)
+        };
+        if let Some(tested) = test_of(c)
+            && (tested == x || tested == y)
+        {
+            if self.is_provably_nonzero_finite_f32(tested) || both_nonneg_finite() {
+                return LegacyGuard::Product;
+            }
+            return LegacyGuard::Keep;
+        }
+        if let Some(&Op::Bin(Bin::Or, l, r)) = self.op_of(c)
+            && let (Some(tl), Some(tr)) = (test_of(l), test_of(r))
+            && ((tl == x && tr == y) || (tl == y && tr == x))
+        {
+            let l_nz = self.is_provably_nonzero_finite_f32(tl);
+            let r_nz = self.is_provably_nonzero_finite_f32(tr);
+            if (l_nz && r_nz) || both_nonneg_finite() {
+                return LegacyGuard::Product;
+            }
+            if l_nz {
+                return LegacyGuard::Only(r);
+            }
+            if r_nz {
+                return LegacyGuard::Only(l);
+            }
+        }
+        LegacyGuard::Keep
     }
 
     fn binary_i32_operands(&self, op: &Op, opcode: i64) -> Option<(V, V)> {
@@ -4126,7 +4244,7 @@ impl Module {
     /// VGPRs carry float bits through chains of selects and phis, including
     /// back edges. Retype a connected set of joins together when all of its
     /// inputs are float bits and its only external uses cast back to float.
-    fn retype_float_joins(&mut self) {
+    fn retype_float_joins(&mut self) -> bool {
         let (float, i32t) = (self.float(), self.int(32));
         let instructions = || {
             self.blocks
@@ -4140,7 +4258,7 @@ impl Module {
             })
             .collect();
         if joins.is_empty() {
-            return;
+            return false;
         }
         let mut index = vec![None; self.insts.len()];
         for (n, &i) in joins.iter().enumerate() {
@@ -4159,9 +4277,14 @@ impl Module {
                         neighbors[n].push(m);
                         neighbors[m].push(n);
                     }
-                } else if !matches!(v, V::Const(_))
-                    && !matches!(self.op_of(v), Some(&Op::Cast(Cast::Bitcast, f))
-                        if self.type_of(f) == float)
+                } else if let V::Const(c) = v {
+                    // Reject sNaN integer constants (`17-revive` `c443420` + `d50cb59`):
+                    // `fold_bitcast` refuses sNaN so retyping must block the join component.
+                    if matches!(self.consts[c as usize].1, Const::Int(bits) if is_snan_f32(bits as u32)) {
+                        blocked[n] = true;
+                    }
+                } else if !matches!(self.op_of(v), Some(&Op::Cast(Cast::Bitcast, f))
+                    if self.type_of(f) == float)
                 {
                     blocked[n] = true;
                 }
@@ -4224,10 +4347,12 @@ impl Module {
                 repl[cast as usize] = Some(V::Inst(joins[n]));
             }
         }
+        let mut converted = false;
         for (n, &i) in joins.iter().enumerate() {
             if !convert[n] {
                 continue;
             }
+            converted = true;
             let mut op = self.insts[i as usize].op.clone();
             let mut input = |v: V| {
                 if join_index(v).is_some() {
@@ -4248,7 +4373,10 @@ impl Module {
             }
             self.insts[i as usize] = super::Inst { ty: float, op };
         }
-        self.rewrite_values(&repl);
+        if converted {
+            self.rewrite_values(&repl);
+        }
+        converted
     }
 
     /// A conservative bound for integer address expressions. Stop at unknown
@@ -4898,25 +5026,31 @@ impl Module {
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
-                // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
+                // whether its constant factor is zero). Only fold when both
+                // IEEE subnormal preservation and FTZ agree (`17-revive` `c443420`).
+                if let (V::Const(x), V::Const(y)) = (a, b)
+                    && let (Const::Float(xb), Const::Float(yb)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                {
+                    let holds = float_cmp_holds(p, *xb, *yb, false);
+                    if holds != float_cmp_holds(p, *xb, *yb, true) {
+                        return None;
+                    }
+                    return Some(self.bool(holds));
+                }
+                // Strict D3D-ULP value-range fold (`17-revive` `6583831`): a value
+                // provably finite and bounded away from zero can never equal `±0.0`.
+                if let Some(x) = self.zero_tested(a, b)
+                    && self.is_provably_nonzero_finite_f32(x)
+                {
+                    if p == pred::OEQ {
+                        return Some(self.bool(false));
+                    }
+                    if p == pred::UNE {
+                        return Some(self.bool(true));
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -5087,16 +5221,44 @@ impl Module {
                 }
                 if self.int_bits(ty) == Some(32)
                     && let V::Inst(ci) = c
-                    && let Op::Cmp(p, x, kv) = self.insts[ci as usize].op
-                    && let Some((32, k)) = self.int_k(kv)
+                    && let Op::Cmp(p, lhs, rhs) = self.insts[ci as usize].op
                 {
-                    let is_umin_k = match p {
-                        pred::IUGE | pred::IUGT => t == kv && f == x,
-                        pred::IULT | pred::IULE => t == x && f == kv,
-                        _ => false,
+                    let clamp = if let Some((32, k)) = self.int_k(rhs) {
+                        let ok = match p {
+                            pred::IUGE | pred::IUGT => t == rhs && f == lhs,
+                            pred::IULT | pred::IULE => t == lhs && f == rhs,
+                            _ => false,
+                        };
+                        ok.then_some((lhs, k))
+                    } else if let Some((32, k)) = self.int_k(lhs) {
+                        let ok = match p {
+                            pred::IULE | pred::IULT => t == lhs && f == rhs,
+                            pred::IUGT | pred::IUGE => t == rhs && f == lhs,
+                            _ => false,
+                        };
+                        ok.then_some((rhs, k))
+                    } else {
+                        None
                     };
-                    if is_umin_k && u64::from(self.u32_upper_bound(x, 4)) <= k {
+                    if let Some((x, k)) = clamp
+                        && u64::from(self.u32_upper_bound(x, 4)) <= k
+                    {
                         return Some(x);
+                    }
+                }
+                // Strict D3D-ULP `v_mul_legacy_f32` guard simplification (`17-revive` `6583831`):
+                // `select(c, +0.0, x * y)` drops dead zero-tests without touching sign-of-zero
+                // or `0 * Inf/NaN` semantics.
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && matches!(t, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
+                    && let Some(&Op::Bin(Bin::Mul, x, y)) = self.op_of(f)
+                {
+                    match self.legacy_mul_guard(c, x, y) {
+                        LegacyGuard::Keep => {}
+                        LegacyGuard::Product => return Some(f),
+                        LegacyGuard::Only(z) => {
+                            (c, inner) = (z, true);
+                        }
                     }
                 }
                 if self.int_bits(ty) == Some(1) && self.int_bits(self.type_of(c)) == Some(1) {
@@ -6775,8 +6937,10 @@ impl Module {
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
-            let (a, b) = (kinds[i as usize], kinds[f as usize]);
-            a != 0 && b != 0 && a != b
+            let (Some(&a), Some(&b)) = (kinds.get(i as usize), kinds.get(f as usize)) else {
+                return false;
+            };
+            a != 0 && b != 0 && a | b != a && a | b != b
         };
         let effects = self.effects();
         let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
@@ -8319,10 +8483,16 @@ impl Module {
         ok
     }
 
-    /// [`REUSE`]: hoists pure loop-invariant instructions (handles, annotations,
+    /// [`LICM`]: hoists pure loop-invariant instructions (handles, annotations,
     /// cbuffer/immutable-table loads, invariant address arithmetic) out of
-    /// natural loops into their single unconditional preheader.
-    fn hoist_loop_invariant(&mut self, mode: LicmMode) -> bool {
+    /// natural loops into their single unconditional preheader, capped across
+    /// all fixpoint rounds (`17-revive` `b38a8d5`, GPL-3.0).
+    fn hoist_loop_invariant(
+        &mut self,
+        mode: LicmMode,
+        hoisted_per_loop: &mut FxHashMap<usize, usize>,
+    ) -> bool {
+        const MAX_HOIST_PER_LOOP: usize = 96;
         let n = self.blocks.len();
         if mode == LicmMode::None || n == 0 {
             return false;
@@ -8403,13 +8573,24 @@ impl Module {
                     .collect();
                 let mut hoisted = Vec::new();
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
+                let cap = if high_pressure {
+                    MAX_HIGH_PRESSURE_HOIST
+                } else {
+                    MAX_HOIST_PER_LOOP
+                };
+                let already = *hoisted_per_loop.get(&h).unwrap_or(&0);
+                if already >= cap {
+                    continue;
+                }
                 for &b in &loop_blocks {
                     let in_header = b == h;
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        let allow = if high_pressure {
-                            if !in_header || hoisted.len() >= MAX_HIGH_PRESSURE_HOIST {
+                        let allow = if already + hoisted.len() >= cap {
+                            false
+                        } else if high_pressure {
+                            if !in_header {
                                 false
                             } else if self.class(&effects, id) != Effect::Pure {
                                 false
@@ -8493,6 +8674,7 @@ impl Module {
                 if !hoisted.is_empty()
                     && let Some(ph) = preheader
                 {
+                    *hoisted_per_loop.entry(h).or_insert(0) += hoisted.len();
                     self.blocks[ph].body.extend(hoisted);
                 }
             }
@@ -8991,7 +9173,8 @@ impl Module {
         for (id, inst) in self.insts.iter().enumerate() {
             if let Op::Call(f, args) = &inst.op {
                 let name = self.funcs[*f as usize].name.as_str();
-                if ((name.starts_with("dx.op.waveReadLaneFirst.")
+                if ((!self.keep_first_lane
+                    && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args
                         .first()
                         .is_some_and(|&op| self.int_k(op) == Some((32, 118))))
@@ -9044,7 +9227,8 @@ impl Module {
                 {
                     repl[id] = Some(arg);
                     any_repl = true;
-                } else if name == "dx.op.createHandleFromHeap"
+                } else if !self.keep_non_uniform
+                    && name == "dx.op.createHandleFromHeap"
                     && !keep_nu[id]
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
@@ -12137,6 +12321,11 @@ impl Module {
                     map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
                 }
             }
+            for md in &mut self.mds {
+                if let MdDef::Value(_, v) = md {
+                    *v = resolve(&repl, *v);
+                }
+            }
         }
 
         any_changed
@@ -13370,11 +13559,11 @@ mod tests {
             m.terminate(entry, Term::CondBr(selector, above, below));
             let f = m.load(above, floats);
             let cast = m.cast(above, Cast::Bitcast, f, i32t);
-            let nan = m.i32(0xff80_0001);
+            let qnan = m.i32(0xffc0_0001);
             m.terminate(above, Term::Br(join));
             m.terminate(below, Term::Br(join));
             let p = m.phi(join, i32t);
-            m.set_phi(p, vec![(cast, above), (nan, below)]);
+            m.set_phi(p, vec![(cast, above), (qnan, below)]);
             let widened = m.cast(join, Cast::Bitcast, p, float);
             m.store(join, floats, widened);
             if integer_use {
@@ -13387,7 +13576,7 @@ mod tests {
             };
             if integer_use {
                 assert_eq!(m.type_of(p), i32t);
-                assert_eq!(incoming, &[(cast, above), (nan, below)]);
+                assert_eq!(incoming, &[(cast, above), (qnan, below)]);
                 assert!(m.blocks[above].body.iter().any(|&i| V::Inst(i) == cast));
                 assert!(m.blocks[join].body.iter().any(|&i| V::Inst(i) == widened));
             } else {
@@ -13395,7 +13584,7 @@ mod tests {
                 assert_eq!(incoming[0], (f, above));
                 assert_eq!(
                     m.f32_value(incoming[1].0).map(f32::to_bits),
-                    Some(0xff80_0001)
+                    Some(0xffc0_0001)
                 );
                 assert!(!m.blocks[above].body.iter().any(|&i| V::Inst(i) == cast));
                 assert!(
@@ -14936,7 +15125,7 @@ mod pr3145_tests {
         m.call(other, writes, vec![beside, beside]);
         let after = m.bin(join, Bin::Add, x, y);
         m.call(join, writes, vec![after, after]);
-        m.optimise(REUSE);
+        m.optimise(REUSE | LICM);
         assert_eq!(stores(&m, then), [[top, side]]);
         assert_eq!(body(&m, then), 2);
         assert_eq!(body(&m, other), 2);
@@ -15243,7 +15432,7 @@ mod pr3145_tests {
             m.call(then, writes, vec![y, x]);
             let second = m.call(join, load, vec![op_load, h, x]);
             m.call(join, writes, vec![first, second]);
-            m.optimise(REUSE);
+            m.optimise(REUSE | LICM);
             assert_eq!(
                 stores(&m, join),
                 [vec![first, if expected_pure { first } else { second }]]
@@ -15473,7 +15662,7 @@ mod pr3145_tests {
         m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         m.terminate(exit, Term::Ret);
 
-        m.optimise(REUSE);
+        m.optimise(REUSE | LICM);
 
         let pre_calls: Vec<&str> = m.blocks[pre]
             .body
@@ -18061,6 +18250,126 @@ mod pr3145_tests {
             s.m.u32_range(rlf, &facts, 16, &mut Vec::new()),
             (0, 63),
             "waveReadLaneFirst must ignore per-lane branch upper bound and keep thread-group bound"
+        );
+    }
+
+    #[test]
+    fn wave7d_denormal_fcmp_snan_bitcast_and_branch_polarity() {
+        // 1. Subnormal fcmp: FTZ=false (0x1 != 0.0) disagrees with FTZ=true (0.0 == 0.0) -> must NOT fold!
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let sub = s.m.f32(1); // smallest positive subnormal
+        let zero = s.m.f32(0);
+        let cmp_sub = s.m.cmp(b, pred::OEQ, sub, zero);
+        // Normal constant comparison agrees under both FTZ modes -> folds to false.
+        let one = s.m.f32(1.0f32.to_bits());
+        let cmp_norm = s.m.cmp(b, pred::OEQ, one, zero);
+        // 2. sNaN bitcast i32->f32 must NOT fold (`0x7f80_0001`).
+        let snan_i = s.m.i32(0x7f80_0001);
+        let snan_f = s.m.cast(b, Cast::Bitcast, snan_i, s.t.f32);
+        // 3. `branch_on_plain_conditions`: CondBr(xor c, true, t, f) -> CondBr(c, f, t).
+        let t_blk = s.m.new_block();
+        let f_blk = s.m.new_block();
+        let b_true = s.m.bool(true);
+        let inv = s.m.bin(b, Bin::Xor, cmp_sub, b_true);
+        let ptr_f = s.m.global("out_f", s.t.f32, 3);
+        let ptr_i = s.m.global("out_i", s.t.i32, 3);
+        s.m.store(b, ptr_f, snan_f);
+        let k_norm = s.m.cast(b, Cast::ZExt, cmp_norm, s.t.i32);
+        s.m.store(b, ptr_i, k_norm);
+        s.m.terminate(b, Term::CondBr(inv, t_blk, f_blk));
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        s.m.store(t_blk, ptr_i, k1);
+        s.m.terminate(t_blk, Term::Ret);
+        s.m.store(f_blk, ptr_i, k2);
+        s.m.terminate(f_blk, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD);
+
+        assert!(
+            matches!(s.m.blocks[b].term, Some(Term::CondBr(c, t, f)) if c == cmp_sub && t == f_blk && f == t_blk),
+            "CondBr(xor cmp_sub, true, t, f) must keep un-folded subnormal cmp_sub and swap targets"
+        );
+        assert!(
+            matches!(s.m.op_of(snan_f), Some(Op::Cast(Cast::Bitcast, _))),
+            "sNaN bitcast i32->f32 must remain un-folded"
+        );
+        // Normal compare folded to false -> store zero.
+        assert!(
+            s.m.blocks[b].body.iter().any(|&id| matches!(
+                s.m.insts[id as usize].op,
+                Op::Store(p, v) if p == ptr_i && s.m.int_k(v) == Some((32, 0))
+            )),
+            "normal float compare 1.0 == 0.0 must fold to 0"
+        );
+    }
+
+    #[test]
+    fn wave7d_strict_ulp_value_range_folds_and_amd_guards() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let ptr_f = s.m.global("in_f", s.t.f32, 3);
+        let x = s.m.load(b, ptr_f);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        let eps = s.m.f32(1.0e-5f32.to_bits());
+        let pos = s.m.bin(b, Bin::Add, sat, eps); // in [1e-5, 1 + 1e-5] -> provably nonzero finite!
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let eq0 = s.m.cmp(b, pred::OEQ, pos, f0);
+        let prod = s.m.bin(b, Bin::Mul, pos, sat);
+        // select((pos == 0) || (sat == 0), +0.0, pos * sat): both finite & nonneg -> folds to prod!
+        let eq0_sat = s.m.cmp(b, pred::OEQ, sat, f0);
+        let any_z = s.m.bin(b, Bin::Or, eq0, eq0_sat);
+        let guard = s.m.select(b, any_z, f0, prod);
+        // Meanwhile `-1.0 * sat` keeps sign-of-zero guard if sat could be +0.0!
+        let neg1 = s.m.f32((-1.0f32).to_bits());
+        let neg_prod = s.m.bin(b, Bin::Mul, neg1, sat);
+        let neg_guard = s.m.select(b, eq0_sat, f0, neg_prod);
+
+        // AMD guards preserve waveReadLaneFirst and NonUniform when enabled.
+        let k5 = s.m.i32(5);
+        let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[k5]);
+        let i8_ty = s.m.int(8);
+        let i8_ptr = s.m.ptr(i8_ty);
+        let h_ty = s.m.named_struct("dx.types.Handle", vec![i8_ptr]);
+        let b_false = s.m.bool(false);
+        let b_true = s.m.bool(true);
+        let handle = s.op(b, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[first, b_false, b_true]);
+        let ptr_i = s.m.global("out_i", s.t.i32, 3);
+        s.m.store(b, ptr_f, guard);
+        s.m.store(b, ptr_f, neg_guard);
+        s.m.store(b, ptr_i, first);
+        let _ = handle;
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_keep_first_lane(true);
+        s.m.set_keep_non_uniform(true);
+        s.m.optimise(DEAD | FOLD);
+
+        // `pos` is provably nonzero finite so `eq0` folds to false and `guard` folds to `prod`!
+        assert!(s.m.is_provably_nonzero_finite_f32(pos));
+        assert!(
+            s.m.blocks[b].body.iter().any(|&id| matches!(
+                s.m.insts[id as usize].op,
+                Op::Store(p, v) if p == ptr_f && v == prod
+            )),
+            "nonneg finite legacy mul guard must fold directly to product"
+        );
+        // `-1.0 * sat` must NOT drop the zero guard (preserves +0.0 vs -0.0 sign bit).
+        assert!(
+            s.m.blocks[b].body.iter().any(|&id| matches!(
+                s.m.insts[id as usize].op,
+                Op::Store(p, v) if p == ptr_f && v == neg_guard
+            )),
+            "negative * nonneg legacy mul must keep zero guard for exact sign of zero"
+        );
+        // `waveReadLaneFirst` must be kept when `keep_first_lane` is true.
+        assert!(
+            s.m.blocks[b].body.iter().any(|&id| matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+            )),
+            "keep_first_lane must prevent stripping waveReadLaneFirst"
         );
     }
 }

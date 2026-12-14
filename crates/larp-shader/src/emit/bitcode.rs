@@ -326,6 +326,10 @@ pub(crate) struct Module {
     threads: Option<[u32; 3]>,
     /// Cap pixel-shader heap-handle hoisting when >10 handles exist (`G5`, ReVIctory RDNA SGPR cap).
     cap_heap_handle_hoist: bool,
+    /// Preserve `waveReadLaneFirst` in `fold_uniform_wave_reads` (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`).
+    pub(crate) keep_first_lane: bool,
+    /// Preserve `NonUniform` on `createHandleFromHeap` (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`).
+    pub(crate) keep_non_uniform: bool,
 }
 
 impl Module {
@@ -527,6 +531,362 @@ impl Module {
     /// Enables RDNA SGPR-budget cap on pixel-shader heap-handle hoisting (`G5`).
     pub fn set_cap_heap_handle_hoist(&mut self, on: bool) {
         self.cap_heap_handle_hoist = on;
+    }
+
+    /// Preserves `dx.op.waveReadLaneFirst.*` on AMD pixel shaders when `LARP_HEAP_FIRST_LANE` is on.
+    pub fn set_keep_first_lane(&mut self, on: bool) {
+        self.keep_first_lane = on;
+    }
+
+    /// Preserves `NonUniform=1` on `dx.op.createHandleFromHeap` when AMD heap forms are active.
+    pub fn set_keep_non_uniform(&mut self, on: bool) {
+        self.keep_non_uniform = on;
+    }
+
+    // ---- Strict D3D-ULP f32 value-range analysis (`17-revive` `6583831`, GPL-3.0) ----
+    // Conservative sound bounds under D3D12 shader-model ULP tolerances.
+    // Strictly excludes unsound `host_fast` assumptions (no sign-of-zero erasure
+    // on `-1 * +0`, no denormal nonneg claims, no out-of-domain trig bounds).
+
+    fn dx_call(&self, v: V) -> Option<(&str, i64, &[V])> {
+        let V::Inst(idx) = v else { return None };
+        let Op::Call(f, ref args) = self.insts[idx as usize].op else {
+            return None;
+        };
+        let opcode = self.int_value(*args.first()?)?;
+        Some((self.funcs[f as usize].name.as_str(), opcode, args.as_slice()))
+    }
+
+    fn strict_float_k(&self, v: V) -> Option<f32> {
+        let f = self.f32_value(v)?;
+        f.is_finite().then_some(f)
+    }
+
+    /// Provable upper bound on `|v|` (always finite, `<= 1e35` when `Some`).
+    pub(crate) fn max_abs_f32(&self, v: V) -> Option<f32> {
+        self.f32_abs(v, 6)
+    }
+
+    /// Provable finite lower bound `lo` such that `v >= lo` and `v` is finite (not NaN/Inf).
+    fn f32_lo(&self, v: V, depth: u32) -> Option<f32> {
+        const ROUND_DOWN: f32 = 0.9999;
+        const ROUND_UP: f32 = 1.0001;
+        const MAX_ARITH: f32 = 1.0e35;
+        const TRIG_DOMAIN: f32 = 100.0 * std::f32::consts::PI;
+        const TRIG_BOUND: f32 = 1.001;
+        if let Some(f) = self.strict_float_k(v) {
+            // Avoid claiming denormals are strictly > 0 under FTZ.
+            return Some(if f.is_subnormal() { 0.0 } else { f });
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else { return None };
+        let inst = &self.insts[idx as usize];
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match &inst.op {
+            Op::Bin(Bin::Add, a, b) => {
+                let (ma, mb) = (self.f32_abs(*a, depth - 1)?, self.f32_abs(*b, depth - 1)?);
+                if (ma + mb) * ROUND_UP > MAX_ARITH {
+                    return None;
+                }
+                let (la, lb) = (self.f32_lo(*a, depth - 1)?, self.f32_lo(*b, depth - 1)?);
+                let sum = la + lb;
+                Some(if sum > 0.0 { sum * ROUND_DOWN } else { sum * ROUND_UP })
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let (ma, mb) = (self.f32_abs(*a, depth - 1)?, self.f32_abs(*b, depth - 1)?);
+                if (ma + mb) * ROUND_UP > MAX_ARITH {
+                    return None;
+                }
+                let la = self.f32_lo(*a, depth - 1)?;
+                let diff = la - mb;
+                Some(if diff > 0.0 { diff * ROUND_DOWN } else { diff * ROUND_UP })
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (ma, mb) = (self.f32_abs(*a, depth - 1)?, self.f32_abs(*b, depth - 1)?);
+                if (ma * mb) * ROUND_UP > MAX_ARITH {
+                    return None;
+                }
+                if a == b {
+                    return Some(0.0);
+                }
+                if let (Some(la), Some(lb)) = (self.f32_lo(*a, depth - 1), self.f32_lo(*b, depth - 1))
+                    && la >= 0.0
+                    && lb >= 0.0
+                {
+                    let prod = la * lb * ROUND_DOWN;
+                    return Some(if prod.is_subnormal() { 0.0 } else { prod });
+                }
+                Some(-(ma * mb * ROUND_UP))
+            }
+            Op::Select(_, t, f) => {
+                let (lt, lf) = (self.f32_lo(*t, depth - 1)?, self.f32_lo(*f, depth - 1)?);
+                Some(lt.min(lf))
+            }
+            Op::Call(..) => {
+                let (name, opcode, args) = self.dx_call(v)?;
+                match (name, opcode) {
+                    // saturate(x) -> [0, 1] (NaN flushes to 0 in D3D12)
+                    ("dx.op.unary.f32" | "dx.op.saturate.f32", 7) => Some(0.0),
+                    // FAbs(x) >= 0 when x is finite
+                    ("dx.op.unary.f32", 6) => {
+                        let _ = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        Some(0.0)
+                    }
+                    // Exp2(x): bounded when |x| <= 90
+                    ("dx.op.unary.f32", 21) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        (m <= 90.0).then(|| (-m).exp2() * ROUND_DOWN)
+                    }
+                    // Sqrt(x) >= 0 when x is finite and >= 0
+                    ("dx.op.unary.f32", 24) => {
+                        let _ = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        let lo = self.f32_lo(*args.get(1)?, depth - 1)?;
+                        (lo >= 0.0).then(|| lo.sqrt() * ROUND_DOWN)
+                    }
+                    // Rsqrt(x) when x in [1e-30, max_abs]
+                    ("dx.op.unary.f32", 25) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        let lo = self.f32_lo(*args.get(1)?, depth - 1)?;
+                        (lo >= 1.0e-30 && m > 0.0).then(|| (1.0 / m.sqrt()) * ROUND_DOWN)
+                    }
+                    // Cos/Sin only inside strict D3D trig domain [-100*pi, 100*pi]
+                    ("dx.op.unary.f32", 12 | 13) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        (m <= TRIG_DOMAIN).then_some(-TRIG_BOUND)
+                    }
+                    // FMax(a, b)
+                    ("dx.op.binary.f32", 35) => {
+                        let (a, b) = (*args.get(1)?, *args.get(2)?);
+                        // Ensure neither operand can be NaN/Inf.
+                        let _ = self.f32_abs(a, depth - 1)?;
+                        let _ = self.f32_abs(b, depth - 1)?;
+                        match (self.f32_lo(a, depth - 1), self.f32_lo(b, depth - 1)) {
+                            (Some(la), Some(lb)) => Some(la.max(lb)),
+                            (Some(l), None) | (None, Some(l)) => Some(l),
+                            (None, None) => None,
+                        }
+                    }
+                    // FMin(a, b)
+                    ("dx.op.binary.f32", 36) => {
+                        let (a, b) = (*args.get(1)?, *args.get(2)?);
+                        let la = self.f32_lo(a, depth - 1)?;
+                        let lb = self.f32_lo(b, depth - 1)?;
+                        Some(la.min(lb))
+                    }
+                    // FMad(a, b, c)
+                    ("dx.op.tertiary.f32", 46) => {
+                        let (&a, &b, &c) = (args.get(1)?, args.get(2)?, args.get(3)?);
+                        let (ma, mb, mc) = (
+                            self.f32_abs(a, depth - 1)?,
+                            self.f32_abs(b, depth - 1)?,
+                            self.f32_abs(c, depth - 1)?,
+                        );
+                        if (ma * mb + mc) * ROUND_UP > MAX_ARITH {
+                            return None;
+                        }
+                        let lc = self.f32_lo(c, depth - 1)?;
+                        if a == b {
+                            return Some(if lc > 0.0 { lc * ROUND_DOWN } else { lc * ROUND_UP });
+                        }
+                        if let (Some(la), Some(lb)) = (self.f32_lo(a, depth - 1), self.f32_lo(b, depth - 1))
+                            && la >= 0.0
+                            && lb >= 0.0
+                        {
+                            let s = la * lb + lc;
+                            return Some(if s > 0.0 { s * ROUND_DOWN } else { s * ROUND_UP });
+                        }
+                        Some(-(ma * mb) * ROUND_UP + lc)
+                    }
+                    // Self-dot product: dot(v, v) >= 0 when all components finite
+                    ("dx.op.dot2.f32", 54) | ("dx.op.dot3.f32", 55) | ("dx.op.dot4.f32", 56) => {
+                        let n = (opcode - 52) as usize;
+                        if args.len() < 1 + 2 * n {
+                            return None;
+                        }
+                        let _ = self.f32_abs(v, depth)?;
+                        let is_self = (0..n).all(|k| args[1 + k] == args[1 + n + k]);
+                        is_self.then_some(0.0)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn f32_abs(&self, v: V, depth: u32) -> Option<f32> {
+        const ROUND_UP: f32 = 1.0001;
+        const MAX_ARITH: f32 = 1.0e35;
+        const TRIG_DOMAIN: f32 = 100.0 * std::f32::consts::PI;
+        const TRIG_BOUND: f32 = 1.001;
+        const DIV_MAX_DIVISOR: f32 = 8.507_059e37;
+        if let Some(f) = self.strict_float_k(v) {
+            let a = f.abs();
+            return (a <= MAX_ARITH).then_some(a);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else { return None };
+        let inst = &self.insts[idx as usize];
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                let sum = (self.f32_abs(*a, depth - 1)? + self.f32_abs(*b, depth - 1)?) * ROUND_UP;
+                (sum.is_finite() && sum <= MAX_ARITH).then_some(sum)
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let prod = (self.f32_abs(*a, depth - 1)? * self.f32_abs(*b, depth - 1)?) * ROUND_UP;
+                (prod.is_finite() && prod <= MAX_ARITH).then_some(prod)
+            }
+            Op::Bin(Bin::SDiv, a, b) => {
+                let ma = self.f32_abs(*a, depth - 1)?;
+                let mb = self.f32_abs(*b, depth - 1)?;
+                let lb = self.f32_lo(*b, depth - 1)?;
+                if lb >= 1.0e-15 && mb <= DIV_MAX_DIVISOR {
+                    let q = (ma / lb) * ROUND_UP;
+                    (q.is_finite() && q <= MAX_ARITH).then_some(q)
+                } else {
+                    None
+                }
+            }
+            Op::Select(_, t, f) => Some(self.f32_abs(*t, depth - 1)?.max(self.f32_abs(*f, depth - 1)?)),
+            Op::Call(..) => {
+                let (name, opcode, args) = self.dx_call(v)?;
+                match (name, opcode) {
+                    ("dx.op.unary.f32" | "dx.op.saturate.f32", 7) => Some(1.0),
+                    ("dx.op.unary.f32", 6) => self.f32_abs(*args.get(1)?, depth - 1),
+                    ("dx.op.unary.f32", 12 | 13) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        (m <= TRIG_DOMAIN).then_some(TRIG_BOUND)
+                    }
+                    ("dx.op.unary.f32", 21) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        (m <= 90.0).then(|| m.exp2() * ROUND_UP)
+                    }
+                    ("dx.op.unary.f32", 24) => {
+                        let m = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        let lo = self.f32_lo(*args.get(1)?, depth - 1)?;
+                        (lo >= 0.0).then(|| m.sqrt() * ROUND_UP)
+                    }
+                    ("dx.op.unary.f32", 25) => {
+                        let _ = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        let lo = self.f32_lo(*args.get(1)?, depth - 1)?;
+                        (lo >= 1.0e-30).then(|| (1.0 / lo.sqrt()) * ROUND_UP)
+                    }
+                    ("dx.op.binary.f32", 35 | 36) => {
+                        let ma = self.f32_abs(*args.get(1)?, depth - 1)?;
+                        let mb = self.f32_abs(*args.get(2)?, depth - 1)?;
+                        Some(ma.max(mb))
+                    }
+                    ("dx.op.tertiary.f32", 46) => {
+                        let (ma, mb, mc) = (
+                            self.f32_abs(*args.get(1)?, depth - 1)?,
+                            self.f32_abs(*args.get(2)?, depth - 1)?,
+                            self.f32_abs(*args.get(3)?, depth - 1)?,
+                        );
+                        let res = (ma * mb + mc) * ROUND_UP;
+                        (res.is_finite() && res <= MAX_ARITH).then_some(res)
+                    }
+                    ("dx.op.dot2.f32", 54) | ("dx.op.dot3.f32", 55) | ("dx.op.dot4.f32", 56) => {
+                        let n = (opcode - 52) as usize;
+                        if args.len() < 1 + 2 * n {
+                            return None;
+                        }
+                        let mut acc = 0.0f32;
+                        for k in 0..n {
+                            let ma = self.f32_abs(args[1 + k], depth - 1)?;
+                            let mb = self.f32_abs(args[1 + n + k], depth - 1)?;
+                            acc += ma * mb;
+                        }
+                        let res = acc * ROUND_UP;
+                        (res.is_finite() && res <= MAX_ARITH).then_some(res)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// True if `v` is provably finite (never NaN or ±Inf) under strict D3D12 ULP bounds.
+    pub(crate) fn is_provably_finite_f32(&self, v: V) -> bool {
+        self.strict_float_k(v).is_some() || self.max_abs_f32(v).is_some()
+    }
+
+    /// True if `v` is provably finite AND non-negative (strictly `+0.0` or positive,
+    /// never `-0.0`, negative, NaN, or Inf) under D3D12 ULP bounds.
+    pub(crate) fn is_strict_nonneg_f32(&self, v: V) -> bool {
+        if let Some(f) = self.strict_float_k(v) {
+            return !f.is_sign_negative();
+        }
+        // Only treat `lo >= 0.0` as non-negative when `v` is not a negation/sub that
+        // could produce `-0.0` (`lo > 0.0` guarantees strictly positive; `saturate`/
+        // `fabs`/`sqrt`/`rsqrt`/`exp2`/`self-dot` produce non-negative IEEE sign bit).
+        if self.f32_lo(v, 6).is_some_and(|lo| lo >= 1.0e-30) {
+            return true;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Select(_, t, f) => self.is_strict_nonneg_f32(*t) && self.is_strict_nonneg_f32(*f),
+            Op::Call(..) => match self.dx_call(v) {
+                Some(("dx.op.unary.f32" | "dx.op.saturate.f32", 7, _)) => true,
+                Some(("dx.op.unary.f32", 6, args)) => {
+                    args.get(1).is_some_and(|&a| self.is_provably_finite_f32(a))
+                }
+                Some(("dx.op.unary.f32", 24, args)) => {
+                    args.get(1).is_some_and(|&a| self.is_strict_nonneg_f32(a))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// True if `v` is provably finite and bounded away from `±0.0` (`|v| >= 1e-30`)
+    /// under strict D3D12 ULP and FTZ semantics (`17-revive` `6583831`, GPL-3.0).
+    pub(crate) fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
+        const NONZERO_LO: f32 = 1.0e-30;
+        self.nonzero_f32(v, 6, NONZERO_LO)
+    }
+
+    fn nonzero_f32(&self, v: V, depth: u32, lo_min: f32) -> bool {
+        if let Some(f) = self.strict_float_k(v) {
+            return f.abs() >= lo_min;
+        }
+        if self.f32_lo(v, depth).is_some_and(|lo| lo >= lo_min) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        let inst = &self.insts[idx as usize];
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+            return false;
+        }
+        match &inst.op {
+            // Negation (`0.0 - x`) preserves non-zero finiteness.
+            Op::Bin(Bin::Sub, z, x) if self.f32_value(*z) == Some(0.0) => {
+                self.nonzero_f32(*x, depth - 1, lo_min)
+            }
+            Op::Select(_, t, f) => {
+                self.nonzero_f32(*t, depth - 1, lo_min) && self.nonzero_f32(*f, depth - 1, lo_min)
+            }
+            Op::Call(..) => match self.dx_call(v) {
+                Some(("dx.op.unary.f32", 6, args)) => {
+                    args.get(1).is_some_and(|&a| self.nonzero_f32(a, depth - 1, lo_min))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
