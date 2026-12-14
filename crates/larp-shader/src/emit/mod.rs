@@ -1437,6 +1437,7 @@ fn emit_forms(
             .max(by_hash::lds_bytes(&native.code).unwrap_or(0)),
         _ => 0,
     };
+    let mut local_seed_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let auto_local = lower::wave32_native() && by_hash::rule(c).is_none();
     if (by_hash::rule(c) == Some(by_hash::Rule::LocalWaves) || auto_local)
         && native.stage == HwStage::Cs
@@ -1444,9 +1445,16 @@ fn emit_forms(
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
+        lower::take_needs();
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        let local_needs = lower::take_needs();
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
+        }
+        for &b in &local_needs {
+            if let Some(blk) = p.blocks.get(b) {
+                local_seed_offsets.insert(blk.offset);
+            }
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -1473,7 +1481,7 @@ fn emit_forms(
     {
         if selective_skips_enabled() {
             for deep in [false, true] {
-                if let Some(shader) = try_selective_skips(c, native, p, deep, &seed_offsets, |r| r.is_ok()) {
+                if let Some(shader) = try_selective_skips(c, native, p, deep, false, &seed_offsets, |r| r.is_ok()) {
                     return Ok(shader);
                 }
             }
@@ -1586,10 +1594,21 @@ fn emit_forms(
         }
         // `14-minixs` `LARP_SELECTIVE_SKIPS`: strip only the skips/early-outs whose guarded
         // region contains a cross-lane / LDS blocker before falling back to full stripping.
-        if selective_skips_enabled()
-            && let Some(shader) = try_selective_skips(c, native, p, false, &seed_offsets, done)
-        {
-            return Ok(shader);
+        // For wave-local LDS shaders (`auto_local`), try selective skip stripping with
+        // `with_local_waves` first so clean write-only/read-only `!all` regions keep their skips
+        // AND wave ops stay barrier-free!
+        if selective_skips_enabled() {
+            if auto_local
+                && !exact_only
+                && !local_seed_offsets.is_empty()
+                && let Some(shader) =
+                    try_selective_skips(c, native, p, false, true, &local_seed_offsets, done)
+            {
+                return Ok(shader);
+            }
+            if let Some(shader) = try_selective_skips(c, native, p, false, false, &seed_offsets, done) {
+                return Ok(shader);
+            }
         }
         // (each made where it is first tried: a program the first form takes never makes the
         // second; `form` reads nothing the lowering of the first changes)
@@ -1611,10 +1630,20 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
-                if selective_skips_enabled()
-                    && let Some(shader) = try_selective_skips(c, native, p, true, &seed_offsets, done)
-                {
-                    return Ok(shader);
+                if selective_skips_enabled() {
+                    if auto_local
+                        && !exact_only
+                        && !local_seed_offsets.is_empty()
+                        && let Some(shader) =
+                            try_selective_skips(c, native, p, true, true, &local_seed_offsets, done)
+                    {
+                        return Ok(shader);
+                    }
+                    if let Some(shader) =
+                        try_selective_skips(c, native, p, true, false, &seed_offsets, done)
+                    {
+                        return Ok(shader);
+                    }
                 }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
@@ -1691,14 +1720,20 @@ fn emit_forms(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
+        let sel_wide = if selective_skips_enabled() && !seed_offsets.is_empty() {
+            form(ir::without_skips_for(p, true, Some(&seed_offsets)))
+        } else {
+            None
+        };
         let deep = form(ir::without_skips(p, true));
         let bases = [
+            sel_wide.as_ref().map(|f| &f.0),
             deep.as_ref().map(|f| &f.0),
             forms[1].as_ref().map(|f| &f.0),
             forms[0].as_ref().map(|f| &f.0),
             Some(p),
         ];
-        if let Some(base) = bases.into_iter().flatten().next() {
+        for base in bases.into_iter().flatten() {
             let again = widen(c, native, base, false);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -2209,6 +2244,7 @@ fn try_selective_skips(
     native: &NativeProgram,
     p: &ir::Program,
     deep: bool,
+    use_local_waves: bool,
     seed: &std::collections::HashSet<usize>,
     done: impl Fn(&Result<(HostShader, Option<u32>), ShaderError>) -> bool,
 ) -> Option<HostShader> {
@@ -2223,6 +2259,9 @@ fn try_selective_skips(
         let Ok(st) = structure::structure(&cur_p) else {
             return None;
         };
+        if use_local_waves && lower::wave_local(&cur_p, &st).is_err() {
+            return None;
+        }
         let Ok(io) = io::raise(&cur_p, native) else {
             return None;
         };
@@ -2230,7 +2269,11 @@ fn try_selective_skips(
             return None;
         };
         lower::take_needs();
-        let again = emit_program(c, native, &cur_p, &st, &io, &res);
+        let again = if use_local_waves {
+            lower::with_local_waves(|| emit_program(c, native, &cur_p, &st, &io, &res))
+        } else {
+            emit_program(c, native, &cur_p, &st, &io, &res)
+        };
         let more_needs = lower::take_needs();
         if done(&again) {
             return again.ok().map(|(shader, _)| shader);
