@@ -331,8 +331,8 @@ fn install() {
     });
 }
 
-// ---- `LARP_WC_KEEP=1` (opt-in, off by default) ---------------------------------
-// Keeps up to `LARP_WC_KEEP_MB` (default 64 MiB) of freed write-combined pages
+// ---- `LARP_WC_KEEP` (default ON; set `0`/`off` to disable) ------------------
+// Keeps up to `LARP_WC_KEEP_MB` (default 256 MiB) of freed write-combined pages
 // committed in a FIFO cache under the `LIVE` lock so rapid alloc/free churn
 // avoids repeated `VirtualAlloc`/`VirtualFree` syscalls and TLB shootdowns.
 
@@ -341,11 +341,11 @@ fn keep_on() -> bool {
     *ON.get_or_init(|| {
         let v = std::env::var("LARP_WC_KEEP").unwrap_or_default();
         let on = match v.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" => false,
-            "1" | "on" => true,
+            "" | "1" | "on" | "true" => true,
+            "0" | "off" | "false" | "no" => false,
             other => {
-                tracing::warn!(value = other, "LARP_WC_KEEP: 0 or 1; anything else is off");
-                false
+                tracing::warn!(value = other, "LARP_WC_KEEP: 0 or 1; defaulting to on");
+                true
             }
         };
         if on {
@@ -364,7 +364,7 @@ fn keep_budget() -> usize {
         std::env::var("LARP_WC_KEEP_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64)
+            .unwrap_or(256)
             .min(1 << 16)
             << 20
     })

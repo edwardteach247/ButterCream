@@ -100,21 +100,21 @@ impl Spillable {
         if bytes.is_empty() {
             return Spillable::Fixed(bytes);
         }
+        if let Some((path, offset)) = backing {
+            return Spillable::DiskBacked(Box::new(DiskBacking {
+                path,
+                offset,
+                len: bytes.len(),
+                bytes: Mutex::new(Some(Arc::from(bytes))),
+            }));
+        }
         if super::tracks() {
             return match key {
                 Some(k) => Self::keyed(bytes, k),
                 None => Self::new(bytes),
             };
         }
-        match backing {
-            Some((path, offset)) => Spillable::DiskBacked(Box::new(DiskBacking {
-                path,
-                offset,
-                len: bytes.len(),
-                bytes: Mutex::new(Some(Arc::from(bytes))),
-            })),
-            None => Spillable::Fixed(bytes),
-        }
+        Spillable::Fixed(bytes)
     }
 
     pub(crate) const fn empty() -> Self {

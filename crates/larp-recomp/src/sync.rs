@@ -760,7 +760,9 @@ unsafe fn rwlock_sem_acquire(sem: *mut u8, base: usize) {
     // SAFETY: mirrors the exact spin + `WAIT_EVENT_ACQ_SLOW_RVA` semaphore wait.
     unsafe {
         let sem_atomic = &*(sem as *const AtomicI64);
-        let mut spins = ((sem_atomic.load(Relaxed) as u64 as u32) >> 7) & 0x00ff_ffff;
+        // Cap guest spin-before-sleep to 48 iterations (preventing 16.7M uncapped
+        // spin storms on contented RAGE rwlocks while preserving short-hold fast path).
+        let mut spins = (((sem_atomic.load(Relaxed) as u64 as u32) >> 7) & 0x00ff_ffff).min(48);
         let mut cur = sem_atomic.load(Relaxed);
         while spins != 0 {
             if cur >= 0x1_0000_0000i64 {

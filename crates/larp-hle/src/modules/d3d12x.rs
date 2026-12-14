@@ -68,6 +68,10 @@ pub fn feed_watchdog_at(at: usize) {
 }
 
 /// Checks or enables Windows Developer Mode (`larp windows-dev-mode`).
+pub fn probe_max_vram_bytes() -> Option<u64> {
+    larp_gpu::probe_max_vram_bytes()
+}
+
 pub fn windows_dev_mode() -> i32 {
     larp_gpu::background::command()
 }

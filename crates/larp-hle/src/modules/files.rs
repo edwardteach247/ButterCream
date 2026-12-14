@@ -642,26 +642,36 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            // Opened before the copy; the consumers are told once the bytes
-            // are in.
-            larp_gpu::kernel_write_begins(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            larp_gpu::kernel_wrote(buffer as usize + done, n);
-            done += n;
-        }
-        if n < want {
-            break;
-        }
+    // Reusable thread-local scratch buffer avoids per-`fread` 1 MiB heap alloc + zero-fill!
+    thread_local! {
+        static FREAD_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    done / size
+    let need = total.min(CHUNK);
+    FREAD_SCRATCH.with(|cell| {
+        let mut beside = cell.borrow_mut();
+        if beside.len() < need {
+            beside.resize(need, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(beside.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                // Opened before the copy; the consumers are told once the bytes
+                // are in.
+                larp_gpu::kernel_write_begins(buffer as usize + done, n);
+                // SAFETY: the caller's buffer holds `size * count` bytes, and
+                // `done + n` is at most that.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                larp_gpu::kernel_wrote(buffer as usize + done, n);
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        done / size
+    })
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {

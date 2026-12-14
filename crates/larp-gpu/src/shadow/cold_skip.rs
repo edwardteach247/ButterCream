@@ -60,8 +60,8 @@ impl Written {
         self.note(page, asking, mode() != 0)
     }
 
-    /// Clears tracked pages and chunk marks overlapping `[first, last)` in tests.
-    #[cfg(test)]
+    /// Clears tracked pages and chunk marks overlapping `[first, last)` when
+    /// title memory is unmapped/remapped (preventing unbounded `JOURNALS` growth).
     pub(crate) fn clear_range(&mut self, first: usize, last: usize) {
         if first >= last {
             return;

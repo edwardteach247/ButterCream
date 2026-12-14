@@ -2157,11 +2157,8 @@ impl ZlibRamCache {
 
 fn default_zlib_cache_mb(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(48..) => 768,
-        Some(24..) => 512,
-        Some(15..) => 192,
+        Some(15..) | None => 192,
         Some(_) => 0,
-        None => 192,
     }
 }
 
@@ -2607,8 +2604,8 @@ mod queue_tests {
         }
         assert_eq!(default_zlib_cache_mb(Some(8)), 0);
         assert_eq!(default_zlib_cache_mb(Some(16)), 192);
-        assert_eq!(default_zlib_cache_mb(Some(32)), 512);
-        assert_eq!(default_zlib_cache_mb(Some(64)), 768);
+        assert_eq!(default_zlib_cache_mb(Some(32)), 192);
+        assert_eq!(default_zlib_cache_mb(Some(64)), 192);
     }
 
     #[test]

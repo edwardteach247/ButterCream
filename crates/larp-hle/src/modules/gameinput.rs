@@ -303,7 +303,19 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// Default GameInput poll cadence (`LARP_INPUT_HZ`, default 500 Hz = 2 ms for crisp
+/// 144+ Hz input sampling without burning CPU; clamped to 125..=1000 Hz).
+fn poll_interval() -> Duration {
+    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let hz = std::env::var("LARP_INPUT_HZ")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .clamp(125, 1000);
+        Duration::from_micros(1_000_000 / hz)
+    })
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -1696,8 +1708,9 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            let interval = poll_interval();
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(interval);
                 hub.poll();
             }
         });

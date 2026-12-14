@@ -266,16 +266,24 @@ struct ApuPool {
     wake: Condvar,
 }
 
-/// Registers the calling APU decode thread with Windows MMCSS `"Pro Audio"`
-/// (`27-cnf-kittygasm 61071e5`, `LARP_APU_MMCSS=0` disables) so audio never
-/// crackles under heavy CPU recording/compilation load.
+/// Sets priority for the calling APU decode thread: defaults to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` so APU workers stay responsive without MMCSS
+/// `"Pro Audio"` (priority 22) preempting render/recording threads on P-cores!
+/// Opt in to MMCSS `"Pro Audio"` explicitly with `LARP_APU_MMCSS=1`.
 fn register_pro_audio_mmcss() {
     #[cfg(windows)]
     {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: calling thread's own pseudo handle.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {
-            !std::env::var("LARP_APU_MMCSS")
-                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            std::env::var("LARP_APU_MMCSS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
         });
         if !on {
             return;

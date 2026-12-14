@@ -537,9 +537,10 @@ fn chosen() -> Option<usize> {
     {
         larp_gpu::set_preload_cores(system, preload_large as usize, preload_small as usize);
     }
-    // JAXE 735b23a: do not squeeze 14+ title threads onto fewer than 12 logical
-    // P-cores (e.g. 4P/8T laptops or non-SMT 6P/8P Intel Core Ultra desktop CPUs).
-    const MIN_BOUND: u32 = 12;
+    // Do not squeeze 14+ title threads onto fewer than 8 logical P-cores (e.g.
+    // 4P/8T laptops stay unbound), while allowing 8P/8T non-SMT Intel Core Ultra
+    // desktops (Core Ultra 7/9 265K/285K) to bind cleanly to their 8 P-cores.
+    const MIN_BOUND: u32 = 8;
     if wanted.count_ones() < MIN_BOUND {
         tracing::info!(
             bound = listed(wanted),
@@ -942,12 +943,12 @@ enum Boost {
 
 fn parse_boost(raw: Option<&str>) -> Boost {
     match raw.map(str::trim) {
-        None | Some("") | Some("0") => Boost::Off,
+        None | Some("") | Some("keep") | Some("1") | Some("on") => Boost::Keep,
+        Some("0") | Some("off") => Boost::Off,
         Some("report") => Boost::Report,
-        Some("keep") => Boost::Keep,
         Some(other) => {
-            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is neither report nor keep; off");
-            Boost::Off
+            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is neither keep, report, nor 0; keeping wake boost on");
+            Boost::Keep
         }
     }
 }
@@ -1140,13 +1141,14 @@ mod tests {
     }
 
     #[test]
-    fn priority_boost_defaults_off_and_parses_report_keep() {
+    fn priority_boost_defaults_keep_and_parses_off_report() {
         use super::{Boost, parse_boost};
-        assert_eq!(parse_boost(None), Boost::Off);
-        assert_eq!(parse_boost(Some("")), Boost::Off);
+        assert_eq!(parse_boost(None), Boost::Keep);
+        assert_eq!(parse_boost(Some("")), Boost::Keep);
         assert_eq!(parse_boost(Some("0")), Boost::Off);
+        assert_eq!(parse_boost(Some("off")), Boost::Off);
         assert_eq!(parse_boost(Some("report")), Boost::Report);
         assert_eq!(parse_boost(Some(" keep ")), Boost::Keep);
-        assert_eq!(parse_boost(Some("bogus")), Boost::Off);
+        assert_eq!(parse_boost(Some("bogus")), Boost::Keep);
     }
 }

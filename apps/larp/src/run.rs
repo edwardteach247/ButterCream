@@ -272,9 +272,17 @@ pub fn run(
         // SAFETY: mapped title image; no title thread runs yet; each hook byte-verifies its site.
         unsafe { crate::rage_opt::install(image.base(), image.info()) };
     }
-    // Opt-in RtBvhHeap expansion (P6D: LARP_RT_BVH_HEAP_MB=501..=1536, default OFF).
+    // RtBvhHeap expansion (`LARP_RT_BVH_HEAP_MB=auto|0|501..=1536`; auto-scales to
+    // 1024 MiB on >=24 GB VRAM and 1536 MiB on >=32 GB RTX 5090, stock 500 MiB on <=16 GB).
     // SAFETY: mapped image; single-threaded before title entry.
-    unsafe { larp_loader::rt_bvh_heap::apply_asked(image.base(), image.info().size_of_image as usize) };
+    let vram_bytes = larp_hle::modules::d3d12x::probe_max_vram_bytes();
+    unsafe {
+        larp_loader::rt_bvh_heap::apply_asked_for_vram(
+            image.base(),
+            image.info().size_of_image as usize,
+            vram_bytes,
+        )
+    };
     // Tree 3D far-LOD distance lockstep (default ON; LARP_TREE_LOD_SYNC=0 disables).
     // SAFETY: mapped image; single-threaded before title entry.
     #[cfg(windows)]
