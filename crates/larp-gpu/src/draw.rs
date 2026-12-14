@@ -8904,7 +8904,7 @@ impl State {
                         #[cfg(not(feature = "diagnostics"))]
                         let mut cache_hit = None;
                         #[cfg(feature = "diagnostics")]
-                        let cache_hit: Option<D3D12_GPU_DESCRIPTOR_HANDLE> = None;
+                        let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
                         if cache_ways > 0
                             && let Some(cache) = self.stage_bind_cache.as_deref_mut()
