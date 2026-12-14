@@ -679,7 +679,7 @@ impl Store {
         if buckets.is_empty() {
             return crate::host::FastSet::default();
         }
-        let threads = crate::cpus::usable().min(8).min(buckets.len()).max(1);
+        let threads = crate::cpus::usable().min(16).min(buckets.len()).max(1);
         if threads == 1 || buckets.len() < 16 {
             let names = Self::scan_buckets(&buckets);
             let mut set = crate::host::FastSet::with_capacity_and_hasher(names.len(), Default::default());
@@ -1705,12 +1705,11 @@ impl ByteGate {
 
 const MAX_WRITER_BYTES: u64 = 256 << 20;
 const MIN_WRITER_BYTES: u64 = 16 << 20;
-const MAX_WRITER_JOBS: usize = 1024;
+const MAX_WRITER_JOBS: usize = 4096;
 static QUEUED_BYTES: ByteGate = ByteGate::new();
 static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CREATED_WANTED: AtomicBool = AtomicBool::new(false);
 static OFFLINE: AtomicBool = AtomicBool::new(false);
-static OFFLINE_WRITER: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1750,7 +1749,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     };
     let bytes = blob.len() as u64;
     let offline = OFFLINE.load(Relaxed);
-    let _offline = offline.then(|| OFFLINE_WRITER.lock().unwrap_or_else(|e| e.into_inner()));
     let cap = queue_bytes_cap();
     let acquired = if offline || WAITS_FOR_ROOM.get() {
         let patience = if offline { Duration::from_secs(30) } else { Duration::from_secs(5) };
@@ -1820,8 +1818,8 @@ fn send(job: Job) -> bool {
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), prio);
             }
+            let mut offloaded = false;
             for job in jobs {
-                crate::host::bulk_thread("pipeline-blobs");
                 let now_bulk = super::make::bulk_building();
                 if now_bulk != bulk_prio {
                     bulk_prio = now_bulk;
@@ -1835,6 +1833,10 @@ fn send(job: Job) -> bool {
                         };
                         let _ = SetThreadPriority(GetCurrentThread(), prio);
                     }
+                }
+                if !now_bulk && !offloaded {
+                    crate::host::bulk_thread("pipeline-blobs");
+                    offloaded = true;
                 }
                 if CREATED_WANTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     save_created();
