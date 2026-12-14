@@ -146,6 +146,7 @@ pub(crate) fn is_hooked() -> bool {
 /// A setter of the compute kind (`compute`) or the graphics one stored
 /// `address` for a bind to come on this thread, with the view's `size` in
 /// bytes.
+#[inline]
 pub fn learned(compute: bool, address: u64, size: u64) {
     if address == 0 {
         return;
@@ -177,6 +178,7 @@ fn size_of_view(address: u64) -> Option<u64> {
 /// this thread for this address in this frame or the last, if one did and
 /// no bind took it yet (it is used up now); never for an unordered access
 /// view. Nothing without the hooks.
+#[inline]
 pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option<u64> {
     if !HOOKED.load(Relaxed) {
         return None;
@@ -187,12 +189,13 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
         SET.with(|set| {
             let entry = &set[usize::from(compute)];
             let (at, size, frame) = entry.get();
-            (at == address && crate::frame::current().saturating_sub(frame) <= 1).then(|| {
+            if at == address && size > 0 && crate::frame::current().saturating_sub(frame) <= 1 {
                 entry.set((0, 0, 0));
-                size
-            })
+                Some(size)
+            } else {
+                None
+            }
         })
-        .filter(|&size| size > 0)
     };
     #[cfg(feature = "diagnostics")]
     tally_bind(compute, uav, slot, address, size);

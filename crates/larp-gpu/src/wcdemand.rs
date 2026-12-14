@@ -493,6 +493,36 @@ fn keep_range(live: &BTreeMap<usize, (usize, usize)>, from: usize, to: usize) {
     }
 }
 
+/// Decommits oldest kept write-combined pages down to `target_budget` bytes
+/// under OS memory pressure (`crate::memman`), returning bytes released.
+pub(crate) fn ram_trim_keep(target_budget: usize) -> u64 {
+    if !keep_on() || RANGE[0].load(Relaxed) == 0 {
+        return 0;
+    }
+    let live = live();
+    let mut k = kept();
+    let mut released = 0u64;
+    while k.bytes > target_budget {
+        let Some((s, e)) = k.oldest() else { break };
+        if live.range(..e).next_back().is_some_and(|(&a, &(n, _))| (a + n).next_multiple_of(PAGE) > s) {
+            tracing::error!(
+                start = format_args!("{s:#x}"),
+                end = format_args!("{e:#x}"),
+                "write-combined keep (LARP_WC_KEEP=1): kept range overlapped live allocation during ram_trim_keep; left committed"
+            );
+            continue;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: whole pages of the heap's reservation outside all live allocations (checked under `live` lock).
+        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
+        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        k.mark(s, e, false);
+        released += (e - s) as u64;
+    }
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

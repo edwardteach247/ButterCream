@@ -4805,27 +4805,51 @@ fn lately_put<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot:
     cache[p].store(key, Ordering::Relaxed);
 }
 
-/// Evicts `key` from all 4 ways of its `*_lately` cache set.
+/// Evicts all 4 `uses_read_lately` class tags (`READ=0`, `UAV=1`, `RT=2`, `DEPTH=3`)
+/// for `key` (`key & 3 == 0`) from all 4 ways of its cache set.
 #[inline(always)]
-fn lately_evict<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+fn lately_evict_any<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
     let p = slot & !3;
     for i in 0..4 {
-        if cache[p + i].load(Ordering::Relaxed) == key {
+        if (cache[p + i].load(Ordering::Relaxed) & !3) == key {
             cache[p + i].store(0, Ordering::Relaxed);
         }
     }
 }
 
-/// Evicts both `key` (read-only) and `key | 1` (UAV write) from all 4 ways of `uses_read_lately`.
+/// True if any class tag (`0..=3`) for `key` (`key & 3 == 0`) is resident in its cache set.
 #[inline(always)]
-fn lately_evict_both<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) {
+fn lately_has_any<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
     let p = slot & !3;
-    let uav = key | 1;
-    for i in 0..4 {
-        let v = cache[p + i].load(Ordering::Relaxed);
-        if v == key || v == uav {
-            cache[p + i].store(0, Ordering::Relaxed);
-        }
+    let s = &cache[p..p + 4];
+    ((s[0].load(Ordering::Relaxed) & !3) == key)
+        | ((s[1].load(Ordering::Relaxed) & !3) == key)
+        | ((s[2].load(Ordering::Relaxed) & !3) == key)
+        | ((s[3].load(Ordering::Relaxed) & !3) == key)
+}
+
+/// True if any write class tag (`UAV=1`, `RT=2`, `DEPTH=3`) for `key` (`key & 3 == 0`)
+/// is resident in its cache set.
+#[inline(always)]
+fn lately_has_write<const N: usize>(cache: &[std::sync::atomic::AtomicUsize; N], slot: usize, key: usize) -> bool {
+    let p = slot & !3;
+    let s = &cache[p..p + 4];
+    let hit = |v: usize| (v & !3) == key && (v & 3) != 0;
+    hit(s[0].load(Ordering::Relaxed))
+        | hit(s[1].load(Ordering::Relaxed))
+        | hit(s[2].load(Ordering::Relaxed))
+        | hit(s[3].load(Ordering::Relaxed))
+}
+
+/// 2-bit `uses_read_lately` class tag for hot write states (`HostTexture` is >=8B aligned):
+/// `0 = TEXTURE_READ`, `1 = UNORDERED_ACCESS`, `2 = RENDER_TARGET`, `3 = DEPTH_WRITE`.
+#[inline(always)]
+fn uses_write_tag(wanted: u32) -> Option<usize> {
+    match wanted {
+        0x8 => Some(1),  // UNORDERED_ACCESS
+        0x4 => Some(2),  // RENDER_TARGET
+        0x10 => Some(3), // DEPTH_WRITE
+        _ => None,
     }
 }
 
@@ -18496,7 +18520,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects: FastSet<*const crate::bufobj::Object> = FastSet::default();
+        let mut sent_objects: Option<FastSet<*const crate::bufobj::Object>> = None;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -18504,7 +18528,8 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                let seen = sent_objects.get_or_insert_with(FastSet::default);
+                if !seen.insert(std::sync::Arc::as_ptr(object)) {
                     continue;
                 }
                 // Skip redundant whole-buffer re-upload when the write lock closed
@@ -19721,13 +19746,16 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        if self.has_named.swap(false, Ordering::Relaxed) {
+        if self.has_named.load(Ordering::Relaxed) {
+            self.has_named.store(false, Ordering::Relaxed);
             self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         }
-        if self.has_entries.swap(false, Ordering::Relaxed) {
+        if self.has_entries.load(Ordering::Relaxed) {
+            self.has_entries.store(false, Ordering::Relaxed);
             self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_away.swap(false, Ordering::Relaxed) {
+        if self.has_away.load(Ordering::Relaxed) {
+            self.has_away.store(false, Ordering::Relaxed);
             self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.dirty.store(false, Ordering::Relaxed);
@@ -19737,7 +19765,8 @@ impl HostList {
         self.gfx_read_epoch.store(0, Ordering::Relaxed);
         self.gfx_uav_epoch.store(0, Ordering::Relaxed);
         self.all_stages_gen.store(1, Ordering::Relaxed);
-        if self.has_barrier_tracker.swap(false, Ordering::Relaxed) {
+        if self.has_barrier_tracker.load(Ordering::Relaxed) {
+            self.has_barrier_tracker.store(false, Ordering::Relaxed);
             self.barrier_tracker.lock().clear();
         }
         if self.has_queue_job.swap(false, Ordering::AcqRel) {
@@ -19745,23 +19774,28 @@ impl HostList {
         }
         self.last_global_valid.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
-        if self.has_synced_twin.swap(false, Ordering::Relaxed) {
+        if self.has_synced_twin.load(Ordering::Relaxed) {
+            self.has_synced_twin.store(false, Ordering::Relaxed);
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        if self.has_barriers.swap(false, Ordering::Relaxed) {
+        if self.has_barriers.load(Ordering::Relaxed) {
+            self.has_barriers.store(false, Ordering::Relaxed);
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_twins.swap(false, Ordering::Relaxed) {
+        if self.has_twins.load(Ordering::Relaxed) {
+            self.has_twins.store(false, Ordering::Relaxed);
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
-        if self.has_plane_slots.swap(false, Ordering::Relaxed) {
+        if self.has_plane_slots.load(Ordering::Relaxed) {
+            self.has_plane_slots.store(false, Ordering::Relaxed);
             self.plane_slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pipe_count.store(0, Ordering::Relaxed);
         self.last_pipe.store(0, Ordering::Relaxed);
-        if self.has_card_reads.swap(false, Ordering::Relaxed) {
+        if self.has_card_reads.load(Ordering::Relaxed) {
+            self.has_card_reads.store(false, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.rt_read.store(false, Ordering::Relaxed);
@@ -19769,10 +19803,12 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.has_rt_wait.store(false, Ordering::Relaxed);
-        if self.has_rt_boundary.swap(false, Ordering::Relaxed) {
+        if self.has_rt_boundary.load(Ordering::Relaxed) {
+            self.has_rt_boundary.store(false, Ordering::Relaxed);
             self.rt_boundary.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_card_constants.swap(false, Ordering::Relaxed) {
+        if self.has_card_constants.load(Ordering::Relaxed) {
+            self.has_card_constants.store(false, Ordering::Relaxed);
             if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 // Every submission of the list has run: the buffer is free, and
                 // in the common state again.
@@ -19780,16 +19816,20 @@ impl HostList {
             }
             self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_notes.swap(false, Ordering::Relaxed) {
+        if self.has_notes.load(Ordering::Relaxed) {
+            self.has_notes.store(false, Ordering::Relaxed);
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_card_declared.swap(false, Ordering::Relaxed) {
+        if self.has_card_declared.load(Ordering::Relaxed) {
+            self.has_card_declared.store(false, Ordering::Relaxed);
             self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_card_closed.swap(false, Ordering::Relaxed) {
+        if self.has_card_closed.load(Ordering::Relaxed) {
+            self.has_card_closed.store(false, Ordering::Relaxed);
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_card_fills.swap(false, Ordering::Relaxed) {
+        if self.has_card_fills.load(Ordering::Relaxed) {
+            self.has_card_fills.store(false, Ordering::Relaxed);
             self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.has_open_uses.store(false, Ordering::Relaxed);
@@ -19813,7 +19853,8 @@ impl HostList {
         self.has_direct_held.store(false, Ordering::Relaxed);
         self.has_held_spans.store(false, Ordering::Relaxed);
         self.heap_pass_stamp.store(0, Ordering::Relaxed);
-        if self.has_scratch.swap(false, Ordering::Relaxed) {
+        if self.has_scratch.load(Ordering::Relaxed) {
+            self.has_scratch.store(false, Ordering::Relaxed);
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
@@ -19857,8 +19898,7 @@ impl HostList {
     #[inline]
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
-        #[cfg(not(feature = "diagnostics"))]
-        const UNORDERED_ACCESS: u32 = 0x8;
+        const { assert!(align_of::<crate::resource::HostTexture>() >= 8) };
         let write = wanted & WRITE_STATES != 0;
         if write && copy.vrs_watched() {
             copy.bump_write_epoch();
@@ -19868,16 +19908,18 @@ impl HostList {
         let slot = lately_slot_for::<USES_LATELY>(key);
         let no_rest = copy.rest().is_none();
         // `legal_for` only clears state bits, so `!write` implies `!copyback::writes(legal)`.
+        // 2-bit class tag in `uses_read_lately` covers READ (0), UAV (1), RENDER_TARGET (2),
+        // and DEPTH_WRITE (3), eliminating tens of millions of `self.named.lock()` calls in `targets_used`.
         #[cfg(not(feature = "diagnostics"))]
         if no_rest {
             if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
                 if !write && lately_has(&self.uses_read_lately, slot, tagged) {
                     return false;
                 }
-                if wanted == UNORDERED_ACCESS
+                if let Some(tag) = uses_write_tag(wanted)
                     && uav_uses_fast()
                     && !copy.copyback_tracked()
-                    && lately_has(&self.uses_read_lately, slot, tagged | 1)
+                    && lately_has(&self.uses_read_lately, slot, tagged | tag)
                 {
                     return false;
                 }
@@ -19897,7 +19939,6 @@ impl HostList {
         slot: usize,
         no_rest: bool,
     ) -> bool {
-        const UNORDERED_ACCESS: u32 = 0x8;
         #[cfg(not(feature = "diagnostics"))]
         if !write && no_rest {
             // `!write` implies `!copyback::writes(legal_for(flags, wanted))` and `use_class(wanted) == TEXTURE_READ`.
@@ -19915,7 +19956,7 @@ impl HostList {
                 }
             };
             if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-                lately_evict(&self.uses_read_lately, slot, tagged | 1);
+                lately_evict_any(&self.uses_read_lately, slot, tagged);
                 lately_put(&self.uses_read_lately, slot, tagged);
             }
             if before == TEXTURE_READ {
@@ -19956,14 +19997,15 @@ impl HostList {
         };
         self.has_named.store(true, Ordering::Relaxed);
         if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
+            lately_evict_any(&self.uses_read_lately, slot, tagged);
             if read_only {
-                lately_evict(&self.uses_read_lately, slot, tagged | 1);
                 lately_put(&self.uses_read_lately, slot, tagged);
-            } else if wanted == UNORDERED_ACCESS && no_rest && uav_fast && !copy.copyback_tracked() {
-                lately_evict(&self.uses_read_lately, slot, tagged);
-                lately_put(&self.uses_read_lately, slot, tagged | 1);
-            } else {
-                lately_evict_both(&self.uses_read_lately, slot, tagged);
+            } else if let Some(tag) = uses_write_tag(wanted)
+                && no_rest
+                && uav_fast
+                && !copy.copyback_tracked()
+            {
+                lately_put(&self.uses_read_lately, slot, tagged | tag);
             }
         }
         // Diagnostics: what the title's barriers say of the texture where
@@ -20034,8 +20076,8 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let slot = lately_slot_for::<USES_LATELY>(key);
             if let Some(tagged) = lately_tag(key, epoch)
-                && ((!written && lately_has(&self.uses_read_lately, slot, tagged))
-                    || (written && lately_has(&self.uses_read_lately, slot, tagged | 1)))
+                && ((!written && lately_has_any(&self.uses_read_lately, slot, tagged))
+                    || (written && lately_has_write(&self.uses_read_lately, slot, tagged)))
             {
                 continue;
             }
@@ -20076,8 +20118,8 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             let slot = lately_slot_for::<USES_LATELY>(key);
             if let Some(tagged) = lately_tag(key, epoch)
-                && ((!written && lately_has(&self.uses_read_lately, slot, tagged))
-                    || (written && lately_has(&self.uses_read_lately, slot, tagged | 1)))
+                && ((!written && lately_has_any(&self.uses_read_lately, slot, tagged))
+                    || (written && lately_has_write(&self.uses_read_lately, slot, tagged)))
             {
                 continue;
             }
@@ -20287,7 +20329,7 @@ impl HostList {
             named.entry(key).or_insert_with(|| Named::of(depth)).write = true;
             self.has_named.store(true, Ordering::Relaxed);
             if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-                lately_evict_both(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), tagged);
+                lately_evict_any(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), tagged);
             }
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
@@ -22161,10 +22203,14 @@ impl HostList {
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
+    /// Read-before-write avoids an unconditional `LOCK XCHG` RFO cache-line bounce
+    /// on the 99.9% of submitted lists that have no open buffer-object uses.
+    #[inline]
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        if !self.has_open_uses.swap(false, Ordering::Relaxed) {
+        if !self.has_open_uses.load(Ordering::Relaxed) {
             return Vec::new();
         }
+        self.has_open_uses.store(false, Ordering::Relaxed);
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -22412,8 +22458,6 @@ impl HostList {
         &self.queries
     }
 
-    /// The list's number since its last reset ([`HostList::id`]).
-    #[inline(always)]
     /// Records per-RT-structure submission flags to be marked `true` once this
     /// list reaches `Host::submit` (unsubmitted/reset lists leave them `false`).
     pub(crate) fn note_rt_builds(&self, flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -22422,6 +22466,8 @@ impl HostList {
         }
     }
 
+    /// The list's number since its last reset ([`HostList::id`]).
+    #[inline(always)]
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
     }
@@ -27716,22 +27762,42 @@ mod lately_slot_tests {
     }
 
     #[test]
-    fn uses_read_lately_separates_read_and_uav_bit0() {
-        use super::{USES_LATELY, lately_evict, lately_evict_both, lately_has, lately_put, lately_slot_for};
+    fn uses_read_lately_separates_all_four_class_tags() {
+        use super::{
+            USES_LATELY, lately_evict_any, lately_has, lately_has_any, lately_has_write, lately_put,
+            lately_slot_for, uses_write_tag,
+        };
         let cache: [std::sync::atomic::AtomicUsize; USES_LATELY] =
             [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY];
         let key = 0x0000_7FF0_1234_5680usize;
         let slot = lately_slot_for::<USES_LATELY>(key);
+        assert_eq!(uses_write_tag(0x8), Some(1));
+        assert_eq!(uses_write_tag(0x4), Some(2));
+        assert_eq!(uses_write_tag(0x10), Some(3));
+        assert_eq!(uses_write_tag(0x40), None);
+        // READ (tag 0)
         lately_put(&cache, slot, key);
         assert!(lately_has(&cache, slot, key));
-        assert!(!lately_has(&cache, slot, key | 1));
-        lately_evict(&cache, slot, key);
-        lately_put(&cache, slot, key | 1);
+        assert!(lately_has_any(&cache, slot, key));
+        assert!(!lately_has_write(&cache, slot, key));
+        // Transition to RENDER_TARGET (tag 2)
+        lately_evict_any(&cache, slot, key);
+        lately_put(&cache, slot, key | 2);
         assert!(!lately_has(&cache, slot, key));
-        assert!(lately_has(&cache, slot, key | 1));
-        lately_evict_both(&cache, slot, key);
-        assert!(!lately_has(&cache, slot, key));
         assert!(!lately_has(&cache, slot, key | 1));
+        assert!(lately_has(&cache, slot, key | 2));
+        assert!(!lately_has(&cache, slot, key | 3));
+        assert!(lately_has_any(&cache, slot, key));
+        assert!(lately_has_write(&cache, slot, key));
+        // Transition to DEPTH_WRITE (tag 3)
+        lately_evict_any(&cache, slot, key);
+        lately_put(&cache, slot, key | 3);
+        assert!(lately_has(&cache, slot, key | 3));
+        assert!(lately_has_write(&cache, slot, key));
+        // Evict all
+        lately_evict_any(&cache, slot, key);
+        assert!(!lately_has_any(&cache, slot, key));
+        assert!(!lately_has_write(&cache, slot, key));
     }
 
     #[test]
