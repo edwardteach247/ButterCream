@@ -21,7 +21,7 @@ pub mod perf;
 pub mod playtime;
 pub(crate) mod threads;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The colour of a span of text.
@@ -50,6 +50,17 @@ pub enum Band {
     Title,
     /// The row the cursor is on.
     Selected,
+    /// The selected row while actively editing a value or listening for a keybind.
+    Editing,
+    /// An interactive horizontal slider row (`skuza-oss/vodka` `ad61e45`, GPL-3.0-or-later):
+    /// track spans columns `start..end` with thumb at `mark` (0..=u16::MAX).
+    Slider {
+        selected: bool,
+        editing: bool,
+        start: u16,
+        end: u16,
+        mark: u16,
+    },
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
@@ -274,9 +285,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner and top banner panels: closer set, with a crisp card border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -285,22 +296,381 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+/// Official ButterCreme overlay semantic design tokens (`skuza-oss/vodka`
+/// `ad61e45` token architecture, GPL-3.0-or-later, extended with dual-stop
+/// `accent_2` & `accent_fg` and live runtime theme switching).
+///
+/// Drives the Classic F10 panel, F9 performance HUD, top shader-compile banner,
+/// achievement toasts, Painted 5-tab F10 menu (`look.rs`), and Sleek F9 pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPalette {
+    pub bg: [u8; 3],
+    pub bg_elevated: [u8; 3],
+    pub surface: [u8; 3],
+    pub surface_hover: [u8; 3],
+    pub border: [u8; 3],
+    pub border_strong: [u8; 3],
+    pub fg: [u8; 3],
+    pub fg_muted: [u8; 3],
+    pub fg_subtle: [u8; 3],
+    pub accent: [u8; 3],
+    pub accent_2: [u8; 3],
+    pub accent_fg: [u8; 3],
+    pub ok: [u8; 3],
+    pub warn: [u8; 3],
+    pub danger: [u8; 3],
+}
 
-fn tone(tone: Tone) -> [u8; 3] {
-    match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+fn blend_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| {
+        (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    })
+}
+
+fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+impl OverlayPalette {
+    /// Default ButterCreme brand palette: Dark Espresso + Whipped Buttercreme Gold + Berry Frosting Rose.
+    pub const BUTTERCREME: Self = Self {
+        bg: [0x12, 0x0E, 0x0C],
+        bg_elevated: [0x1B, 0x15, 0x12],
+        surface: [0x26, 0x1E, 0x19],
+        surface_hover: [0x34, 0x29, 0x22],
+        border: [0x3E, 0x31, 0x29],
+        border_strong: [0x66, 0x51, 0x42],
+        fg: [0xFF, 0xF5, 0xE4],
+        fg_muted: [0xCB, 0xB9, 0xA6],
+        fg_subtle: [0x8C, 0x78, 0x68],
+        accent: [0xF4, 0xC9, 0x7A],
+        accent_2: [0xF0, 0x6E, 0x9C],
+        accent_fg: [0x1A, 0x11, 0x0C],
+        ok: [0x6E, 0xE7, 0xA8],
+        warn: [0xF5, 0xB9, 0x42],
+        danger: [0xF2, 0x6D, 0x7D],
+    };
+
+    /// Red Velvet: Dark Cocoa + Berry Frosting Rose primary + Whipped Buttercreme Gold secondary.
+    pub const VELVET: Self = Self {
+        bg: [0x14, 0x0C, 0x0F],
+        bg_elevated: [0x1E, 0x12, 0x17],
+        surface: [0x2B, 0x19, 0x21],
+        surface_hover: [0x3A, 0x22, 0x2C],
+        border: [0x48, 0x2B, 0x38],
+        border_strong: [0x75, 0x45, 0x5A],
+        fg: [0xFF, 0xF5, 0xE4],
+        fg_muted: [0xD2, 0xB8, 0xC2],
+        fg_subtle: [0x96, 0x7B, 0x86],
+        accent: [0xF0, 0x6E, 0x9C],
+        accent_2: [0xF4, 0xC9, 0x7A],
+        accent_fg: [0x1A, 0x11, 0x0C],
+        ok: [0x6E, 0xE7, 0xA8],
+        warn: [0xF5, 0xB9, 0x42],
+        danger: [0xF2, 0x6D, 0x7D],
+    };
+
+    /// Vice Night: Deep Night Blue + Whipped Buttercreme Gold + Neon Berry.
+    pub const MIDNIGHT: Self = Self {
+        bg: [0x0E, 0x11, 0x1B],
+        bg_elevated: [0x16, 0x1B, 0x2B],
+        surface: [0x1F, 0x26, 0x3C],
+        surface_hover: [0x2B, 0x34, 0x52],
+        border: [0x34, 0x3F, 0x61],
+        border_strong: [0x57, 0x67, 0x99],
+        fg: [0xF4, 0xF7, 0xFF],
+        fg_muted: [0xB4, 0xC0, 0xDE],
+        fg_subtle: [0x7A, 0x86, 0xA6],
+        accent: [0xF4, 0xC9, 0x7A],
+        accent_2: [0xF0, 0x6E, 0x9C],
+        accent_fg: [0x1A, 0x11, 0x0C],
+        ok: [0x6E, 0xE7, 0xA8],
+        warn: [0xF5, 0xB9, 0x42],
+        danger: [0xF2, 0x6D, 0x7D],
+    };
+
+    /// Obsidian: Minimal Dark Charcoal + Crisp White + Muted Slate.
+    pub const OBSIDIAN: Self = Self {
+        bg: [0x0C, 0x0C, 0x0C],
+        bg_elevated: [0x12, 0x12, 0x12],
+        surface: [0x18, 0x18, 0x18],
+        surface_hover: [0x22, 0x22, 0x22],
+        border: [0x26, 0x26, 0x26],
+        border_strong: [0x3E, 0x3E, 0x3E],
+        fg: [0xF2, 0xF2, 0xF2],
+        fg_muted: [0xA3, 0xA3, 0xA3],
+        fg_subtle: [0x6E, 0x6E, 0x6E],
+        accent: [0xF5, 0xF5, 0xF5],
+        accent_2: [0xA3, 0xA3, 0xA3],
+        accent_fg: [0x0C, 0x0C, 0x0C],
+        ok: [0x7F, 0xA6, 0x8A],
+        warn: [0xBF, 0xA0, 0x6C],
+        danger: [0xBF, 0x75, 0x75],
+    };
+
+    /// Light Frosting: Warm Cream + Caramel Gold + Deep Berry + Deep Espresso Ink.
+    pub const FROSTING: Self = Self {
+        bg: [0xFA, 0xF4, 0xEC],
+        bg_elevated: [0xFF, 0xFB, 0xF5],
+        surface: [0xF0, 0xE6, 0xD8],
+        surface_hover: [0xE6, 0xD7, 0xC3],
+        border: [0xD8, 0xC7, 0xB2],
+        border_strong: [0xB3, 0x9B, 0x80],
+        fg: [0x1A, 0x11, 0x0C],
+        fg_muted: [0x5C, 0x49, 0x3C],
+        fg_subtle: [0x8C, 0x77, 0x66],
+        accent: [0xB8, 0x7A, 0x1E],
+        accent_2: [0xC8, 0x4B, 0x7A],
+        accent_fg: [0xFF, 0xFB, 0xF5],
+        ok: [0x2D, 0x7A, 0x50],
+        warn: [0xA6, 0x6A, 0x14],
+        danger: [0xB8, 0x38, 0x4A],
+    };
+
+    // Legacy VODKA aliases preserved for `LARP_OVERLAY_THEME` compatibility.
+    const EMBER: Self = Self {
+        bg: [0x0C, 0x0B, 0x0A],
+        bg_elevated: [0x14, 0x12, 0x10],
+        surface: [0x1C, 0x19, 0x17],
+        surface_hover: [0x26, 0x22, 0x1F],
+        border: [0x2A, 0x25, 0x22],
+        border_strong: [0x43, 0x3B, 0x35],
+        fg: [0xF5, 0xF2, 0xEE],
+        fg_muted: [0xA8, 0x9F, 0x96],
+        fg_subtle: [0x73, 0x6A, 0x62],
+        accent: [0xF9, 0x73, 0x16],
+        accent_2: [0xFB, 0xBF, 0x24],
+        accent_fg: [0x0C, 0x0B, 0x0A],
+        ok: [0x4A, 0xDE, 0x80],
+        warn: [0xFB, 0xBF, 0x24],
+        danger: [0xF8, 0x71, 0x71],
+    };
+
+    const PAPER: Self = Self {
+        bg: [0xF7, 0xF6, 0xF3],
+        bg_elevated: [0xFD, 0xFD, 0xFC],
+        surface: [0xEF, 0xED, 0xE8],
+        surface_hover: [0xE5, 0xE2, 0xDB],
+        border: [0xDE, 0xDB, 0xD4],
+        border_strong: [0xB5, 0xB0, 0xA6],
+        fg: [0x14, 0x14, 0x13],
+        fg_muted: [0x52, 0x50, 0x4C],
+        fg_subtle: [0x82, 0x7F, 0x78],
+        accent: [0x14, 0x14, 0x13],
+        accent_2: [0x52, 0x50, 0x4C],
+        accent_fg: [0xFD, 0xFD, 0xFC],
+        ok: [0x3F, 0x6B, 0x4B],
+        warn: [0x8F, 0x6C, 0x2E],
+        danger: [0x94, 0x3D, 0x3D],
+    };
+
+    const ZINC: Self = Self {
+        bg: [0x18, 0x18, 0x1B],
+        bg_elevated: [0x1F, 0x1F, 0x23],
+        surface: [0x27, 0x27, 0x2C],
+        surface_hover: [0x31, 0x31, 0x38],
+        border: [0x32, 0x32, 0x3A],
+        border_strong: [0x4D, 0x4D, 0x59],
+        fg: [0xF4, 0xF4, 0xF6],
+        fg_muted: [0xA1, 0xA1, 0xAA],
+        fg_subtle: [0x71, 0x71, 0x7A],
+        accent: [0xF4, 0xF4, 0xF6],
+        accent_2: [0xA1, 0xA1, 0xAA],
+        accent_fg: [0x18, 0x18, 0x1B],
+        ok: [0x7E, 0xA6, 0x8D],
+        warn: [0xC2, 0xA4, 0x6E],
+        danger: [0xC2, 0x78, 0x7C],
+    };
+
+    const CHALK: Self = Self {
+        bg: [0xE6, 0xE6, 0xE4],
+        bg_elevated: [0xF0, 0xF0, 0xEE],
+        surface: [0xDC, 0xDC, 0xD9],
+        surface_hover: [0xD0, 0xD0, 0xCC],
+        border: [0xC4, 0xC4, 0xC0],
+        border_strong: [0x92, 0x92, 0x8D],
+        fg: [0x17, 0x17, 0x17],
+        fg_muted: [0x4A, 0x4A, 0x48],
+        fg_subtle: [0x72, 0x72, 0x6F],
+        accent: [0x1A, 0x1A, 0x1A],
+        accent_2: [0x4A, 0x4A, 0x48],
+        accent_fg: [0xF0, 0xF0, 0xEE],
+        ok: [0x38, 0x61, 0x44],
+        warn: [0x87, 0x64, 0x28],
+        danger: [0x8C, 0x38, 0x38],
+    };
+
+    const INK: Self = Self {
+        bg: [0x00, 0x00, 0x00],
+        bg_elevated: [0x08, 0x08, 0x08],
+        surface: [0x11, 0x11, 0x11],
+        surface_hover: [0x1D, 0x1D, 0x1D],
+        border: [0x2C, 0x2C, 0x2C],
+        border_strong: [0x68, 0x68, 0x68],
+        fg: [0xFF, 0xFF, 0xFF],
+        fg_muted: [0xC2, 0xC2, 0xC2],
+        fg_subtle: [0x80, 0x80, 0x80],
+        accent: [0xFF, 0xFF, 0xFF],
+        accent_2: [0xC2, 0xC2, 0xC2],
+        accent_fg: [0x00, 0x00, 0x00],
+        ok: [0xFF, 0xFF, 0xFF],
+        warn: [0xB8, 0xB8, 0xB8],
+        danger: [0xFF, 0xFF, 0xFF],
+    };
+
+    fn from_preset(name: &str) -> Option<(&'static str, Self)> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "buttercreme" | "default" => Some(("buttercreme", Self::BUTTERCREME)),
+            "velvet" | "red-velvet" | "red_velvet" => Some(("velvet", Self::VELVET)),
+            "midnight" | "vice" | "vice-night" | "vice_night" => Some(("midnight", Self::MIDNIGHT)),
+            "obsidian" => Some(("obsidian", Self::OBSIDIAN)),
+            "frosting" | "light" | "light-frosting" | "light_frosting" => Some(("frosting", Self::FROSTING)),
+            "ember" => Some(("ember", Self::EMBER)),
+            "paper" => Some(("paper", Self::PAPER)),
+            "zinc" => Some(("zinc", Self::ZINC)),
+            "chalk" => Some(("chalk", Self::CHALK)),
+            "ink" => Some(("ink", Self::INK)),
+            _ => None,
+        }
+    }
+
+    pub fn parse_named(spec: &str) -> (&'static str, Self) {
+        let mut name = "buttercreme";
+        let mut p = Self::BUTTERCREME;
+        for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((key, val)) = part.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("preset") {
+                    if let Some((n, preset)) = Self::from_preset(val) {
+                        name = n;
+                        p = preset;
+                    }
+                    continue;
+                }
+                let Some(rgb) = parse_hex_rgb(val) else { continue };
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "bg" => p.bg = rgb,
+                    "bg-elevated" | "bg_elevated" => p.bg_elevated = rgb,
+                    "surface" => p.surface = rgb,
+                    "surface-hover" | "surface_hover" => p.surface_hover = rgb,
+                    "border" => p.border = rgb,
+                    "border-strong" | "border_strong" => p.border_strong = rgb,
+                    "fg" => p.fg = rgb,
+                    "fg-muted" | "fg_muted" => p.fg_muted = rgb,
+                    "fg-subtle" | "fg_subtle" => p.fg_subtle = rgb,
+                    "accent" => p.accent = rgb,
+                    "accent-2" | "accent_2" | "accent2" => p.accent_2 = rgb,
+                    "accent-fg" | "accent_fg" => p.accent_fg = rgb,
+                    "ok" => p.ok = rgb,
+                    "warn" => p.warn = rgb,
+                    "danger" => p.danger = rgb,
+                    _ => {}
+                }
+            } else if let Some((n, preset)) = Self::from_preset(part) {
+                name = n;
+                p = preset;
+            }
+        }
+        (name, p)
+    }
+
+    pub fn parse(spec: &str) -> Self {
+        Self::parse_named(spec).1
+    }
+
+    fn selected_band(&self) -> [u8; 3] {
+        blend_rgb(self.surface, self.accent, 0.20)
+    }
+
+    fn editing_band(&self) -> [u8; 3] {
+        blend_rgb(self.surface, self.accent_2, 0.22)
+    }
+
+    fn text(&self) -> [u8; 3] {
+        blend_rgb(self.fg, self.fg_muted, 0.12)
+    }
+}
+
+static PALETTE: OnceLock<RwLock<(&'static str, OverlayPalette)>> = OnceLock::new();
+static THEME_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn palette_cell() -> &'static RwLock<(&'static str, OverlayPalette)> {
+    PALETTE.get_or_init(|| {
+        let initial = std::env::var("LARP_OVERLAY_THEME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| OverlayPalette::parse_named(&s))
+            .unwrap_or(("buttercreme", OverlayPalette::BUTTERCREME));
+        RwLock::new(initial)
+    })
+}
+
+/// Switches the active overlay palette live (preset name or `preset;key=#RRGGBB` spec).
+pub fn set_theme(spec: &str) {
+    let parsed = OverlayPalette::parse_named(spec);
+    *palette_cell().write().unwrap_or_else(|e| e.into_inner()) = parsed;
+    THEME_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Returns the active built-in theme preset name (`"buttercreme"`, `"velvet"`, `"midnight"`, `"obsidian"`, `"frosting"`, ...).
+pub fn theme_name() -> &'static str {
+    palette_cell().read().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Returns a copy of the active overlay semantic palette (read once per rasterize).
+pub fn palette() -> OverlayPalette {
+    palette_cell().read().unwrap_or_else(|e| e.into_inner()).1
+}
+
+pub fn accent_rgb() -> [u8; 3] {
+    palette().accent
+}
+
+pub fn accent2_rgb() -> [u8; 3] {
+    palette().accent_2
+}
+
+pub fn ok_rgb() -> [u8; 3] {
+    palette().ok
+}
+
+pub fn warn_rgb() -> [u8; 3] {
+    palette().warn
+}
+
+pub fn danger_rgb() -> [u8; 3] {
+    palette().danger
+}
+
+pub fn free_rgb() -> [u8; 3] {
+    palette().border_strong
+}
+
+pub fn other_rgb() -> [u8; 3] {
+    palette().fg_subtle
+}
+
+pub fn unnamed_rgb() -> [u8; 3] {
+    palette().surface_hover
+}
+
+fn tone_with(p: &OverlayPalette, t: Tone) -> [u8; 3] {
+    match t {
+        Tone::Heading => p.fg,
+        Tone::Text => p.text(),
+        Tone::Dim => p.fg_muted,
+        Tone::Value => p.accent,
+        Tone::Fixed => p.warn,
+        Tone::Now => p.ok,
+        Tone::Later => p.warn,
         Tone::Rgb(colour) => colour,
     }
 }
@@ -311,7 +681,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Editing | Band::Slider { .. } => look.row,
     }
 }
 
@@ -337,6 +707,55 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
         s -= 1;
     }
     s
+}
+
+/// The pointer's fractional column on the active classic menu's slider row
+/// (`skuza-oss/vodka` `ad61e45`, GPL-3.0-or-later). During a drag, keeps tracking
+/// horizontally even if the pointer leaves the row. Returns `None` when a painted
+/// menu is shown or no slider row is present.
+pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) -> Option<(usize, f32)> {
+    let slot = &SLOTS[Place::Middle as usize];
+    if !slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, Content::Panel(panel)) = guard.as_ref()? else {
+        return None;
+    };
+    slider_column(panel, output, cursor, dragging)
+}
+
+fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<(usize, f32)> {
+    let s = scale(panel, width, height);
+    if s == 0 {
+        return None;
+    }
+    let look = Look::menu(s);
+    let (w, h) = size(panel, &look);
+    let local = |v: f32, output: u32, extent: u32| (v * output as f32 - ((output.saturating_sub(extent * s)) / 2) as f32) / s as f32;
+    let y = local(y, height, h);
+    let col = (local(x, width, w) - look.margin as f32) / CELL_W as f32;
+    let mut at = top(panel, &look);
+    let mut slider_idx = 0usize;
+    let mut first_selected = None;
+    for row in &panel.rows {
+        let bottom = at + row_height(&row.band, &look);
+        if let Band::Slider { selected, .. } = row.band {
+            if selected && first_selected.is_none() {
+                first_selected = Some(slider_idx);
+            }
+            if !dragging && (at as f32..bottom as f32).contains(&y) {
+                return Some((slider_idx, col));
+            }
+            slider_idx += 1;
+        }
+        at = bottom;
+    }
+    if dragging {
+        first_selected.or((slider_idx > 0).then_some(0)).map(|idx| (idx, col))
+    } else {
+        None
+    }
 }
 
 /// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
@@ -453,7 +872,23 @@ fn fill_rgb(dst: &mut [[u8; 3]], colour: [u8; 3]) {
     }
 }
 
+fn fill_hgradient_rgb(dst: &mut [[u8; 3]], left: [u8; 3], right: [u8; 3]) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    if left == right || n == 1 {
+        fill_rgb(dst, left);
+        return;
+    }
+    let denom = (n - 1) as f32;
+    for (i, px) in dst.iter_mut().enumerate() {
+        *px = blend_rgb(left, right, i as f32 / denom);
+    }
+}
+
 fn raster(panel: &Panel, look: Look) -> Picture {
+    let p = palette();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -464,7 +899,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     unsafe {
         pixels.set_len(n_pixels);
     }
-    fill_rgb(&mut pixels, BACKGROUND);
+    fill_rgb(&mut pixels, p.bg);
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -475,10 +910,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(0, 0, width, one, p.border_strong);
+        fill(0, height - one, width, height, p.border_strong);
+        fill(0, 0, one, height, p.border_strong);
+        fill(width - one, 0, width, height, p.border_strong);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -488,23 +923,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width.saturating_sub(one), y1, p.bg_elevated);
+                fill(one, y1.saturating_sub(one), width.saturating_sub(one), y1, p.border);
+            }
+            Band::Selected | Band::Slider { selected: true, editing: false, .. } => {
+                let left = px(look.margin / 2);
+                let right = width.saturating_sub(left);
+                fill(left, y0, right, y1, p.selected_band());
+                fill(left, y0, left + px(3).max(1), y1, p.accent);
+            }
+            Band::Editing | Band::Slider { selected: true, editing: true, .. } => {
+                let left = px(look.margin / 2);
+                let right = width.saturating_sub(left);
+                fill(left, y0, right, y1, p.editing_band());
+                fill(left, y0, left + px(3).max(1), y1, p.accent_2);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
+                fill(px(look.margin), line, width.saturating_sub(px(look.margin)), line + one, p.border);
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                fill(px(left), px(base), px(right), y1, p.border);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    fill(px(x), px(base - bar), px(x + 2), px(base), tone_with(&p, tone_of));
                     x += 3;
                 }
                 y += rh;
@@ -514,7 +963,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                fill(left, top, right, bottom, p.surface);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
@@ -524,12 +973,23 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, MARK);
+                    fill(x, y0, x + one, y1, p.fg);
                 }
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain | Band::Head | Band::Slider { selected: false, .. } => {}
+        }
+        if let Band::Slider { editing, start, end, mark, .. } = row.band {
+            let edge = |col| px(look.margin + u32::from(col) * CELL_W);
+            let (left, right) = (edge(start), edge(end));
+            let mid = y + rh / 2;
+            let bar_col = if editing { p.accent_2 } else { p.accent };
+            fill(left, px(mid.saturating_sub(2)), right, px(mid + 2), p.border_strong);
+            let x = left + (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
+            fill(left, px(mid.saturating_sub(2)), x, px(mid + 2), bar_col);
+            let thumb_half = px(3).max(1);
+            fill(x.saturating_sub(thumb_half), px(mid.saturating_sub(8)), x + thumb_half, px(mid + 8), p.fg);
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -542,9 +1002,21 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone_with(&p, span.tone)));
         }
         y += rh;
+    }
+    // Signature ButterCreme 2px top horizontal accent -> accent_2 gradient stripe on bordered panels.
+    if look.border {
+        let stripe = px(2).max(1);
+        let x0 = one.min(width);
+        let x1 = width.saturating_sub(one).max(x0);
+        if x0 < x1 {
+            for sy in one..(one + stripe).min(height) {
+                let row = (sy * width) as usize;
+                fill_hgradient_rgb(&mut pixels[row + x0 as usize..row + x1 as usize], p.accent, p.accent_2);
+            }
+        }
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
@@ -1274,6 +1746,7 @@ mod copy {
         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         pool: Vec<Arc<UploadSlot>>,
         number: u64,
+        theme_epoch: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
@@ -1435,9 +1908,15 @@ mod copy {
             buffer: None,
             pool: Vec::new(),
             number: 0,
+            theme_epoch: u64::MAX,
             inset: 0,
             blend: false,
         });
+        let cur_theme_epoch = super::THEME_EPOCH.load(AtomicOrdering::Acquire);
+        if d.theme_epoch != cur_theme_epoch {
+            d.number = 0;
+            d.theme_epoch = cur_theme_epoch;
+        }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
@@ -1611,5 +2090,73 @@ mod copy {
         };
         super::blend::draw(host, list, back, state, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
+    }
+}
+
+#[cfg(test)]
+mod palette_and_slider_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_palette_parses_presets_aliases_overrides_and_fallbacks() {
+        assert_eq!(OverlayPalette::parse(""), OverlayPalette::BUTTERCREME);
+        assert_eq!(OverlayPalette::parse("unknown_theme"), OverlayPalette::BUTTERCREME);
+        assert_eq!(OverlayPalette::parse("buttercreme"), OverlayPalette::BUTTERCREME);
+        assert_eq!(OverlayPalette::parse("VELVET"), OverlayPalette::VELVET);
+        assert_eq!(OverlayPalette::parse("midnight"), OverlayPalette::MIDNIGHT);
+        assert_eq!(OverlayPalette::parse("obsidian"), OverlayPalette::OBSIDIAN);
+        assert_eq!(OverlayPalette::parse("frosting"), OverlayPalette::FROSTING);
+
+        // Legacy VODKA aliases still work cleanly.
+        assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
+        assert_eq!(OverlayPalette::parse("zinc"), OverlayPalette::ZINC);
+        assert_eq!(OverlayPalette::parse("chalk"), OverlayPalette::CHALK);
+        assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
+
+        // Semicolon-separated overrides apply cleanly on top of a preset.
+        let custom = OverlayPalette::parse("midnight;accent=#ffaa44;accent-2=#112233;bg=#010203;bad=#zzzzzz");
+        assert_eq!(custom.bg, [0x01, 0x02, 0x03]);
+        assert_eq!(custom.accent, [0xFF, 0xAA, 0x44]);
+        assert_eq!(custom.accent_2, [0x11, 0x22, 0x33]);
+        assert_eq!(custom.fg, OverlayPalette::MIDNIGHT.fg);
+    }
+
+    #[test]
+    fn slider_band_rasters_and_hit_tests_accurately() {
+        let panel = Panel {
+            columns: 76,
+            rows: vec![
+                Row { band: Band::Title, spans: vec![Span { column: 1, text: "ButterCreme Settings".into(), tone: Tone::Heading }] },
+                Row {
+                    band: Band::Slider { selected: true, editing: false, start: 34, end: 57, mark: u16::MAX / 2 },
+                    spans: vec![Span { column: 2, text: "FOV".into(), tone: Tone::Heading }],
+                },
+                Row { band: Band::Editing, spans: vec![Span { column: 2, text: "Rebind".into(), tone: Tone::Heading }] },
+            ],
+        };
+        let pic = raster(&panel, Look::menu(1));
+        let p = palette();
+        // Top 2px gradient stripe starts at accent and ends at accent_2 inside the 1px border.
+        assert_eq!(pic.pixels[pic.width as usize + 1], p.accent);
+        assert_eq!(pic.pixels[pic.width as usize + (pic.width as usize - 2)], p.accent_2);
+
+        // Hit-testing on the slider row returns slider index 0 and matching column; off-row returns None unless dragging.
+        let (w, h) = size(&panel, &Look::menu(1));
+        let (out_w, out_h) = (1920u32, 1080u32);
+        let panel_x0 = (out_w - w) as f32 / 2.0;
+        let panel_y0 = (out_h - h) as f32 / 2.0;
+        let slider_y_px = panel_y0 + (1 + TITLE_H + ROW_H / 2) as f32;
+        let col34_px = panel_x0 + (MARGIN + 34 * CELL_W) as f32;
+        let hit = slider_column(&panel, (out_w, out_h), [col34_px / out_w as f32, slider_y_px / out_h as f32], false);
+        assert!(hit.is_some());
+        let (idx, col) = hit.unwrap();
+        assert_eq!(idx, 0);
+        assert!((col - 34.0).abs() < 0.25, "expected ~34.0, got {col}");
+
+        // Outside the slider row returns None when not dragging, Some when dragging.
+        let off_y = (panel_y0 + 4.0) / out_h as f32;
+        assert!(slider_column(&panel, (out_w, out_h), [col34_px / out_w as f32, off_y], false).is_none());
+        assert!(slider_column(&panel, (out_w, out_h), [col34_px / out_w as f32, off_y], true).is_some());
     }
 }

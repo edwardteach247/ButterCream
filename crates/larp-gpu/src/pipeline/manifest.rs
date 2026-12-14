@@ -279,6 +279,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_OPACITY",
     "LARP_PANEL_SCALE",
     "LARP_PANEL_COLOR",
+    "LARP_OVERLAY_THEME",
     "LARP_PANEL_SMALL_DETAIL",
     "LARP_LAUNCHER_SYNC",
     "LARP_RR",
@@ -848,6 +849,7 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_RESOLUTION")));
         assert!(!affects_blobs(OsStr::new("LARP_UPSCALER_SCALE")));
         assert!(!affects_blobs(OsStr::new("LARP_PERF_OVERLAY")));
+        assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_THEME")));
         assert!(affects_blobs(OsStr::new("LARP_GLOBAL_ROOT_SIG")));
         assert!(affects_blobs(OsStr::new("LARP_DISTANT_RT_SHADOWS")));
         assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
