@@ -3684,7 +3684,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             loom::work(list);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            use windows::core::Interface;
+            let depth = &read.copies[*at];
+            let depth_raw = depth.texture.as_raw();
+            // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
+            // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
+            // double depth-pipeline flush.
+            let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
+                let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
+                let t = &read.textures[first];
+                (t.layout[0] == LAYOUT_COMMON && t.sub == WHOLE).then_some(first)
+            }).flatten();
+            if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
+                && let Some(idx) = fuse_idx
+            {
+                let t = &mut read.textures[idx];
+                t.sync[0] = SYNC_DEPTH_STENCIL;
+                t.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
+                t.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
+            }
         }
         if !read.twin_uavs.is_empty() {
             list.twin_uavs(&read.twin_uavs);

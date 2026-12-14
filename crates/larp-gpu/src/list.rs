@@ -3314,6 +3314,22 @@ extern "system" fn clear_rtv(
     clear_rtv_on(list, record, &color, rects);
 }
 
+#[inline(always)]
+fn canonicalize_clear_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline(always)]
+fn clear_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_CLEAR_FAST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
 pub(crate) fn clear_rtv_on(
     list: &crate::host::HostList,
     record: crate::descriptor::RtvRecord,
@@ -3327,6 +3343,17 @@ pub(crate) fn clear_rtv_on(
     ) else {
         return;
     };
+    let fast = clear_fast_on();
+    let canonical = if fast {
+        [
+            canonicalize_clear_f32(color[0]),
+            canonicalize_clear_f32(color[1]),
+            canonicalize_clear_f32(color[2]),
+            canonicalize_clear_f32(color[3]),
+        ]
+    } else {
+        *color
+    };
     #[cfg(feature = "diagnostics")]
     let count = rects.map_or(0, <[windows::Win32::Foundation::RECT]>::len);
     #[cfg(feature = "diagnostics")]
@@ -3334,19 +3361,50 @@ pub(crate) fn clear_rtv_on(
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         format!(
-            "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
+            "clear colour of {:#x} {}x{} f{} to {canonical:?}, {count} rectangles",
             record.resource as usize, d.Width, d.Height, d.Format.0
         )
     });
     #[cfg(feature = "diagnostics")]
-    crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
+    crate::passrec::clear(list, record.resource as usize, || format!("colour to {canonical:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    let desc = record.desc();
+    let rtv = host.rtv(0, Some(texture), desc.as_ref());
     list.mark_gpu_work();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        if fast && rects.is_none() {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_DISCARD_REGION, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2D,
+                D3D12_RTV_DIMENSION_TEXTURE2DMS,
+            };
+            let tex_desc = texture.GetDesc();
+            if tex_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                match desc.as_ref() {
+                    None if tex_desc.MipLevels == 1 && tex_desc.DepthOrArraySize == 1 => {
+                        list.list.DiscardResource(texture, None);
+                    }
+                    Some(d) if d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D => {
+                        let t2 = d.Anonymous.Texture2D;
+                        if t2.PlaneSlice == 0 && t2.MipSlice < u32::from(tex_desc.MipLevels) {
+                            let region = D3D12_DISCARD_REGION {
+                                NumRects: 0,
+                                pRects: std::ptr::null(),
+                                FirstSubresource: t2.MipSlice,
+                                NumSubresources: 1,
+                            };
+                            list.list.DiscardResource(texture, Some(&region));
+                        }
+                    }
+                    Some(d) if d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DMS && tex_desc.DepthOrArraySize == 1 => {
+                        list.list.DiscardResource(texture, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        list.list.ClearRenderTargetView(rtv, &canonical, rects);
     }
 }
 
@@ -3418,6 +3476,7 @@ pub(crate) fn clear_dsv_on(
     if clear_flags == 0 {
         return;
     }
+    let depth = if clear_fast_on() { canonicalize_clear_f32(depth) } else { depth };
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     list.mark_gpu_work();
     // SAFETY: an open list, a fresh view of a live texture.

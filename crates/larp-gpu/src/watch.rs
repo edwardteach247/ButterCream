@@ -1909,7 +1909,7 @@ fn arm_stripes_off_lock(
     snap_view: u64,
     written: &mut Vec<usize>,
 ) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     let now = hot().map(|_| std::time::Instant::now());
     for &(r_from, r_to) in runs {
         let stripe_idx = block_stripe(r_from);
@@ -1922,19 +1922,7 @@ fn arm_stripes_off_lock(
         let mut protected_blocks = Vec::new();
         let mut absent_blocks = Vec::new();
         let mut failed_blocks = Vec::new();
-        let mut old = 0;
-        let ok = crate::vmcalls::timed(
-            // SAFETY: title view memory; protected by `_stripe` off `GUARDS`.
-            || unsafe {
-                VirtualProtect(
-                    (r_from * BLOCK) as *const _,
-                    (r_to - r_from) * BLOCK,
-                    PAGE_READONLY,
-                    &mut old,
-                )
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0;
+        let ok = set_blocks(r_from, r_to, PAGE_READONLY);
         if ok {
             protected_blocks.extend(r_from..r_to);
         } else {
@@ -2183,17 +2171,8 @@ fn protect_run(g: &mut Guards, from: usize, to: usize) {
     // `views_mapped` cannot bypass `guards_mut()` while protection is armed.
     GUARDS_NONEMPTY.store(true, Ordering::SeqCst);
     wait_off_lock_open_range(from, to);
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let set = |from: usize, to: usize| {
-        let mut old = 0;
-        // SAFETY: title view memory; only its protection changes.
-        crate::vmcalls::timed(
-            || unsafe {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old)
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0
-    };
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    let set = |from: usize, to: usize| set_blocks(from, to, PAGE_READONLY);
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
@@ -2600,15 +2579,44 @@ fn open_blocks_slice(to_open: &[usize]) {
     }
 }
 
-/// Sets blocks `[from, to)`'s protection in one call; true if it was set.
+/// Maximum blocks (64 KiB each) passed to a single `VirtualProtect` call
+/// (`LARP_VP_CHUNK_KB`, default 256 KiB = 4 blocks; `0` disables chunking).
+/// Keeps individual calls below Windows 11 24H2's large-range TLB-shootdown cliff.
+#[inline]
+fn vp_chunk_blocks() -> usize {
+    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BLOCKS.get_or_init(|| {
+        let kb = std::env::var("LARP_VP_CHUNK_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256);
+        if kb == 0 {
+            usize::MAX
+        } else {
+            ((kb * 1024) / BLOCK).max(1)
+        }
+    })
+}
+
+/// Sets blocks `[from, to)`'s protection in `<= vp_chunk_blocks()` chunks; true if every chunk succeeded.
 fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
-    let mut old = 0;
-    // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    let chunk = vp_chunk_blocks();
+    let mut cur = from;
+    while cur < to {
+        let end = cur.saturating_add(chunk).min(to);
+        let mut old = 0;
+        // SAFETY: title view memory; only its protection changes.
+        let ok = crate::vmcalls::timed(
+            || unsafe { VirtualProtect((cur * BLOCK) as *const _, (end - cur) * BLOCK, protection, &mut old) },
+            |_| crate::vmcalls::Vm::Protect,
+        ) != 0;
+        if !ok {
+            return false;
+        }
+        cur = end;
+    }
+    true
 }
 
 /// Before our own write into title memory `[at, at + len)` through the

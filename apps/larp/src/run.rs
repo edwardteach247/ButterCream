@@ -22,6 +22,9 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     // Opt out of Windows 11 EcoQoS throttling early (before shader/pipeline warmup).
     larp_hle::modules::placement::opt_out_ecoqos();
+    // Pin hot `.text` pages of `larp.exe` and `D3D12Core.dll` when physical RAM has ample headroom.
+    #[cfg(windows)]
+    lock_hot_code_pages();
     // In `pgo-generate` training builds, reset LLVM counters when warmup hold ends.
     larp_hle::modules::lifecycle::register_pgo_warm_reset();
     // Hold virtual-address room under 4 GiB before driver DLLs/caches map there (LARP_LOW_ROOM_MB).
@@ -904,5 +907,114 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// Pins hot `.text` pages of `larp.exe` and `D3D12Core.dll` into the process
+/// working set (`LARP_LOCK_HOT_CODE`, default ON; `0|off|false|no` disables)
+/// when `>= 4 GiB` of physical RAM is available, preventing Windows from paging
+/// out hot emulator or D3D12 runtime code during streaming bursts.
+#[cfg(windows)]
+fn lock_hot_code_pages() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::VirtualLock;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+    };
+
+    if matches!(
+        std::env::var("LARP_LOCK_HOT_CODE").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    ) {
+        return;
+    }
+    const MIN_AVAIL_RAM: u64 = 4 << 30;
+    const MAX_LOCK_BYTES: usize = 32 << 20;
+    // SAFETY: zeroed struct with `dwLength` set.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 || mem.ullAvailPhys < MIN_AVAIL_RAM {
+        return;
+    }
+
+    let collect_text_ranges = |module: *mut std::ffi::c_void| -> Vec<(usize, usize)> {
+        if module.is_null() {
+            return Vec::new();
+        }
+        let base = module as usize;
+        // SAFETY: loaded PE module header in our process.
+        unsafe {
+            if *(base as *const u16) != 0x5A4D {
+                return Vec::new();
+            }
+            let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+            let nt = base + e_lfanew;
+            if *(nt as *const u32) != 0x0000_4550 {
+                return Vec::new();
+            }
+            let n_sections = *((nt + 6) as *const u16) as usize;
+            let opt_size = *((nt + 20) as *const u16) as usize;
+            let sec_table = nt + 24 + opt_size;
+            let mut ranges = Vec::new();
+            for i in 0..n_sections {
+                let sec = sec_table + i * 40;
+                let name = std::slice::from_raw_parts(sec as *const u8, 8);
+                let vsize = *((sec + 8) as *const u32) as usize;
+                let rva = *((sec + 12) as *const u32) as usize;
+                let chars = *((sec + 36) as *const u32);
+                // Executable code section (`IMAGE_SCN_MEM_EXECUTE`) or `.text`.
+                if vsize > 0 && (name.starts_with(b".text") || (chars & 0x2000_0000) != 0) {
+                    ranges.push((base + rva, vsize));
+                }
+            }
+            ranges
+        }
+    };
+
+    let mut ranges = Vec::new();
+    // SAFETY: null retrieves the main executable module handle.
+    let self_mod = unsafe { GetModuleHandleW(std::ptr::null()) };
+    ranges.extend(collect_text_ranges(self_mod));
+    let d3d12core: [u16; 14] = [
+        b'D' as u16, b'3' as u16, b'D' as u16, b'1' as u16, b'2' as u16, b'C' as u16, b'o' as u16,
+        b'r' as u16, b'e' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    // SAFETY: NUL-terminated wide string.
+    let d3d_mod = unsafe { GetModuleHandleW(d3d12core.as_ptr()) };
+    ranges.extend(collect_text_ranges(d3d_mod));
+
+    let wanted: usize = ranges.iter().map(|&(_, len)| len).sum::<usize>().min(MAX_LOCK_BYTES);
+    if wanted == 0 {
+        return;
+    }
+    // Expand soft working-set minimum so `VirtualLock` has headroom without imposing hard limits.
+    // SAFETY: current process pseudo-handle and plain out pointers.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let (mut min_ws, mut max_ws) = (0usize, 0usize);
+        if GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) != 0 {
+            let need_min = min_ws.saturating_add(wanted).saturating_add(8 << 20);
+            let need_max = max_ws.max(need_min.saturating_add(64 << 20));
+            let _ = SetProcessWorkingSetSize(proc, need_min, need_max);
+        }
+    }
+    let mut locked = 0usize;
+    for (addr, len) in ranges {
+        let room = MAX_LOCK_BYTES.saturating_sub(locked);
+        if room == 0 {
+            break;
+        }
+        let take = len.min(room);
+        // SAFETY: mapped code section in current process.
+        if unsafe { VirtualLock(addr as *const _, take) } != 0 {
+            locked += take;
+        }
+    }
+    if locked > 0 {
+        tracing::info!(
+            locked_kib = locked >> 10,
+            "pinned hot runtime code pages (LARP_LOCK_HOT_CODE=0 disables)"
+        );
     }
 }

@@ -3773,6 +3773,9 @@ pub(crate) struct ObjectUpload {
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
     pub(crate) buffer: Arc<crate::host::PooledUpload>,
+    /// Start byte offset and total byte span inside `buffer` (`GELLHORN_VIDEO_STAGE`).
+    pub(crate) at: u64,
+    pub(crate) len: u64,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -4431,7 +4434,7 @@ fn feed_made(
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| {
-                q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, at: offset, len: f.total, copies });
                 OBJECTS_WAITING.store(true, std::sync::atomic::Ordering::Release);
             });
             fed.push((resource, host));
