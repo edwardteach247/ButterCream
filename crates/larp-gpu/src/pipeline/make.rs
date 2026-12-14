@@ -3414,9 +3414,9 @@ fn progress_panel(
     eta: Option<&str>,
 ) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const BAR_NORMAL: [u8; 3] = [120, 170, 255];
-    const BAR_STUTTER: [u8; 3] = [255, 168, 72];
-    const TEXT_STUTTER: [u8; 3] = [255, 178, 86];
+    let bar_normal = crate::overlay::accent_rgb();
+    let bar_stutter = crate::overlay::warn_rgb();
+    let text_stutter = crate::overlay::accent2_rgb();
 
     let key = progress_title_key(stage, loading_cache);
     let title = larp_core::i18n::text(key);
@@ -3468,13 +3468,13 @@ fn progress_panel(
             spans: vec![Span {
                 column: 0,
                 text: warning.into(),
-                tone: Tone::Rgb(TEXT_STUTTER),
+                tone: Tone::Rgb(text_stutter),
             }],
         });
     }
     rows.push(Row {
         band: Band::Meter {
-            parts: vec![(filled, if stuttering { BAR_STUTTER } else { BAR_NORMAL })],
+            parts: vec![(filled, if stuttering { bar_stutter } else { bar_normal })],
             mark: None,
             thick: 4,
         },
@@ -4843,7 +4843,7 @@ mod tests {
         assert_eq!(normal.rows[0].spans[1].text, "1234 of 80500 shaders");
         assert!(matches!(
             &normal.rows[1].band,
-            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == [120, 170, 255]
+            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == crate::overlay::accent_rgb()
         ));
 
         let stuttering = progress_panel(
@@ -4867,7 +4867,7 @@ mod tests {
         );
         assert!(matches!(
             &stuttering.rows[2].band,
-            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == [255, 168, 72]
+            crate::overlay::Band::Meter { parts, .. } if parts.len() == 1 && parts[0].1 == crate::overlay::warn_rgb()
         ));
         // Width remains stable in English so toggling the stutter notice does not jitter horizontally.
         assert_eq!(normal.columns, stuttering.columns);
