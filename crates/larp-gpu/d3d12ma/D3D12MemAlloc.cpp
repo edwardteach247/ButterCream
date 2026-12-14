@@ -4984,8 +4984,17 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
         }
     }
 
-    // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // Worst case, full search has to be done (pruned to [lowest, searchEnd) per GimzzyLarp 70206f3).
+    UINT32 searchEnd = m_ListsCount;
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
@@ -7960,15 +7969,6 @@ HRESULT AllocatorPimpl::CalcAllocationParams(const ALLOCATION_DESC& allocDesc, U
         }
     }
 
-    if (!outPreferCommitted &&
-        outBlockVector != NULL &&
-        outCommittedAllocationParams.m_List != NULL &&
-        PrefersCommittedAllocationOverBudget(outCommittedAllocationParams, allocSize))
-    {
-        // Prefer committed allocation over creating a new placed block that would exceed current budget.
-        outPreferCommitted = true;
-    }
-
     if ((allocDesc.Flags & ALLOCATION_FLAG_COMMITTED) != 0 ||
         m_AlwaysCommitted)
     {
@@ -7979,6 +7979,15 @@ HRESULT AllocatorPimpl::CalcAllocationParams(const ALLOCATION_DESC& allocDesc, U
         outCommittedAllocationParams.m_List = NULL;
     }
     outCommittedAllocationParams.m_CanAlias = allocDesc.Flags & ALLOCATION_FLAG_CAN_ALIAS;
+
+    if (!outPreferCommitted &&
+        outBlockVector != NULL &&
+        outCommittedAllocationParams.m_List != NULL &&
+        PrefersCommittedAllocationOverBudget(outCommittedAllocationParams, allocSize))
+    {
+        // Prefer committed allocation over creating a new placed block that would exceed current budget.
+        outPreferCommitted = true;
+    }
 
     if (resDesc != NULL)
     {

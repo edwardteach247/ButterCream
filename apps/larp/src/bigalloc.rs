@@ -31,6 +31,82 @@ fn state() -> u8 {
     init_state()
 }
 
+#[cfg(all(windows, feature = "mimalloc"))]
+mod mi_tune {
+    use std::ffi::{c_int, c_long};
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+
+    // `mi_option_e` indices from `libmimalloc-sys` v2 (`mimalloc.h`):
+    const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
+    const MI_OPTION_PURGE_DELAY: c_int = 15;
+    const DEFAULT_PURGE_DELAY_MS: c_long = 30_000;
+
+    unsafe extern "C" {
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+
+    /// Reads an optional signed integer env var without heap allocation
+    /// (safe during `GlobalAlloc` initialization).
+    fn env_long(name: &str) -> Option<c_long> {
+        let mut wide = [0u16; 64];
+        for (to, from) in wide.iter_mut().take(63).zip(name.encode_utf16()) {
+            *to = from;
+        }
+        let mut buf = [0u16; 32];
+        // SAFETY: NUL-terminated name and valid stack buffer.
+        let n = unsafe { GetEnvironmentVariableW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        let mut i = 0;
+        while i < n && (buf[i] == u16::from(b' ') || buf[i] == u16::from(b'\t')) {
+            i += 1;
+        }
+        if i >= n {
+            return None;
+        }
+        let neg = if buf[i] == u16::from(b'-') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        if i >= n {
+            return None;
+        }
+        let mut val: i64 = 0;
+        let mut digits = 0usize;
+        while i < n {
+            let c = buf[i];
+            if c >= u16::from(b'0') && c <= u16::from(b'9') {
+                val = val.saturating_mul(10).saturating_add(i64::from(c - u16::from(b'0')));
+                digits += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        let signed = if neg { -val } else { val };
+        Some(signed.clamp(c_long::MIN as i64, c_long::MAX as i64) as c_long)
+    }
+
+    /// Tunes `mimalloc` before first allocation: extend purge delay from 10 ms to
+    /// 30 s (`LARP_MIMALLOC_PURGE_MS` overrides) so freed pages are not decommitted
+    /// mid-frame and re-faulted on the next frame's allocations, and preserve
+    /// `mi_option_arena_eager_commit = 2`.
+    pub(super) fn configure() {
+        let purge_ms = env_long("LARP_MIMALLOC_PURGE_MS").unwrap_or(DEFAULT_PURGE_DELAY_MS);
+        // SAFETY: `mi_option_set` writes static option slots with no allocation or locks.
+        unsafe {
+            mi_option_set(MI_OPTION_PURGE_DELAY, purge_ms);
+            mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 2);
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn init_state() -> u8 {
@@ -45,7 +121,10 @@ fn init_state() -> u8 {
     if !switched_off("LARP_MIMALLOC") {
         decided |= 8;
     }
-    let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
+    if ON.compare_exchange(0, decided, Relaxed, Relaxed).is_ok() && (decided & 8) != 0 {
+        #[cfg(all(windows, feature = "mimalloc"))]
+        mi_tune::configure();
+    }
     ON.load(Relaxed)
 }
 

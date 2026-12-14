@@ -2568,8 +2568,28 @@ const ENTRY_CARRIABLE: u32 = 1 << 26;
 /// In an entry of [`Built::entries`]: slot word names fed-heap bytes by place
 /// (replaces `before_bytes` cursor & `built.bytes.contains()` linear scan).
 const ENTRY_BYTES: u32 = 1 << 25;
+/// In an entry of [`Built::entries`]: slot word was deferred at table-build
+/// time because no stage read it (`17-revive` `d64150f` / `port-gellhorn`
+/// `0.8.2`, GPL-3.0). Built lazily on first stage read (`LARP_UNBUILT=0` disables).
+const UNBUILT: u32 = 1 << 24;
 const LASTS_MASK_COUNTS: u8 = 1 << 0;
 const LASTS_MASK_OPENING: u8 = 1 << 1;
+
+#[inline(always)]
+fn unbuilt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_UNBUILT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+#[inline(always)]
+fn mark_unbuilt(entry: u32) -> u32 {
+    entry & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES) | OWED | UNBUILT
+}
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
@@ -9507,12 +9527,11 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.single(key.0, host) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
@@ -12372,8 +12391,17 @@ impl State {
                         carried += 1;
                         continue;
                     }
+                    if same_record && (old & UNBUILT) != 0 && !reads.has(k) {
+                        let w = k as usize / 64;
+                        built.owing[w] |= 1 << (k % 64);
+                        built.owed += 1;
+                        owing_lo = owing_lo.min(w);
+                        owing_hi = owing_hi.max(w + 1);
+                        carried += 1;
+                        continue;
+                    }
                     let own = Own::of(old);
-                    let kept = (same_record && own != Own::Place)
+                    let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
                         .then(|| (own, unpack_table_slot(built.words[k as usize])));
                     let parsed = if in_range.is_some() {
                         crate::descriptor::parse_raw_record(record)
@@ -12400,6 +12428,16 @@ impl State {
                     let was_bytes = (old & ENTRY_BYTES) != 0;
                     if was_bytes != is_bytes {
                         bytes_dirty = true;
+                    }
+                    if !is_bytes && kept.is_none() && !read_k && unbuilt_on() {
+                        let w = k as usize / 64;
+                        built.owing[w] |= 1 << (k % 64);
+                        built.owed += 1;
+                        owing_lo = owing_lo.min(w);
+                        owing_hi = owing_hi.max(w + 1);
+                        built.records[i] = record;
+                        built.entries[i] = mark_unbuilt(old);
+                        continue;
                     }
                     let entry = match bytes_word {
                         Some(word) => Entry {
@@ -12493,7 +12531,7 @@ impl State {
                 }
                 built.has_packed_shift = pack_t252
                     && built.entries.iter().any(|&e| {
-                        word_has_packed_shift(built.words[(e & tablefill::INDEX) as usize])
+                        (e & UNBUILT) == 0 && word_has_packed_shift(built.words[(e & tablefill::INDEX) as usize])
                     });
                 if bytes_dirty {
                     built.clear_bytes();
@@ -12605,6 +12643,17 @@ impl State {
                         None
                     };
                     let is_bytes = bytes_word.is_some();
+                    if !is_bytes && !reads.has(k) && unbuilt_on() {
+                        let w = k as usize / 64;
+                        built.owing[w] |= 1 << (k % 64);
+                        built.owed += 1;
+                        owing_lo = owing_lo.min(w);
+                        owing_hi = owing_hi.max(w + 1);
+                        built.at[k as usize] = i as u16 + 1;
+                        built.records.push(record);
+                        built.entries[i] = mark_unbuilt(e);
+                        continue;
+                    }
                     let entry = match bytes_word {
                         Some(word) => {
                             built.push_byte_slot(slot);
@@ -12746,10 +12795,23 @@ impl State {
                     }
                     continue;
                 }
+                let read_k = reads.has(k);
+                if (*e & UNBUILT) != 0 && !read_k {
+                    let w = k as usize / 64;
+                    built.owing[w] |= 1 << (k % 64);
+                    built.owed += 1;
+                    owing_lo = owing_lo.min(w);
+                    owing_hi = owing_hi.max(w + 1);
+                    continue;
+                }
                 let word = &mut built.words[k as usize];
-                let kept = match Own::of(*e) {
-                    Own::None => None,
-                    own => Some((own, unpack_table_slot(*word))),
+                let kept = if (*e & UNBUILT) != 0 {
+                    None
+                } else {
+                    match Own::of(*e) {
+                        Own::None => None,
+                        own => Some((own, unpack_table_slot(*word))),
+                    }
                 };
                 // Both transient (immutable after fill) and standing persistent tables
                 // (`built.writes == writes`) already cached their 32-byte records in `built.records`.
@@ -12759,7 +12821,6 @@ impl State {
                     .copied()
                     .filter(|&r| r != NO_RECORD)
                     .map(crate::descriptor::parse_raw_record);
-                let read_k = reads.has(k);
                 let entry = self.list_entry(
                     list,
                     title(k),
@@ -12903,6 +12964,7 @@ impl State {
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0u64;
+        let mut rebuilt = false;
         let hi = built.owing_hi.min(reads.bits.len());
         let has_found = !built.found.is_empty();
         for at in built.owing_lo..hi {
@@ -12926,7 +12988,44 @@ impl State {
                 let e = built.entries[i];
                 worked += 1;
                 let cached_raw = built.records.get(i);
-                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw, stage_ctx) {
+                if (e & UNBUILT) != 0 {
+                    let pre_parsed = cached_raw
+                        .copied()
+                        .filter(|&r| r != NO_RECORD)
+                        .map(crate::descriptor::parse_raw_record);
+                    let mut entry_touched = false;
+                    let Some(entry) = self.list_entry(
+                        list,
+                        title(k),
+                        host,
+                        heap_key,
+                        staged_here,
+                        handle(k),
+                        entry_kind(e),
+                        true,
+                        stores,
+                        None,
+                        pre_parsed,
+                        stage_ctx,
+                        Some(&mut entry_touched),
+                    ) else {
+                        built.made = false;
+                        return None;
+                    };
+                    touched_counts |= entry_touched;
+                    let packed = pack_table_word(host, entry.word, pack_t252);
+                    rebuilt |= packed != built.words[k as usize];
+                    built.words[k as usize] = packed;
+                    built.has_packed_shift |= word_has_packed_shift(packed);
+                    built.stage_domains |= entry.domain;
+                    let next_e = walked(e, &entry, false);
+                    built.entries[i] = next_e;
+                    if (next_e & OWED) == 0 {
+                        built.lasts_mask |= Lasts::mask_bit_of(next_e);
+                        built.owed -= 1;
+                        cleared |= 1u64 << bit;
+                    }
+                } else if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw, stage_ctx) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                     built.lasts_mask |= lasts.mask_bit();
                     built.owed -= 1;
@@ -12947,13 +13046,59 @@ impl State {
                 let e = built.entries[i];
                 worked += 1;
                 let cached_raw = built.records.get(i);
-                if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw, stage_ctx) {
+                if (e & UNBUILT) != 0 {
+                    let pre_parsed = cached_raw
+                        .copied()
+                        .filter(|&r| r != NO_RECORD)
+                        .map(crate::descriptor::parse_raw_record);
+                    let mut entry_touched = false;
+                    let Some(entry) = self.list_entry(
+                        list,
+                        title(k),
+                        host,
+                        heap_key,
+                        staged_here,
+                        handle(k),
+                        entry_kind(e),
+                        true,
+                        stores,
+                        None,
+                        pre_parsed,
+                        stage_ctx,
+                        Some(&mut entry_touched),
+                    ) else {
+                        built.made = false;
+                        return None;
+                    };
+                    touched_counts |= entry_touched;
+                    let packed = pack_table_word(host, entry.word, pack_t252);
+                    rebuilt |= packed != built.words[k as usize];
+                    built.words[k as usize] = packed;
+                    built.has_packed_shift |= word_has_packed_shift(packed);
+                    built.stage_domains |= entry.domain;
+                    let next_e = walked(e, &entry, false);
+                    built.entries[i] = next_e;
+                    if (next_e & OWED) == 0 {
+                        built.lasts_mask |= Lasts::mask_bit_of(next_e);
+                        built.owed -= 1;
+                        built.owing[k as usize / 64] &= !(1 << (k % 64));
+                    }
+                } else if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw, stage_ctx) {
                     built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                     built.lasts_mask |= lasts.mask_bit();
                     built.owed -= 1;
                     built.owing[k as usize / 64] &= !(1 << (k % 64));
                 }
             }
+        }
+        if rebuilt {
+            built.slot_chunk = 0;
+            built.slot_mask = 0;
+            let Some(place) = self.put(list, heap_key, host, built.word_slice()) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset) = place;
         }
         if has_found {
             built.found.clear();
@@ -16055,7 +16200,7 @@ fn walked(entry: u32, found: &Entry, is_bytes: bool) -> u32 {
     let carries = matches!(found.own, Own::None)
         || (matches!(found.own, Own::Place)
             && (is_bytes || (found.word & larp_shader::emit::CONSTANTS_IN_HEAP) != 0));
-    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES)
+    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | UNBUILT)
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
