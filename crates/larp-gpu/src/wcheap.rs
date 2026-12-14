@@ -365,6 +365,9 @@ pub fn create_ended(ok: bool) {
             }
             let _ = len;
         } else if ok {
+            if crate::host::uma_opt() && !c.ring && !c.initial_data {
+                crate::wcdemand::decommit_owned(start);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let class = usize::from(c.bind & 0x80 == 0) * 2 + usize::from(c.initial_data);
@@ -656,6 +659,7 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    crate::wcdemand::ensure_committed(lock.ptr, lock.size);
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {

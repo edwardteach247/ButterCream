@@ -670,9 +670,18 @@ pub(crate) fn ask_ahead_done() {
 /// written before they were submitted, so before the asking. Our own
 /// writes into title memory while preparing are told to the journal
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
+/// Active `ask_once` queries currently resetting WriteWatch pages before
+/// publishing `AHEAD`, plus monotonic start counter so [`writes_fresh`] never
+/// mistakes a concurrently reset kernel WriteWatch for a fresh clean span
+/// (`17-revive` `1e63a6f`, GPL-3.0).
+static ONCE_IN_FLIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ONCE_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
+    ONCE_STARTED.fetch_add(1, Ordering::AcqRel);
+    ONCE_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
     let covered = ask_ahead_ranges(ranges, true);
     let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
@@ -681,6 +690,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ahead.kept = !ahead.ranges.is_empty();
     KEPT.store(ahead.kept, Ordering::Release);
     AHEAD_ACTIVE.store(ahead.kept, Ordering::Release);
+    ONCE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     #[cfg(feature = "diagnostics")]
     calls::covering(&ahead.ranges, ranges);
 }
@@ -906,6 +916,52 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     writes_marked(start, end, true, None)
+}
+
+/// Write-watched-only variant of [`writes`] that also reports whether the
+/// result came directly from a fresh kernel `GetWriteWatch` query with no
+/// active `ask_ahead`/`ask_once` coverage and no concurrent `ask_once`
+/// resetting pages (`17-revive` `1e63a6f`, GPL-3.0).
+pub(crate) fn writes_fresh(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    if start >= end {
+        return Some((ASKED.load(Ordering::Acquire), Vec::new(), true));
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let once_before = ONCE_STARTED.load(Ordering::Acquire);
+    let in_flight_before = ONCE_IN_FLIGHT.load(Ordering::Acquire) != 0;
+    if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
+        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+        if ahead_contains(&ahead.ranges, first, last) {
+            let asked = ahead.asked;
+            drop(ahead);
+            return Some((asked, journal_read_range_marked(first, last, None), false));
+        }
+    }
+    if known_view(first * PAGE) {
+        return None;
+    }
+    let ww = lock_write_watch(first * PAGE, last * PAGE);
+    if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
+        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+        if ahead_contains(&ahead.ranges, first, last) {
+            let asked = ahead.asked;
+            drop(ahead);
+            drop(ww);
+            return Some((asked, journal_read_range_marked(first, last, None), false));
+        }
+    }
+    let pages = query_write_watch_locked(first, last, 1)?;
+    let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+    let out = if pages.is_empty() {
+        journal_read_range_marked(first, last, None)
+    } else {
+        journal_record_and_read_marked(&pages, now, first, last, true, None)
+    };
+    let fresh = !in_flight_before
+        && ONCE_IN_FLIGHT.load(Ordering::Acquire) == 0
+        && ONCE_STARTED.load(Ordering::Acquire) == once_before;
+    drop(ww);
+    Some((now, out, fresh))
 }
 
 /// [`writes`] that also records per-2 MiB chunk marks into `marks` under the
@@ -2713,6 +2769,7 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
 pub fn kernel_write_begins(at: usize, len: usize) {
+    crate::wcdemand::ensure_committed(at, len);
     write_begins(at, len);
 }
 

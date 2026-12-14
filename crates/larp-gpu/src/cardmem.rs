@@ -134,9 +134,52 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`] (or fixed
+    /// `128 MiB` on AMD APU UMA per `17-revive 53ba261`).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget, crate::host::uma_opt())
+    }
+}
+
+#[inline]
+fn reserve_for(budget: u64, uma: bool) -> u64 {
+    if uma {
+        128 << 20
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// Effective DXGI budget cap for AMD APU UMA (`17-revive` `53ba261`, GPL-3.0):
+/// returns `0` if `shared == 0` (Windows already accounts all memory in LOCAL,
+/// preventing double-counting), else `dedicated.max(12 GiB).min(dedicated + shared / 2)`.
+#[inline]
+fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
+    if shared == 0 {
+        0
+    } else {
+        dedicated.max(12 << 30).min(dedicated.saturating_add(shared / 2))
+    }
+}
+
+/// Resolves `(budget, used)` from DXGI local + shared memory figures without
+/// double-counting on Windows UMA adapters where `shared == 0`.
+#[inline]
+fn uma_figures(
+    uma: bool,
+    own_budget: u64,
+    own_used: u64,
+    shared_budget: u64,
+    shared_used: u64,
+    cap: u64,
+) -> (u64, u64) {
+    if !uma || cap == 0 {
+        (own_budget, own_used)
+    } else {
+        (
+            own_budget.saturating_add(shared_budget / 2).min(cap),
+            own_used.saturating_add(shared_used),
+        )
     }
 }
 
@@ -236,10 +279,20 @@ fn look() -> (Option<Figures>, u64) {
         (a, None) => Some(a),
         (a, Some(p)) => Some(a.min(p)),
     };
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: cap.map_or(system, |c| system.min(c)),
-        system,
-        used,
+    l.figures = crate::host::host().and_then(|h| {
+        let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
+        let uma = crate::host::uma_opt();
+        let uma_cap = if uma {
+            uma_budget_cap(h.adapter_memory(), h.adapter_shared_memory())
+        } else {
+            0
+        };
+        let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, uma_cap);
+        Some(Figures {
+            budget: cap.map_or(system, |c| system.min(c)),
+            system,
+            used,
+        })
     });
     if let Some(f) = l.figures {
         LAST_BUDGET.store(f.budget, Relaxed);
@@ -479,6 +532,10 @@ pub(crate) fn mid_or_low_vram() -> bool {
 }
 
 fn placeable_cap(budget: u64, low_vram: bool) -> u64 {
+    if crate::host::uma_opt() {
+        let margin = (budget / 16).max(MARGIN_LEAST);
+        return budget.saturating_sub(margin);
+    }
     if low_vram {
         budget / 2
     } else if budget < HIGH_VRAM_FROM {
@@ -638,7 +695,7 @@ fn pack_copies_for(is_amd: bool, budget: Option<u64>, env_override: Option<&str>
     match env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "true" | "yes" | "on") => true,
         Some("0" | "false" | "no" | "off") => false,
-        _ => is_amd && budget.is_some_and(|b| b < SHARE_UNDER),
+        _ => crate::host::uma_opt() || (is_amd && budget.is_some_and(|b| b < SHARE_UNDER)),
     }
 }
 
@@ -679,6 +736,12 @@ fn budget_triggers_low_vram(budget: u64) -> bool {
 }
 
 fn budget_triggers_share(budget: u64) -> bool {
+    if crate::host::uma_opt() {
+        // On AMD APU UMA (e.g., Strix Halo RDNA 3.5 with >= 10 GiB effective GPU memory),
+        // avoid unnecessary alias-pool sharing to prevent edge halos while still sharing on
+        // constrained < 10 GiB APUs (`17-revive 53ba261`).
+        return crate::host::host().is_some_and(|h| h.effective_gpu_memory() < LOW_VRAM_UNDER);
+    }
     let limit = if crate::host::on_wine() { SHARE_UNDER_WINE } else { SHARE_UNDER };
     budget < limit
 }
@@ -969,5 +1032,24 @@ mod tests {
         assert_eq!(read_room(&word), (3, None));
         publish_room(&word, Some(u64::MAX));
         assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+    }
+
+    #[test]
+    fn uma_budget_cap_and_figures_avoid_double_count() {
+        use super::{reserve_for, uma_budget_cap, uma_figures};
+        // Fixed 128 MiB reserve on UMA.
+        assert_eq!(reserve_for(24 << 30, true), 128 << 20);
+        // When Windows reports shared == 0 on UMA, cap == 0 and local figures pass through.
+        assert_eq!(uma_budget_cap(16 << 30, 0), 0);
+        assert_eq!(uma_figures(true, 16 << 30, 4 << 30, 16 << 30, 2 << 30, 0), (16 << 30, 4 << 30));
+        // Typical 4 GiB carve-out + 28 GiB shared (32 GiB APU): cap = max(4, 12).min(4 + 14) = 12 GiB.
+        let cap = uma_budget_cap(4 << 30, 28 << 30);
+        assert_eq!(cap, 12 << 30);
+        assert_eq!(
+            uma_figures(true, 4 << 30, 1 << 30, 20 << 30, 2 << 30, cap),
+            (12 << 30, 3 << 30)
+        );
+        // Discrete GPU ignores shared budget completely.
+        assert_eq!(uma_figures(false, 12 << 30, 5 << 30, 16 << 30, 1 << 30, cap), (12 << 30, 5 << 30));
     }
 }

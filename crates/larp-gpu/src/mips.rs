@@ -2551,7 +2551,7 @@ fn kept_cap() -> Option<u64> {
         return env_cap;
     }
     match ASKED_KEPT_CAP.load(Relaxed) {
-        CAP_AUTO => None,
+        CAP_AUTO => crate::host::uma_opt().then_some(512 << 20),
         CAP_UNLIMITED => Some(u64::MAX),
         bytes => Some(bytes),
     }

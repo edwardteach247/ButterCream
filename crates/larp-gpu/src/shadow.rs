@@ -163,10 +163,17 @@ pub(crate) struct Shadow {
     /// readback/refresh path ever reads WC VRAM).
     fed_direct: *mut u8,
     /// When [`Shadow::uploaded_copy`] (`bufobj`) is backed by a `GPU_UPLOAD`
-    /// ReBAR heap (standalone or `DIRECT_SLABS`), its persistent WC CPU mapping
-    /// at `self.base` so safe updates write directly to VRAM with zero staging
-    /// buffer allocation or copy-queue traffic.
+    /// ReBAR heap (standalone or `DIRECT_SLABS`) or AMD APU UMA `CUSTOM
+    /// WRITE_BACK L0`, its persistent CPU mapping at `self.base` so safe
+    /// updates write directly without staging buffer allocation or copy-queue traffic.
     direct: *mut u8,
+    /// True only when `self.direct` maps an AMD APU UMA `CUSTOM WRITE_BACK L0`
+    /// buffer (CPU-cached system RAM safe to read/diff via [`diff_copy_wb`];
+    /// always `false` for discrete `GPU_UPLOAD` WC heaps).
+    wb_l0: bool,
+    /// Last fresh `watch::writes_fresh` asking number synced for large
+    /// (`>= 256 KiB`) AMD APU UMA `wb_l0` buffer objects (`17-revive` `1e63a6f`).
+    watch_since: AtomicU64,
     /// Serializes `Upload::First`, `direct_bufobj_upload`, and `OWNED_SENDS`
     /// enqueue for this `direct` shadow (lock order: `direct_lock` -> `OWNED_SENDS`).
     direct_lock: Mutex<()>,
@@ -2661,6 +2668,8 @@ impl Shadow {
             fed: false,
             fed_direct: std::ptr::null_mut(),
             direct: std::ptr::null_mut(),
+            wb_l0: false,
+            watch_since: AtomicU64::new(0),
             direct_lock: Mutex::new(()),
             direct_ready: AtomicBool::new(true),
             held_lists: AtomicU32::new(0),
@@ -2990,12 +2999,26 @@ impl Shadow {
     /// zero-initialized buffer so an unfilled placed copy is never published.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let direct_sub = if !zeroed && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
+        let wb_l0_target = !zeroed && len > 0 && len <= 512 << 10 && crate::host::wb_uploads();
+        let direct_sub = if !zeroed && !wb_l0_target && len > 0 && len <= slab::MAX_LEN && slab::enabled() {
             slab::alloc_direct(len)
         } else {
             None
         };
-        let (mut shadow, tracked_size, made_zeroed) = if let Some((buffer, direct, gpu, lease, virgin)) = direct_sub {
+        let (mut shadow, tracked_size, made_zeroed) = if wb_l0_target
+            && let Some(h) = host()
+            && let Some((buffer, direct)) = h.uav_buffer_wb_l0(crate::hostmem::Pool::Copies, len.next_multiple_of(1 << 16))
+        {
+            let size = len.next_multiple_of(1 << 16);
+            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded (UMA WB L0)"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.direct = direct;
+            shadow.wb_l0 = true;
+            *shadow.direct_ready.get_mut() = false;
+            (shadow, size, true)
+        } else if let Some((buffer, direct, gpu, lease, virgin)) = direct_sub {
             let slot_len = lease.len;
             let base = lease.base;
             let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -7152,8 +7175,137 @@ fn direct_zero_init(shadow: &Arc<Shadow>) {
     BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
 }
 
-/// Direct ReBAR `GPU_UPLOAD` write of a `bufobj` or `taken_ring` shadow when no
-/// recorded list, in-flight GPU submission, or copy-queue upload references it.
+/// Diff-copy into CPU-cached `CUSTOM WRITE_BACK L0` memory (`shadow.wb_l0`),
+/// writing only cache lines/words that changed so clean lines stay un-dirtied
+/// on AMD APU unified memory (`17-revive` `1e63a6f`, GPL-3.0).
+///
+/// NEVER call on `GPU_UPLOAD` write-combined VRAM mappings (reading WC is slow).
+/// Returns the number of bytes written.
+unsafe fn diff_copy_wb(dst: *mut u8, src: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if src.len() >= 64 && std::is_x86_feature_detected!("avx512bw") {
+            // SAFETY: CPU supports AVX-512BW; `dst` is valid for `src.len()` readable+writable bytes.
+            return unsafe { diff_copy_wb_avx512(dst, src) };
+        }
+        if src.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU supports AVX2; `dst` is valid for `src.len()` readable+writable bytes.
+            return unsafe { diff_copy_wb_avx2(dst, src) };
+        }
+    }
+    // SAFETY: `dst` is valid for `src.len()` readable+writable bytes.
+    unsafe { diff_copy_wb_scalar(dst, src) }
+}
+
+unsafe fn diff_copy_wb_scalar(dst: *mut u8, src: &[u8]) -> usize {
+    let mut written = 0usize;
+    let mut i = 0usize;
+    let n = src.len();
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, `dst` and `src` cover `n` bytes.
+        unsafe {
+            let s = src.as_ptr().add(i).cast::<u64>().read_unaligned();
+            let d = dst.add(i).cast::<u64>().read_unaligned();
+            if s != d {
+                dst.add(i).cast::<u64>().write_unaligned(s);
+                written += 8;
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let s = *src.get_unchecked(i);
+            let dp = dst.add(i);
+            if *dp != s {
+                *dp = s;
+                written += 1;
+            }
+        }
+        i += 1;
+    }
+    written
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_copy_wb_avx2(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_storeu_si256,
+    };
+    let mut written = 0usize;
+    let mut i = 0usize;
+    let n = src.len();
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`, unaligned AVX2 loads/stores within valid slice bounds.
+        unsafe {
+            let sv = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let dv = _mm256_loadu_si256(dst.add(i).cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi8(sv, dv);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                _mm256_storeu_si256(dst.add(i).cast::<__m256i>(), sv);
+                written += 32;
+            }
+        }
+        i += 32;
+    }
+    if i < n {
+        // SAFETY: remaining tail within bounds.
+        written += unsafe { diff_copy_wb_scalar(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn diff_copy_wb_avx512(dst: *mut u8, src: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m512i, _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_storeu_si512,
+    };
+    let mut written = 0usize;
+    let mut i = 0usize;
+    let n = src.len();
+    while i + 64 <= n {
+        // SAFETY: `i + 64 <= n`, unaligned AVX-512BW loads/stores within valid slice bounds.
+        unsafe {
+            let sv = _mm512_loadu_si512(src.as_ptr().add(i).cast::<__m512i>());
+            let dv = _mm512_loadu_si512(dst.add(i).cast::<__m512i>());
+            if _mm512_cmpneq_epi8_mask(sv, dv) != 0 {
+                _mm512_storeu_si512(dst.add(i).cast::<__m512i>(), sv);
+                written += 64;
+            }
+        }
+        i += 64;
+    }
+    if i < n {
+        // SAFETY: remaining tail within bounds.
+        written += unsafe { diff_copy_wb_scalar(dst.add(i), &src[i..]) };
+    }
+    written
+}
+
+/// Diff-copy `[start + off .. start + off + count)` from title memory into WB L0
+/// `dst_base[off ..]` using a 4 KiB stack scratch buffer (SEH-safe, zero heap alloc).
+fn diff_copy_title_range_wb(title_start: u64, dst_base: *mut u8, mut off: usize, end: usize) {
+    let mut scratch = [0u8; SENT_PAGE];
+    while off < end {
+        let take = (end - off).min(SENT_PAGE);
+        let chunk = &mut scratch[..take];
+        if !crate::host::read_title((title_start + off as u64) as *const u8, chunk) {
+            chunk.fill(0);
+        }
+        // SAFETY: `dst_base` points into a live `WB L0` mapping of at least `end` bytes.
+        unsafe {
+            diff_copy_wb(dst_base.add(off), chunk);
+        }
+        off += take;
+    }
+}
+
+/// Direct ReBAR `GPU_UPLOAD` (or AMD APU UMA `WB L0`) write of a `bufobj` or
+/// `taken_ring` shadow when no recorded list, in-flight GPU submission, or
+/// copy-queue upload references it.
 fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     let len = shadow.len as usize;
     let total = if matches!(why, Upload::First) {
@@ -7169,10 +7321,71 @@ fn direct_bufobj_upload(shadow: &Arc<Shadow>, why: Upload) {
     } else {
         len
     };
-    // SAFETY: `shadow.direct` is a persistent `GPU_UPLOAD` mapping of at least
-    // `slot_len` (slab) or `len.next_multiple_of(64 KiB)` (standalone) bytes.
+    // SAFETY: `shadow.direct` is a persistent `GPU_UPLOAD` or `WB L0` mapping of
+    // at least `slot_len` (slab) or `len.next_multiple_of(64 KiB)` (standalone) bytes.
     let full = unsafe { std::slice::from_raw_parts_mut(shadow.direct, total) };
     let (into, tail) = full.split_at_mut(len);
+    if shadow.wb_l0 {
+        let start = shadow.start as usize;
+        let end = start + len;
+        if matches!(why, Upload::First) {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            if len >= 256 << 10 {
+                let mark = crate::watch::writes_fresh(start, end)
+                    .and_then(|(now, _, fresh)| fresh.then_some(now))
+                    .unwrap_or(0);
+                shadow.watch_since.store(mark, Ordering::Relaxed);
+            }
+        } else if len >= 256 << 10 {
+            let since = shadow.watch_since.load(Ordering::Relaxed);
+            match crate::watch::writes_fresh(start, end) {
+                Some((now, pages, true)) if since != 0 => {
+                    for (page, asked) in pages {
+                        if asked > since {
+                            let p_start = page * PAGE;
+                            let p_end = p_start + PAGE;
+                            let lo = p_start.max(start) - start;
+                            let hi = p_end.min(end) - start;
+                            if lo < hi {
+                                diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), lo, hi);
+                            }
+                        }
+                    }
+                    shadow.watch_since.store(now, Ordering::Relaxed);
+                }
+                Some((now, _, fresh)) => {
+                    diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), 0, len);
+                    shadow.watch_since.store(if fresh { now } else { 0 }, Ordering::Relaxed);
+                }
+                None => {
+                    diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), 0, len);
+                    shadow.watch_since.store(0, Ordering::Relaxed);
+                }
+            }
+        } else {
+            diff_copy_title_range_wb(shadow.start, into.as_mut_ptr(), 0, len);
+        }
+        if let Some(object) = &shadow.uploaded {
+            let sent_why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            crate::bufobj::sent(object, sent_why, into);
+            #[cfg(feature = "diagnostics")]
+            {
+                DIRECT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                DIRECT_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+            }
+        }
+        if !tail.is_empty() {
+            tail.fill(0);
+        }
+        shadow.tail_zeroed.store(true, Ordering::Relaxed);
+        BUFOBJ_DIRECT_WRITTEN.store(true, Ordering::Release);
+        return;
+    }
     if let Some(object) = &shadow.uploaded {
         let sent_why = match why {
             Upload::First => crate::bufobj::Sent::First,
@@ -11094,5 +11307,26 @@ mod shadow_dir_tests {
         drop(reclaimed);
         assert!(drop_short.load(Ordering::Acquire), "short bucket shadow must drop after EBR reclaim");
         assert!(drop_wide.load(Ordering::Acquire), "wide snapshot shadow must drop after EBR reclaim");
+    }
+
+    #[test]
+    fn diff_copy_wb_skips_equal_and_updates_changed_bytes() {
+        let mut dst = vec![0xAAu8; 257];
+        let mut src = dst.clone();
+        // Equal buffer: zero bytes written.
+        let w0 = unsafe { super::diff_copy_wb(dst.as_mut_ptr(), &src) };
+        assert_eq!(w0, 0);
+        assert_eq!(dst, src);
+
+        // Mutate one byte in first 64B chunk and the very last tail byte.
+        src[17] = 0x55;
+        src[256] = 0x99;
+        let w1 = unsafe { super::diff_copy_wb(dst.as_mut_ptr(), &src) };
+        assert!(w1 > 0 && w1 < dst.len());
+        assert_eq!(dst, src);
+
+        // Second pass on identical bytes writes zero.
+        let w2 = unsafe { super::diff_copy_wb(dst.as_mut_ptr(), &src) };
+        assert_eq!(w2, 0);
     }
 }

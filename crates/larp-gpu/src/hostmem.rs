@@ -158,6 +158,13 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     match heap.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
         D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
+        D3D12_HEAP_TYPE_CUSTOM
+            if heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0
+                && crate::host::uma_opt() =>
+        {
+            Place::Card
+        }
         _ => Place::Pc,
     }
 }
