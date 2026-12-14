@@ -67,6 +67,7 @@ pub(super) fn out_of_memory(error: &windows::core::Error) -> bool {
 pub(super) fn note_graphics_error(error: &windows::core::Error) {
     if out_of_memory(error) {
         OUT_OF_MEMORY.set(true);
+        slash_dynamic_worker_limit();
         let left = commit_left();
         if left.is_some_and(|b| b < LOW_COMMIT) && !DEFER_GRAPHICS_WARMUP.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -96,18 +97,57 @@ fn memory_headroom() -> Option<(u64, u64)> {
     Some((m.ullAvailPageFile, m.ullAvailPhys))
 }
 
-/// Caps default concurrent pipeline compile workers by host physical RAM so
-/// 16-32 GB machines do not spawn 30 compiler threads simultaneously at boot
-/// (`01-vodka` `901ec6c`). Explicit `LARP_PIPELINE_WORKERS` still overrides.
-fn memory_cap(ram_gib: Option<u64>) -> usize {
-    match ram_gib {
-        Some(0..=16) => 4,
-        Some(17..=24) => 6,
-        Some(25..=32) => 8,
-        Some(33..=64) => 16,
-        Some(_) => 24,
+/// Continuous RAM-scaled cap for background `in_play` pipeline workers during
+/// live gameplay (reserves ~8 GiB for OS + game world and budgets ~2.5 GiB per
+/// in-play background compiler, clamped `2..=24`). Explicit `LARP_PIPELINE_WORKERS`
+/// still overrides.
+fn memory_cap_mib(ram_mib: Option<u64>) -> usize {
+    match ram_mib {
+        Some(mib) => ((mib.saturating_sub(8192) / 2560) as usize).clamp(2, 24),
         None => 8,
     }
+}
+
+/// Continuous RAM-scaled ceiling for burst compilation (`larp precompile`,
+/// locked-out boot hold, render-phase hold, and Fast-Play starting menu).
+/// Empirically, concurrent cold `nvgpucomp64` giant-RT compiles peak at ~220 MiB
+/// per worker (~400-512 MiB with safety margin):
+/// - Offline (`larp precompile`, game not loaded): reserves 3 GiB, ~400 MiB/worker.
+/// - In-game (`HOLD` / `AT_PHASES` / Fast-Play menu): reserves 5.5 GiB, ~512 MiB/worker.
+///
+/// Combined with [`DYNAMIC_WORKER_LIMIT`], low-RAM PCs never crash while high-RAM /
+/// high-core machines saturate up to 100% of logical CPUs.
+fn ram_burst_ceiling(ram_mib: Option<u64>, offline: bool) -> usize {
+    let Some(mib) = ram_mib else {
+        return 16;
+    };
+    let (reserve_mib, per_worker_mib) = if offline {
+        (3072u64, 400u64)
+    } else {
+        (5632u64, 512u64)
+    };
+    ((mib.saturating_sub(reserve_mib) / per_worker_mib) as usize).clamp(2, 64)
+}
+
+/// Initial active concurrency computed from live free RAM + commit at worker
+/// pool startup so even a RAM-constrained PC with browsers/apps open begins at
+/// a safe concurrency and ramps up/down via [`aimd_next_worker_limit`].
+fn initial_active_workers(max_workers: usize, headroom: Option<(u64, u64)>, offline: bool) -> usize {
+    let max_w = max_workers.max(2);
+    let Some((avail_commit, avail_phys)) = headroom else {
+        return max_w;
+    };
+    const MIB: u64 = 1 << 20;
+    let avail_commit_mib = avail_commit / MIB;
+    let avail_phys_mib = avail_phys / MIB;
+    let (reserve_phys, reserve_commit, per_worker_mib) = if offline {
+        (1536u64, 2560u64, 320u64)
+    } else {
+        (2304u64, 3584u64, 384u64)
+    };
+    let by_phys = (avail_phys_mib.saturating_sub(reserve_phys) / per_worker_mib) as usize;
+    let by_commit = (avail_commit_mib.saturating_sub(reserve_commit) / per_worker_mib) as usize;
+    by_phys.min(by_commit).clamp(2, max_w)
 }
 
 /// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
@@ -2633,53 +2673,99 @@ const STUCK_AFTER: Duration = Duration::from_secs(90);
 const HOLD_STUCK: Duration = Duration::from_secs(180);
 static STUCK: AtomicBool = AtomicBool::new(false);
 
-/// Cached `GlobalMemoryStatusEx` headroom (250 ms TTL) so 16-24 compile
-/// workers do not hammer the kernel on every pipeline.
-fn cached_memory_headroom() -> Option<(u64, u64)> {
-    static CACHE: Mutex<Option<(Instant, Option<(u64, u64)>)>> = Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, val)) = *guard
+/// Closed-loop AIMD dynamic active worker target (`2..=startup`).
+/// Continuously scales active compile workers up toward `startup` when free RAM
+/// and commit are healthy, steps down gently under moderate pressure, and cuts
+/// in half immediately under critical pressure or `E_OUTOFMEMORY`.
+static DYNAMIC_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(64);
+static DYNAMIC_TUNE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Pure closed-loop AIMD step function for live RAM/commit adaptive scaling.
+/// Uses a hysteresis deadband between soft-decrease and healthy-increase
+/// thresholds to avoid oscillation.
+fn aimd_next_worker_limit(
+    cur: usize,
+    max_workers: usize,
+    avail_commit: u64,
+    avail_phys: u64,
+    offline: bool,
+) -> usize {
+    const MIB: u64 = 1 << 20;
+    let max_w = max_workers.max(2);
+    let cur = cur.clamp(2, max_w);
+    let (hard_phys, hard_commit, soft_phys, soft_commit, grow_phys, grow_commit) = if offline {
+        (768 * MIB, 1280 * MIB, 1536 * MIB, 2560 * MIB, 2304 * MIB, 3584 * MIB)
+    } else {
+        (1280 * MIB, 2048 * MIB, 2304 * MIB, 3584 * MIB, 3072 * MIB, 4608 * MIB)
+    };
+    if avail_phys < hard_phys || avail_commit < hard_commit {
+        (cur / 2).max(2)
+    } else if avail_phys < soft_phys || avail_commit < soft_commit {
+        cur.saturating_sub(2).max(2)
+    } else if avail_phys >= grow_phys && avail_commit >= grow_commit {
+        (cur + 2).min(max_w)
+    } else {
+        cur
+    }
+}
+
+/// Immediately slashes [`DYNAMIC_WORKER_LIMIT`] in half when the D3D12 driver
+/// reports `E_OUTOFMEMORY` during pipeline creation.
+fn slash_dynamic_worker_limit() {
+    let mut guard = DYNAMIC_TUNE.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = DYNAMIC_WORKER_LIMIT.load(Ordering::Relaxed);
+    let next = (cur / 2).max(2);
+    if next != cur {
+        DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
+        tracing::warn!(
+            prev = cur,
+            next,
+            "pipeline workers: E_OUTOFMEMORY caught, immediately halving active compile concurrency"
+        );
+    }
+    *guard = Some(Instant::now());
+}
+
+/// Refreshes [`DYNAMIC_WORKER_LIMIT`] at most once every 250 ms from live OS
+/// memory headroom and returns the current allowed active worker count.
+fn tune_dynamic_worker_limit(total_workers: usize) -> usize {
+    let max_w = total_workers.max(2);
+    let cur = DYNAMIC_WORKER_LIMIT.load(Ordering::Acquire).clamp(2, max_w);
+    let Ok(mut guard) = DYNAMIC_TUNE.try_lock() else {
+        return cur;
+    };
+    if let Some(at) = *guard
         && at.elapsed() < Duration::from_millis(250)
     {
-        return val;
+        return cur;
     }
-    let val = memory_headroom();
-    *guard = Some((Instant::now(), val));
-    val
-}
-
-/// Graduated OOM backpressure decision with hysteresis so 16 GB machines can
-/// safely run 100% of logical CPUs during boot/headless/menu compilation:
-/// - `pool_idx < 2`: never paused (always guarantees forward progress).
-/// - Upper half (`pool_idx >= half`): pauses below `3.5 GiB` commit or `1.75 GiB`
-///   free RAM; resumes above `4.5 GiB` commit and `2.25 GiB` free RAM.
-/// - Lower half (`2..half`): pauses only under heavy pressure (`< 2.0 GiB` commit
-///   or `< 1.0 GiB` free RAM); resumes above `3.5 GiB` commit and `1.75 GiB` RAM.
-fn compile_memory_should_pause(
-    pool_idx: usize,
-    total_workers: usize,
-    commit: u64,
-    phys: u64,
-    was_paused: bool,
-) -> bool {
-    if pool_idx < 2 {
-        return false;
-    }
-    const MIB: u64 = 1 << 20;
-    let half = (total_workers / 2).max(2);
-    let (pause_commit, pause_phys, resume_commit, resume_phys) = if pool_idx >= half {
-        (3584 * MIB, 1792 * MIB, 4608 * MIB, 2304 * MIB)
-    } else {
-        (2048 * MIB, 1024 * MIB, 3584 * MIB, 1792 * MIB)
+    let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+    let next = match memory_headroom() {
+        Some((commit, phys)) => {
+            let next = aimd_next_worker_limit(cur, max_w, commit, phys, offline);
+            if next != cur {
+                DYNAMIC_WORKER_LIMIT.store(next, Ordering::Release);
+                tracing::debug!(
+                    prev = cur,
+                    next,
+                    max_workers = max_w,
+                    avail_phys_mb = phys >> 20,
+                    avail_commit_mb = commit >> 20,
+                    offline,
+                    "pipeline workers: dynamically scaled active concurrency from live RAM/commit headroom"
+                );
+            }
+            next
+        }
+        None => cur,
     };
-    if was_paused {
-        commit < resume_commit || phys < resume_phys
-    } else {
-        commit < pause_commit || phys < pause_phys
-    }
+    *guard = Some(Instant::now());
+    next
 }
 
-/// Graduated commit + physical RAM OOM guard (`LARP_COMPILE_MEMORY=0` disables).
+/// Dynamic RAM + commit adaptive concurrency gate (`LARP_COMPILE_MEMORY=0` disables).
+/// Workers `0..2` always run; higher workers wait whenever `pool_idx >= limit`
+/// as [`DYNAMIC_WORKER_LIMIT`] scales continuously with live free RAM & commit.
 fn compile_memory_wait(pool_idx: usize, total_workers: usize) {
     if pool_idx < 2 {
         return;
@@ -2688,20 +2774,13 @@ fn compile_memory_wait(pool_idx: usize, total_workers: usize) {
     if !*ON.get_or_init(|| std::env::var_os("LARP_COMPILE_MEMORY").is_none_or(|v| v != "0")) {
         return;
     }
-    let Some((commit, phys)) = cached_memory_headroom() else {
-        return;
-    };
-    if !compile_memory_should_pause(pool_idx, total_workers, commit, phys, false) {
+    let mut limit = tune_dynamic_worker_limit(total_workers);
+    if pool_idx < limit {
         return;
     }
-    while IN_WAIT.load(Ordering::Relaxed) == 0 {
+    while pool_idx >= limit && IN_WAIT.load(Ordering::Relaxed) == 0 {
         std::thread::sleep(Duration::from_millis(150));
-        let Some((commit, phys)) = cached_memory_headroom() else {
-            break;
-        };
-        if !compile_memory_should_pause(pool_idx, total_workers, commit, phys, true) {
-            break;
-        }
+        limit = tune_dynamic_worker_limit(total_workers);
     }
 }
 
@@ -4025,8 +4104,8 @@ fn worker_count() -> usize {
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let ram_gib = crate::host::total_physical_ram().map(|b| b >> 30);
-    let ram_cap = memory_cap(ram_gib);
+    let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
+    let ram_cap = memory_cap_mib(ram_mib);
     let default_workers = if windows_amd_rdna4 {
         (logical / 2).clamp(2, WIN_AMD_RDNA4_BUSY_CAP).min(ram_cap)
     } else if vendor == Some(0x1002) {
@@ -4042,23 +4121,32 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 64)).unwrap_or(default_workers),
         None => default_workers,
     };
-    tracing::info!(workers, ram_gib, ram_cap, vendor, windows_amd_rdna4, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        ram_gib = ram_mib.map(|m| m >> 10),
+        ram_cap,
+        vendor,
+        windows_amd_rdna4,
+        "host pipeline workers: started"
+    );
     workers
 }
 
-/// Computes the startup/boot/headless/Fast-Play-menu burst worker pool size.
-///
-/// Cold shader compilation is ~98% pure CPU `larp-shader` translation with flat
-/// ~3.4 GB RAM usage, so NVIDIA/Intel hosts use 100% of logical CPUs during
-/// headless precompile, user-locked-out boot hold, and Fast-Play starting menu
-/// (protected against 16 GB OOM by graduated [`compile_memory_wait`]).
-/// Native Windows AMD keeps conservative driver compiler caps (`amdxc64` stability).
+/// Computes the startup/boot/headless/Fast-Play-menu burst worker pool size by
+/// scaling dynamically with BOTH host physical RAM and logical CPU cores:
+/// - Low-RAM systems (e.g. 8-12 GB) keep a compact pool to avoid stack/compiler OOM.
+/// - Mid/high-RAM systems (16 GB+ offline, 24-32 GB+ in-game) scale up to 100% of
+///   logical CPUs while [`DYNAMIC_WORKER_LIMIT`] continuously tunes active threads
+///   every 250 ms from live free RAM + commit headroom.
+/// - Native Windows AMD keeps conservative driver compiler caps (`amdxc64` stability).
 fn startup_worker_count(
     logical: usize,
+    ram_mib: Option<u64>,
     in_play: usize,
     explicit_workers: bool,
     is_win_rdna4: bool,
     vendor: Option<u32>,
+    offline: bool,
 ) -> usize {
     if explicit_workers {
         return in_play.clamp(1, 64);
@@ -4069,7 +4157,8 @@ fn startup_worker_count(
     if vendor == Some(0x1002) {
         return (logical / 2).clamp(2, 6).max(in_play);
     }
-    logical.clamp(2, 64).max(in_play)
+    let ram_ceiling = ram_burst_ceiling(ram_mib, offline);
+    logical.min(ram_ceiling).clamp(2, 64).max(in_play)
 }
 
 /// The pipeline workers' stack size (`8 MiB` default on native Windows per
@@ -4107,16 +4196,35 @@ fn workers() -> bool {
             .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
             .is_some();
         let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
-        let startup = startup_worker_count(logical, in_play, explicit_workers, is_windows_amd_rdna4(), vendor);
+        let ram_mib = crate::host::total_physical_ram().map(|b| b >> 20);
+        let offline = OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
+        let startup = startup_worker_count(
+            logical,
+            ram_mib,
+            in_play,
+            explicit_workers,
+            is_windows_amd_rdna4(),
+            vendor,
+            offline,
+        );
+        let initial_active = if explicit_workers {
+            startup
+        } else {
+            initial_active_workers(startup, memory_headroom(), offline)
+        };
+        DYNAMIC_WORKER_LIMIT.store(initial_active, Ordering::Release);
         let urgent_lanes = (logical / 4).clamp(2, 4);
         let urgent_req_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
             in_play,
             startup,
+            initial_active,
             logical,
+            ram_gib = ram_mib.map(|m| m >> 10),
+            offline,
             urgent_lanes,
             urgent_req_lanes,
-            "host pipeline workers: pool sized (100% CPU NORMAL boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
+            "host pipeline workers: adaptive RAM+core pool sized (dynamic AIMD boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
         );
         let preload_cpus = crate::affinity::plan(startup);
         for i in 0..startup {
@@ -5426,43 +5534,52 @@ mod tests {
     }
 
     #[test]
-    fn startup_workers_saturate_nvidia_and_preserve_amd_and_explicit_caps() {
-        // 16 GB or 32 GB 24-thread NVIDIA i7-14650HX: uses all 24 logical CPUs during burst,
-        // even when `in_play` is RAM-capped at 4 or 8.
-        assert_eq!(startup_worker_count(24, 4, false, false, Some(0x10DE)), 24);
-        assert_eq!(startup_worker_count(24, 8, false, false, Some(0x10DE)), 24);
-        assert_eq!(startup_worker_count(16, 8, false, false, Some(0x10DE)), 16);
-        assert_eq!(startup_worker_count(32, 16, false, false, Some(0x8086)), 32);
+    fn startup_workers_scale_continuously_with_ram_and_cores() {
+        const GIB: u64 = 1024; // in MiB
+        // Low-end 8 GB PC: stays compact in-game (5w) to prevent crashes, scales higher offline (12w max, capped by cores).
+        assert_eq!(startup_worker_count(8, Some(8 * GIB), 2, false, false, Some(0x10DE), false), 5);
+        assert_eq!(startup_worker_count(16, Some(8 * GIB), 2, false, false, Some(0x10DE), false), 5);
+        assert_eq!(startup_worker_count(8, Some(8 * GIB), 2, false, false, Some(0x10DE), true), 8);
+        assert_eq!(startup_worker_count(16, Some(8 * GIB), 2, false, false, Some(0x10DE), true), 12);
+        // 16 GB 24-thread i7-14650HX + RTX 5060 Ti: 24/24 offline, 21/24 in-game (with live AIMD throttling).
+        assert_eq!(startup_worker_count(24, Some(16 * GIB), 3, false, false, Some(0x10DE), true), 24);
+        assert_eq!(startup_worker_count(24, Some(16 * GIB), 3, false, false, Some(0x10DE), false), 21);
+        // 32 GB / 64 GB high-end PCs: 100% of logical cores both offline and in-game.
+        assert_eq!(startup_worker_count(16, Some(32 * GIB), 9, false, false, Some(0x10DE), false), 16);
+        assert_eq!(startup_worker_count(24, Some(32 * GIB), 9, false, false, Some(0x10DE), false), 24);
+        assert_eq!(startup_worker_count(32, Some(64 * GIB), 21, false, false, Some(0x8086), false), 32);
         // Native Windows AMD RDNA 4 and AMD RDNA 2/3 stay safely capped.
-        assert_eq!(startup_worker_count(24, 4, false, true, Some(0x1002)), 4);
-        assert_eq!(startup_worker_count(24, 6, false, false, Some(0x1002)), 6);
-        // Explicit LARP_PIPELINE_WORKERS override is respected directly (no hidden expansion).
-        assert_eq!(startup_worker_count(24, 4, true, false, Some(0x10DE)), 4);
-        assert_eq!(startup_worker_count(24, 24, true, true, Some(0x1002)), 24);
+        assert_eq!(startup_worker_count(24, Some(32 * GIB), 4, false, true, Some(0x1002), false), 4);
+        assert_eq!(startup_worker_count(24, Some(32 * GIB), 6, false, false, Some(0x1002), false), 6);
+        // Explicit LARP_PIPELINE_WORKERS override is respected directly.
+        assert_eq!(startup_worker_count(24, Some(32 * GIB), 4, true, false, Some(0x10DE), false), 4);
+        assert_eq!(startup_worker_count(24, Some(16 * GIB), 24, true, true, Some(0x1002), true), 24);
     }
 
     #[test]
-    fn graduated_compile_memory_wait_steps_down_smoothly_and_protects_floor() {
+    fn aimd_dynamic_worker_controller_ramps_smoothly_and_protects_low_ram() {
         const MIB: u64 = 1 << 20;
-        // Ample headroom: all 24 workers run at 100%.
-        for idx in 0..24 {
-            assert!(!compile_memory_should_pause(idx, 24, 6000 * MIB, 3000 * MIB, false));
-        }
-        // Moderate pressure (3.0 GiB commit, 1.5 GiB phys): upper half (12..24) pauses,
-        // lower half (0..12) keeps compiling at 50% instead of dropping to 2 workers.
-        for idx in 0..12 {
-            assert!(!compile_memory_should_pause(idx, 24, 3000 * MIB, 1500 * MIB, false));
-        }
-        for idx in 12..24 {
-            assert!(compile_memory_should_pause(idx, 24, 3000 * MIB, 1500 * MIB, false));
-        }
-        // Tight pressure (1.5 GiB commit, 800 MiB phys): workers 0..2 always make progress,
-        // workers 2..24 pause until headroom recovers.
-        assert!(!compile_memory_should_pause(0, 24, 1500 * MIB, 800 * MIB, false));
-        assert!(!compile_memory_should_pause(1, 24, 1500 * MIB, 800 * MIB, false));
-        assert!(compile_memory_should_pause(2, 24, 1500 * MIB, 800 * MIB, false));
-        // Hysteresis keeps upper half paused at 4.0 GiB commit / 2.0 GiB phys until 4.5 / 2.25 GiB.
-        assert!(compile_memory_should_pause(12, 24, 4096 * MIB, 2048 * MIB, true));
-        assert!(!compile_memory_should_pause(12, 24, 4608 * MIB, 2304 * MIB, true));
+        // Initial active workers on a RAM-starved PC starts low instead of slamming 24 compilers at once.
+        assert_eq!(initial_active_workers(24, Some((4096 * MIB, 3072 * MIB)), false), 2);
+        assert_eq!(initial_active_workers(24, Some((16384 * MIB, 12288 * MIB)), false), 24);
+        assert_eq!(initial_active_workers(24, Some((12288 * MIB, 10240 * MIB)), true), 24);
+
+        // Healthy headroom: additive ramp-up (+2 per tick) up to max_workers.
+        assert_eq!(aimd_next_worker_limit(10, 24, 6000 * MIB, 4000 * MIB, false), 12);
+        assert_eq!(aimd_next_worker_limit(24, 24, 6000 * MIB, 4000 * MIB, false), 24);
+
+        // Deadband (between soft 2.25/3.5 GiB and grow 3.0/4.5 GiB): holds steady without oscillation.
+        assert_eq!(aimd_next_worker_limit(16, 24, 4000 * MIB, 2600 * MIB, false), 16);
+
+        // Moderate pressure: smooth step-down (-2 per tick).
+        assert_eq!(aimd_next_worker_limit(16, 24, 3000 * MIB, 2000 * MIB, false), 14);
+
+        // Critical pressure: immediate multiplicative backoff (halved, min 2).
+        assert_eq!(aimd_next_worker_limit(16, 24, 1500 * MIB, 1000 * MIB, false), 8);
+        assert_eq!(aimd_next_worker_limit(3, 24, 1000 * MIB, 500 * MIB, false), 2);
+
+        // Offline precompile uses leaner reserves (no game loaded).
+        assert_eq!(aimd_next_worker_limit(16, 24, 3600 * MIB, 2400 * MIB, true), 18);
+        assert_eq!(aimd_next_worker_limit(16, 24, 1000 * MIB, 600 * MIB, true), 8);
     }
 }
