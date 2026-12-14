@@ -41,6 +41,11 @@ mod warm;
 
 static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
 static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
+/// True once the title leaves the starting menu and begins loading/rendering the
+/// 3D world (`wait_until_all_made` or first world frame). While `false` in Fast
+/// Mode (`LARP_FAST_PLAY=1`), all logical CPUs stay active compiling shaders at
+/// `NORMAL` priority until the user presses Play.
+static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The host refused a pipeline on this thread for want of memory
@@ -2558,6 +2563,7 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
     crate::host::host().ok_or("could not initialize a D3D12 device")?;
     super::blobs::offline_writes()?;
     OFFLINE_PRECOMPILE.store(true, Ordering::Relaxed);
+    super::blobs::prewarm_disk_index();
     if !workers() {
         return Err("could not start the pipeline workers");
     }
@@ -2583,15 +2589,18 @@ pub(super) fn precompile(used_only: bool) -> Result<u64, &'static str> {
         }
         let priority = if task.computes() { 0u8 } else if drawn { 1 } else { 2 };
         if !task.computes() && variants.contains(task.key()) {
-            tasks.push((priority, shared(Pending::quad_of(&task))));
+            let quad = shared(Pending::quad_of(&task));
+            let bytes: usize = quad.shaders.iter().map(|s| s.container_resident_len()).sum();
+            tasks.push((priority, std::cmp::Reverse(bytes), quad));
         }
-        tasks.push((priority, task));
+        let bytes: usize = task.shaders.iter().map(|s| s.container_resident_len()).sum();
+        tasks.push((priority, std::cmp::Reverse(bytes), task));
     });
-    tasks.sort_by_key(|(priority, _)| *priority);
+    // Launch largest/slowest shaders first within each priority tier so all CPU
+    // cores finish together without single-core straggler tails.
+    tasks.sort_unstable_by_key(|(priority, rev_bytes, _)| (*priority, *rev_bytes));
     let started = Instant::now();
-    for (_, task) in &tasks {
-        start(task, QUEUED);
-    }
+    start_queued_batch(tasks.iter().map(|(_, _, task)| task));
     let total = WAITING.load(Ordering::Relaxed) + FINISHED.load(Ordering::Relaxed);
     let mut next_report = Instant::now();
     while WAITING.load(Ordering::Relaxed) != 0 {
@@ -2624,12 +2633,54 @@ const STUCK_AFTER: Duration = Duration::from_secs(90);
 const HOLD_STUCK: Duration = Duration::from_secs(180);
 static STUCK: AtomicBool = AtomicBool::new(false);
 
-/// Commit + physical RAM OOM guard (`01-vodka` `901ec6c` / `03-gimzzy` `159e75f`):
-/// workers `0..2` always keep making progress, while workers `>= 2` pause with
-/// hysteresis when either available commit `< 4 GiB` or available physical RAM
-/// `< 2 GiB`, resuming once commit `>= 6 GiB` and physical RAM `>= 3 GiB`
-/// (`LARP_COMPILE_MEMORY=0` disables).
-fn compile_memory_wait(pool_idx: usize) {
+/// Cached `GlobalMemoryStatusEx` headroom (250 ms TTL) so 16-24 compile
+/// workers do not hammer the kernel on every pipeline.
+fn cached_memory_headroom() -> Option<(u64, u64)> {
+    static CACHE: Mutex<Option<(Instant, Option<(u64, u64)>)>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, val)) = *guard
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return val;
+    }
+    let val = memory_headroom();
+    *guard = Some((Instant::now(), val));
+    val
+}
+
+/// Graduated OOM backpressure decision with hysteresis so 16 GB machines can
+/// safely run 100% of logical CPUs during boot/headless/menu compilation:
+/// - `pool_idx < 2`: never paused (always guarantees forward progress).
+/// - Upper half (`pool_idx >= half`): pauses below `3.5 GiB` commit or `1.75 GiB`
+///   free RAM; resumes above `4.5 GiB` commit and `2.25 GiB` free RAM.
+/// - Lower half (`2..half`): pauses only under heavy pressure (`< 2.0 GiB` commit
+///   or `< 1.0 GiB` free RAM); resumes above `3.5 GiB` commit and `1.75 GiB` RAM.
+fn compile_memory_should_pause(
+    pool_idx: usize,
+    total_workers: usize,
+    commit: u64,
+    phys: u64,
+    was_paused: bool,
+) -> bool {
+    if pool_idx < 2 {
+        return false;
+    }
+    const MIB: u64 = 1 << 20;
+    let half = (total_workers / 2).max(2);
+    let (pause_commit, pause_phys, resume_commit, resume_phys) = if pool_idx >= half {
+        (3584 * MIB, 1792 * MIB, 4608 * MIB, 2304 * MIB)
+    } else {
+        (2048 * MIB, 1024 * MIB, 3584 * MIB, 1792 * MIB)
+    };
+    if was_paused {
+        commit < resume_commit || phys < resume_phys
+    } else {
+        commit < pause_commit || phys < pause_phys
+    }
+}
+
+/// Graduated commit + physical RAM OOM guard (`LARP_COMPILE_MEMORY=0` disables).
+fn compile_memory_wait(pool_idx: usize, total_workers: usize) {
     if pool_idx < 2 {
         return;
     }
@@ -2637,30 +2688,46 @@ fn compile_memory_wait(pool_idx: usize) {
     if !*ON.get_or_init(|| std::env::var_os("LARP_COMPILE_MEMORY").is_none_or(|v| v != "0")) {
         return;
     }
-    const PAUSE_COMMIT: u64 = 4u64 << 30;
-    const RESUME_COMMIT: u64 = 6u64 << 30;
-    const PAUSE_PHYS: u64 = 2u64 << 30;
-    const RESUME_PHYS: u64 = 3u64 << 30;
-    let Some((commit, phys)) = memory_headroom() else {
+    let Some((commit, phys)) = cached_memory_headroom() else {
         return;
     };
-    if commit >= PAUSE_COMMIT && phys >= PAUSE_PHYS {
+    if !compile_memory_should_pause(pool_idx, total_workers, commit, phys, false) {
         return;
     }
     while IN_WAIT.load(Ordering::Relaxed) == 0 {
         std::thread::sleep(Duration::from_millis(150));
-        let Some((commit, phys)) = memory_headroom() else {
+        let Some((commit, phys)) = cached_memory_headroom() else {
             break;
         };
-        if commit >= RESUME_COMMIT && phys >= RESUME_PHYS {
+        if !compile_memory_should_pause(pool_idx, total_workers, commit, phys, true) {
             break;
         }
     }
 }
 
-/// True while startup hold, phase warmup, or offline precompile is running.
+/// True in Fast Mode (`LARP_FAST_PLAY=1`) while sitting on the starting menu
+/// before the user starts the game (`!WORLD_ENTERED`).
+#[inline]
+fn in_fast_menu_boost() -> bool {
+    fast_play().enabled && !WORLD_ENTERED.load(Ordering::Relaxed)
+}
+
+/// True whenever pipeline workers should use 100% available CPU resources at
+/// `NORMAL` priority (zero E-core offload, zero Fast-Play `bg_cores` parking):
+/// offline `larp precompile`, user-locked-out boot hold (`HOLD`), render-phase
+/// hold (`AT_PHASES`), or Fast Mode while still on the starting menu.
+#[inline]
+pub(super) fn full_compile_burst() -> bool {
+    OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+        || HOLD.load(Ordering::Relaxed)
+        || AT_PHASES.load(Ordering::Relaxed)
+        || in_fast_menu_boost()
+}
+
+/// True while startup hold, phase warmup, offline precompile, or Fast-Play
+/// starting-menu burst is running.
 pub(super) fn bulk_building() -> bool {
-    holding_input() || AT_PHASES.load(Ordering::Relaxed) || OFFLINE_PRECOMPILE.load(Ordering::Relaxed)
+    full_compile_burst()
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -2732,14 +2799,15 @@ fn fast_play() -> FastPlayConfig {
             logical,
         );
         if cfg.enabled {
-            let startup = logical.saturating_sub(2).max(2).min(30);
+            let startup = logical.clamp(2, 64);
             let priority_cores = startup.saturating_sub(cfg.bg_cores);
             tracing::info!(
                 base_limit = cfg.base_limit,
                 bg_cores = cfg.bg_cores,
                 priority_cores,
+                startup_workers = startup,
                 logical,
-                "pipelines: fast-play debug mode enabled (LARP_FAST_PLAY=1); holding only for base set, background compiling on dedicated cores while priority cores serve live draws"
+                "pipelines: fast-play mode enabled (LARP_FAST_PLAY=1); using all logical CPUs during boot & starting menu, then switching to dedicated bg + priority live-draw cores in world"
             );
         }
         cfg
@@ -2833,6 +2901,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     PHASES_DONE.store(true, Ordering::Release);
+    if !WORLD_ENTERED.swap(true, Ordering::AcqRel) {
+        wake_workers_after_hold();
+    }
     if !waits() {
         return;
     }
@@ -3324,6 +3395,13 @@ fn progress() {
                 }
             }
             let hold_now = HOLD.load(Ordering::Relaxed);
+            if !hold_now
+                && !WORLD_ENTERED.load(Ordering::Relaxed)
+                && crate::hitch::world_frames_drawn() > 0
+                && !WORLD_ENTERED.swap(true, Ordering::AcqRel)
+            {
+                wake_workers_after_hold();
+            }
             static OPENING_RECORDED: AtomicBool = AtomicBool::new(false);
             if !hold_now
                 && !OPENING_RECORDED.load(Ordering::Relaxed)
@@ -3724,7 +3802,7 @@ impl Queue {
             return None;
         }
         let compiling = &self.compiling;
-        let largest = HOLD.load(Ordering::Relaxed) && hold_largest_first();
+        let largest = full_compile_burst() && hold_largest_first();
         let at = if largest {
             let mut best: Option<(usize, (u8, usize))> = None;
             for (idx, p) in self.queued.iter().take(GRAPHICS_SCAN).enumerate() {
@@ -3842,11 +3920,45 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// Queues a batch of `QUEUED` pipelines under a single `QUEUE` lock +
+/// `AVAILABLE.notify_all()` (used by offline `larp precompile` to avoid tens of
+/// thousands of lock/unlock/notify cycles before workers wake).
+fn start_queued_batch<'a>(tasks: impl IntoIterator<Item = &'a Arc<Pending>>) {
+    if !workers() {
+        for p in tasks {
+            if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+                p.make();
+            }
+        }
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0u64;
+    for p in tasks {
+        if p.queue_state.load(Ordering::Relaxed) >= QUEUED {
+            continue;
+        }
+        if let Some(new) = queue.push(p, QUEUED)
+            && new
+        {
+            added += 1;
+            if has_blob(p) {
+                WARMED_QUEUED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if added > 0 {
+        let prev = WAITING.fetch_add(added, Ordering::Relaxed);
+        PEAK.fetch_max(prev + added, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+}
+
 fn next(worker: usize, priority_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let holding = holding_input() || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-        let allow_bg = !priority_only || holding;
+        let burst = full_compile_burst();
+        let allow_bg = !priority_only || burst;
         if let Some(item) = queue.pop(worker, allow_bg) {
             return item;
         }
@@ -3926,12 +4038,38 @@ fn worker_count() -> usize {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
-        Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or(default_workers),
+        Some("max" | "full") => logical.clamp(2, 64),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 64)).unwrap_or(default_workers),
         None => default_workers,
     };
     tracing::info!(workers, ram_gib, ram_cap, vendor, windows_amd_rdna4, "host pipeline workers: started");
     workers
+}
+
+/// Computes the startup/boot/headless/Fast-Play-menu burst worker pool size.
+///
+/// Cold shader compilation is ~98% pure CPU `larp-shader` translation with flat
+/// ~3.4 GB RAM usage, so NVIDIA/Intel hosts use 100% of logical CPUs during
+/// headless precompile, user-locked-out boot hold, and Fast-Play starting menu
+/// (protected against 16 GB OOM by graduated [`compile_memory_wait`]).
+/// Native Windows AMD keeps conservative driver compiler caps (`amdxc64` stability).
+fn startup_worker_count(
+    logical: usize,
+    in_play: usize,
+    explicit_workers: bool,
+    is_win_rdna4: bool,
+    vendor: Option<u32>,
+) -> usize {
+    if explicit_workers {
+        return in_play.clamp(1, 64);
+    }
+    if is_win_rdna4 {
+        return WIN_AMD_RDNA4_BUSY_CAP.max(in_play);
+    }
+    if vendor == Some(0x1002) {
+        return (logical / 2).clamp(2, 6).max(in_play);
+    }
+    logical.clamp(2, 64).max(in_play)
 }
 
 /// The pipeline workers' stack size (`8 MiB` default on native Windows per
@@ -3968,28 +4106,22 @@ fn workers() -> bool {
             .or_else(|| std::env::var_os("LARP_PRELOAD_THREADS"))
             .or_else(|| std::env::var_os("LARP_PRELOAD_CPU"))
             .is_some();
-        let ram_cap = memory_cap(crate::host::total_physical_ram().map(|b| b >> 30));
-        let startup_cap = if explicit_workers {
-            30
-        } else if is_windows_amd_rdna4() {
-            WIN_AMD_RDNA4_BUSY_CAP.max(in_play)
-        } else {
-            ram_cap.max(in_play)
-        };
-        let startup = logical.saturating_sub(2).max(in_play).clamp(in_play, startup_cap);
+        let vendor = crate::host::host().and_then(|h| h.adapter_vendor());
+        let startup = startup_worker_count(logical, in_play, explicit_workers, is_windows_amd_rdna4(), vendor);
         let urgent_lanes = (logical / 4).clamp(2, 4);
         let urgent_req_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
             in_play,
             startup,
+            logical,
             urgent_lanes,
             urgent_req_lanes,
-            "host pipeline workers: pool sized (NORMAL boot, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
+            "host pipeline workers: pool sized (100% CPU NORMAL boot/headless/menu burst, LOWEST play + P-core ABOVE_NORMAL urgent lanes)"
         );
         let preload_cpus = crate::affinity::plan(startup);
         for i in 0..startup {
             let preload_cpu = preload_cpus.get(i).copied().unwrap_or(0);
-            running |= spawn_worker(i, in_play, preload_cpu);
+            running |= spawn_worker(i, in_play, startup, preload_cpu);
         }
         for i in 0..urgent_lanes {
             spawn_urgent_blob_worker(i);
@@ -4025,7 +4157,7 @@ fn disable_worker_power_throttling() {
     }
 }
 
-fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
+fn spawn_worker(pool_idx: usize, in_play: usize, total_workers: usize, preload_cpu: usize) -> bool {
     let fp = fast_play();
     let priority_only = fp.enabled && pool_idx >= fp.bg_cores;
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
@@ -4047,8 +4179,9 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
         } else {
             0
         };
-        // Run at NORMAL during bulk startup/loading compilation so Alt-Tabbing
-        // does not EcoQoS-starve shader compiles; drop to LOWEST during gameplay.
+        // Run at NORMAL during bulk startup/loading/Fast-Play-menu compilation
+        // so Alt-Tabbing does not EcoQoS-starve shader compiles; drop to LOWEST
+        // once gameplay begins.
         // SAFETY: a plain call on our own thread.
         unsafe {
             use windows::Win32::System::Threading::*;
@@ -4058,10 +4191,8 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
         let mut parked = false;
         let mut offloaded = false;
         loop {
-            let holding = holding_input()
-                || AT_PHASES.load(Ordering::Relaxed)
-                || OFFLINE_PRECOMPILE.load(Ordering::Relaxed);
-            if !fp.enabled && pool_idx >= in_play && !holding {
+            let burst = full_compile_burst();
+            if !fp.enabled && pool_idx >= in_play && !burst {
                 if !parked {
                     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                     parked = true;
@@ -4070,8 +4201,8 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
                 continue;
             }
             parked = false;
-            if holding != boot_prio {
-                boot_prio = holding;
+            if burst != boot_prio {
+                boot_prio = burst;
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
@@ -4083,12 +4214,13 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
                     let _ = SetThreadPriority(GetCurrentThread(), prio);
                 }
             }
-            if !priority_only {
-                compile_memory_wait(pool_idx);
+            if !priority_only || burst {
+                compile_memory_wait(pool_idx, total_workers);
             }
             let asked = Instant::now();
             let (p, requested) = next(slot, priority_only);
-            if !offloaded && should_offload_worker_now(holding, boot_prio, priority_only) {
+            let burst_now = full_compile_burst();
+            if !offloaded && should_offload_worker_now(burst_now, boot_prio, priority_only) {
                 crate::host::bulk_thread("pipelines");
                 offloaded = true;
             }
@@ -4101,7 +4233,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
             }
             let began = Instant::now();
             {
-                let _pin = crate::affinity::pin(preload_cpu, holding, requested);
+                let _pin = crate::affinity::pin(preload_cpu, burst_now, requested);
                 let _req = requested.then(RequestedCompileGuard::enter);
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
@@ -4862,7 +4994,8 @@ fn lost(slot: usize) {
         ));
     }
     let in_play = IN_PLAY_WORKERS.load(Ordering::Relaxed).max(2);
-    if !spawn_worker(0, in_play, 0) {
+    let total = (WORKERS.load(Ordering::Relaxed) as usize + 1).max(in_play);
+    if !spawn_worker(0, in_play, total, 0) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -5290,5 +5423,46 @@ mod tests {
         assert_ne!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
         drop(guard);
         assert_eq!(IN_FLIGHT_RING[slot].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn startup_workers_saturate_nvidia_and_preserve_amd_and_explicit_caps() {
+        // 16 GB or 32 GB 24-thread NVIDIA i7-14650HX: uses all 24 logical CPUs during burst,
+        // even when `in_play` is RAM-capped at 4 or 8.
+        assert_eq!(startup_worker_count(24, 4, false, false, Some(0x10DE)), 24);
+        assert_eq!(startup_worker_count(24, 8, false, false, Some(0x10DE)), 24);
+        assert_eq!(startup_worker_count(16, 8, false, false, Some(0x10DE)), 16);
+        assert_eq!(startup_worker_count(32, 16, false, false, Some(0x8086)), 32);
+        // Native Windows AMD RDNA 4 and AMD RDNA 2/3 stay safely capped.
+        assert_eq!(startup_worker_count(24, 4, false, true, Some(0x1002)), 4);
+        assert_eq!(startup_worker_count(24, 6, false, false, Some(0x1002)), 6);
+        // Explicit LARP_PIPELINE_WORKERS override is respected directly (no hidden expansion).
+        assert_eq!(startup_worker_count(24, 4, true, false, Some(0x10DE)), 4);
+        assert_eq!(startup_worker_count(24, 24, true, true, Some(0x1002)), 24);
+    }
+
+    #[test]
+    fn graduated_compile_memory_wait_steps_down_smoothly_and_protects_floor() {
+        const MIB: u64 = 1 << 20;
+        // Ample headroom: all 24 workers run at 100%.
+        for idx in 0..24 {
+            assert!(!compile_memory_should_pause(idx, 24, 6000 * MIB, 3000 * MIB, false));
+        }
+        // Moderate pressure (3.0 GiB commit, 1.5 GiB phys): upper half (12..24) pauses,
+        // lower half (0..12) keeps compiling at 50% instead of dropping to 2 workers.
+        for idx in 0..12 {
+            assert!(!compile_memory_should_pause(idx, 24, 3000 * MIB, 1500 * MIB, false));
+        }
+        for idx in 12..24 {
+            assert!(compile_memory_should_pause(idx, 24, 3000 * MIB, 1500 * MIB, false));
+        }
+        // Tight pressure (1.5 GiB commit, 800 MiB phys): workers 0..2 always make progress,
+        // workers 2..24 pause until headroom recovers.
+        assert!(!compile_memory_should_pause(0, 24, 1500 * MIB, 800 * MIB, false));
+        assert!(!compile_memory_should_pause(1, 24, 1500 * MIB, 800 * MIB, false));
+        assert!(compile_memory_should_pause(2, 24, 1500 * MIB, 800 * MIB, false));
+        // Hysteresis keeps upper half paused at 4.0 GiB commit / 2.0 GiB phys until 4.5 / 2.25 GiB.
+        assert!(compile_memory_should_pause(12, 24, 4096 * MIB, 2048 * MIB, true));
+        assert!(!compile_memory_should_pause(12, 24, 4608 * MIB, 2304 * MIB, true));
     }
 }
